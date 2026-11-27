@@ -1,0 +1,203 @@
+//! Expression compiler for ZeroJS/ZeroTS V2 register bytecode.
+
+use crate::nanbox::JsWord;
+use crate::reg_ast::{RExpr, RUnOp, TplAst};
+use crate::reg_bytecode::{Inst, RegOp};
+use crate::reg_compile_ctx::Compiler;
+use crate::reg_compile_ops::{compile_assign, compile_binary, compile_call};
+use crate::zero_js_ast::{is_forbidden_global, is_forbidden_prop, JsTrap};
+
+pub(crate) fn compile_expr(
+    c: &mut Compiler<'_>,
+    expr: &RExpr,
+    hint: Option<u8>,
+) -> Result<u8, JsTrap> {
+    match expr {
+        RExpr::Undefined => emit_spec(c, hint, 0),
+        RExpr::Null => emit_spec(c, hint, 1),
+        RExpr::Bool(false) => emit_spec(c, hint, 2),
+        RExpr::Bool(true) => emit_spec(c, hint, 3),
+        RExpr::Num(n) => {
+            let dst = dst_or_alloc(c, hint)?;
+            let word = JsWord::from_num(*n);
+            if let Some(iv) = word.as_int() {
+                if let Ok(s16) = i16::try_from(iv) {
+                    c.emit(Inst::asbx(RegOp::LoadInt, dst, s16));
+                    return Ok(dst);
+                }
+            }
+            let k = c.add_const(word)?;
+            c.emit(Inst::abx(RegOp::LoadConst, dst, k));
+            Ok(dst)
+        }
+        RExpr::Str(s) => {
+            let dst = dst_or_alloc(c, hint)?;
+            let k = c.add_str_const(s)?;
+            c.emit(Inst::abx(RegOp::LoadConst, dst, k));
+            Ok(dst)
+        }
+        RExpr::Template(parts) => compile_template(c, parts, hint),
+        RExpr::This => {
+            let dst = dst_or_alloc(c, hint)?;
+            c.emit(Inst::abc(RegOp::Move, dst, 0, 0));
+            Ok(dst)
+        }
+        RExpr::Ident(name) => {
+            if is_forbidden_global(name) {
+                return Err(JsTrap::DynamicCodeForbidden);
+            }
+            let fi = c.stack.len().saturating_sub(1);
+            if let Some((reg, _)) = c.resolve_local(fi, name) {
+                if let Some(d) = hint {
+                    if d != reg {
+                        c.emit(Inst::abc(RegOp::Move, d, reg, 0));
+                    }
+                    return Ok(d);
+                }
+                return Ok(reg);
+            }
+            let dst = dst_or_alloc(c, hint)?;
+            if let Some(up) = c.resolve_upval(fi, name) {
+                c.emit(Inst::abx(RegOp::LoadUpval, dst, u16::from(up)));
+                return Ok(dst);
+            }
+            let sym_i = c.add_sym(name)?;
+            c.emit(Inst::abx(RegOp::LoadGlobal, dst, sym_i));
+            Ok(dst)
+        }
+        RExpr::Array(items) => {
+            let dst = dst_or_alloc(c, hint)?;
+            let base = c.cur()?.next_reg;
+            for item in items {
+                let slot = c.alloc_reg()?;
+                let _ = compile_expr(c, item, Some(slot))?;
+            }
+            c.emit(Inst::abc(RegOp::NewArr, dst, base, items.len() as u8));
+            c.cur()?.next_reg = base;
+            Ok(dst)
+        }
+        RExpr::Object(entries) => {
+            let dst = dst_or_alloc(c, hint)?;
+            c.emit(Inst::abc(RegOp::NewObj, dst, 0, 0));
+            for (k, v) in entries {
+                if is_forbidden_prop(k) {
+                    return Err(JsTrap::PrototypePollutionBlocked);
+                }
+                let saved = c.cur()?.next_reg;
+                let vr = compile_expr(c, v, None)?;
+                let site = c.add_prop_site(k)?;
+                c.emit(Inst::abc(RegOp::SetPropIC, dst, vr, site));
+                c.cur()?.next_reg = saved;
+            }
+            Ok(dst)
+        }
+        RExpr::Func { params, body, is_async } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let pid = c.compile_func_body(params, body, *is_async)?;
+            c.emit(Inst::abx(RegOp::MakeClosure, dst, pid as u16));
+            Ok(dst)
+        }
+        RExpr::Unary { op, expr } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let src = compile_expr(c, expr, None)?;
+            let rop = match op {
+                RUnOp::Neg => RegOp::Neg,
+                RUnOp::Not => RegOp::Not,
+                RUnOp::BitNot => RegOp::BitNot,
+                RUnOp::Typeof => RegOp::Typeof,
+            };
+            c.emit(Inst::abc(rop, dst, src, 0));
+            Ok(dst)
+        }
+        RExpr::Await(inner) => {
+            let dst = dst_or_alloc(c, hint)?;
+            let src = compile_expr(c, inner, None)?;
+            c.emit(Inst::abc(RegOp::Await, dst, src, 0));
+            Ok(dst)
+        }
+        RExpr::Binary { op, left, right } => compile_binary(c, *op, left, right, hint),
+        RExpr::Ternary { cond, then_e, else_e } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let cr = compile_expr(c, cond, None)?;
+            let j_else = c.emit_jump(RegOp::JumpIfFalse, cr)?;
+            let _ = compile_expr(c, then_e, Some(dst))?;
+            let j_end = c.emit_jump(RegOp::Jump, 0)?;
+            c.patch_jump(j_else)?;
+            let _ = compile_expr(c, else_e, Some(dst))?;
+            c.patch_jump(j_end)?;
+            Ok(dst)
+        }
+        RExpr::Assign { target, value } => compile_assign(c, target, value, None, hint),
+        RExpr::Compound { target, op, value } => compile_assign(c, target, value, Some(*op), hint),
+        RExpr::Prop { obj, prop, optional } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let or = compile_expr(c, obj, None)?;
+            let site = c.add_prop_site(prop)?;
+            let rop = if *optional { RegOp::GetPropOpt } else { RegOp::GetPropIC };
+            c.emit(Inst::abc(rop, dst, or, site));
+            Ok(dst)
+        }
+        RExpr::Index { obj, idx, optional } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let or = compile_expr(c, obj, None)?;
+            let ir = compile_expr(c, idx, None)?;
+            let rop = if *optional { RegOp::GetIndexOpt } else { RegOp::GetIndex };
+            c.emit(Inst::abc(rop, dst, or, ir));
+            Ok(dst)
+        }
+        RExpr::Call { callee, args, optional } => compile_call(c, callee, args, *optional, hint),
+        RExpr::New { callee, args } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let base = c.cur()?.next_reg;
+            let ctor_r = c.alloc_reg()?;
+            let _ = compile_expr(c, callee, Some(ctor_r))?;
+            for a in args {
+                let ar = c.alloc_reg()?;
+                let _ = compile_expr(c, a, Some(ar))?;
+            }
+            c.emit(Inst::abc(RegOp::NewCall, dst, ctor_r, args.len() as u8));
+            c.cur()?.next_reg = base;
+            Ok(dst)
+        }
+    }
+}
+
+pub(crate) fn dst_or_alloc(c: &mut Compiler<'_>, hint: Option<u8>) -> Result<u8, JsTrap> {
+    if let Some(h) = hint { Ok(h) } else { c.alloc_reg() }
+}
+
+fn emit_spec(c: &mut Compiler<'_>, hint: Option<u8>, code: u8) -> Result<u8, JsTrap> {
+    let dst = dst_or_alloc(c, hint)?;
+    c.emit(Inst::abc(RegOp::LoadSpec, dst, code, 0));
+    Ok(dst)
+}
+
+fn compile_template(
+    c: &mut Compiler<'_>,
+    parts: &[TplAst],
+    hint: Option<u8>,
+) -> Result<u8, JsTrap> {
+    let dst = dst_or_alloc(c, hint)?;
+    let k0 = c.add_str_const("")?;
+    c.emit(Inst::abx(RegOp::LoadConst, dst, k0));
+    for part in parts {
+        let saved = c.cur()?.next_reg;
+        let pr = match part {
+            TplAst::Lit(s) => {
+                let r = c.alloc_reg()?;
+                let k = c.add_str_const(s)?;
+                c.emit(Inst::abx(RegOp::LoadConst, r, k));
+                r
+            }
+            TplAst::Expr(e) => {
+                let r = compile_expr(c, e, None)?;
+                let sr = c.alloc_reg()?;
+                c.emit(Inst::abc(RegOp::ToStr, sr, r, 0));
+                sr
+            }
+        };
+        c.emit(Inst::abc(RegOp::Concat, dst, dst, pr));
+        c.cur()?.next_reg = saved;
+    }
+    Ok(dst)
+}

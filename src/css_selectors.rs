@@ -1,0 +1,198 @@
+//! CSS3 selector specificity, combinators (descendant/child/adjacent), attributes, and pseudos.
+
+use crate::html_dom::{Document, NodeId};
+
+pub type Specificity = (u16, u16, u16);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaEnv {
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub dark_mode: bool,
+    pub root_font_px: u32,
+    pub hovered: Option<NodeId>,
+    pub focused: Option<NodeId>,
+}
+
+impl MediaEnv {
+    pub fn new(viewport_w: u32, viewport_h: u32) -> Self {
+        Self {
+            viewport_w,
+            viewport_h,
+            dark_mode: false,
+            root_font_px: 16,
+            hovered: None,
+            focused: None,
+        }
+    }
+}
+
+pub fn selector_specificity(sel: &str) -> Specificity {
+    let (mut ids, mut cls, mut tags) = (0u16, 0u16, 0u16);
+    for raw in sel.split_whitespace().filter(|t| *t != ">" && *t != "+") {
+        let (bytes, mut i) = (raw.as_bytes(), 0usize);
+        while i < bytes.len() {
+            match bytes.get(i).copied() {
+                Some(b'#') => {
+                    ids = ids.saturating_add(1);
+                    i = skip_ident(bytes, i.saturating_add(1));
+                }
+                Some(b'.') | Some(b':') => {
+                    cls = cls.saturating_add(1);
+                    i = skip_ident(bytes, i.saturating_add(1));
+                }
+                Some(b'[') => {
+                    cls = cls.saturating_add(1);
+                    while i < bytes.len() && bytes.get(i).copied() != Some(b']') {
+                        i = i.saturating_add(1);
+                    }
+                    i = i.saturating_add(1);
+                }
+                Some(b'*') => i = i.saturating_add(1),
+                _ => {
+                    tags = tags.saturating_add(1);
+                    i = skip_ident(bytes, i);
+                }
+            }
+        }
+    }
+    (ids, cls, tags)
+}
+
+fn skip_ident(bytes: &[u8], mut i: usize) -> usize {
+    let mut paren: usize = 0;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        if b == b'(' {
+            paren = paren.saturating_add(1);
+        } else if b == b')' {
+            paren = paren.saturating_sub(1);
+        } else if paren == 0 && matches!(b, b'#' | b'.' | b':' | b'[') {
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    i
+}
+
+pub fn selector_matches_v2(doc: &Document, id: NodeId, sel: &str, env: &MediaEnv) -> bool {
+    let (mut parts, mut comb) = (Vec::new(), ' ');
+    for tok in sel.replace('>', " > ").replace('+', " + ").split_whitespace() {
+        if tok == ">" {
+            comb = '>';
+        } else if tok == "+" {
+            comb = '+';
+        } else {
+            parts.push((comb, tok.to_string()));
+            comb = ' ';
+        }
+    }
+    !parts.is_empty() && match_chain(doc, id, &parts, parts.len().saturating_sub(1), env)
+}
+
+fn match_chain(
+    doc: &Document,
+    id: NodeId,
+    parts: &[(char, String)],
+    idx: usize,
+    env: &MediaEnv,
+) -> bool {
+    let Some((comb, compound)) = parts.get(idx) else { return false };
+    if !match_compound(doc, id, compound, env) {
+        return false;
+    }
+    if idx == 0 {
+        return true;
+    }
+    let prev = idx.saturating_sub(1);
+    match *comb {
+        '>' => doc.node(id).and_then(|n| n.parent).is_some_and(|p| match_chain(doc, p, parts, prev, env)),
+        '+' => {
+            let mut sib = None;
+            if let Some(p) = doc.node(id).and_then(|n| n.parent).and_then(|pid| doc.node(pid)) {
+                for &c in &p.children {
+                    if c == id { break; }
+                    if doc.element(c).is_some() { sib = Some(c); }
+                }
+            }
+            sib.is_some_and(|s| match_chain(doc, s, parts, prev, env))
+        }
+        _ => {
+            let mut cur = doc.node(id).and_then(|n| n.parent);
+            while let Some(p) = cur {
+                if match_chain(doc, p, parts, prev, env) { return true; }
+                cur = doc.node(p).and_then(|n| n.parent);
+            }
+            false
+        }
+    }
+}
+
+fn match_compound(doc: &Document, id: NodeId, raw: &str, env: &MediaEnv) -> bool {
+    let Some(el) = doc.element(id) else { return false };
+    let (bytes, mut i) = (raw.as_bytes(), 0usize);
+    while i < bytes.len() {
+        match bytes.get(i).copied() {
+            Some(b'*') => i = i.saturating_add(1),
+            Some(b'#') => {
+                let e = skip_ident(bytes, i.saturating_add(1));
+                if el.id != raw.get(i.saturating_add(1)..e).unwrap_or("") { return false; }
+                i = e;
+            }
+            Some(b'.') => {
+                let e = skip_ident(bytes, i.saturating_add(1));
+                let w = raw.get(i.saturating_add(1)..e).unwrap_or("");
+                if !el.classes.iter().any(|c| c == w) { return false; }
+                i = e;
+            }
+            Some(b'[') => {
+                let mut e = i.saturating_add(1);
+                while e < bytes.len() && bytes.get(e).copied() != Some(b']') {
+                    e = e.saturating_add(1);
+                }
+                let inside = raw.get(i.saturating_add(1)..e).unwrap_or("").trim();
+                let ok = inside.split_once('=').map_or_else(
+                    || doc.get_attr(id, inside).is_some(),
+                    |(k, v)| doc.get_attr(id, k.trim()) == Some(v.trim().trim_matches('"').trim_matches('\'')),
+                );
+                if !ok { return false; }
+                i = e.saturating_add(1);
+            }
+            Some(b':') => {
+                let e = skip_ident(bytes, i.saturating_add(1));
+                let p = raw.get(i.saturating_add(1)..e).unwrap_or("").to_ascii_lowercase();
+                if !match_pseudo(doc, id, &p, env) { return false; }
+                i = e;
+            }
+            _ => {
+                let e = skip_ident(bytes, i);
+                if el.tag != raw.get(i..e).unwrap_or("").to_ascii_lowercase() { return false; }
+                i = e;
+            }
+        }
+    }
+    true
+}
+
+fn match_pseudo(doc: &Document, id: NodeId, pseudo: &str, env: &MediaEnv) -> bool {
+    let elem_idx = || -> Option<(usize, usize)> {
+        let p = doc.node(doc.node(id)?.parent?)?;
+        let elems: Vec<NodeId> = p.children.iter().copied().filter(|&c| doc.element(c).is_some()).collect();
+        elems.iter().position(|&c| c == id).map(|pos| (pos.saturating_add(1), elems.len()))
+    };
+    match pseudo {
+        "root" => doc.node(id).and_then(|n| n.parent) == Some(doc.root),
+        "hover" => env.hovered == Some(id),
+        "focus" => env.focused == Some(id),
+        "checked" => doc.element(id).is_some_and(|e| e.attrs.iter().any(|a| a.name == "checked")),
+        "first-child" => elem_idx().is_some_and(|(i, _)| i == 1),
+        "last-child" => elem_idx().is_some_and(|(i, t)| i == t),
+        _ => pseudo.strip_prefix("nth-child(").and_then(|s| s.strip_suffix(')')).is_some_and(|arg| {
+            elem_idx().is_some_and(|(i, _)| match arg.trim() {
+                "odd" => i % 2 == 1,
+                "even" => i % 2 == 0,
+                n => n.parse::<usize>().ok() == Some(i),
+            })
+        }),
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "blindbrowser"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency minified secure browser engine, ZeroJS/ZeroTS V2 NaN-boxed register VM, and native agentic CoW DOM"
+
+[[bin]]
+name = "zerorun"
+path = "src/bin/zerorun.rs"
+
+[dependencies]

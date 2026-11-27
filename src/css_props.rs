@@ -1,0 +1,140 @@
+//! CSS declaration application, length/edge parsers, and color parsers.
+
+use crate::css_parse::{Align, ColorRgba, ComputedStyle, Display, Edges, FlexDir, Justify};
+
+pub fn apply_decl(st: &mut ComputedStyle, key: &str, val: &str) {
+    let low = val.trim().to_ascii_lowercase();
+    match key {
+        "display" => match low.as_str() {
+            "none" => st.display = Display::None,
+            "flex" => st.display = Display::Flex,
+            _ => st.display = Display::Block,
+        },
+        "flex-direction" => match low.as_str() {
+            "column" => st.flex_direction = FlexDir::Column,
+            _ => st.flex_direction = FlexDir::Row,
+        },
+        "justify-content" => match low.as_str() {
+            "center" => st.justify_content = Justify::Center,
+            "flex-end" | "end" => st.justify_content = Justify::End,
+            "space-between" => st.justify_content = Justify::SpaceBetween,
+            _ => st.justify_content = Justify::Start,
+        },
+        "align-items" => match low.as_str() {
+            "flex-start" | "start" => st.align_items = Align::Start,
+            "center" => st.align_items = Align::Center,
+            "flex-end" | "end" => st.align_items = Align::End,
+            _ => st.align_items = Align::Stretch,
+        },
+        "gap" => st.gap = parse_px(&low).unwrap_or(st.gap),
+        "padding" => st.padding = parse_edges(&low),
+        "margin" => st.margin = parse_edges(&low),
+        "width" => st.width = parse_px(&low),
+        "height" => st.height = parse_px(&low),
+        "background" | "background-color" => {
+            if let Some(c) = parse_color(&low) {
+                st.background = c;
+            }
+        }
+        "color" => {
+            if let Some(c) = parse_color(&low) {
+                st.color = c;
+            }
+        }
+        "border-color" => st.border_color = parse_color(&low),
+        "border" => {
+            for tok in low.split_whitespace() {
+                if let Some(c) = parse_color(tok) {
+                    st.border_color = Some(c);
+                }
+            }
+        }
+        "border-radius" => st.border_radius = parse_px(&low).unwrap_or(st.border_radius),
+        "font-size" => {
+            if let Some(px) = parse_px(&low) {
+                st.font_size = px.max(8);
+            }
+        }
+        "font-weight" => {
+            st.font_bold = low == "bold" || low.parse::<u32>().is_ok_and(|n| n >= 600);
+        }
+        _ => {}
+    }
+}
+
+fn parse_px(s: &str) -> Option<u32> {
+    s.trim().trim_end_matches("px").parse::<u32>().ok()
+}
+
+fn parse_edges(s: &str) -> Edges {
+    let vals: Vec<u32> = s.split_whitespace().filter_map(parse_px).collect();
+    match vals.as_slice() {
+        [a] => Edges { top: *a, right: *a, bottom: *a, left: *a },
+        [v, h] => Edges { top: *v, right: *h, bottom: *v, left: *h },
+        [t, h, b] => Edges { top: *t, right: *h, bottom: *b, left: *h },
+        [t, r, b, l, ..] => Edges { top: *t, right: *r, bottom: *b, left: *l },
+        [] => Edges::ZERO,
+    }
+}
+
+pub fn parse_color(s: &str) -> Option<ColorRgba> {
+    let low = s.trim().to_ascii_lowercase();
+    if let Some(hex) = low.strip_prefix('#') {
+        return parse_hex_color(hex);
+    }
+    match low.as_str() {
+        "transparent" => Some(ColorRgba::TRANSPARENT),
+        "white" => Some(ColorRgba::WHITE),
+        "black" => Some(ColorRgba { r: 0, g: 0, b: 0, a: 255 }),
+        "red" => Some(ColorRgba { r: 220, g: 38, b: 38, a: 255 }),
+        "green" => Some(ColorRgba { r: 22, g: 163, b: 74, a: 255 }),
+        "blue" => Some(ColorRgba { r: 37, g: 99, b: 235, a: 255 }),
+        "gray" | "grey" => Some(ColorRgba { r: 107, g: 114, b: 128, a: 255 }),
+        "orange" => Some(ColorRgba { r: 234, g: 88, b: 12, a: 255 }),
+        "yellow" => Some(ColorRgba { r: 234, g: 179, b: 8, a: 255 }),
+        "cyan" => Some(ColorRgba { r: 6, g: 182, b: 212, a: 255 }),
+        "navy" => Some(ColorRgba { r: 30, g: 58, b: 138, a: 255 }),
+        _ => None,
+    }
+}
+
+fn parse_hex_color(hex: &str) -> Option<ColorRgba> {
+    if hex.len() == 3 {
+        let r = u8::from_str_radix(hex.get(0..1)?, 16).ok()?;
+        let g = u8::from_str_radix(hex.get(1..2)?, 16).ok()?;
+        let b = u8::from_str_radix(hex.get(2..3)?, 16).ok()?;
+        return Some(ColorRgba {
+            r: r.saturating_mul(17),
+            g: g.saturating_mul(17),
+            b: b.saturating_mul(17),
+            a: 255,
+        });
+    }
+    if hex.len() == 6 || hex.len() == 8 {
+        let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
+        let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
+        let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
+        let a = if hex.len() == 8 {
+            u8::from_str_radix(hex.get(6..8)?, 16).ok()?
+        } else {
+            255
+        };
+        return Some(ColorRgba { r, g, b, a });
+    }
+    None
+}
+
+pub fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(pos) = rest.find("/*") {
+        out.push_str(rest.get(..pos).unwrap_or(""));
+        let after = rest.get(pos.saturating_add(2)..).unwrap_or("");
+        match after.find("*/") {
+            Some(end) => rest = after.get(end.saturating_add(2)..).unwrap_or(""),
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}

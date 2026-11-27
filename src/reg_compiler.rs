@@ -1,0 +1,210 @@
+//! Lexical register compiler: compiles JS/TS AST statements into 32-bit register bytecode
+//! with flat r0..r255 local slots, closure upvalues, switch, and try/catch/finally.
+
+use crate::nanbox::SymbolTable;
+use crate::reg_ast::{Pattern, RExpr, RProgram, RStmt, SwitchCase};
+use crate::reg_bytecode::{ClassSpec, CompiledUnit, Inst, RegOp};
+use crate::reg_compile_ctx::{Compiler, LoopCtx};
+use crate::reg_compile_ctrl::{compile_do_while, compile_for, compile_for_of, compile_while};
+use crate::reg_compile_expr::compile_expr;
+use crate::zero_js_ast::JsTrap;
+
+pub fn compile_reg_program(
+    prog: &RProgram,
+    syms: &mut SymbolTable,
+    strings: &mut Vec<String>,
+    proto_base: u32,
+    class_base: u32,
+) -> Result<CompiledUnit, JsTrap> {
+    let mut c = Compiler {
+        syms, strings, proto_base, class_base,
+        protos: Vec::new(), classes: Vec::new(), stack: Vec::new(),
+    };
+    c.push_func(0, false, false);
+    let mut last_reg: u8 = 0;
+    for stmt in &prog.stmts {
+        last_reg = compile_stmt(&mut c, stmt)?;
+    }
+    c.emit(Inst::abc(RegOp::Return, last_reg, 0, 0));
+    let main_id = c.pop_func()?;
+    Ok(CompiledUnit { main_proto: main_id, protos: c.protos, classes: c.classes })
+}
+
+pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsTrap> {
+    let saved_reg = c.cur()?.next_reg;
+    match stmt {
+        RStmt::VarDecl { pat, is_const, init } => {
+            let val_r = compile_expr(c, init, None)?;
+            match pat {
+                Pattern::Ident(name) => {
+                    let r = c.alloc_local(name, *is_const)?;
+                    if r != val_r { c.emit(Inst::abc(RegOp::Move, r, val_r, 0)); }
+                }
+                Pattern::Array(names) => {
+                    for (idx, name) in names.iter().enumerate() {
+                        let dst = c.alloc_local(name, *is_const)?;
+                        let idx_r = c.alloc_reg()?;
+                        c.emit(Inst::asbx(RegOp::LoadInt, idx_r, idx as i16));
+                        c.emit(Inst::abc(RegOp::GetIndex, dst, val_r, idx_r));
+                    }
+                }
+                Pattern::Object(pairs) => {
+                    for (key, alias) in pairs {
+                        let dst = c.alloc_local(alias, *is_const)?;
+                        let site = c.add_prop_site(key)?;
+                        c.emit(Inst::abc(RegOp::GetPropIC, dst, val_r, site));
+                    }
+                }
+            }
+            Ok(0)
+        }
+        RStmt::FuncDecl { name, params, body, is_async } => {
+            let r = c.alloc_local(name, false)?;
+            let pid = c.compile_func_body(params, body, *is_async)?;
+            c.emit(Inst::abx(RegOp::MakeClosure, r, pid as u16));
+            Ok(r)
+        }
+        RStmt::ClassDecl { name, methods } => {
+            let r = c.alloc_local(name, true)?;
+            let sym = c.syms.intern(name);
+            let mut ctor_proto = None;
+            let mut meth_list = Vec::new();
+            for m in methods {
+                let pid = c.compile_func_body(&m.params, &m.body, m.is_async)?;
+                if m.name == "constructor" { ctor_proto = Some(pid); }
+                else { meth_list.push((c.syms.intern(&m.name), pid)); }
+            }
+            let cid = c.class_base.saturating_add(c.classes.len() as u32);
+            c.classes.push(ClassSpec { name: sym, ctor_proto, methods: meth_list });
+            c.emit(Inst::abx(RegOp::MakeClass, r, cid as u16));
+            Ok(r)
+        }
+        RStmt::Return(expr) => {
+            let r = if let Some(e) = expr { compile_expr(c, e, None)? } else {
+                let u = c.alloc_reg()?;
+                c.emit(Inst::abc(RegOp::LoadSpec, u, 0, 0));
+                u
+            };
+            c.emit(Inst::abc(RegOp::Return, r, 0, 0));
+            c.cur()?.next_reg = saved_reg;
+            Ok(0)
+        }
+        RStmt::If { cond, then_b, else_b } => {
+            let cr = compile_expr(c, cond, None)?;
+            let j_else = c.emit_jump(RegOp::JumpIfFalse, cr)?;
+            c.cur()?.next_reg = saved_reg;
+            compile_block_scoped(c, then_b)?;
+            if else_b.is_empty() {
+                c.patch_jump(j_else)?;
+            } else {
+                let j_end = c.emit_jump(RegOp::Jump, 0)?;
+                c.patch_jump(j_else)?;
+                compile_block_scoped(c, else_b)?;
+                c.patch_jump(j_end)?;
+            }
+            Ok(0)
+        }
+        RStmt::While { cond, body } => compile_while(c, cond, body, saved_reg),
+        RStmt::DoWhile { body, cond } => compile_do_while(c, body, cond, saved_reg),
+        RStmt::For { init, cond, step, body } => {
+            compile_for(c, init.as_deref(), cond.as_ref(), step.as_ref(), body)
+        }
+        RStmt::ForOf { var, iter, body } => compile_for_of(c, var, iter, body),
+        RStmt::Switch { disc, cases } => compile_switch(c, disc, cases),
+        RStmt::Try { try_b, catch_var, catch_b, finally_b } => {
+            compile_try(c, try_b, catch_var.as_deref(), catch_b, finally_b)
+        }
+        RStmt::Throw(expr) => {
+            let r = compile_expr(c, expr, None)?;
+            c.emit(Inst::abc(RegOp::Throw, r, 0, 0));
+            c.cur()?.next_reg = saved_reg;
+            Ok(0)
+        }
+        RStmt::Break => {
+            let j = c.emit_jump(RegOp::Jump, 0)?;
+            if let Some(lp) = c.cur()?.loops.last_mut() { lp.breaks.push(j); }
+            Ok(0)
+        }
+        RStmt::Continue => {
+            let j = c.emit_jump(RegOp::Jump, 0)?;
+            if let Some(lp) = c.cur()?.loops.last_mut() { lp.continues.push(j); }
+            Ok(0)
+        }
+        RStmt::Block(stmts) => { compile_block_scoped(c, stmts)?; Ok(0) }
+        RStmt::Expr(e) => compile_expr(c, e, None),
+    }
+}
+
+pub(crate) fn compile_block_scoped(c: &mut Compiler<'_>, stmts: &[RStmt]) -> Result<(), JsTrap> {
+    let prev_locals = c.cur()?.locals.len();
+    let prev_reg = c.cur()?.next_reg;
+    c.cur()?.scope_depth = c.cur()?.scope_depth.saturating_add(1);
+    for s in stmts { let _ = compile_stmt(c, s)?; }
+    let fb = c.cur()?;
+    fb.scope_depth = fb.scope_depth.saturating_sub(1);
+    let any_cap = fb.locals.get(prev_locals..).is_some_and(|sl| sl.iter().any(|l| l.captured));
+    fb.locals.truncate(prev_locals);
+    if !any_cap { fb.next_reg = prev_reg; }
+    Ok(())
+}
+
+fn compile_switch(c: &mut Compiler<'_>, disc: &RExpr, cases: &[SwitchCase]) -> Result<u8, JsTrap> {
+    let dr = compile_expr(c, disc, None)?;
+    c.cur()?.loops.push(LoopCtx::default());
+    let mut j_bodies = Vec::new();
+    let mut def_idx = None;
+    for (idx, cs) in cases.iter().enumerate() {
+        if let Some(ref test) = cs.test {
+            let tr = compile_expr(c, test, None)?;
+            let eq = c.alloc_reg()?;
+            c.emit(Inst::abc(RegOp::StrictEq, eq, dr, tr));
+            j_bodies.push((idx, c.emit_jump(RegOp::JumpIfTrue, eq)?));
+        } else {
+            def_idx = Some(idx);
+        }
+    }
+    let j_def = c.emit_jump(RegOp::Jump, 0)?;
+    let mut body_pos = Vec::new();
+    for cs in cases {
+        body_pos.push(c.cur()?.ops.len());
+        for s in &cs.body { let _ = compile_stmt(c, s)?; }
+    }
+    for (idx, j) in j_bodies {
+        if let Some(&pos) = body_pos.get(idx) { c.patch_jump_to(j, pos)?; }
+    }
+    if let Some(di) = def_idx {
+        if let Some(&pos) = body_pos.get(di) { c.patch_jump_to(j_def, pos)?; }
+    } else {
+        c.patch_jump(j_def)?;
+    }
+    let lp = c.cur()?.loops.pop().unwrap_or_default();
+    for brk in lp.breaks { c.patch_jump(brk)?; }
+    Ok(0)
+}
+
+fn compile_try(
+    c: &mut Compiler<'_>,
+    try_b: &[RStmt],
+    catch_var: Option<&str>,
+    catch_b: &[RStmt],
+    finally_b: &[RStmt],
+) -> Result<u8, JsTrap> {
+    let j_push = c.emit_jump(RegOp::TryPush, 0)?;
+    compile_block_scoped(c, try_b)?;
+    c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
+    let j_after_catch = c.emit_jump(RegOp::Jump, 0)?;
+    c.patch_jump(j_push)?;
+    let prev_locals = c.cur()?.locals.len();
+    let prev_reg = c.cur()?.next_reg;
+    if let Some(cv) = catch_var {
+        let er = c.alloc_local(cv, false)?;
+        c.emit(Inst::abc(RegOp::LoadExc, er, 0, 0));
+    }
+    compile_block_scoped(c, catch_b)?;
+    let fb = c.cur()?;
+    fb.locals.truncate(prev_locals);
+    fb.next_reg = prev_reg;
+    c.patch_jump(j_after_catch)?;
+    if !finally_b.is_empty() { compile_block_scoped(c, finally_b)?; }
+    Ok(0)
+}
