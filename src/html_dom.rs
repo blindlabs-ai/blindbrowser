@@ -48,10 +48,17 @@ pub struct SanitizeStats {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptTag {
+    Inline(String),
+    External(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
     pub nodes: Vec<DomNode>,
     pub root: NodeId,
     pub scripts: Vec<String>,
+    pub script_tags: Vec<ScriptTag>,
     pub styles: Vec<String>,
     pub stats: SanitizeStats,
 }
@@ -67,6 +74,7 @@ impl Document {
             }],
             root: 0,
             scripts: Vec::new(),
+            script_tags: Vec::new(),
             styles: Vec::new(),
             stats: SanitizeStats::default(),
         }
@@ -157,6 +165,25 @@ impl Document {
             }
         }
         None
+    }
+
+    pub fn query_selector_all(&self, selector: &str) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for sub in selector.split(',') {
+            let parts: Vec<&str> = sub.split_whitespace().collect();
+            let Some(&last) = parts.last() else {
+                continue;
+            };
+            for node in &self.nodes {
+                if matches_simple_selector(self, node.id, last)
+                    && matches_ancestors(self, node.id, &parts)
+                    && !out.contains(&node.id)
+                {
+                    out.push(node.id);
+                }
+            }
+        }
+        out
     }
 
     pub fn set_text_content(&mut self, id: NodeId, text: &str) -> bool {

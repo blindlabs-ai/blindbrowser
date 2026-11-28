@@ -8,7 +8,7 @@ use crate::zero_js_ast::JsTrap;
 pub enum RBinOp {
     Add, Sub, Mul, Div, Mod, Pow,
     BitAnd, BitOr, BitXor, Shl, Shr, Ushr,
-    Eq, Neq, StrictEq, StrictNeq, Lt, Le, Gt, Ge,
+    Eq, Neq, StrictEq, StrictNeq, Lt, Le, Gt, Ge, In,
     And, Or, Nullish,
 }
 
@@ -60,6 +60,8 @@ pub enum RExpr {
     Index { obj: Box<RExpr>, idx: Box<RExpr>, optional: bool },
     Call { callee: Box<RExpr>, args: Vec<RExpr>, optional: bool },
     New { callee: Box<RExpr>, args: Vec<RExpr> },
+    SuperCall(Vec<RExpr>),
+    SuperMethod { method: String, args: Vec<RExpr> },
 }
 
 #[derive(Clone, Debug)]
@@ -80,7 +82,7 @@ pub struct ClassMethod {
 pub enum RStmt {
     VarDecl { pat: Pattern, is_const: bool, init: RExpr },
     FuncDecl { name: String, params: Vec<String>, body: Vec<RStmt>, is_async: bool },
-    ClassDecl { name: String, methods: Vec<ClassMethod> },
+    ClassDecl { name: String, parent: Option<String>, methods: Vec<ClassMethod> },
     Return(Option<RExpr>),
     If { cond: RExpr, then_b: Vec<RStmt>, else_b: Vec<RStmt> },
     Switch { disc: RExpr, cases: Vec<SwitchCase> },
@@ -93,6 +95,7 @@ pub enum RStmt {
     Break,
     Continue,
     Block(Vec<RStmt>),
+    Seq(Vec<RStmt>),
     Expr(RExpr),
 }
 
@@ -172,6 +175,27 @@ impl RParser {
             RegTok::Async => Ok("async".to_string()),
             other => Err(JsTrap::ParseError(format!("expected ident, got {other:?}"))),
         }
+    }
+
+    pub fn expect_prop_name(&mut self) -> Result<String, JsTrap> {
+        let tok = self.bump();
+        let kw = match tok {
+            RegTok::Ident(s) => return Ok(s),
+            RegTok::Let => "let", RegTok::Const => "const", RegTok::Var => "var",
+            RegTok::Function => "function", RegTok::Return => "return",
+            RegTok::If => "if", RegTok::Else => "else", RegTok::While => "while",
+            RegTok::Do => "do", RegTok::For => "for", RegTok::Of => "of", RegTok::In => "in",
+            RegTok::Switch => "switch", RegTok::Case => "case", RegTok::Default => "default",
+            RegTok::Break => "break", RegTok::Continue => "continue",
+            RegTok::Try => "try", RegTok::Catch => "catch", RegTok::Finally => "finally",
+            RegTok::Throw => "throw", RegTok::Class => "class", RegTok::Extends => "extends",
+            RegTok::Super => "super", RegTok::New => "new", RegTok::This => "this",
+            RegTok::Async => "async", RegTok::Await => "await", RegTok::Typeof => "typeof",
+            RegTok::True => "true", RegTok::False => "false",
+            RegTok::Null => "null", RegTok::Undefined => "undefined",
+            other => return Err(JsTrap::ParseError(format!("expected property name, got {other:?}"))),
+        };
+        Ok(kw.to_string())
     }
 
     pub fn parse_params(&mut self) -> Result<Vec<String>, JsTrap> {

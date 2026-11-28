@@ -108,7 +108,7 @@ fn parse_var_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
     if decls.len() == 1 {
         Ok(decls.pop().unwrap_or(RStmt::Block(Vec::new())))
     } else {
-        Ok(RStmt::Block(decls))
+        Ok(RStmt::Seq(decls))
     }
 }
 
@@ -123,6 +123,7 @@ fn parse_func_decl(p: &mut RParser, is_async: bool) -> Result<RStmt, JsTrap> {
 fn parse_class_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
     p.req_tok(&RegTok::Class)?;
     let name = p.expect_ident()?;
+    let parent = if p.eat(&RegTok::Extends) { Some(p.expect_ident()?) } else { None };
     p.req_tok(&RegTok::LBrace)?;
     let mut methods = Vec::new();
     while !matches!(p.peek(), RegTok::RBrace | RegTok::Eof) {
@@ -140,7 +141,7 @@ fn parse_class_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
         }
     }
     p.req_tok(&RegTok::RBrace)?;
-    Ok(RStmt::ClassDecl { name, methods })
+    Ok(RStmt::ClassDecl { name, parent, methods })
 }
 
 fn parse_if(p: &mut RParser) -> Result<RStmt, JsTrap> {

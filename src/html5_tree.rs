@@ -5,8 +5,8 @@ pub use crate::html5_forms::{extract_forms, FormField, FormModel};
 
 use crate::html5_entities::{advance_past, find_tag_end};
 use crate::html5_forms::sync_form_controls;
-use crate::html_dom::{Document, NodeId};
-use crate::html_sanitize::{is_blocked_tag, is_zerojs_script_type, parse_attrs};
+use crate::html_dom::{Document, NodeId, ScriptTag};
+use crate::html_sanitize::{is_blocked_tag, is_dangerous_url, is_zerojs_script_type, parse_attrs};
 
 pub fn parse_html5(html: &str) -> Document {
     let mut doc = Document::empty();
@@ -175,10 +175,16 @@ fn handle_raw_block(doc: &mut Document, tag: &str, attr_str: &str, raw_body: Str
             .find(|(k, _)| k == "type")
             .map(|(_, v)| is_zerojs_script_type(v))
             .unwrap_or(true);
-        if attrs.iter().any(|(k, _)| k == "src") {
-            doc.stats.stripped_urls = doc.stats.stripped_urls.saturating_add(1);
+        if let Some((_, raw_src)) = attrs.iter().find(|(k, _)| k == "src") {
+            let clean_src = decode_html_entities(raw_src).trim().to_string();
+            if is_dangerous_url(&clean_src) {
+                doc.stats.stripped_urls = doc.stats.stripped_urls.saturating_add(1);
+            } else if ok && !clean_src.is_empty() {
+                doc.script_tags.push(ScriptTag::External(clean_src));
+            }
         } else if ok && !raw_body.trim().is_empty() {
-            doc.scripts.push(raw_body);
+            doc.scripts.push(raw_body.clone());
+            doc.script_tags.push(ScriptTag::Inline(raw_body));
             doc.stats.script_blocks = doc.stats.script_blocks.saturating_add(1);
         }
     } else if !raw_body.trim().is_empty() {

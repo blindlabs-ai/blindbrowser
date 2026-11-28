@@ -3,7 +3,7 @@
 use crate::reg_ast::{RBinOp, RExpr, RTarget};
 use crate::reg_bytecode::{Inst, RegOp};
 use crate::reg_compile_ctx::Compiler;
-use crate::reg_compile_expr::{compile_expr, dst_or_alloc};
+use crate::reg_compile_expr::{compile_expr, compile_expr_into, dst_or_alloc};
 use crate::zero_js_ast::{is_forbidden_global, is_forbidden_prop, JsTrap};
 
 pub(crate) fn compile_binary(
@@ -64,6 +64,7 @@ pub(crate) fn compile_binary(
         RBinOp::Le => RegOp::Le,
         RBinOp::Gt => RegOp::Gt,
         RBinOp::Ge => RegOp::Ge,
+        RBinOp::In => RegOp::InOp,
         _ => RegOp::Add,
     };
     c.emit(Inst::abc(rop, dst, lr, rr));
@@ -103,6 +104,17 @@ pub(crate) fn compile_assign(
                     return Ok(d);
                 }
                 return Ok(reg);
+            }
+            if compound == Some(RBinOp::Add) && c.resolve_upval(fi, name).is_none() {
+                let sym = c.add_sym(name)?;
+                if let Ok(sym8) = u8::try_from(sym) {
+                    let dst = dst_or_alloc(c, hint)?;
+                    let saved = c.cur()?.next_reg;
+                    let rr = compile_expr(c, value, None)?;
+                    c.emit(Inst::abc(RegOp::AddGlobal, dst, rr, sym8));
+                    c.cur()?.next_reg = saved;
+                    return Ok(dst);
+                }
             }
             let vr = if let Some(op) = compound {
                 let cur = compile_expr(c, &RExpr::Ident(name.clone()), None)?;
@@ -180,10 +192,12 @@ pub(crate) fn compile_call(
     let base = c.cur()?.next_reg;
     if let RExpr::Prop { obj, prop, optional: prop_opt } = callee {
         let obj_r = c.alloc_reg()?;
-        let _ = compile_expr(c, obj, Some(obj_r))?;
-        for a in args {
-            let ar = c.alloc_reg()?;
-            let _ = compile_expr(c, a, Some(ar))?;
+        for _ in args {
+            let _ = c.alloc_reg()?;
+        }
+        compile_expr_into(c, obj, obj_r)?;
+        for (i, a) in args.iter().enumerate() {
+            compile_expr_into(c, a, obj_r.saturating_add((i + 1) as u8))?;
         }
         let site = c.add_call_site(prop, args.len() as u8, optional || *prop_opt)?;
         c.emit(Inst::abc(RegOp::CallMethod, dst, obj_r, site));
@@ -191,10 +205,12 @@ pub(crate) fn compile_call(
         return Ok(dst);
     }
     let fn_r = c.alloc_reg()?;
-    let _ = compile_expr(c, callee, Some(fn_r))?;
-    for a in args {
-        let ar = c.alloc_reg()?;
-        let _ = compile_expr(c, a, Some(ar))?;
+    for _ in args {
+        let _ = c.alloc_reg()?;
+    }
+    compile_expr_into(c, callee, fn_r)?;
+    for (i, a) in args.iter().enumerate() {
+        compile_expr_into(c, a, fn_r.saturating_add((i + 1) as u8))?;
     }
     c.emit(Inst::abc(RegOp::Call, dst, fn_r, args.len() as u8));
     c.cur()?.next_reg = base;

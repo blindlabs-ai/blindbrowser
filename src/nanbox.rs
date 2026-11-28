@@ -19,6 +19,7 @@ const TAG_PROM: u64 = 0xFFF8_A000_0000_0000;
 const TAG_ELEM: u64 = 0xFFF8_B000_0000_0000;
 const TAG_HOST: u64 = 0xFFF8_C000_0000_0000;
 const TAG_CLS: u64 = 0xFFF8_D000_0000_0000;
+const TAG_NAT: u64 = 0xFFF8_E000_0000_0000;
 
 const SPEC_UNDEF: u64 = 0;
 const SPEC_NULL: u64 = 1;
@@ -71,6 +72,7 @@ impl JsWord {
     #[inline] pub fn from_elem_id(id: u32) -> Self { Self(TAG_ELEM | u64::from(id)) }
     #[inline] pub fn from_host(h: HostBuiltin) -> Self { Self(TAG_HOST | u64::from(h as u32)) }
     #[inline] pub fn from_class_id(id: u32) -> Self { Self(TAG_CLS | u64::from(id)) }
+    #[inline] pub fn from_nat_id(id: u32) -> Self { Self(TAG_NAT | u64::from(id)) }
 
     #[inline] pub fn is_f64(self) -> bool { (self.0 & BOX_PREFIX) != BOX_PREFIX }
     #[inline] pub fn is_int(self) -> bool { (self.0 & TAG_MASK) == TAG_INT }
@@ -104,6 +106,7 @@ impl JsWord {
     #[inline] pub fn as_prom_id(self) -> Option<u32> { ((self.0 & TAG_MASK) == TAG_PROM).then_some(self.0 as u32) }
     #[inline] pub fn as_elem_id(self) -> Option<u32> { ((self.0 & TAG_MASK) == TAG_ELEM).then_some(self.0 as u32) }
     #[inline] pub fn as_class_id(self) -> Option<u32> { ((self.0 & TAG_MASK) == TAG_CLS).then_some(self.0 as u32) }
+    #[inline] pub fn as_nat_id(self) -> Option<u32> { ((self.0 & TAG_MASK) == TAG_NAT).then_some(self.0 as u32) }
 
     #[inline]
     pub fn as_host(self) -> Option<HostBuiltin> {
@@ -145,6 +148,12 @@ pub enum HostBuiltin {
     MapCtor = 10,
     SetCtor = 11,
     Uint8ArrayCtor = 12,
+    Window = 13,
+    Location = 14,
+    Navigator = 15,
+    Fetch = 16,
+    SetTimeout = 17,
+    QueueMicrotask = 18,
 }
 
 impl HostBuiltin {
@@ -154,7 +163,9 @@ impl HostBuiltin {
             3 => Some(Self::Json), 4 => Some(Self::Crypto), 5 => Some(Self::Zero),
             6 => Some(Self::Promise), 7 => Some(Self::Document), 8 => Some(Self::BlindFetch),
             9 => Some(Self::Array), 10 => Some(Self::MapCtor), 11 => Some(Self::SetCtor),
-            12 => Some(Self::Uint8ArrayCtor), _ => None,
+            12 => Some(Self::Uint8ArrayCtor), 13 => Some(Self::Window), 14 => Some(Self::Location),
+            15 => Some(Self::Navigator), 16 => Some(Self::Fetch), 17 => Some(Self::SetTimeout),
+            18 => Some(Self::QueueMicrotask), _ => None,
         }
     }
 }

@@ -79,9 +79,10 @@ pub use html5_forms::{extract_forms, form_submit_url, FormField, FormModel};
 pub use html5_tree::parse_html5;
 pub use html_dom::{
     parse_html_sanitized, Attr, Document, DomNode, ElementData, NodeId, NodeKind, SanitizeStats,
+    ScriptTag,
 };
 pub use nanbox::{JsWord, PropIc, ShapeId, ShapeTable, SymId, SymbolTable};
-pub use reg_vm::RegVm;
+pub use reg_vm::{FetchHook, RegVm};
 pub use svg_canvas::Canvas2dContext;
 pub use ts_strip::strip_typescript;
 pub use zero_js_ast::JsTrap;

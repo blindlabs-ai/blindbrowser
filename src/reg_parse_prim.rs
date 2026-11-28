@@ -27,6 +27,17 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
         RegTok::Template(pieces) => parse_tpl_pieces(pieces),
         RegTok::Ident(s) => Ok(RExpr::Ident(s)),
         RegTok::This => Ok(RExpr::This),
+        RegTok::Super => {
+            if matches!(p.peek(), RegTok::LParen) {
+                Ok(RExpr::SuperCall(parse_args(p)?))
+            } else if p.eat(&RegTok::Dot) {
+                let method = p.expect_ident()?;
+                let args = parse_args(p)?;
+                Ok(RExpr::SuperMethod { method, args })
+            } else {
+                Err(JsTrap::ParseError("expected super(...) or super.method(...)".to_string()))
+            }
+        }
         RegTok::LParen => {
             let e = parse_reg_expr(p)?;
             p.req_tok(&RegTok::RParen)?;

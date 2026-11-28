@@ -9,10 +9,11 @@ use crate::css_layout::LayoutScene;
 use crate::css_selectors::MediaEnv;
 use crate::html5_forms::form_submit_url as build_form_submit_url;
 use crate::html5_tree::parse_html5;
-use crate::html_dom::{Document, NodeId, NodeKind};
+use crate::html_dom::{Document, NodeId, NodeKind, ScriptTag};
+use crate::reg_intrinsics_std::{check_url_hygiene, resolve_page_url};
+use crate::reg_vm::{FetchHook, RegVm};
 use crate::zero_js_ast::JsTrap;
-use crate::zero_js_dom::{JsPolicy, JsVal};
-use crate::zero_js_vm::ZeroJsVm;
+use crate::zero_js_dom::{check_egress_url, JsPolicy, JsVal};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
@@ -23,9 +24,11 @@ pub struct BrowserTab {
     viewport_h: u32,
     stylesheet: String,
     doc: Document,
-    vm: ZeroJsVm,
+    vm: RegVm,
     layout: LayoutScene,
     fixtures: BTreeMap<String, String>,
+    fetch_hook: Option<FetchHook>,
+    script_loader: Option<FetchHook>,
     state_sha256: [u8; 32],
 }
 
@@ -33,7 +36,7 @@ impl BrowserTab {
     pub fn new(viewport_w: u32, viewport_h: u32) -> Self {
         let doc = Document::empty();
         let layout = layout_document_v2(&doc, "", &MediaEnv::new(viewport_w, viewport_h));
-        let vm = ZeroJsVm::new(JsPolicy::default());
+        let vm = RegVm::new(JsPolicy::default());
         let mut tab = Self {
             url: "about:blank".to_string(),
             epoch: 0,
@@ -44,6 +47,8 @@ impl BrowserTab {
             vm,
             layout,
             fixtures: BTreeMap::new(),
+            fetch_hook: None,
+            script_loader: None,
             state_sha256: [0u8; 32],
         };
         tab.recompute_state_hash();
@@ -58,6 +63,15 @@ impl BrowserTab {
     pub fn register_fetch_fixture(&mut self, url: &str, body: &str) {
         self.fixtures.insert(url.to_string(), body.to_string());
         self.vm.register_fetch_fixture(url, body);
+    }
+
+    pub fn set_fetch_hook(&mut self, hook: FetchHook) {
+        self.vm.set_fetch_hook(Some(hook.clone()));
+        self.fetch_hook = Some(hook);
+    }
+
+    pub fn set_script_loader(&mut self, hook: FetchHook) {
+        self.script_loader = Some(hook);
     }
 
     pub fn set_viewport(&mut self, viewport_w: u32, viewport_h: u32) {
@@ -78,16 +92,54 @@ impl BrowserTab {
         self.epoch = self.epoch.saturating_add(1);
         self.stylesheet = css.to_string();
         self.doc = parse_html5(html);
-        self.vm = ZeroJsVm::new(policy);
+        self.vm = RegVm::new(policy);
+        self.vm.set_page_url(url);
+        self.vm.set_fetch_hook(self.fetch_hook.clone());
         for (k, v) in &self.fixtures {
             self.vm.register_fetch_fixture(k, v);
         }
 
-        let scripts = self.doc.scripts.clone();
+        let tags = self.doc.script_tags.clone();
         let mut scripts_executed: usize = 0;
-        for src in &scripts {
-            if self.vm.eval_script(src, &mut self.doc).is_ok() {
-                scripts_executed = scripts_executed.saturating_add(1);
+        for tag in &tags {
+            match tag {
+                ScriptTag::Inline(src) => {
+                    if self.vm.eval_ts_with_doc(src, Some(&mut self.doc)).is_ok() {
+                        scripts_executed = scripts_executed.saturating_add(1);
+                    }
+                }
+                ScriptTag::External(src_url) => {
+                    let Some(loader) = self.script_loader.as_ref().or(self.fetch_hook.as_ref()).cloned() else {
+                        continue;
+                    };
+                    let resolved = resolve_page_url(url, src_url);
+                    self.vm.egress_attempts.push(resolved.clone());
+                    let gate = if src_url.contains("..") || src_url.to_ascii_lowercase().contains("%2e%2e") {
+                        Err(JsTrap::EgressBlocked(format!("path_smuggling:{src_url}")))
+                    } else if src_url.to_ascii_lowercase().contains("tok_") {
+                        Err(JsTrap::EgressBlocked(format!("secret_prefix:{src_url}")))
+                    } else {
+                        check_url_hygiene(&resolved).and_then(|clean| {
+                            if !self.vm.policy().net.allowed_hosts.is_empty() {
+                                check_egress_url(&clean, &self.vm.policy().net)
+                            } else {
+                                Ok(clean)
+                            }
+                        })
+                    };
+                    match gate {
+                        Ok(clean) => {
+                            if let Ok(js) = (loader.0)(&clean) {
+                                if self.vm.eval_ts_with_doc(&js, Some(&mut self.doc)).is_ok() {
+                                    scripts_executed = scripts_executed.saturating_add(1);
+                                }
+                            }
+                        }
+                        Err(trap) => {
+                            self.vm.blocked_traps.push(trap);
+                        }
+                    }
+                }
             }
         }
 
@@ -111,7 +163,7 @@ impl BrowserTab {
     }
 
     pub fn eval_zerojs(&mut self, script: &str) -> Result<JsVal, JsTrap> {
-        let res = self.vm.eval_script(script, &mut self.doc);
+        let res = self.vm.eval_ts_with_doc(script, Some(&mut self.doc)).map(|w| self.vm.word_to_jsval(w));
         self.relayout();
         self.recompute_state_hash();
         res

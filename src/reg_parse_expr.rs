@@ -101,6 +101,7 @@ fn bin_prec(tok: &RegTok) -> Option<(u8, RBinOp)> {
         RegTok::EqEqEq => Some((7, RBinOp::StrictEq)), RegTok::BangEqEq => Some((7, RBinOp::StrictNeq)),
         RegTok::Lt => Some((8, RBinOp::Lt)), RegTok::LtEq => Some((8, RBinOp::Le)),
         RegTok::Gt => Some((8, RBinOp::Gt)), RegTok::GtEq => Some((8, RBinOp::Ge)),
+        RegTok::In => Some((8, RBinOp::In)),
         RegTok::Shl => Some((9, RBinOp::Shl)), RegTok::Shr => Some((9, RBinOp::Shr)),
         RegTok::Ushr => Some((9, RBinOp::Ushr)),
         RegTok::Plus => Some((10, RBinOp::Add)), RegTok::Minus => Some((10, RBinOp::Sub)),
@@ -137,21 +138,25 @@ fn parse_unary(p: &mut RParser) -> Result<RExpr, JsTrap> {
             let op = if is_inc { RBinOp::Add } else { RBinOp::Sub };
             Ok(RExpr::Compound { target, op, value: Box::new(RExpr::Num(1.0)) })
         }
-        RegTok::New => {
-            let _ = p.bump();
-            let callee = parse_primary(p)?;
-            let args = if matches!(p.peek(), RegTok::LParen) { parse_args(p)? } else { Vec::new() };
-            Ok(RExpr::New { callee: Box::new(callee), args })
-        }
         _ => parse_postfix(p),
     }
 }
 
 fn parse_postfix(p: &mut RParser) -> Result<RExpr, JsTrap> {
-    let mut expr = parse_primary(p)?;
+    let mut expr = if p.eat(&RegTok::New) {
+        let mut callee = parse_primary(p)?;
+        while p.eat(&RegTok::Dot) {
+            let prop = p.expect_prop_name()?;
+            callee = RExpr::Prop { obj: Box::new(callee), prop, optional: false };
+        }
+        let args = if matches!(p.peek(), RegTok::LParen) { parse_args(p)? } else { Vec::new() };
+        RExpr::New { callee: Box::new(callee), args }
+    } else {
+        parse_primary(p)?
+    };
     loop {
         if p.eat(&RegTok::Dot) {
-            let prop = p.expect_ident()?;
+            let prop = p.expect_prop_name()?;
             expr = RExpr::Prop { obj: Box::new(expr), prop, optional: false };
         } else if p.eat(&RegTok::QDot) {
             if p.eat(&RegTok::LBracket) {
@@ -161,7 +166,7 @@ fn parse_postfix(p: &mut RParser) -> Result<RExpr, JsTrap> {
             } else if matches!(p.peek(), RegTok::LParen) {
                 expr = RExpr::Call { callee: Box::new(expr), args: parse_args(p)?, optional: true };
             } else {
-                let prop = p.expect_ident()?;
+                let prop = p.expect_prop_name()?;
                 expr = RExpr::Prop { obj: Box::new(expr), prop, optional: true };
             }
         } else if p.eat(&RegTok::LBracket) {

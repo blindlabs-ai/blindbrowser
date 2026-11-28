@@ -1,6 +1,6 @@
 //! HTML5 tokenizer building a sanitized arena Document.
 
-use crate::html_dom::{Document, NodeId};
+use crate::html_dom::{Document, NodeId, ScriptTag};
 use crate::html_sanitize::{
     decode_entities, is_blocked_tag, is_void_tag, is_zerojs_script_type, parse_attrs,
 };
@@ -103,7 +103,8 @@ fn handle_raw_block(doc: &mut Document, tag: &str, attr_str: &str, raw_body: Str
         if has_src {
             doc.stats.stripped_urls = doc.stats.stripped_urls.saturating_add(1);
         } else if allowed_type && !raw_body.trim().is_empty() {
-            doc.scripts.push(raw_body);
+            doc.scripts.push(raw_body.clone());
+            doc.script_tags.push(ScriptTag::Inline(raw_body));
             doc.stats.script_blocks = doc.stats.script_blocks.saturating_add(1);
         }
     } else if !raw_body.trim().is_empty() {

@@ -68,6 +68,11 @@ pub enum RegOp {
     ToStr = 58,
     Concat = 59,
     IterLen = 60,
+    InOp = 61,
+    SuperCall = 62,
+    SuperMethod = 63,
+    StoreGlobalConst = 64,
+    AddGlobal = 65,
 }
 
 impl RegOp {
@@ -94,7 +99,9 @@ impl RegOp {
             50 => Some(Self::CallMethod), 51 => Some(Self::NewCall), 52 => Some(Self::Return),
             53 => Some(Self::TryPush), 54 => Some(Self::TryPop), 55 => Some(Self::Throw),
             56 => Some(Self::LoadExc), 57 => Some(Self::Await), 58 => Some(Self::ToStr),
-            59 => Some(Self::Concat), 60 => Some(Self::IterLen),
+            59 => Some(Self::Concat), 60 => Some(Self::IterLen), 61 => Some(Self::InOp),
+            62 => Some(Self::SuperCall), 63 => Some(Self::SuperMethod),
+            64 => Some(Self::StoreGlobalConst), 65 => Some(Self::AddGlobal),
             _ => None,
         }
     }
@@ -155,6 +162,7 @@ pub struct CallSite {
 #[derive(Clone, Debug)]
 pub struct ClassSpec {
     pub name: SymId,
+    pub parent_name: Option<SymId>,
     pub ctor_proto: Option<u32>,
     pub methods: Vec<(SymId, u32)>,
 }
@@ -168,6 +176,7 @@ pub struct RegProtoCode {
     pub upvals: Vec<UpvalDesc>,
     pub param_count: u8,
     pub is_async: bool,
+    pub owner_class: Option<u32>,
 }
 
 #[derive(Clone, Debug)]

@@ -68,9 +68,11 @@ pub(crate) fn compile_expr(
         RExpr::Array(items) => {
             let dst = dst_or_alloc(c, hint)?;
             let base = c.cur()?.next_reg;
-            for item in items {
-                let slot = c.alloc_reg()?;
-                let _ = compile_expr(c, item, Some(slot))?;
+            for _ in items {
+                let _ = c.alloc_reg()?;
+            }
+            for (i, item) in items.iter().enumerate() {
+                compile_expr_into(c, item, base.saturating_add(i as u8))?;
             }
             c.emit(Inst::abc(RegOp::NewArr, dst, base, items.len() as u8));
             c.cur()?.next_reg = base;
@@ -150,16 +152,59 @@ pub(crate) fn compile_expr(
             let dst = dst_or_alloc(c, hint)?;
             let base = c.cur()?.next_reg;
             let ctor_r = c.alloc_reg()?;
-            let _ = compile_expr(c, callee, Some(ctor_r))?;
-            for a in args {
-                let ar = c.alloc_reg()?;
-                let _ = compile_expr(c, a, Some(ar))?;
+            for _ in args {
+                let _ = c.alloc_reg()?;
+            }
+            compile_expr_into(c, callee, ctor_r)?;
+            for (i, a) in args.iter().enumerate() {
+                compile_expr_into(c, a, ctor_r.saturating_add((i + 1) as u8))?;
             }
             c.emit(Inst::abc(RegOp::NewCall, dst, ctor_r, args.len() as u8));
             c.cur()?.next_reg = base;
             Ok(dst)
         }
+        RExpr::SuperCall(args) => {
+            let dst = dst_or_alloc(c, hint)?;
+            let base = c.cur()?.next_reg;
+            for _ in args {
+                let _ = c.alloc_reg()?;
+            }
+            for (i, a) in args.iter().enumerate() {
+                compile_expr_into(c, a, base.saturating_add(i as u8))?;
+            }
+            c.emit(Inst::abc(RegOp::SuperCall, dst, base, args.len() as u8));
+            c.cur()?.next_reg = base;
+            Ok(dst)
+        }
+        RExpr::SuperMethod { method, args } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let base = c.cur()?.next_reg;
+            for _ in args {
+                let _ = c.alloc_reg()?;
+            }
+            for (i, a) in args.iter().enumerate() {
+                compile_expr_into(c, a, base.saturating_add(i as u8))?;
+            }
+            let site = c.add_call_site(method, args.len() as u8, false)?;
+            c.emit(Inst::abc(RegOp::SuperMethod, dst, base, site));
+            c.cur()?.next_reg = base;
+            Ok(dst)
+        }
     }
+}
+
+pub(crate) fn compile_expr_into(
+    c: &mut Compiler<'_>,
+    expr: &RExpr,
+    slot: u8,
+) -> Result<(), JsTrap> {
+    let temp_base = c.cur()?.next_reg;
+    let r = compile_expr(c, expr, Some(slot))?;
+    if r != slot {
+        c.emit(Inst::abc(RegOp::Move, slot, r, 0));
+    }
+    c.cur()?.next_reg = temp_base;
+    Ok(())
 }
 
 pub(crate) fn dst_or_alloc(c: &mut Compiler<'_>, hint: Option<u8>) -> Result<u8, JsTrap> {

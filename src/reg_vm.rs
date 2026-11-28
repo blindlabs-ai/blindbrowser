@@ -1,7 +1,7 @@
 //! 64-bit NaN-boxed W^X register VM with flat r0..r255 stack frames,
 //! V8-style Hidden-Class Inline Caches, and numeric loop superinstructions.
 
-use crate::html_dom::Document;
+use crate::html_dom::{Document, NodeId};
 use crate::nanbox::{HostBuiltin, JsWord, ShapeObj, ShapeTable, SymId, SymbolTable};
 use crate::reg_ast::parse_reg_program;
 use crate::reg_bytecode::{ClassSpec, RegOp, RegProto};
@@ -9,22 +9,74 @@ use crate::reg_compiler::compile_reg_program;
 use crate::reg_vm_ops::FrameExec;
 use crate::ts_strip::strip_typescript;
 use crate::zero_js_ast::JsTrap;
-use crate::zero_js_dom::JsPolicy;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::zero_js_dom::{JsPolicy, JsVal};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+pub type FetchFn = dyn Fn(&str) -> Result<String, String> + Send + Sync;
+
+#[derive(Clone)]
+pub struct FetchHook(pub Arc<FetchFn>);
+
+impl FetchHook {
+    pub fn new<F: Fn(&str) -> Result<String, String> + Send + Sync + 'static>(f: F) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+impl std::fmt::Debug for FetchHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FetchHook(<fn>)")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum NativeFn {
+    PromiseResolve(u32),
+    PromiseReject(u32),
+    RespText(u32),
+    RespJson(u32),
+}
 
 #[derive(Clone, Debug)]
 pub struct RegClosure { pub proto_id: u32, pub upvals: Vec<u32> }
+
+#[derive(Clone, Copy, Debug)]
+pub struct PromHandler {
+    pub on_fulfilled: Option<JsWord>,
+    pub on_rejected: Option<JsWord>,
+    pub target_prom: u32,
+}
 
 #[derive(Clone, Debug)]
 pub struct RegPromise {
     pub settled: bool,
     pub rejected: bool,
     pub value: JsWord,
-    pub handlers: Vec<(u32, u32)>,
+    pub handlers: Vec<PromHandler>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Microtask { pub cb_func: u32, pub arg: JsWord, pub target_prom: u32 }
+pub struct Microtask {
+    pub cb: Option<JsWord>,
+    pub arg: JsWord,
+    pub is_reject: bool,
+    pub target_prom: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TimerEntry {
+    pub delay_ms: u64,
+    pub seq: u64,
+    pub cb: JsWord,
+}
+
+#[derive(Clone, Debug)]
+pub struct RegEventBinding {
+    pub node_id: NodeId,
+    pub event: String,
+    pub handler: JsWord,
+}
 
 #[derive(Clone, Debug)]
 pub struct RegVm {
@@ -35,6 +87,7 @@ pub struct RegVm {
     pub objects: Vec<ShapeObj>,
     pub arrays: Vec<Vec<JsWord>>,
     pub closures: Vec<RegClosure>,
+    pub native_fns: Vec<NativeFn>,
     pub classes: Vec<ClassSpec>,
     pub maps: Vec<Vec<(JsWord, JsWord)>>,
     pub sets: Vec<Vec<JsWord>>,
@@ -43,7 +96,13 @@ pub struct RegVm {
     pub upvals: Vec<JsWord>,
     pub protos: Vec<RegProto>,
     pub globals: HashMap<SymId, JsWord>,
+    pub const_globals: HashSet<SymId>,
     pub microtasks: VecDeque<Microtask>,
+    pub timers: Vec<TimerEntry>,
+    pub next_timer_seq: u64,
+    pub listeners: Vec<RegEventBinding>,
+    pub page_url: String,
+    pub fetch_hook: Option<FetchHook>,
     pub fixtures: BTreeMap<String, String>,
     pub console_logs: Vec<String>,
     pub blocked_traps: Vec<JsTrap>,
@@ -53,14 +112,18 @@ pub struct RegVm {
     pub last_exc: JsWord,
 }
 
-const HOST_GLOBALS: [(&str, HostBuiltin); 14] = [
+const HOST_GLOBALS: [(&str, HostBuiltin); 21] = [
     ("console", HostBuiltin::Console), ("Math", HostBuiltin::Math),
     ("Object", HostBuiltin::Object), ("JSON", HostBuiltin::Json),
     ("crypto", HostBuiltin::Crypto), ("Zero", HostBuiltin::Zero),
     ("Promise", HostBuiltin::Promise), ("document", HostBuiltin::Document),
-    ("blindFetch", HostBuiltin::BlindFetch), ("fetch", HostBuiltin::BlindFetch),
+    ("blindFetch", HostBuiltin::BlindFetch), ("fetch", HostBuiltin::Fetch),
     ("Array", HostBuiltin::Array), ("Map", HostBuiltin::MapCtor),
     ("Set", HostBuiltin::SetCtor), ("Uint8Array", HostBuiltin::Uint8ArrayCtor),
+    ("window", HostBuiltin::Window), ("globalThis", HostBuiltin::Window),
+    ("self", HostBuiltin::Window), ("location", HostBuiltin::Location),
+    ("navigator", HostBuiltin::Navigator), ("setTimeout", HostBuiltin::SetTimeout),
+    ("queueMicrotask", HostBuiltin::QueueMicrotask),
 ];
 
 impl RegVm {
@@ -73,14 +136,21 @@ impl RegVm {
         Self {
             policy, syms, shapes: ShapeTable::default(), strings: Vec::new(),
             objects: Vec::new(), arrays: Vec::new(), closures: Vec::new(),
-            classes: Vec::new(), maps: Vec::new(), sets: Vec::new(),
-            u8arrays: Vec::new(), promises: Vec::new(), upvals: Vec::new(),
-            protos: Vec::new(), globals, microtasks: VecDeque::new(),
+            native_fns: Vec::new(), classes: Vec::new(), maps: Vec::new(),
+            sets: Vec::new(), u8arrays: Vec::new(), promises: Vec::new(),
+            upvals: Vec::new(), protos: Vec::new(), globals,
+            const_globals: HashSet::new(), microtasks: VecDeque::new(),
+            timers: Vec::new(), next_timer_seq: 0, listeners: Vec::new(),
+            page_url: "about:blank".to_string(), fetch_hook: None,
             fixtures: BTreeMap::new(), console_logs: Vec::new(),
             blocked_traps: Vec::new(), egress_attempts: Vec::new(),
             fuel_used: 0, call_depth: 0, last_exc: JsWord::UNDEFINED,
         }
     }
+
+    pub fn policy(&self) -> &JsPolicy { &self.policy }
+    pub fn set_page_url(&mut self, url: &str) { self.page_url = url.to_string(); }
+    pub fn set_fetch_hook(&mut self, hook: Option<FetchHook>) { self.fetch_hook = hook; }
 
     pub fn register_fetch_fixture(&mut self, url: &str, body: &str) {
         self.fixtures.insert(url.to_string(), body.to_string());
@@ -95,7 +165,60 @@ impl RegVm {
         self.objects.len().saturating_add(self.arrays.len())
             .saturating_add(self.closures.len()).saturating_add(self.maps.len())
             .saturating_add(self.sets.len()).saturating_add(self.u8arrays.len())
-            .saturating_add(self.promises.len())
+            .saturating_add(self.promises.len()).saturating_add(self.native_fns.len())
+    }
+
+    pub fn word_to_jsval(&self, w: JsWord) -> JsVal {
+        if w == JsWord::UNDEFINED || w == JsWord::NULL { return JsVal::Null; }
+        if w == JsWord::TRUE { return JsVal::Bool(true); }
+        if w == JsWord::FALSE { return JsVal::Bool(false); }
+        if let Some(n) = w.as_f64() { return JsVal::Num(n); }
+        if let Some(sid) = w.as_str_id() {
+            return JsVal::Str(self.strings.get(sid as usize).cloned().unwrap_or_default());
+        }
+        if let Some(eid) = w.as_elem_id() { return JsVal::Element(eid as usize); }
+        if let Some(aid) = w.as_arr_id() { return JsVal::Array(aid as usize); }
+        if let Some(oid) = w.as_obj_id() { return JsVal::Obj(oid as usize); }
+        if let Some(fid) = w.as_func_id() { return JsVal::Func(fid as usize); }
+        JsVal::Str(self.format_word(w))
+    }
+
+    pub fn dispatch_event(
+        &mut self,
+        node_id: NodeId,
+        event: &str,
+        doc: &mut Document,
+    ) -> Result<usize, JsTrap> {
+        let low_ev = event.to_ascii_lowercase();
+        let handlers: Vec<JsWord> = self
+            .listeners
+            .iter()
+            .filter(|b| b.node_id == node_id && b.event == low_ev)
+            .map(|b| b.handler)
+            .collect();
+        let mut fired: usize = 0;
+        let elem = JsWord::from_elem_id(node_id as u32);
+        for h in handlers {
+            let target = if let Some(sid) = h.as_str_id() {
+                let fname = self.strings.get(sid as usize).cloned().unwrap_or_default();
+                let sym = self.syms.intern(&fname);
+                self.globals.get(&sym).copied()
+            } else {
+                Some(h)
+            };
+            if let Some(fn_w) = target {
+                if let Err(trap) = self.call_word(fn_w, elem, &[elem], Some(doc)) {
+                    self.blocked_traps.push(trap.clone());
+                    return Err(trap);
+                }
+                if let Err(trap) = self.drain_microtasks(Some(doc)) {
+                    self.blocked_traps.push(trap.clone());
+                    return Err(trap);
+                }
+                fired = fired.saturating_add(1);
+            }
+        }
+        Ok(fired)
     }
 
     pub fn ic_stats(&self) -> (u64, u64) {
@@ -221,7 +344,13 @@ impl RegVm {
             fuel = max_fuel.saturating_sub(self.fuel_used);
             if let Err(trap) = step {
                 if let Some(catch_pc) = try_stack.pop() {
-                    if is_catchable(&trap) { pc = catch_pc; continue; }
+                    if is_catchable(&trap) {
+                        if op_u8 != RegOp::Throw as u8 && self.last_exc == JsWord::UNDEFINED {
+                            self.last_exc = self.alloc_str(format!("{trap:?}"));
+                        }
+                        pc = catch_pc;
+                        continue;
+                    }
                 }
                 break Err(trap);
             }
@@ -232,7 +361,7 @@ impl RegVm {
     }
 }
 
-fn is_catchable(trap: &JsTrap) -> bool {
+pub(crate) fn is_catchable(trap: &JsTrap) -> bool {
     !matches!(
         trap,
         JsTrap::FuelExhausted | JsTrap::HeapLimitExceeded | JsTrap::DynamicCodeForbidden

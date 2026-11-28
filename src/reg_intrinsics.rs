@@ -4,10 +4,15 @@ use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_intrinsics_std::{call_host_method, call_std_obj_method, new_std_ctor};
 use crate::reg_vm::RegVm;
-use crate::zero_js_ast::JsTrap;
+use crate::zero_js_ast::{is_forbidden_global, is_forbidden_prop, JsTrap};
 
-pub(crate) fn new_builtin_ctor(vm: &mut RegVm, host: HostBuiltin, args: &[JsWord]) -> Result<JsWord, JsTrap> {
-    new_std_ctor(vm, host, args)
+pub(crate) fn new_builtin_ctor(
+    vm: &mut RegVm,
+    host: HostBuiltin,
+    args: &[JsWord],
+    doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    new_std_ctor(vm, host, args, doc)
 }
 
 pub(crate) fn call_method_builtin(
@@ -201,6 +206,31 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
             if let Some(oid) = target.as_obj_id() {
                 if let Some(o) = vm.objects.get_mut(oid as usize) { o.frozen = true; }
             }
+            Ok(target)
+        }
+        "defineProperty" => {
+            let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            let prop = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
+            if is_forbidden_prop(&prop) {
+                return Err(JsTrap::PrototypePollutionBlocked);
+            }
+            if target.as_host() == Some(HostBuiltin::Window) && is_forbidden_global(&prop) {
+                return Err(JsTrap::DynamicCodeForbidden);
+            }
+            let val = if let Some(did) = args.get(2).and_then(|w| w.as_obj_id()) {
+                let sym = vm.syms.intern("value");
+                vm.objects
+                    .get(did as usize)
+                    .and_then(|o| {
+                        vm.shapes
+                            .lookup(o.shape, sym)
+                            .and_then(|slot| o.slots.get(usize::from(slot)).copied())
+                    })
+                    .unwrap_or(JsWord::UNDEFINED)
+            } else {
+                JsWord::UNDEFINED
+            };
+            vm.set_obj_prop_name(target, &prop, val)?;
             Ok(target)
         }
         _ => Err(JsTrap::TypeError(format!("unknown Object.{name}"))),

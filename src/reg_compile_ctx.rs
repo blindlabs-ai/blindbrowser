@@ -36,6 +36,7 @@ pub(crate) struct FuncBuilder {
     pub loops: Vec<LoopCtx>,
     pub param_count: u8,
     pub is_async: bool,
+    pub owner_class: Option<u32>,
 }
 
 pub(crate) struct Compiler<'a> {
@@ -49,11 +50,15 @@ pub(crate) struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
+    pub fn is_top_level(&self) -> bool {
+        self.stack.len() == 1 && self.stack.first().is_some_and(|fb| fb.scope_depth == 0)
+    }
+
     pub fn push_func(&mut self, param_count: u8, is_async: bool, reserve_this: bool) {
         let mut fb = FuncBuilder {
             ops: Vec::new(), consts: Vec::new(), syms: Vec::new(), prop_sites: Vec::new(),
             call_sites: Vec::new(), upvals: Vec::new(), locals: Vec::new(), scope_depth: 0,
-            next_reg: 0, loops: Vec::new(), param_count, is_async,
+            next_reg: 0, loops: Vec::new(), param_count, is_async, owner_class: None,
         };
         if reserve_this {
             fb.locals.push(LocalVar {
@@ -70,6 +75,7 @@ impl Compiler<'_> {
         let code = Arc::new(RegProtoCode {
             ops: fb.ops, consts: fb.consts, syms: fb.syms, call_sites: fb.call_sites,
             upvals: fb.upvals, param_count: fb.param_count, is_async: fb.is_async,
+            owner_class: fb.owner_class,
         });
         self.protos.push(RegProto { code, prop_sites: fb.prop_sites });
         Ok(id)
@@ -156,6 +162,11 @@ impl Compiler<'_> {
         if is_forbidden_prop(name) { return Err(JsTrap::PrototypePollutionBlocked); }
         let sym = self.syms.intern(name);
         let fb = self.cur()?;
+        if fb.prop_sites.len() >= 128 {
+            if let Some(pos) = fb.prop_sites.iter().position(|s| s.sym == sym) {
+                return Ok(pos as u8);
+            }
+        }
         let idx = fb.prop_sites.len();
         fb.prop_sites.push(PropSite { sym, ic: PropIc::default() });
         u8::try_from(idx).map_err(|_| JsTrap::RuntimeError("prop site overflow".to_string()))
@@ -165,6 +176,11 @@ impl Compiler<'_> {
         if is_forbidden_prop(name) { return Err(JsTrap::PrototypePollutionBlocked); }
         let sym = self.syms.intern(name);
         let fb = self.cur()?;
+        if let Some(pos) = fb.call_sites.iter().position(|s| {
+            s.sym == sym && s.argc == argc && s.optional == optional
+        }) {
+            return Ok(pos as u8);
+        }
         let idx = fb.call_sites.len();
         fb.call_sites.push(CallSite { sym, argc, optional });
         u8::try_from(idx).map_err(|_| JsTrap::RuntimeError("call site overflow".to_string()))
@@ -207,9 +223,26 @@ impl Compiler<'_> {
         body: &[RStmt],
         is_async: bool,
     ) -> Result<u32, JsTrap> {
+        self.compile_method_body(params, body, is_async, None)
+    }
+
+    pub fn compile_method_body(
+        &mut self,
+        params: &[String],
+        body: &[RStmt],
+        is_async: bool,
+        owner_class: Option<u32>,
+    ) -> Result<u32, JsTrap> {
         self.push_func(params.len() as u8, is_async, true);
+        self.cur()?.owner_class = owner_class;
         for p in params { let _ = self.alloc_local(p, false)?; }
-        for s in body { let _ = compile_stmt(self, s)?; }
+        for s in body {
+            let saved = self.cur()?.next_reg;
+            let _ = compile_stmt(self, s)?;
+            if matches!(s, RStmt::Expr(_)) {
+                self.cur()?.next_reg = saved;
+            }
+        }
         let undef = self.alloc_reg()?;
         self.emit(Inst::abc(RegOp::LoadSpec, undef, 0, 0));
         self.emit(Inst::abc(RegOp::Return, undef, 0, 0));

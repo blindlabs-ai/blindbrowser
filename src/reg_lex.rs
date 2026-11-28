@@ -12,7 +12,7 @@ pub enum TplPiece {
 pub enum RegTok {
     Let, Const, Var, Function, Return, If, Else, While, Do, For, Of, In,
     Switch, Case, Default, Break, Continue, Try, Catch, Finally, Throw,
-    Class, New, This, Async, Await, Typeof, True, False, Null, Undefined,
+    Class, Extends, Super, New, This, Async, Await, Typeof, True, False, Null, Undefined,
     Num(f64), Str(String), Template(Vec<TplPiece>), Ident(String),
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     Semi, Comma, Dot, Colon, Question, QDot, QQuestion, Arrow, Spread,
@@ -189,7 +189,8 @@ fn kw_or_ident(w: &str) -> RegTok {
         "switch" => RegTok::Switch, "case" => RegTok::Case, "default" => RegTok::Default,
         "break" => RegTok::Break, "continue" => RegTok::Continue,
         "try" => RegTok::Try, "catch" => RegTok::Catch, "finally" => RegTok::Finally,
-        "throw" => RegTok::Throw, "class" => RegTok::Class, "new" => RegTok::New,
+        "throw" => RegTok::Throw, "class" => RegTok::Class, "extends" => RegTok::Extends,
+        "super" => RegTok::Super, "new" => RegTok::New,
         "this" => RegTok::This, "async" => RegTok::Async, "await" => RegTok::Await,
         "typeof" => RegTok::Typeof, "true" => RegTok::True, "false" => RegTok::False,
         "null" => RegTok::Null, "undefined" => RegTok::Undefined,
