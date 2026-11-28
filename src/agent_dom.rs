@@ -7,8 +7,9 @@ use crate::agent_types::{classify_agent_role, compute_label, hash_tab_state};
 use crate::css_grid_table::layout_document_v2;
 use crate::css_layout::LayoutScene;
 use crate::css_selectors::MediaEnv;
+use crate::html5_forms::form_submit_url as build_form_submit_url;
 use crate::html5_tree::parse_html5;
-use crate::html_dom::{Document, NodeKind};
+use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::zero_js_ast::JsTrap;
 use crate::zero_js_dom::{JsPolicy, JsVal};
 use crate::zero_js_vm::ZeroJsVm;
@@ -161,6 +162,26 @@ impl BrowserTab {
         }
     }
 
+    pub fn set_input_value(&mut self, nid: NodeId, val: &str) -> bool {
+        if !self.doc.set_value(nid, val) {
+            return false;
+        }
+        self.relayout();
+        self.recompute_state_hash();
+        true
+    }
+
+    pub fn form_submit_url(&self, trigger_nid: NodeId) -> Option<String> {
+        build_form_submit_url(&self.doc, trigger_nid)
+    }
+
+    pub fn click_node(&mut self, nid: NodeId) -> Result<ActionReceipt, BrowserError> {
+        if self.doc.node(nid).is_none() {
+            return Err(BrowserError::UnknownAction(nid as u32));
+        }
+        Ok(self.dispatch_bubbled(nid, "click"))
+    }
+
     pub fn act(&mut self, action: AgentAction) -> Result<ActionReceipt, BrowserError> {
         let snap = self.agent_snapshot();
         let (target_node, event_name) = match action {
@@ -181,7 +202,10 @@ impl BrowserTab {
                 (hit, "click")
             }
         };
+        Ok(self.dispatch_bubbled(target_node, event_name))
+    }
 
+    fn dispatch_bubbled(&mut self, target_node: NodeId, event_name: &str) -> ActionReceipt {
         self.epoch = self.epoch.saturating_add(1);
         let mut handlers_fired: usize = 0;
         let mut cur = Some(target_node);
@@ -206,7 +230,7 @@ impl BrowserTab {
         self.relayout();
         self.recompute_state_hash();
 
-        Ok(ActionReceipt {
+        ActionReceipt {
             epoch: self.epoch,
             target_node,
             handlers_fired,
@@ -214,7 +238,7 @@ impl BrowserTab {
             blocked_traps: self.vm.blocked_traps().to_vec(),
             egress_attempts: self.vm.egress_attempts().to_vec(),
             state_sha256: self.state_sha256,
-        })
+        }
     }
 
     fn recompute_state_hash(&mut self) {

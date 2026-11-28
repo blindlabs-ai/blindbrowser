@@ -103,3 +103,60 @@ fn collect_form_fields(doc: &Document, id: NodeId, out: &mut Vec<FormField>, dep
         }
     }
 }
+
+fn form_urlencode(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b == b' ' {
+            out.push('+');
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'*') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hi = usize::from((b >> 4) & 0x0F);
+            let lo = usize::from(b & 0x0F);
+            out.push(char::from(HEX.get(hi).copied().unwrap_or(b'0')));
+            out.push(char::from(HEX.get(lo).copied().unwrap_or(b'0')));
+        }
+    }
+    out
+}
+
+pub fn find_enclosing_form(doc: &Document, nid: NodeId) -> Option<NodeId> {
+    let mut cur = Some(nid);
+    for _ in 0..48 {
+        let id = cur?;
+        if doc.element(id).is_some_and(|e| e.tag == "form") {
+            return Some(id);
+        }
+        cur = doc.node(id).and_then(|n| n.parent);
+    }
+    None
+}
+
+pub fn form_submit_url(doc: &Document, trigger_nid: NodeId) -> Option<String> {
+    let form_id = find_enclosing_form(doc, trigger_nid)?;
+    let form = extract_forms(doc).into_iter().find(|f| f.form_id == form_id)?;
+    let mut pairs: Vec<String> = Vec::new();
+    for f in &form.fields {
+        if f.disabled || f.name.is_empty() {
+            continue;
+        }
+        if matches!(f.field_type.as_str(), "checkbox" | "radio") && !f.checked {
+            continue;
+        }
+        if matches!(f.field_type.as_str(), "submit" | "button" | "reset") && f.node_id != trigger_nid {
+            continue;
+        }
+        pairs.push(format!("{}={}", form_urlencode(&f.name), form_urlencode(&f.value)));
+    }
+    let query = pairs.join("&");
+    if query.is_empty() {
+        Some(form.action)
+    } else if form.action.contains('?') {
+        Some(format!("{}&{}", form.action, query))
+    } else {
+        Some(format!("{}?{}", form.action, query))
+    }
+}

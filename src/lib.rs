@@ -75,6 +75,7 @@ pub use browser_chrome::BrowserWorkspace;
 pub use css_cascade::MediaEnv;
 pub use css_grid_table::layout_document_v2;
 pub use css_layout::{compute_layout, ColorRgba, HitRegion, LayoutScene, PaintCmd, RectU32};
+pub use html5_forms::{extract_forms, form_submit_url, FormField, FormModel};
 pub use html5_tree::parse_html5;
 pub use html_dom::{
     parse_html_sanitized, Attr, Document, DomNode, ElementData, NodeId, NodeKind, SanitizeStats,
