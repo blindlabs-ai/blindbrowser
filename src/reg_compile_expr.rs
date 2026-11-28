@@ -36,6 +36,19 @@ pub(crate) fn compile_expr(
             c.emit(Inst::abx(RegOp::LoadConst, dst, k));
             Ok(dst)
         }
+        RExpr::Regex { pattern, flags } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let saved = c.cur()?.next_reg;
+            let pr = c.alloc_reg()?;
+            let pk = c.add_str_const(pattern)?;
+            c.emit(Inst::abx(RegOp::LoadConst, pr, pk));
+            let fr = c.alloc_reg()?;
+            let fk = c.add_str_const(flags)?;
+            c.emit(Inst::abx(RegOp::LoadConst, fr, fk));
+            c.emit(Inst::abc(RegOp::NewRegex, dst, pr, fr));
+            c.cur()?.next_reg = saved;
+            Ok(dst)
+        }
         RExpr::Template(parts) => compile_template(c, parts, hint),
         RExpr::This => {
             let dst = dst_or_alloc(c, hint)?;
@@ -61,21 +74,35 @@ pub(crate) fn compile_expr(
                 c.emit(Inst::abx(RegOp::LoadUpval, dst, u16::from(up)));
                 return Ok(dst);
             }
+            if name == "arguments" && c.stack.len() > 1 {
+                c.emit(Inst::abc(RegOp::LoadArgs, dst, 0, 0));
+                return Ok(dst);
+            }
             let sym_i = c.add_sym(name)?;
             c.emit(Inst::abx(RegOp::LoadGlobal, dst, sym_i));
             Ok(dst)
         }
         RExpr::Array(items) => {
             let dst = dst_or_alloc(c, hint)?;
-            let base = c.cur()?.next_reg;
-            for _ in items {
-                let _ = c.alloc_reg()?;
+            if items.len() <= 64 {
+                let base = c.cur()?.next_reg;
+                for _ in items {
+                    let _ = c.alloc_reg()?;
+                }
+                for (i, item) in items.iter().enumerate() {
+                    compile_expr_into(c, item, base.saturating_add(i as u8))?;
+                }
+                c.emit(Inst::abc(RegOp::NewArr, dst, base, items.len() as u8));
+                c.cur()?.next_reg = base;
+            } else {
+                c.emit(Inst::abc(RegOp::NewArr, dst, 0, 0));
+                for item in items {
+                    let saved = c.cur()?.next_reg;
+                    let er = compile_expr(c, item, None)?;
+                    c.emit(Inst::abc(RegOp::ArrayPush, dst, er, 0));
+                    c.cur()?.next_reg = saved;
+                }
             }
-            for (i, item) in items.iter().enumerate() {
-                compile_expr_into(c, item, base.saturating_add(i as u8))?;
-            }
-            c.emit(Inst::abc(RegOp::NewArr, dst, base, items.len() as u8));
-            c.cur()?.next_reg = base;
             Ok(dst)
         }
         RExpr::Object(entries) => {
@@ -88,7 +115,7 @@ pub(crate) fn compile_expr(
                 let saved = c.cur()?.next_reg;
                 let vr = compile_expr(c, v, None)?;
                 let site = c.add_prop_site(k)?;
-                c.emit(Inst::abc(RegOp::SetPropIC, dst, vr, site));
+                c.emit_set_prop(dst, vr, site);
                 c.cur()?.next_reg = saved;
             }
             Ok(dst)
@@ -101,15 +128,28 @@ pub(crate) fn compile_expr(
         }
         RExpr::Unary { op, expr } => {
             let dst = dst_or_alloc(c, hint)?;
-            let src = compile_expr(c, expr, None)?;
-            let rop = match op {
-                RUnOp::Neg => RegOp::Neg,
-                RUnOp::Not => RegOp::Not,
-                RUnOp::BitNot => RegOp::BitNot,
-                RUnOp::Typeof => RegOp::Typeof,
-            };
-            c.emit(Inst::abc(rop, dst, src, 0));
-            Ok(dst)
+            match op {
+                RUnOp::Void => {
+                    let saved = c.cur()?.next_reg;
+                    let _ = compile_expr(c, expr, None)?;
+                    c.cur()?.next_reg = saved;
+                    c.emit(Inst::abc(RegOp::LoadSpec, dst, 0, 0));
+                    Ok(dst)
+                }
+                RUnOp::Delete => compile_delete(c, expr, dst),
+                _ => {
+                    let src = compile_expr(c, expr, None)?;
+                    let rop = match op {
+                        RUnOp::Neg => RegOp::Neg,
+                        RUnOp::Not => RegOp::Not,
+                        RUnOp::BitNot => RegOp::BitNot,
+                        RUnOp::Typeof => RegOp::Typeof,
+                        RUnOp::Void | RUnOp::Delete => RegOp::Not,
+                    };
+                    c.emit(Inst::abc(rop, dst, src, 0));
+                    Ok(dst)
+                }
+            }
         }
         RExpr::Await(inner) => {
             let dst = dst_or_alloc(c, hint)?;
@@ -118,6 +158,22 @@ pub(crate) fn compile_expr(
             Ok(dst)
         }
         RExpr::Binary { op, left, right } => compile_binary(c, *op, left, right, hint),
+        RExpr::Seq(items) => {
+            if items.is_empty() {
+                return emit_spec(c, hint, 0);
+            }
+            let last_idx = items.len().saturating_sub(1);
+            for item in items.get(..last_idx).unwrap_or(&[]) {
+                let saved = c.cur()?.next_reg;
+                let _ = compile_expr(c, item, None)?;
+                c.cur()?.next_reg = saved;
+            }
+            if let Some(last) = items.last() {
+                compile_expr(c, last, hint)
+            } else {
+                emit_spec(c, hint, 0)
+            }
+        }
         RExpr::Ternary { cond, then_e, else_e } => {
             let dst = dst_or_alloc(c, hint)?;
             let cr = compile_expr(c, cond, None)?;
@@ -135,8 +191,7 @@ pub(crate) fn compile_expr(
             let dst = dst_or_alloc(c, hint)?;
             let or = compile_expr(c, obj, None)?;
             let site = c.add_prop_site(prop)?;
-            let rop = if *optional { RegOp::GetPropOpt } else { RegOp::GetPropIC };
-            c.emit(Inst::abc(rop, dst, or, site));
+            c.emit_get_prop(dst, or, site, *optional);
             Ok(dst)
         }
         RExpr::Index { obj, idx, optional } => {
@@ -186,11 +241,39 @@ pub(crate) fn compile_expr(
                 compile_expr_into(c, a, base.saturating_add(i as u8))?;
             }
             let site = c.add_call_site(method, args.len() as u8, false)?;
-            c.emit(Inst::abc(RegOp::SuperMethod, dst, base, site));
+            c.emit_super_method(dst, base, site);
             c.cur()?.next_reg = base;
             Ok(dst)
         }
     }
+}
+
+fn compile_delete(c: &mut Compiler<'_>, expr: &RExpr, dst: u8) -> Result<u8, JsTrap> {
+    let saved = c.cur()?.next_reg;
+    match expr {
+        RExpr::Prop { obj, prop, .. } => {
+            let resolved = c.resolve_prop_name(prop)?;
+            if is_forbidden_prop(&resolved) {
+                return Err(JsTrap::PrototypePollutionBlocked);
+            }
+            let or = compile_expr(c, obj, None)?;
+            let kr = c.alloc_reg()?;
+            let kk = c.add_str_const(&resolved)?;
+            c.emit(Inst::abx(RegOp::LoadConst, kr, kk));
+            c.emit(Inst::abc(RegOp::DeleteProp, dst, or, kr));
+        }
+        RExpr::Index { obj, idx, .. } => {
+            let or = compile_expr(c, obj, None)?;
+            let ir = compile_expr(c, idx, None)?;
+            c.emit(Inst::abc(RegOp::DeleteIndex, dst, or, ir));
+        }
+        _ => {
+            let _ = compile_expr(c, expr, None)?;
+            c.emit(Inst::abc(RegOp::LoadSpec, dst, 3, 0));
+        }
+    }
+    c.cur()?.next_reg = saved;
+    Ok(dst)
 }
 
 pub(crate) fn compile_expr_into(

@@ -54,6 +54,21 @@ impl Compiler<'_> {
         self.stack.len() == 1 && self.stack.first().is_some_and(|fb| fb.scope_depth == 0)
     }
 
+    pub fn enclosing_class(&self) -> Option<u32> {
+        self.stack.iter().rev().find_map(|fb| fb.owner_class)
+    }
+
+    pub fn resolve_prop_name(&self, name: &str) -> Result<String, JsTrap> {
+        if name.starts_with('#') {
+            let cid = self
+                .enclosing_class()
+                .ok_or_else(|| JsTrap::ParseError(format!("private field outside class: {name}")))?;
+            Ok(format!("\x01p{cid}:{name}"))
+        } else {
+            Ok(name.to_string())
+        }
+    }
+
     pub fn push_func(&mut self, param_count: u8, is_async: bool, reserve_this: bool) {
         let mut fb = FuncBuilder {
             ops: Vec::new(), consts: Vec::new(), syms: Vec::new(), prop_sites: Vec::new(),
@@ -103,7 +118,47 @@ impl Compiler<'_> {
     }
 
     pub fn emit(&mut self, inst: Inst) {
-        if let Ok(fb) = self.cur() { fb.ops.push(inst); }
+        if let Ok(fb) = self.cur() {
+            fb.ops.push(inst);
+        }
+    }
+
+    pub fn emit_get_prop(&mut self, dst: u8, obj: u8, site: u16, optional: bool) {
+        if let Ok(s8) = u8::try_from(site) {
+            let op = if optional { RegOp::GetPropOpt } else { RegOp::GetPropIC };
+            self.emit(Inst::abc(op, dst, obj, s8));
+        } else {
+            let op = if optional { RegOp::GetPropOptWide } else { RegOp::GetPropICWide };
+            self.emit(Inst::abc(op, dst, obj, 0));
+            self.emit(Inst(u32::from(site)));
+        }
+    }
+
+    pub fn emit_set_prop(&mut self, obj: u8, val: u8, site: u16) {
+        if let Ok(s8) = u8::try_from(site) {
+            self.emit(Inst::abc(RegOp::SetPropIC, obj, val, s8));
+        } else {
+            self.emit(Inst::abc(RegOp::SetPropICWide, obj, val, 0));
+            self.emit(Inst(u32::from(site)));
+        }
+    }
+
+    pub fn emit_call_method(&mut self, dst: u8, obj: u8, site: u16) {
+        if let Ok(s8) = u8::try_from(site) {
+            self.emit(Inst::abc(RegOp::CallMethod, dst, obj, s8));
+        } else {
+            self.emit(Inst::abc(RegOp::CallMethodWide, dst, obj, 0));
+            self.emit(Inst(u32::from(site)));
+        }
+    }
+
+    pub fn emit_super_method(&mut self, dst: u8, base: u8, site: u16) {
+        if let Ok(s8) = u8::try_from(site) {
+            self.emit(Inst::abc(RegOp::SuperMethod, dst, base, s8));
+        } else {
+            self.emit(Inst::abc(RegOp::SuperMethodWide, dst, base, 0));
+            self.emit(Inst(u32::from(site)));
+        }
     }
 
     pub fn emit_jump(&mut self, op: RegOp, a: u8) -> Result<usize, JsTrap> {
@@ -158,32 +213,38 @@ impl Compiler<'_> {
         u16::try_from(idx).map_err(|_| JsTrap::RuntimeError("sym pool full".to_string()))
     }
 
-    pub fn add_prop_site(&mut self, name: &str) -> Result<u8, JsTrap> {
-        if is_forbidden_prop(name) { return Err(JsTrap::PrototypePollutionBlocked); }
-        let sym = self.syms.intern(name);
+    pub fn add_prop_site(&mut self, name: &str) -> Result<u16, JsTrap> {
+        let resolved = self.resolve_prop_name(name)?;
+        if is_forbidden_prop(&resolved) {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        let sym = self.syms.intern(&resolved);
         let fb = self.cur()?;
         if fb.prop_sites.len() >= 128 {
             if let Some(pos) = fb.prop_sites.iter().position(|s| s.sym == sym) {
-                return Ok(pos as u8);
+                return Ok(pos as u16);
             }
         }
         let idx = fb.prop_sites.len();
         fb.prop_sites.push(PropSite { sym, ic: PropIc::default() });
-        u8::try_from(idx).map_err(|_| JsTrap::RuntimeError("prop site overflow".to_string()))
+        u16::try_from(idx).map_err(|_| JsTrap::RuntimeError("prop site overflow".to_string()))
     }
 
-    pub fn add_call_site(&mut self, name: &str, argc: u8, optional: bool) -> Result<u8, JsTrap> {
-        if is_forbidden_prop(name) { return Err(JsTrap::PrototypePollutionBlocked); }
-        let sym = self.syms.intern(name);
+    pub fn add_call_site(&mut self, name: &str, argc: u8, optional: bool) -> Result<u16, JsTrap> {
+        let resolved = self.resolve_prop_name(name)?;
+        if is_forbidden_prop(&resolved) {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        let sym = self.syms.intern(&resolved);
         let fb = self.cur()?;
         if let Some(pos) = fb.call_sites.iter().position(|s| {
             s.sym == sym && s.argc == argc && s.optional == optional
         }) {
-            return Ok(pos as u8);
+            return Ok(pos as u16);
         }
         let idx = fb.call_sites.len();
         fb.call_sites.push(CallSite { sym, argc, optional });
-        u8::try_from(idx).map_err(|_| JsTrap::RuntimeError("call site overflow".to_string()))
+        u16::try_from(idx).map_err(|_| JsTrap::RuntimeError("call site overflow".to_string()))
     }
 
     pub fn resolve_local(&self, func_idx: usize, name: &str) -> Option<(u8, bool)> {
@@ -192,7 +253,9 @@ impl Compiler<'_> {
     }
 
     pub fn resolve_upval(&mut self, func_idx: usize, name: &str) -> Option<u8> {
-        if func_idx == 0 { return None; }
+        if func_idx == 0 {
+            return None;
+        }
         let parent = func_idx.saturating_sub(1);
         if let Some((reg, _)) = self.resolve_local(parent, name) {
             if let Some(pfb) = self.stack.get_mut(parent) {
@@ -212,7 +275,9 @@ impl Compiler<'_> {
             return Some(pos as u8);
         }
         let idx = fb.upvals.len();
-        if idx >= 250 { return None; }
+        if idx >= 250 {
+            return None;
+        }
         fb.upvals.push(UpvalDesc { is_local, index });
         Some(idx as u8)
     }
@@ -235,7 +300,9 @@ impl Compiler<'_> {
     ) -> Result<u32, JsTrap> {
         self.push_func(params.len() as u8, is_async, true);
         self.cur()?.owner_class = owner_class;
-        for p in params { let _ = self.alloc_local(p, false)?; }
+        for p in params {
+            let _ = self.alloc_local(p, false)?;
+        }
         for s in body {
             let saved = self.cur()?.next_reg;
             let _ = compile_stmt(self, s)?;

@@ -12,6 +12,7 @@ pub struct MediaEnv {
     pub root_font_px: u32,
     pub hovered: Option<NodeId>,
     pub focused: Option<NodeId>,
+    pub scroll_y: u32,
 }
 
 impl MediaEnv {
@@ -23,6 +24,7 @@ impl MediaEnv {
             root_font_px: 16,
             hovered: None,
             focused: None,
+            scroll_y: 0,
         }
     }
 }
@@ -76,18 +78,31 @@ fn skip_ident(bytes: &[u8], mut i: usize) -> usize {
 }
 
 pub fn selector_matches_v2(doc: &Document, id: NodeId, sel: &str, env: &MediaEnv) -> bool {
+    selector_matches_in_scope(doc, id, sel, env, None)
+}
+
+pub fn selector_matches_in_scope(
+    doc: &Document,
+    id: NodeId,
+    sel: &str,
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+) -> bool {
     let (mut parts, mut comb) = (Vec::new(), ' ');
-    for tok in sel.replace('>', " > ").replace('+', " + ").split_whitespace() {
+    let spaced = sel.replace('>', " > ").replace('+', " + ").replace('~', " ~ ");
+    for tok in spaced.split_whitespace() {
         if tok == ">" {
             comb = '>';
         } else if tok == "+" {
             comb = '+';
+        } else if tok == "~" {
+            comb = '~';
         } else {
             parts.push((comb, tok.to_string()));
             comb = ' ';
         }
     }
-    !parts.is_empty() && match_chain(doc, id, &parts, parts.len().saturating_sub(1), env)
+    !parts.is_empty() && match_chain(doc, id, &parts, parts.len().saturating_sub(1), env, scope_root)
 }
 
 fn match_chain(
@@ -96,9 +111,10 @@ fn match_chain(
     parts: &[(char, String)],
     idx: usize,
     env: &MediaEnv,
+    scope_root: Option<NodeId>,
 ) -> bool {
     let Some((comb, compound)) = parts.get(idx) else { return false };
-    if !match_compound(doc, id, compound, env) {
+    if !match_compound(doc, id, compound, env, scope_root) {
         return false;
     }
     if idx == 0 {
@@ -106,7 +122,10 @@ fn match_chain(
     }
     let prev = idx.saturating_sub(1);
     match *comb {
-        '>' => doc.node(id).and_then(|n| n.parent).is_some_and(|p| match_chain(doc, p, parts, prev, env)),
+        '>' => {
+            if scope_root == Some(id) { return false; }
+            doc.node(id).and_then(|n| n.parent).is_some_and(|p| match_chain(doc, p, parts, prev, env, scope_root))
+        }
         '+' => {
             let mut sib = None;
             if let Some(p) = doc.node(id).and_then(|n| n.parent).and_then(|pid| doc.node(pid)) {
@@ -115,12 +134,25 @@ fn match_chain(
                     if doc.element(c).is_some() { sib = Some(c); }
                 }
             }
-            sib.is_some_and(|s| match_chain(doc, s, parts, prev, env))
+            sib.is_some_and(|s| match_chain(doc, s, parts, prev, env, scope_root))
+        }
+        '~' => {
+            if let Some(p) = doc.node(id).and_then(|n| n.parent).and_then(|pid| doc.node(pid)) {
+                for &c in &p.children {
+                    if c == id { break; }
+                    if doc.element(c).is_some() && match_chain(doc, c, parts, prev, env, scope_root) {
+                        return true;
+                    }
+                }
+            }
+            false
         }
         _ => {
+            if scope_root == Some(id) { return false; }
             let mut cur = doc.node(id).and_then(|n| n.parent);
             while let Some(p) = cur {
-                if match_chain(doc, p, parts, prev, env) { return true; }
+                if match_chain(doc, p, parts, prev, env, scope_root) { return true; }
+                if scope_root == Some(p) { break; }
                 cur = doc.node(p).and_then(|n| n.parent);
             }
             false
@@ -128,7 +160,13 @@ fn match_chain(
     }
 }
 
-fn match_compound(doc: &Document, id: NodeId, raw: &str, env: &MediaEnv) -> bool {
+fn match_compound(
+    doc: &Document,
+    id: NodeId,
+    raw: &str,
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+) -> bool {
     let Some(el) = doc.element(id) else { return false };
     let (bytes, mut i) = (raw.as_bytes(), 0usize);
     while i < bytes.len() {
@@ -161,7 +199,7 @@ fn match_compound(doc: &Document, id: NodeId, raw: &str, env: &MediaEnv) -> bool
             Some(b':') => {
                 let e = skip_ident(bytes, i.saturating_add(1));
                 let p = raw.get(i.saturating_add(1)..e).unwrap_or("").to_ascii_lowercase();
-                if !match_pseudo(doc, id, &p, env) { return false; }
+                if !match_pseudo(doc, id, &p, env, scope_root) { return false; }
                 i = e;
             }
             _ => {
@@ -174,13 +212,26 @@ fn match_compound(doc: &Document, id: NodeId, raw: &str, env: &MediaEnv) -> bool
     true
 }
 
-fn match_pseudo(doc: &Document, id: NodeId, pseudo: &str, env: &MediaEnv) -> bool {
+fn match_pseudo(
+    doc: &Document,
+    id: NodeId,
+    pseudo: &str,
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+) -> bool {
     let elem_idx = || -> Option<(usize, usize)> {
         let p = doc.node(doc.node(id)?.parent?)?;
         let elems: Vec<NodeId> = p.children.iter().copied().filter(|&c| doc.element(c).is_some()).collect();
         elems.iter().position(|&c| c == id).map(|pos| (pos.saturating_add(1), elems.len()))
     };
+    if let Some(arg) = pseudo.strip_prefix("host(").and_then(|s| s.strip_suffix(')')) {
+        if scope_root != Some(id) { return false; }
+        let inner = arg.trim();
+        if match_compound(doc, id, inner, env, None) { return true; }
+        return doc.node(id).and_then(|n| n.parent).is_some_and(|hp| match_compound(doc, hp, inner, env, None));
+    }
     match pseudo {
+        "host" => scope_root == Some(id),
         "root" => doc.node(id).and_then(|n| n.parent) == Some(doc.root),
         "hover" => env.hovered == Some(id),
         "focus" => env.focused == Some(id),

@@ -1,87 +1,199 @@
 //! Zero-dependency out-of-the-box TypeScript type stripper preserving line numbers,
-//! strings, template literals, and runtime semantics.
+//! UTF-8 sequences, regex literals, strings, nested template literals, and JS semantics.
 
 use crate::ts_strip_scan::{
-    advance_past_word, copy_block_comment, copy_line_comment, copy_quoted, is_generic_pos,
-    is_id_cont, is_id_start, is_param_list_open, is_stmt_boundary, next_non_ws,
-    peek_word_after_ws, skip_declare, skip_type_expr, skip_type_or_iface, skip_until_brace,
-    skip_until_semi_or_nl, try_skip_generics,
+    advance_past_word, copy_block_comment, copy_line_comment, copy_quoted_str, is_generic_pos,
+    is_id_cont, is_id_start, is_member_modifier_pos, is_param_list_open, is_stmt_boundary,
+    is_ts_type_decl_after, next_non_ws, peek_word_after_ws, prev_can_precede_regex, push_utf8_char,
+    skip_declare, skip_type_expr, skip_type_or_iface, skip_until_brace, skip_until_semi_or_nl,
+    try_copy_regex, try_skip_generics,
 };
 
+const MAX_TPL_DEPTH: usize = 64;
+
 pub fn strip_typescript(src: &str) -> Result<String, String> {
-    let b = src.as_bytes();
     let mut out = String::with_capacity(src.len());
-    let mut i: usize = 0;
-    let mut paren_stack: Vec<bool> = Vec::new();
+    let _ = strip_inner(src, 0, &mut out, false, 0)?;
+    Ok(out)
+}
+
+fn copy_template(
+    src: &str,
+    start: usize,
+    out: &mut String,
+    tpl_depth: usize,
+) -> Result<usize, String> {
+    if tpl_depth > MAX_TPL_DEPTH {
+        return Err("template literal nesting limit exceeded".to_string());
+    }
+    let b = src.as_bytes();
+    out.push('`');
+    let mut i = start.saturating_add(1);
+    while i < b.len() {
+        let c = b.get(i).copied().unwrap_or(0);
+        if c == b'\\' {
+            out.push('\\');
+            i = i.saturating_add(1);
+            if i < b.len() {
+                i = push_utf8_char(src, i, out);
+            }
+            continue;
+        }
+        if c == b'`' {
+            out.push('`');
+            return Ok(i.saturating_add(1));
+        }
+        if c == b'$' && b.get(i.saturating_add(1)).copied() == Some(b'{') {
+            out.push_str("${");
+            i = strip_inner(src, i.saturating_add(2), out, true, tpl_depth.saturating_add(1))?;
+            continue;
+        }
+        i = push_utf8_char(src, i, out);
+    }
+    Err("unterminated string or template literal".to_string())
+}
+
+fn strip_inner(
+    src: &str,
+    start: usize,
+    out: &mut String,
+    stop_rbrace: bool,
+    tpl_depth: usize,
+) -> Result<usize, String> {
+    let b = src.as_bytes();
+    let mut i = start;
+    let mut paren_stack: Vec<(bool, usize)> = Vec::new();
+    let mut last_paren_was_params = false;
     let mut prev_word = String::new();
     let mut prev_punct: u8 = 0;
     let mut in_var_decl = false;
+    let mut var_brace_depth: usize = 0;
+    let mut brace_depth: usize = 0;
     let mut ternary_depth: usize = 0;
 
     while i < b.len() {
         let c = b.get(i).copied().unwrap_or(0);
+        if c >= 0x80 {
+            let ch = src.get(i..).and_then(|s| s.chars().next()).unwrap_or('\0');
+            out.push(ch);
+            i = i.saturating_add(ch.len_utf8().max(1));
+            if !ch.is_whitespace() && ch != '\u{feff}' {
+                prev_word.clear();
+                prev_punct = c;
+            }
+            continue;
+        }
         if c == b'/' && b.get(i.saturating_add(1)).copied() == Some(b'/') {
-            i = copy_line_comment(b, i, &mut out);
+            i = copy_line_comment(src, i, out);
             continue;
         }
         if c == b'/' && b.get(i.saturating_add(1)).copied() == Some(b'*') {
-            i = copy_block_comment(b, i, &mut out)?;
+            i = copy_block_comment(src, i, out)?;
             continue;
         }
-        if matches!(c, b'"' | b'\'' | b'`') {
-            i = copy_quoted(b, i, c, &mut out)?;
+        if c == b'/' && prev_can_precede_regex(&prev_word, prev_punct) {
+            if let Some(after) = try_copy_regex(src, i, out) {
+                i = after;
+                prev_word.clear();
+                prev_punct = b'/';
+                continue;
+            }
+        }
+        if matches!(c, b'"' | b'\'') {
+            i = copy_quoted_str(src, i, c, out)?;
             prev_word.clear();
             prev_punct = c;
             continue;
         }
+        if c == b'`' {
+            i = copy_template(src, i, out, tpl_depth)?;
+            prev_word.clear();
+            prev_punct = b'`';
+            continue;
+        }
         if c.is_ascii_whitespace() {
             out.push(char::from(c));
-            if c == b'\n' { in_var_decl = false; }
+            if c == b'\n' && brace_depth == var_brace_depth {
+                in_var_decl = false;
+            }
             i = i.saturating_add(1);
             continue;
         }
         if is_id_start(c) {
-            let start = i;
+            let word_start = i;
             while i < b.len() && is_id_cont(b.get(i).copied().unwrap_or(0)) {
                 i = i.saturating_add(1);
             }
-            let word = src.get(start..i).unwrap_or("");
-            if matches!(word, "interface" | "type") && is_stmt_boundary(&prev_word, prev_punct) {
-                i = skip_type_or_iface(b, i, word == "interface", &mut out);
+            let word = src.get(word_start..i).unwrap_or("");
+            if matches!(word, "interface" | "type")
+                && is_stmt_boundary(&prev_word, prev_punct)
+                && is_ts_type_decl_after(src, i, word == "interface")
+            {
+                i = skip_type_or_iface(b, i, word == "interface", out);
                 prev_word.clear();
                 prev_punct = b';';
                 continue;
             }
-            if word == "declare" && is_stmt_boundary(&prev_word, prev_punct) {
-                i = skip_declare(b, i, &mut out);
+            if word == "declare"
+                && is_stmt_boundary(&prev_word, prev_punct)
+                && peek_word_after_ws(src, i).is_some()
+            {
+                i = skip_declare(b, i, out);
                 prev_word.clear();
                 prev_punct = b';';
                 continue;
             }
             if word == "import" && peek_word_after_ws(src, i) == Some("type") {
-                i = skip_until_semi_or_nl(b, i, &mut out);
+                i = skip_until_semi_or_nl(b, i, out);
                 prev_word.clear();
                 prev_punct = b';';
                 continue;
             }
-            if matches!(word, "export" | "readonly" | "public" | "private" | "protected") && prev_punct != b'.' {
-                if word == "export" && peek_word_after_ws(src, i) == Some("default") {
-                    i = advance_past_word(b, i, &mut out);
+            if word == "export"
+                && is_stmt_boundary(&prev_word, prev_punct)
+                && !matches!(
+                    next_non_ws(b, i),
+                    Some(b':' | b'(' | b',' | b'}' | b')' | b']' | b'=' | b'.' | b';')
+                )
+            {
+                if peek_word_after_ws(src, i) == Some("default") {
+                    i = advance_past_word(b, i, out);
                 }
                 continue;
             }
-            if word == "implements" && prev_punct != b'.' {
-                i = skip_until_brace(b, i, &mut out);
+            if matches!(word, "readonly" | "public" | "private" | "protected")
+                && is_member_modifier_pos(b, i, &prev_word, prev_punct)
+            {
+                continue;
+            }
+            if word == "implements"
+                && prev_punct != b'.'
+                && peek_word_after_ws(src, i).is_some()
+            {
+                i = skip_until_brace(b, i, out);
                 continue;
             }
             let is_as = word == "as"
                 && prev_punct != b'.'
-                && (!prev_word.is_empty() || matches!(prev_punct, b')' | b']' | b'"' | b'\'' | b'`'));
+                && !matches!(
+                    prev_word.as_str(),
+                    "let" | "const" | "var" | "function" | "class" | "return"
+                        | "typeof" | "void" | "new" | "throw"
+                )
+                && !matches!(
+                    next_non_ws(b, i),
+                    Some(b'=' | b':' | b',' | b';' | b')' | b'}' | b']' | b'(')
+                )
+                && (!prev_word.is_empty()
+                    || matches!(prev_punct, b')' | b']' | b'"' | b'\'' | b'`'));
             if is_as {
-                i = skip_type_expr(b, i, &mut out, false);
+                i = skip_type_expr(b, i, out, false);
                 continue;
             }
-            if matches!(word, "let" | "const" | "var") { in_var_decl = true; }
+            if matches!(word, "let" | "const" | "var") {
+                in_var_decl = true;
+                var_brace_depth = brace_depth;
+            }
             out.push_str(word);
             prev_word.clear();
             prev_word.push_str(word);
@@ -89,7 +201,7 @@ pub fn strip_typescript(src: &str) -> Result<String, String> {
             continue;
         }
         if c == b'<' && is_generic_pos(b, i, &prev_word) {
-            if let Some(after) = try_skip_generics(b, i, &mut out) {
+            if let Some(after) = try_skip_generics(b, i, out) {
                 i = after;
                 continue;
             }
@@ -111,7 +223,10 @@ pub fn strip_typescript(src: &str) -> Result<String, String> {
                 continue;
             }
             let next = next_non_ws(b, i.saturating_add(1));
-            if paren_stack.last().copied().unwrap_or(false) && matches!(next, Some(b':' | b',' | b')' | b'=')) {
+            let in_params = paren_stack
+                .last()
+                .is_some_and(|&(is_p, bd)| is_p && brace_depth == bd);
+            if in_params && matches!(next, Some(b':' | b',' | b')' | b'=')) {
                 i = i.saturating_add(1);
                 continue;
             }
@@ -123,34 +238,58 @@ pub fn strip_typescript(src: &str) -> Result<String, String> {
             continue;
         }
         if c == b':' {
-            let in_params = paren_stack.last().copied().unwrap_or(false);
-            let is_ret_type = prev_punct == b')' && ternary_depth == 0;
-            let is_var_type = in_var_decl && ternary_depth == 0 && prev_punct != b'{' && prev_punct != b',';
+            let in_params = paren_stack
+                .last()
+                .is_some_and(|&(is_p, bd)| is_p && brace_depth == bd);
+            let is_ret_type = prev_punct == b')' && last_paren_was_params && ternary_depth == 0;
+            let is_var_type = in_var_decl
+                && brace_depth == var_brace_depth
+                && ternary_depth == 0
+                && prev_punct != b'{'
+                && prev_punct != b',';
             if is_ret_type {
-                i = skip_type_expr(b, i.saturating_add(1), &mut out, true);
+                i = skip_type_expr(b, i.saturating_add(1), out, true);
                 prev_word.clear();
                 prev_punct = b')';
                 continue;
             }
-            if in_params || is_var_type {
-                i = skip_type_expr(b, i.saturating_add(1), &mut out, false);
+            if (in_params && ternary_depth == 0) || is_var_type {
+                i = skip_type_expr(b, i.saturating_add(1), out, false);
                 prev_word.clear();
                 continue;
             }
-            if ternary_depth > 0 { ternary_depth = ternary_depth.saturating_sub(1); }
+            if ternary_depth > 0 {
+                ternary_depth = ternary_depth.saturating_sub(1);
+            }
             out.push(':');
             prev_word.clear();
             prev_punct = b':';
             i = i.saturating_add(1);
             continue;
         }
-        if c == b'(' { paren_stack.push(is_param_list_open(b, i, &prev_word)); }
-        else if c == b')' { let _ = paren_stack.pop(); }
-        else if matches!(c, b'=' | b';') { in_var_decl = false; }
+        if c == b'{' {
+            brace_depth = brace_depth.saturating_add(1);
+        } else if c == b'}' {
+            if stop_rbrace && brace_depth == 0 {
+                out.push('}');
+                return Ok(i.saturating_add(1));
+            }
+            brace_depth = brace_depth.saturating_sub(1);
+        } else if c == b'(' {
+            let is_p = is_param_list_open(b, i, &prev_word, ternary_depth);
+            paren_stack.push((is_p, brace_depth));
+        } else if c == b')' {
+            last_paren_was_params = paren_stack.pop().is_some_and(|(is_p, _)| is_p);
+        } else if matches!(c, b'=' | b';') && brace_depth == var_brace_depth {
+            in_var_decl = false;
+        }
         out.push(char::from(c));
         prev_word.clear();
         prev_punct = c;
         i = i.saturating_add(1);
     }
-    Ok(out)
+    if stop_rbrace {
+        return Err("unterminated template expression".to_string());
+    }
+    Ok(i)
 }

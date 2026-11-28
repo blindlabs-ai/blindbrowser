@@ -9,7 +9,9 @@ use crate::css_layout::LayoutScene;
 use crate::css_selectors::MediaEnv;
 use crate::html5_forms::form_submit_url as build_form_submit_url;
 use crate::html5_tree::parse_html5;
-use crate::html_dom::{Document, NodeId, NodeKind, ScriptTag};
+use crate::html_dom::{
+    composed_event_path, Document, DomEvent, EventDispatchResult, NodeId, NodeKind, ScriptTag,
+};
 use crate::reg_intrinsics_std::{check_url_hygiene, resolve_page_url};
 use crate::reg_vm::{FetchHook, RegVm};
 use crate::zero_js_ast::JsTrap;
@@ -179,6 +181,7 @@ impl BrowserTab {
     pub fn url(&self) -> &str { &self.url }
     pub fn epoch(&self) -> u64 { self.epoch }
     pub fn document(&self) -> &Document { &self.doc }
+    pub fn document_mut(&mut self) -> &mut Document { &mut self.doc }
     pub fn layout(&self) -> &LayoutScene { &self.layout }
     pub fn console_logs(&self) -> &[String] { self.vm.console_logs() }
     pub fn blocked_traps(&self) -> &[JsTrap] { self.vm.blocked_traps() }
@@ -257,22 +260,35 @@ impl BrowserTab {
         Ok(self.dispatch_bubbled(target_node, event_name))
     }
 
+    pub fn dispatch_dom_event(
+        &mut self,
+        target_node: NodeId,
+        event_type: &str,
+        bubbles: bool,
+        composed: bool,
+    ) -> Result<EventDispatchResult, BrowserError> {
+        if self.doc.node(target_node).is_none() {
+            return Err(BrowserError::UnknownAction(target_node as u32));
+        }
+        self.epoch = self.epoch.saturating_add(1);
+        let mut ev = DomEvent::new(event_type, target_node, bubbles, true, composed);
+        let result = self.doc.dispatch_event_with(&mut ev, |_e, _tag| {});
+        self.relayout();
+        self.recompute_state_hash();
+        Ok(result)
+    }
+
     fn dispatch_bubbled(&mut self, target_node: NodeId, event_name: &str) -> ActionReceipt {
         self.epoch = self.epoch.saturating_add(1);
         let mut handlers_fired: usize = 0;
-        let mut cur = Some(target_node);
-        let mut hops: usize = 0;
-        while let Some(nid) = cur {
-            if hops > 32 { break; }
-            hops = hops.saturating_add(1);
+        let path = composed_event_path(&self.doc, target_node, true);
+        for &(nid, _retarget) in &path {
             match self.vm.dispatch_event(nid, event_name, &mut self.doc) {
                 Ok(n) => {
                     handlers_fired = handlers_fired.saturating_add(n);
-                    if n > 0 { break; }
                 }
                 Err(_) => break,
             }
-            cur = self.doc.node(nid).and_then(|n| n.parent);
         }
         if event_name == "input" {
             if let Ok(n) = self.vm.dispatch_event(target_node, "change", &mut self.doc) {

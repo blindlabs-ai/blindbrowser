@@ -1,7 +1,7 @@
 //! CSS3 V2 property declaration application helper (keeps css_cascade.rs <= 245L).
 
 use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, JustifyV2, PositionV2, StyleV2, TextAlign};
-use crate::css_props::parse_color;
+use crate::css_props::{parse_aspect_ratio, parse_color, parse_transform_translate};
 use crate::css_selectors::MediaEnv;
 use crate::css_values::{eval_length_px, parse_edges_v2, parse_grid_tracks, split_top_level};
 
@@ -79,6 +79,7 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
             "relative" => PositionV2::Relative,
             "absolute" => PositionV2::Absolute,
             "fixed" => PositionV2::Fixed,
+            "sticky" => PositionV2::Sticky,
             _ => PositionV2::Static,
         },
         "top" => st.top = eval_length_px(&low, ph, st.font_size, env),
@@ -87,15 +88,60 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
         "bottom" => st.bottom = eval_length_px(&low, ph, st.font_size, env),
         "inset" => {
             let p = split_top_level(&low, b' ');
-            if let Some(t) = p.first().and_then(|v| eval_length_px(v, ph, st.font_size, env)) {
-                st.top = Some(t);
-            }
-            let l_tok = p.get(3).or_else(|| p.get(1)).or_else(|| p.first());
-            if let Some(l) = l_tok.and_then(|v| eval_length_px(v, pw, st.font_size, env)) {
-                st.left = Some(l);
+            if !p.is_empty() {
+                let t_tok = p.first();
+                let r_tok = p.get(1).or_else(|| p.first());
+                let b_tok = p.get(2).or_else(|| p.first());
+                let l_tok = p.get(3).or_else(|| p.get(1)).or_else(|| p.first());
+                st.top = t_tok.and_then(|v| eval_length_px(v, ph, st.font_size, env));
+                st.right = r_tok.and_then(|v| eval_length_px(v, pw, st.font_size, env));
+                st.bottom = b_tok.and_then(|v| eval_length_px(v, ph, st.font_size, env));
+                st.left = l_tok.and_then(|v| eval_length_px(v, pw, st.font_size, env));
             }
         }
-        "z-index" => if let Ok(z) = low.parse::<i32>() { st.z_index = z; },
+        "z-index" => {
+            if low == "auto" {
+                st.z_index = 0;
+                st.z_index_auto = true;
+            } else if let Ok(z) = low.parse::<i32>() {
+                st.z_index = z;
+                st.z_index_auto = false;
+            }
+        }
+        "overflow" => {
+            let toks = split_top_level(&low, b' ');
+            st.overflow_hidden = toks
+                .iter()
+                .any(|t| matches!(*t, "hidden" | "clip" | "scroll" | "auto"));
+        }
+        "overflow-x" | "overflow-y" => {
+            if matches!(low.as_str(), "hidden" | "clip" | "scroll" | "auto") {
+                st.overflow_hidden = true;
+            } else if low == "visible" {
+                st.overflow_hidden = false;
+            }
+        }
+        "text-overflow" => st.text_ellipsis = low == "ellipsis",
+        "aspect-ratio" => {
+            st.aspect_ratio = if low == "auto" { None } else { parse_aspect_ratio(&low) };
+        }
+        "transform" => {
+            if low == "none" {
+                st.transform_tx = 0;
+                st.transform_ty = 0;
+                st.transform_tx_pct = 0;
+                st.transform_ty_pct = 0;
+                st.has_transform = false;
+            } else {
+                let (tx, ty, txp, typ, has) =
+                    parse_transform_translate(&low, pw, ph, st.font_size, env);
+                st.transform_tx = tx;
+                st.transform_ty = ty;
+                st.transform_tx_pct = txp;
+                st.transform_ty_pct = typ;
+                st.has_transform = has;
+            }
+        }
         "flex-direction" => st.flex_dir = if low == "column" { FlexDirV2::Column } else { FlexDirV2::Row },
         "flex-wrap" => st.flex_wrap = low.starts_with("wrap"),
         "flex-grow" => if let Ok(g) = low.parse::<u32>() { st.flex_grow = g; },

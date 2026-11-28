@@ -2,6 +2,11 @@
 
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, SymId};
+use crate::reg_intrinsics::reg_storage::get_document_cookie_str;
+use crate::reg_intrinsics::reg_webapi::{
+    format_webapi_obj, get_class_singleton_prop, is_singleton_class,
+};
+use crate::reg_intrinsics::set_non_obj_prop;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::{is_forbidden_global, is_forbidden_prop, JsTrap};
 
@@ -53,6 +58,9 @@ impl RegVm {
                     if is_forbidden_global(&name) {
                         return Err(JsTrap::DynamicCodeForbidden);
                     }
+                    if name.starts_with('\x01') {
+                        return Ok(JsWord::UNDEFINED);
+                    }
                     return Ok(self.globals.get(&sym).copied().unwrap_or(JsWord::UNDEFINED));
                 }
                 HostBuiltin::Location => {
@@ -66,6 +74,10 @@ impl RegVm {
                     };
                 }
                 HostBuiltin::Document => {
+                    if name == "cookie" {
+                        let c = get_document_cookie_str(self);
+                        return Ok(self.alloc_str(c));
+                    }
                     if let Some(d) = doc {
                         if name == "body" {
                             let id = d.query_selector("body").unwrap_or(d.root);
@@ -79,6 +91,11 @@ impl RegVm {
                     return Ok(JsWord::UNDEFINED);
                 }
                 _ => {}
+            }
+        }
+        if let Some(cid) = obj.as_class_id() {
+            if let Some(val) = get_class_singleton_prop(self, cid, &name) {
+                return Ok(val);
             }
         }
         if let Some(eid) = obj.as_elem_id() {
@@ -148,6 +165,9 @@ impl RegVm {
         if is_forbidden_prop(&key) {
             return Err(JsTrap::PrototypePollutionBlocked);
         }
+        if key.starts_with('\x01') {
+            return Ok(JsWord::UNDEFINED);
+        }
         let sym = self.syms.intern(&key);
         if let Some(oid) = obj.as_obj_id() {
             if let Some(o) = self.objects.get(oid as usize) {
@@ -189,8 +209,17 @@ impl RegVm {
             return Ok(());
         }
         let key = self.format_word(idx);
+        if key.starts_with('\x01') {
+            return Ok(());
+        }
         if let Some(eid) = obj.as_elem_id() {
             return self.set_elem_prop(eid as usize, &key, val, doc);
+        }
+        if obj.as_obj_id().is_none() {
+            let sym = self.syms.intern(&key);
+            if set_non_obj_prop(self, obj, sym, val)? {
+                return Ok(());
+            }
         }
         self.set_obj_prop_name(obj, &key, val)
     }
@@ -221,6 +250,11 @@ impl RegVm {
                 .map(|a| a.iter().map(|&x| self.format_word(x)).collect())
                 .unwrap_or_default();
             return parts.join(",");
+        }
+        if let Some(oid) = w.as_obj_id() {
+            if let Some(s) = format_webapi_obj(self, oid) {
+                return s;
+            }
         }
         "[object]".to_string()
     }
@@ -281,7 +315,7 @@ impl RegVm {
         } else if w.as_str_id().is_some() {
             "string"
         } else if w.as_func_id().is_some()
-            || w.as_class_id().is_some()
+            || w.as_class_id().is_some_and(|cid| !is_singleton_class(self, cid))
             || w.as_nat_id().is_some()
             || matches!(
                 w.as_host(),

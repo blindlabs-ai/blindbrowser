@@ -4,7 +4,7 @@ use crate::reg_ast::{RBinOp, RExpr, RTarget};
 use crate::reg_bytecode::{Inst, RegOp};
 use crate::reg_compile_ctx::Compiler;
 use crate::reg_compile_expr::{compile_expr, compile_expr_into, dst_or_alloc};
-use crate::zero_js_ast::{is_forbidden_global, is_forbidden_prop, JsTrap};
+use crate::zero_js_ast::{is_forbidden_global, JsTrap};
 
 pub(crate) fn compile_binary(
     c: &mut Compiler<'_>,
@@ -65,11 +65,44 @@ pub(crate) fn compile_binary(
         RBinOp::Gt => RegOp::Gt,
         RBinOp::Ge => RegOp::Ge,
         RBinOp::In => RegOp::InOp,
+        RBinOp::Instanceof => RegOp::Instanceof,
         _ => RegOp::Add,
     };
     c.emit(Inst::abc(rop, dst, lr, rr));
     c.cur()?.next_reg = saved;
     Ok(dst)
+}
+
+fn apply_compound(
+    c: &mut Compiler<'_>,
+    op: RBinOp,
+    dst: u8,
+    cur: u8,
+    value: &RExpr,
+) -> Result<(), JsTrap> {
+    if matches!(op, RBinOp::And | RBinOp::Or | RBinOp::Nullish) {
+        if dst != cur {
+            c.emit(Inst::abc(RegOp::Move, dst, cur, 0));
+        }
+        if op == RBinOp::Nullish {
+            let j_rhs = c.emit_jump(RegOp::JumpIfNullish, dst)?;
+            let j_done = c.emit_jump(RegOp::Jump, 0)?;
+            c.patch_jump(j_rhs)?;
+            let _ = compile_expr(c, value, Some(dst))?;
+            c.patch_jump(j_done)?;
+        } else {
+            let jop = if op == RBinOp::And { RegOp::JumpIfFalse } else { RegOp::JumpIfTrue };
+            let j_skip = c.emit_jump(jop, dst)?;
+            let _ = compile_expr(c, value, Some(dst))?;
+            c.patch_jump(j_skip)?;
+        }
+        return Ok(());
+    }
+    let saved = c.cur()?.next_reg;
+    let rr = compile_expr(c, value, None)?;
+    c.emit(Inst::abc(compound_op(op), dst, cur, rr));
+    c.cur()?.next_reg = saved;
+    Ok(())
 }
 
 pub(crate) fn compile_assign(
@@ -90,10 +123,7 @@ pub(crate) fn compile_assign(
                     return Err(JsTrap::TypeError(format!("cannot reassign const {name}")));
                 }
                 if let Some(op) = compound {
-                    let saved = c.cur()?.next_reg;
-                    let rr = compile_expr(c, value, None)?;
-                    c.emit(Inst::abc(compound_op(op), reg, reg, rr));
-                    c.cur()?.next_reg = saved;
+                    apply_compound(c, op, reg, reg, value)?;
                 } else {
                     let _ = compile_expr(c, value, Some(reg))?;
                 }
@@ -118,9 +148,8 @@ pub(crate) fn compile_assign(
             }
             let vr = if let Some(op) = compound {
                 let cur = compile_expr(c, &RExpr::Ident(name.clone()), None)?;
-                let rr = compile_expr(c, value, None)?;
                 let dst = dst_or_alloc(c, hint)?;
-                c.emit(Inst::abc(compound_op(op), dst, cur, rr));
+                apply_compound(c, op, dst, cur, value)?;
                 dst
             } else {
                 compile_expr(c, value, hint)?
@@ -134,22 +163,18 @@ pub(crate) fn compile_assign(
             Ok(vr)
         }
         RTarget::Prop { obj, prop } => {
-            if is_forbidden_prop(prop) {
-                return Err(JsTrap::PrototypePollutionBlocked);
-            }
             let or = compile_expr(c, obj, None)?;
             let site = c.add_prop_site(prop)?;
             let vr = if let Some(op) = compound {
                 let cur = c.alloc_reg()?;
-                c.emit(Inst::abc(RegOp::GetPropIC, cur, or, site));
-                let rr = compile_expr(c, value, None)?;
+                c.emit_get_prop(cur, or, site, false);
                 let dst = dst_or_alloc(c, hint)?;
-                c.emit(Inst::abc(compound_op(op), dst, cur, rr));
+                apply_compound(c, op, dst, cur, value)?;
                 dst
             } else {
                 compile_expr(c, value, hint)?
             };
-            c.emit(Inst::abc(RegOp::SetPropIC, or, vr, site));
+            c.emit_set_prop(or, vr, site);
             Ok(vr)
         }
         RTarget::Index { obj, idx } => {
@@ -158,9 +183,8 @@ pub(crate) fn compile_assign(
             let vr = if let Some(op) = compound {
                 let cur = c.alloc_reg()?;
                 c.emit(Inst::abc(RegOp::GetIndex, cur, or, ir));
-                let rr = compile_expr(c, value, None)?;
                 let dst = dst_or_alloc(c, hint)?;
-                c.emit(Inst::abc(compound_op(op), dst, cur, rr));
+                apply_compound(c, op, dst, cur, value)?;
                 dst
             } else {
                 compile_expr(c, value, hint)?
@@ -177,6 +201,14 @@ fn compound_op(op: RBinOp) -> RegOp {
         RBinOp::Sub => RegOp::Sub,
         RBinOp::Mul => RegOp::Mul,
         RBinOp::Div => RegOp::Div,
+        RBinOp::Mod => RegOp::Mod,
+        RBinOp::Pow => RegOp::Pow,
+        RBinOp::BitAnd => RegOp::BitAnd,
+        RBinOp::BitOr => RegOp::BitOr,
+        RBinOp::BitXor => RegOp::BitXor,
+        RBinOp::Shl => RegOp::Shl,
+        RBinOp::Shr => RegOp::Shr,
+        RBinOp::Ushr => RegOp::Ushr,
         _ => RegOp::Add,
     }
 }
@@ -200,7 +232,7 @@ pub(crate) fn compile_call(
             compile_expr_into(c, a, obj_r.saturating_add((i + 1) as u8))?;
         }
         let site = c.add_call_site(prop, args.len() as u8, optional || *prop_opt)?;
-        c.emit(Inst::abc(RegOp::CallMethod, dst, obj_r, site));
+        c.emit_call_method(dst, obj_r, site);
         c.cur()?.next_reg = base;
         return Ok(dst);
     }

@@ -1,10 +1,81 @@
-//! Standard intrinsics for ZeroJS/ZeroTS V2: Array, String, and Object statics.
+//! Standard intrinsics for ZeroJS/ZeroTS V2: Array, String, Object statics,
+//! per-origin storage (`reg_storage`), and core Web Platform APIs (`reg_webapi`).
+
+#[path = "reg_storage.rs"]
+pub mod reg_storage;
+#[path = "reg_webapi.rs"]
+pub mod reg_webapi;
 
 use crate::html_dom::Document;
-use crate::nanbox::{HostBuiltin, JsWord};
+use crate::nanbox::{HostBuiltin, JsWord, SymId};
 use crate::reg_intrinsics_std::{call_host_method, call_std_obj_method, new_std_ctor};
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::{is_forbidden_global, is_forbidden_prop, JsTrap};
+
+pub fn install_web_apis(vm: &mut RegVm) {
+    reg_webapi::install_web_apis(vm);
+}
+
+pub fn set_non_obj_prop(
+    vm: &mut RegVm,
+    obj: JsWord,
+    sym: SymId,
+    val: JsWord,
+) -> Result<bool, JsTrap> {
+    let name = vm.syms.resolve(sym).to_string();
+    if is_forbidden_prop(&name) {
+        return Err(JsTrap::PrototypePollutionBlocked);
+    }
+    if obj.as_host() == Some(HostBuiltin::Document) && name == "cookie" {
+        let raw = vm.format_word(val);
+        reg_storage::set_document_cookie_str(vm, &raw, false)?;
+        return Ok(true);
+    }
+    if let Some(cid) = obj.as_class_id() {
+        let tag = vm.classes.get(cid as usize).map(|c| vm.syms.resolve(c.name).to_string());
+        if let Some(tag_str) = tag {
+            let is_storage = tag_str == reg_webapi::CLS_LOCAL_STORAGE
+                || tag_str == reg_webapi::CLS_SESSION_STORAGE;
+            if is_storage && name != "length" && !name.starts_with('\x01') {
+                let is_local = tag_str == reg_webapi::CLS_LOCAL_STORAGE;
+                let v = vm.format_word(val);
+                reg_storage::storage_set_item(vm, is_local, &name, &v)?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+impl RegVm {
+    pub fn install_web_apis(&mut self) {
+        reg_webapi::install_web_apis(self);
+    }
+
+    pub fn set_document_cookie(&mut self, raw: &str) -> Result<(), JsTrap> {
+        reg_storage::set_document_cookie_str(self, raw, false)
+    }
+
+    pub fn set_http_cookie(&mut self, raw: &str) -> Result<(), JsTrap> {
+        reg_storage::set_document_cookie_str(self, raw, true)
+    }
+
+    pub fn get_document_cookie(&self) -> String {
+        reg_storage::get_document_cookie_str(self)
+    }
+
+    pub fn set_stealth_mode(&mut self, enabled: bool) {
+        reg_storage::set_stealth_mode_vm(self, enabled);
+    }
+
+    pub fn is_stealth_mode(&self) -> bool {
+        reg_storage::is_stealth_mode_vm(self)
+    }
+
+    pub fn stealth_clear(&mut self) -> usize {
+        reg_storage::stealth_clear_vm(self)
+    }
+}
 
 pub(crate) fn new_builtin_ctor(
     vm: &mut RegVm,
@@ -162,15 +233,26 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
         "keys" => {
             let Some(oid) = args.first().and_then(|w| w.as_obj_id()) else { return vm.alloc_arr(Vec::new()); };
             let syms = vm.objects.get(oid as usize).map(|o| vm.shapes.prop_syms(o.shape).to_vec()).unwrap_or_default();
-            let keys: Vec<JsWord> = syms.into_iter().map(|s| {
+            let mut keys = Vec::new();
+            for s in syms {
                 let n = vm.syms.resolve(s).to_string();
-                vm.alloc_str(n)
-            }).collect();
+                if !n.starts_with('\x01') {
+                    keys.push(vm.alloc_str(n));
+                }
+            }
             vm.alloc_arr(keys)
         }
         "values" => {
             let Some(oid) = args.first().and_then(|w| w.as_obj_id()) else { return vm.alloc_arr(Vec::new()); };
-            let vals = vm.objects.get(oid as usize).map(|o| o.slots.clone()).unwrap_or_default();
+            let (syms, slots) = vm.objects.get(oid as usize)
+                .map(|o| (vm.shapes.prop_syms(o.shape).to_vec(), o.slots.clone()))
+                .unwrap_or_default();
+            let vals: Vec<JsWord> = syms
+                .into_iter()
+                .zip(slots)
+                .filter(|(s, _)| !vm.syms.resolve(*s).starts_with('\x01'))
+                .map(|(_, v)| v)
+                .collect();
             vm.alloc_arr(vals)
         }
         "entries" => {
@@ -181,8 +263,10 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
             let mut out = Vec::with_capacity(syms.len());
             for (s, v) in syms.into_iter().zip(slots) {
                 let kn = vm.syms.resolve(s).to_string();
-                let kw = vm.alloc_str(kn);
-                out.push(vm.alloc_arr(vec![kw, v])?);
+                if !kn.starts_with('\x01') {
+                    let kw = vm.alloc_str(kn);
+                    out.push(vm.alloc_arr(vec![kw, v])?);
+                }
             }
             vm.alloc_arr(out)
         }
@@ -195,7 +279,9 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
                         .unwrap_or_default();
                     for (s, v) in syms.into_iter().zip(slots) {
                         let k = vm.syms.resolve(s).to_string();
-                        vm.set_obj_prop_name(dst, &k, v)?;
+                        if !k.starts_with('\x01') {
+                            vm.set_obj_prop_name(dst, &k, v)?;
+                        }
                     }
                 }
             }

@@ -58,6 +58,7 @@ pub struct LayoutScene {
     pub content_h: u32,
     pub paint_cmds: Vec<PaintCmd>,
     pub hit_regions: Vec<HitRegion>,
+    pub clip_bounds: Vec<(NodeId, RectU32)>,
 }
 
 impl LayoutScene {
@@ -77,6 +78,25 @@ impl LayoutScene {
             .iter()
             .find(|r| r.node_id == node_id)
             .map(|r| (r.x, r.y, r.w, r.h))
+    }
+
+    pub fn clip_bounds_of(&self, node_id: NodeId) -> Option<RectU32> {
+        self.clip_bounds
+            .iter()
+            .find(|(id, _)| *id == node_id)
+            .map(|(_, r)| *r)
+    }
+}
+
+pub fn rect_intersect(a: RectU32, b: RectU32) -> Option<RectU32> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.x.saturating_add(a.w).min(b.x.saturating_add(b.w));
+    let y1 = a.y.saturating_add(a.h).min(b.y.saturating_add(b.h));
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(RectU32 { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) })
     }
 }
 
@@ -100,6 +120,7 @@ pub fn compute_layout(
         content_h: 0,
         paint_cmds: Vec::new(),
         hit_regions: Vec::new(),
+        clip_bounds: Vec::new(),
     };
     scene.paint_cmds.push(PaintCmd::FillRect {
         rect: RectU32 { x: 0, y: 0, w: viewport_w, h: viewport_h },

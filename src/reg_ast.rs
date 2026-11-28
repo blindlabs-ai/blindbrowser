@@ -8,13 +8,13 @@ use crate::zero_js_ast::JsTrap;
 pub enum RBinOp {
     Add, Sub, Mul, Div, Mod, Pow,
     BitAnd, BitOr, BitXor, Shl, Shr, Ushr,
-    Eq, Neq, StrictEq, StrictNeq, Lt, Le, Gt, Ge, In,
+    Eq, Neq, StrictEq, StrictNeq, Lt, Le, Gt, Ge, In, Instanceof,
     And, Or, Nullish,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RUnOp {
-    Neg, Not, BitNot, Typeof,
+    Neg, Not, BitNot, Typeof, Void, Delete,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +44,7 @@ pub enum RExpr {
     Bool(bool),
     Num(f64),
     Str(String),
+    Regex { pattern: String, flags: String },
     Template(Vec<TplAst>),
     Ident(String),
     This,
@@ -53,6 +54,7 @@ pub enum RExpr {
     Unary { op: RUnOp, expr: Box<RExpr> },
     Await(Box<RExpr>),
     Binary { op: RBinOp, left: Box<RExpr>, right: Box<RExpr> },
+    Seq(Vec<RExpr>),
     Ternary { cond: Box<RExpr>, then_e: Box<RExpr>, else_e: Box<RExpr> },
     Assign { target: RTarget, value: Box<RExpr> },
     Compound { target: RTarget, op: RBinOp, value: Box<RExpr> },
@@ -71,18 +73,31 @@ pub struct SwitchCase {
 }
 
 #[derive(Clone, Debug)]
+pub struct ClassField {
+    pub name: String,
+    pub init: Option<RExpr>,
+    pub is_static: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct ClassMethod {
     pub name: String,
     pub params: Vec<String>,
     pub body: Vec<RStmt>,
     pub is_async: bool,
+    pub is_static: bool,
 }
 
 #[derive(Clone, Debug)]
 pub enum RStmt {
     VarDecl { pat: Pattern, is_const: bool, init: RExpr },
     FuncDecl { name: String, params: Vec<String>, body: Vec<RStmt>, is_async: bool },
-    ClassDecl { name: String, parent: Option<String>, methods: Vec<ClassMethod> },
+    ClassDecl {
+        name: String,
+        parent: Option<String>,
+        fields: Vec<ClassField>,
+        methods: Vec<ClassMethod>,
+    },
     Return(Option<RExpr>),
     If { cond: RExpr, then_b: Vec<RStmt>, else_b: Vec<RStmt> },
     Switch { disc: RExpr, cases: Vec<SwitchCase> },
@@ -90,6 +105,7 @@ pub enum RStmt {
     DoWhile { body: Vec<RStmt>, cond: RExpr },
     For { init: Option<Box<RStmt>>, cond: Option<RExpr>, step: Option<RExpr>, body: Vec<RStmt> },
     ForOf { var: String, iter: RExpr, body: Vec<RStmt> },
+    ForIn { var: String, is_decl: bool, is_const: bool, obj: RExpr, body: Vec<RStmt> },
     Try { try_b: Vec<RStmt>, catch_var: Option<String>, catch_b: Vec<RStmt>, finally_b: Vec<RStmt> },
     Throw(RExpr),
     Break,
@@ -180,7 +196,7 @@ impl RParser {
     pub fn expect_prop_name(&mut self) -> Result<String, JsTrap> {
         let tok = self.bump();
         let kw = match tok {
-            RegTok::Ident(s) => return Ok(s),
+            RegTok::Ident(s) | RegTok::PrivateIdent(s) => return Ok(s),
             RegTok::Let => "let", RegTok::Const => "const", RegTok::Var => "var",
             RegTok::Function => "function", RegTok::Return => "return",
             RegTok::If => "if", RegTok::Else => "else", RegTok::While => "while",
@@ -191,6 +207,7 @@ impl RParser {
             RegTok::Throw => "throw", RegTok::Class => "class", RegTok::Extends => "extends",
             RegTok::Super => "super", RegTok::New => "new", RegTok::This => "this",
             RegTok::Async => "async", RegTok::Await => "await", RegTok::Typeof => "typeof",
+            RegTok::Delete => "delete", RegTok::Void => "void", RegTok::Instanceof => "instanceof",
             RegTok::True => "true", RegTok::False => "false",
             RegTok::Null => "null", RegTok::Undefined => "undefined",
             other => return Err(JsTrap::ParseError(format!("expected property name, got {other:?}"))),
@@ -203,14 +220,42 @@ impl RParser {
         let mut params = Vec::new();
         while !matches!(self.peek(), RegTok::RParen | RegTok::Eof) {
             let _ = self.eat(&RegTok::Spread);
-            params.push(self.expect_ident()?);
-            if self.eat(&RegTok::Eq) {
-                let _ = crate::reg_parse_expr::parse_reg_expr(self)?;
+            if matches!(self.peek(), RegTok::LBracket | RegTok::LBrace) {
+                self.skip_balanced_pat()?;
+                params.push(format!("__p{}", params.len()));
+            } else {
+                params.push(self.expect_ident()?);
             }
-            if !self.eat(&RegTok::Comma) { break; }
+            if self.eat(&RegTok::Eq) {
+                let _ = crate::reg_parse_expr::parse_assign_expr(self)?;
+            }
+            if !self.eat(&RegTok::Comma) {
+                break;
+            }
         }
         self.req_tok(&RegTok::RParen)?;
         Ok(params)
+    }
+
+    fn skip_balanced_pat(&mut self) -> Result<(), JsTrap> {
+        let (open, close) = match self.bump() {
+            RegTok::LBracket => (RegTok::LBracket, RegTok::RBracket),
+            RegTok::LBrace => (RegTok::LBrace, RegTok::RBrace),
+            other => return Err(JsTrap::ParseError(format!("expected pattern, got {other:?}"))),
+        };
+        let mut depth: usize = 1;
+        while depth > 0 && !matches!(self.peek(), RegTok::Eof) {
+            let t = self.bump();
+            if t == open {
+                depth = depth.saturating_add(1);
+            } else if t == close {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        if depth != 0 {
+            return Err(JsTrap::ParseError("unclosed destructuring pattern".to_string()));
+        }
+        Ok(())
     }
 
     pub fn parse_block(&mut self) -> Result<Vec<RStmt>, JsTrap> {

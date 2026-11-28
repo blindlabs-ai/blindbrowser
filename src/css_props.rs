@@ -177,3 +177,88 @@ pub fn strip_css_comments(css: &str) -> String {
     out.push_str(rest);
     out
 }
+
+pub(crate) fn parse_aspect_ratio(low: &str) -> Option<(u32, u32)> {
+    let cleaned = low.replace("auto", "");
+    let s = cleaned.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((a_s, b_s)) = s.split_once('/') {
+        let (a, b) = (a_s.trim().parse::<f32>().ok()?, b_s.trim().parse::<f32>().ok()?);
+        if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+            return None;
+        }
+        let (ai, bi) = (a.round(), b.round());
+        if (a - ai).abs() < 0.001 && (b - bi).abs() < 0.001 && ai >= 1.0 && bi >= 1.0 {
+            return Some((ai as u32, bi as u32));
+        }
+        return Some((((a * 1000.0).round() as u32).max(1), ((b * 1000.0).round() as u32).max(1)));
+    }
+    let r = s.parse::<f32>().ok()?;
+    if !r.is_finite() || r <= 0.0 {
+        return None;
+    }
+    Some((((r * 1000.0).round() as u32).max(1), 1000))
+}
+
+pub(crate) fn parse_transform_translate(
+    low: &str,
+    pw: u32,
+    ph: u32,
+    fs: u32,
+    env: &crate::css_selectors::MediaEnv,
+) -> (i32, i32, i32, i32, bool) {
+    if low == "none" || low.is_empty() {
+        return (0, 0, 0, 0, false);
+    }
+    let (mut tx, mut ty, mut tx_pct, mut ty_pct, mut has_t) = (0i32, 0i32, 0i32, 0i32, false);
+    for tok in crate::css_values::split_top_level(low, b' ') {
+        let Some(open) = tok.find('(') else { continue };
+        let Some(inner) = tok.get(open.saturating_add(1)..).and_then(|r| r.strip_suffix(')')) else {
+            continue;
+        };
+        let fn_name = tok.get(..open).unwrap_or("").trim();
+        has_t = true;
+        let args = crate::css_values::split_top_level(inner, b',');
+        let parse_arg = |arg: &str, parent_px: u32| -> (i32, i32) {
+            let t = arg.trim();
+            if let Some(p) = t.strip_suffix('%') {
+                if let Ok(v) = p.trim().parse::<f32>() {
+                    return (0, (v * 100.0).round() as i32);
+                }
+            }
+            (crate::css_values::eval_length_px(t, parent_px, fs, env).unwrap_or(0), 0)
+        };
+        match fn_name {
+            "translate" | "translate3d" => {
+                if let Some(a0) = args.first() {
+                    let (px, pct) = parse_arg(a0, pw);
+                    tx = tx.saturating_add(px);
+                    tx_pct = tx_pct.saturating_add(pct);
+                }
+                if let Some(a1) = args.get(1) {
+                    let (px, pct) = parse_arg(a1, ph);
+                    ty = ty.saturating_add(px);
+                    ty_pct = ty_pct.saturating_add(pct);
+                }
+            }
+            "translatex" => {
+                if let Some(a0) = args.first() {
+                    let (px, pct) = parse_arg(a0, pw);
+                    tx = tx.saturating_add(px);
+                    tx_pct = tx_pct.saturating_add(pct);
+                }
+            }
+            "translatey" => {
+                if let Some(a0) = args.first() {
+                    let (px, pct) = parse_arg(a0, ph);
+                    ty = ty.saturating_add(px);
+                    ty_pct = ty_pct.saturating_add(pct);
+                }
+            }
+            _ => {}
+        }
+    }
+    (tx, ty, tx_pct, ty_pct, has_t)
+}

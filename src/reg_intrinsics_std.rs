@@ -4,6 +4,10 @@
 use crate::html_dom::{parse_html_sanitized, Document};
 use crate::html_sanitize::is_blocked_tag;
 use crate::nanbox::{HostBuiltin, JsWord};
+use crate::reg_intrinsics::reg_storage::stealth_clear_vm;
+use crate::reg_intrinsics::reg_webapi::{
+    attach_promise_finally, check_fetch_signal_aborted, try_call_webapi_method,
+};
 use crate::reg_json::{json_parse, json_stringify};
 use crate::reg_vm::{is_catchable, Microtask, NativeFn, PromHandler, RegEventBinding, RegVm};
 use crate::sha256::{hex_encode, sha256};
@@ -130,6 +134,7 @@ pub(crate) fn call_host_method(
                 vm.set_obj_prop_name(obj, "text", text_w)?;
                 Ok(obj)
             }
+            "stealthClear" => Ok(JsWord::from_int(stealth_clear_vm(vm) as i32)),
             _ => Err(JsTrap::TypeError(format!("unknown Zero.{name}"))),
         },
         HostBuiltin::Promise => match name {
@@ -167,6 +172,42 @@ pub(crate) fn call_host_method(
                 }
                 let arr = vm.alloc_arr(out)?;
                 vm.make_resolved_promise(arr)
+            }
+            "race" => {
+                let items = args
+                    .first()
+                    .and_then(|w| w.as_arr_id())
+                    .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+                    .unwrap_or_default();
+                let mut pending_pids = Vec::new();
+                for w in items {
+                    if let Some(pid) = w.as_prom_id() {
+                        if let Some(p) = vm.promises.get(pid as usize) {
+                            if p.settled {
+                                let val = p.value;
+                                return if p.rejected {
+                                    vm.make_rejected_promise(val)
+                                } else {
+                                    vm.make_resolved_promise(val)
+                                };
+                            }
+                            pending_pids.push(pid);
+                        }
+                    } else {
+                        return vm.make_resolved_promise(w);
+                    }
+                }
+                let race_pid = vm.make_pending_promise()?;
+                for pid in pending_pids {
+                    if let Some(p) = vm.promises.get_mut(pid as usize) {
+                        p.handlers.push(PromHandler {
+                            on_fulfilled: None,
+                            on_rejected: None,
+                            target_prom: race_pid,
+                        });
+                    }
+                }
+                Ok(JsWord::from_prom_id(race_pid))
             }
             _ => Err(JsTrap::TypeError(format!("unknown Promise.{name}"))),
         },
@@ -240,7 +281,7 @@ pub(crate) fn call_std_obj_method(
     recv: JsWord,
     name: &str,
     args: &[JsWord],
-    doc: Option<&mut Document>,
+    mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     if let Some(mid) = recv.as_map_id() {
         let k = args.first().copied().unwrap_or(JsWord::UNDEFINED);
@@ -317,6 +358,9 @@ pub(crate) fn call_std_obj_method(
         };
     }
     if let Some(pid) = recv.as_prom_id() {
+        if name == "finally" {
+            return attach_promise_finally(vm, pid, args.first().copied());
+        }
         if name == "then" || name == "catch" {
             let is_callable = |w: &JsWord| w.as_func_id().is_some() || w.as_nat_id().is_some();
             let (on_fulfilled, on_rejected) = if name == "then" {
@@ -346,6 +390,9 @@ pub(crate) fn call_std_obj_method(
             }
             return Ok(JsWord::from_prom_id(next_id));
         }
+    }
+    if let Some(res) = try_call_webapi_method(vm, recv, name, args, doc.as_deref_mut())? {
+        return Ok(res);
     }
     if let Some(eid) = recv.as_elem_id() {
         if let Some(d) = doc {
@@ -489,6 +536,14 @@ pub(crate) fn eval_reg_fetch(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, 
 }
 
 pub(crate) fn eval_reg_fetch_async(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, JsTrap> {
+    if let Some(reason) = check_fetch_signal_aborted(vm, args.get(1).copied()) {
+        let rej = if reason == JsWord::UNDEFINED {
+            vm.alloc_str("AbortError".to_string())
+        } else {
+            reason
+        };
+        return vm.make_rejected_promise(rej);
+    }
     let raw = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
     let resolved = resolve_page_url(&vm.page_url, &raw);
     vm.egress_attempts.push(resolved.clone());

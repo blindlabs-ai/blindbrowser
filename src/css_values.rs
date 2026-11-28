@@ -30,7 +30,8 @@ fn parse_blocks(src: &str, env: &MediaEnv, out: &mut Vec<CssRuleV2>, depth: usiz
     let (bytes, mut i) = (src.as_bytes(), 0usize);
     while let Some(rest) = src.get(i..) {
         let Some(open) = rest.find('{') else { break };
-        let header = rest.get(..open).unwrap_or("").trim();
+        let raw_hdr = rest.get(..open).unwrap_or("").trim();
+        let header = raw_hdr.rsplit_once(';').map_or(raw_hdr, |(_, tail)| tail.trim());
         let body_start = i.saturating_add(open).saturating_add(1);
         let (mut d, mut end_i, mut k) = (1usize, None, body_start);
         while k < bytes.len() {
@@ -51,6 +52,10 @@ fn parse_blocks(src: &str, env: &MediaEnv, out: &mut Vec<CssRuleV2>, depth: usiz
             if media_matches(cond.trim(), env) {
                 parse_blocks(body, env, out, depth.saturating_add(1));
             }
+            continue;
+        }
+        if header.starts_with("@layer") || header.starts_with("@supports") {
+            parse_blocks(body, env, out, depth.saturating_add(1));
             continue;
         }
         if header.starts_with('@') || header.is_empty() { continue; }
@@ -85,10 +90,20 @@ pub(crate) fn parse_decls_v2(part: &str) -> Vec<CssDeclV2> {
     part.split(';')
         .filter_map(|item| {
             let (k, v) = item.split_once(':')?;
-            let (prop, trimmed) = (k.trim().to_ascii_lowercase(), v.trim());
-            let (val, important) = trimmed
-                .strip_suffix("!important")
-                .map_or((trimmed.to_string(), false), |b| (b.trim().to_string(), true));
+            let k_trim = k.trim();
+            let prop = if k_trim.starts_with("--") {
+                k_trim.to_string()
+            } else {
+                k_trim.to_ascii_lowercase()
+            };
+            let trimmed = v.trim();
+            let low_end = trimmed.to_ascii_lowercase();
+            let (val, important) = if low_end.ends_with("!important") {
+                let cut = trimmed.len().saturating_sub(10);
+                (trimmed.get(..cut).unwrap_or("").trim().to_string(), true)
+            } else {
+                (trimmed.to_string(), false)
+            };
             (!prop.is_empty() && !val.is_empty()).then_some(CssDeclV2 { prop, val, important })
         })
         .collect()

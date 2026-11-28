@@ -73,6 +73,18 @@ pub enum RegOp {
     SuperMethod = 63,
     StoreGlobalConst = 64,
     AddGlobal = 65,
+    GetPropICWide = 66,
+    SetPropICWide = 67,
+    GetPropOptWide = 68,
+    CallMethodWide = 69,
+    SuperMethodWide = 70,
+    LoadArgs = 71,
+    NewRegex = 72,
+    ObjKeys = 73,
+    DeleteProp = 74,
+    DeleteIndex = 75,
+    Instanceof = 76,
+    ArrayPush = 77,
 }
 
 impl RegOp {
@@ -102,6 +114,12 @@ impl RegOp {
             59 => Some(Self::Concat), 60 => Some(Self::IterLen), 61 => Some(Self::InOp),
             62 => Some(Self::SuperCall), 63 => Some(Self::SuperMethod),
             64 => Some(Self::StoreGlobalConst), 65 => Some(Self::AddGlobal),
+            66 => Some(Self::GetPropICWide), 67 => Some(Self::SetPropICWide),
+            68 => Some(Self::GetPropOptWide), 69 => Some(Self::CallMethodWide),
+            70 => Some(Self::SuperMethodWide), 71 => Some(Self::LoadArgs),
+            72 => Some(Self::NewRegex), 73 => Some(Self::ObjKeys),
+            74 => Some(Self::DeleteProp), 75 => Some(Self::DeleteIndex),
+            76 => Some(Self::Instanceof), 77 => Some(Self::ArrayPush),
             _ => None,
         }
     }

@@ -238,6 +238,12 @@ pub fn eval_document_method(
             }
             Ok(JsVal::Element(doc.create_text(&arg)))
         }
+        "createDocumentFragment" => {
+            if doc.nodes.len() >= 8_192 {
+                return Err(JsTrap::HeapLimitExceeded);
+            }
+            Ok(JsVal::Element(doc.create_document_fragment()))
+        }
         _ => Err(JsTrap::TypeError(format!("unknown document.{name}"))),
     }
 }

@@ -1,14 +1,27 @@
-//! Full HTML5 tree builder with implicit-close rules, form semantics, and entity decoding.
+//! Full HTML5 tree builder with implicit-close rules, form semantics, declarative Shadow DOM,
+//! and entity decoding.
 
 pub use crate::html5_entities::{decode_html_entities, is_html5_void_tag};
 pub use crate::html5_forms::{extract_forms, FormField, FormModel};
 
 use crate::html5_entities::{advance_past, find_tag_end};
 use crate::html5_forms::sync_form_controls;
-use crate::html_dom::{Document, NodeId, ScriptTag};
+use crate::html_dom::{
+    assign_slots, shadow_root_ancestor, Document, DomNodeRole, NodeId, ScriptTag, ShadowMode,
+};
 use crate::html_sanitize::{is_blocked_tag, is_dangerous_url, is_zerojs_script_type, parse_attrs};
 
 pub fn parse_html5(html: &str) -> Document {
+    parse_html5_inner(html, true)
+}
+
+/// Parses an HTML5 fragment for sanitized `innerHTML` injection: strips `<script>` execution
+/// vectors and blocked elements while retaining safe DOM nodes and scoped `<style>` text.
+pub fn parse_html5_fragment(html: &str) -> Document {
+    parse_html5_inner(html, false)
+}
+
+fn parse_html5_inner(html: &str, collect_scripts: bool) -> Document {
     let mut doc = Document::empty();
     let mut stack: Vec<NodeId> = vec![doc.root];
     let mut skip_tag: Option<String> = None;
@@ -50,7 +63,7 @@ pub fn parse_html5(html: &str) -> Document {
             continue;
         }
         if let Some(close_name) = trimmed.strip_prefix('/') {
-            handle_close_tag(&doc, &mut stack, &mut skip_tag, close_name);
+            handle_close_tag(&mut doc, &mut stack, &mut skip_tag, close_name);
             continue;
         }
         let self_close = trimmed.ends_with('/');
@@ -82,8 +95,29 @@ pub fn parse_html5(html: &str) -> Document {
                 None => (rest.to_string(), html.len()),
             };
             i = next_i;
-            handle_raw_block(&mut doc, &tag, attr_str, raw_body);
+            let active_parent = stack.last().copied().unwrap_or(doc.root);
+            handle_raw_block(&mut doc, active_parent, &tag, attr_str, raw_body, collect_scripts);
             continue;
+        }
+        if tag == "template" {
+            let parsed_attrs = parse_attrs(attr_str);
+            if let Some((_, mode_raw)) = parsed_attrs
+                .iter()
+                .find(|(k, _)| k == "shadowrootmode" || k == "shadowroot")
+            {
+                let mode = if mode_raw.trim().eq_ignore_ascii_case("closed") {
+                    ShadowMode::Closed
+                } else {
+                    ShadowMode::Open
+                };
+                let host = stack.last().copied().unwrap_or(doc.root);
+                if let Ok(sr_id) = doc.attach_shadow(host, mode) {
+                    if !self_close {
+                        stack.push(sr_id);
+                    }
+                    continue;
+                }
+            }
         }
         apply_implicit_close(&doc, &mut stack, &tag);
         let parent = stack.last().copied().unwrap_or(doc.root);
@@ -101,7 +135,7 @@ pub fn parse_html5(html: &str) -> Document {
 }
 
 fn handle_close_tag(
-    doc: &Document,
+    doc: &mut Document,
     stack: &mut Vec<NodeId>,
     skip_tag: &mut Option<String>,
     close_name: &str,
@@ -113,12 +147,17 @@ fn handle_close_tag(
         let mut pos = stack.len();
         while pos > 1 {
             pos = pos.saturating_sub(1);
-            if stack
-                .get(pos)
-                .copied()
-                .and_then(|n| doc.element(n))
-                .is_some_and(|e| e.tag == cname)
-            {
+            let Some(nid) = stack.get(pos).copied() else {
+                continue;
+            };
+            if cname == "template" {
+                if let Some(DomNodeRole::ShadowRoot { host, .. }) = doc.node(nid).map(|n| n.node_role) {
+                    stack.truncate(pos);
+                    assign_slots(doc, host);
+                    break;
+                }
+            }
+            if doc.element(nid).is_some_and(|e| e.tag == cname) {
                 stack.truncate(pos);
                 break;
             }
@@ -154,7 +193,13 @@ fn pop_in_scope(doc: &Document, stack: &mut Vec<NodeId>, targets: &[&str], barri
     let mut pos = stack.len();
     while pos > 1 {
         pos = pos.saturating_sub(1);
-        let Some(el) = stack.get(pos).copied().and_then(|n| doc.element(n)) else {
+        let Some(nid) = stack.get(pos).copied() else {
+            continue;
+        };
+        if doc.is_shadow_root(nid) {
+            return;
+        }
+        let Some(el) = doc.element(nid) else {
             continue;
         };
         if targets.iter().any(|&t| t == el.tag) {
@@ -167,9 +212,20 @@ fn pop_in_scope(doc: &Document, stack: &mut Vec<NodeId>, targets: &[&str], barri
     }
 }
 
-fn handle_raw_block(doc: &mut Document, tag: &str, attr_str: &str, raw_body: String) {
+fn handle_raw_block(
+    doc: &mut Document,
+    active_parent: NodeId,
+    tag: &str,
+    attr_str: &str,
+    raw_body: String,
+    collect_scripts: bool,
+) {
     let attrs = parse_attrs(attr_str);
     if tag == "script" {
+        if !collect_scripts {
+            doc.stats.stripped_tags = doc.stats.stripped_tags.saturating_add(1);
+            return;
+        }
         let ok = attrs
             .iter()
             .find(|(k, _)| k == "type")
@@ -188,6 +244,10 @@ fn handle_raw_block(doc: &mut Document, tag: &str, attr_str: &str, raw_body: Str
             doc.stats.script_blocks = doc.stats.script_blocks.saturating_add(1);
         }
     } else if !raw_body.trim().is_empty() {
-        doc.styles.push(raw_body);
+        if let Some(sr_id) = shadow_root_ancestor(doc, active_parent) {
+            doc.shadow_styles.push((sr_id, raw_body));
+        } else {
+            doc.styles.push(raw_body);
+        }
     }
 }

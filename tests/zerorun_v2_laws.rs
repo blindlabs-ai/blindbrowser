@@ -53,6 +53,40 @@ fn typescript_stripper_erases_types_and_preserves_lines_and_literals() {
 }
 
 #[test]
+fn typescript_stripper_preserves_js_objects_ternaries_regex_nested_tpl_and_utf8() {
+    let js_obj = "const cfg = { type: 'button', public: 2200, schema: { type: 'string', example: 'SELECT 1;' } };";
+    let stripped_obj = strip_typescript(js_obj).expect("strip js obj");
+    assert_eq!(stripped_obj, js_obj);
+
+    let js_tern = "const v = (ok ? (a ? 'x' : 'y') : 'z');";
+    let stripped_tern = strip_typescript(js_tern).expect("strip js ternary");
+    assert_eq!(stripped_tern, js_tern);
+
+    let js_re_tpl = "const re = /^[a-z'`]+/i; const t = `outer ${`inner ${ok ? 'x' : `deep ${1 + 2}`}`}`;";
+    let stripped_re_tpl = strip_typescript(js_re_tpl).expect("strip regex and nested tpl");
+    assert_eq!(stripped_re_tpl, js_re_tpl);
+
+    // 12 ASCII bytes + 2 three-byte UTF-8 chars = exact 18 bytes (never inflated to 24 bytes).
+    let utf8_payload = "hello world \u{4E16}\u{754C}";
+    assert_eq!(utf8_payload.len(), 18);
+    let js_utf8 = format!("new TextEncoder().encode(\"{utf8_payload}\").length;");
+    let stripped_utf8 = strip_typescript(&js_utf8).expect("strip utf8");
+    assert_eq!(stripped_utf8, js_utf8);
+    assert_eq!(stripped_utf8.len(), js_utf8.len());
+
+    let mut vm = RegVm::new(JsPolicy::default());
+    let utf8_len = vm.eval_ts(&js_utf8).expect("eval utf8 TextEncoder");
+    assert_eq!(utf8_len.as_int(), Some(18));
+    assert_ne!(utf8_len.as_int(), Some(24));
+
+    let nested_eval = vm
+        .eval_ts("const ok = false; const a = true; `${(ok ? (a ? 'x' : 'y') : 'z')}|${`in:${`d${1 + 2}`}`}`;")
+        .expect("eval nested ternary and template");
+    assert_eq!(vm.format_word(nested_eval), "z|in:d3");
+    assert_ne!(vm.format_word(nested_eval), "x|in:d3");
+}
+
+#[test]
 fn hidden_class_inline_cache_hits_and_blocks_prototype_pollution() {
     let ts = concat!(
         "class Point {\n",

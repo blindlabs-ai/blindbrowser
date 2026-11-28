@@ -1,6 +1,8 @@
 //! CSS3 cascade engine: StyleV2 computation, specificity ordering, !important, and defaults.
 
-pub use crate::css_selectors::{selector_matches_v2, selector_specificity, MediaEnv, Specificity};
+pub use crate::css_selectors::{
+    selector_matches_in_scope, selector_matches_v2, selector_specificity, MediaEnv, Specificity,
+};
 pub use crate::css_values::{
     eval_length_px, parse_stylesheet_v2, resolve_var_expr, CssDeclV2, CssRuleV2,
 };
@@ -15,7 +17,7 @@ use std::collections::BTreeMap;
 pub enum DisplayV2 { Block, Inline, InlineBlock, Flex, Grid, Table, TableRow, TableCell, None }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PositionV2 { Static, Relative, Absolute, Fixed }
+pub enum PositionV2 { Static, Relative, Absolute, Fixed, Sticky }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAlign { Left, Center, Right }
@@ -42,6 +44,7 @@ pub struct StyleV2 {
     pub right: Option<i32>,
     pub bottom: Option<i32>,
     pub z_index: i32,
+    pub z_index_auto: bool,
     pub flex_dir: FlexDirV2,
     pub flex_wrap: bool,
     pub flex_grow: u32,
@@ -64,6 +67,14 @@ pub struct StyleV2 {
     pub max_width: Option<u32>,
     pub min_width: Option<u32>,
     pub min_height: Option<u32>,
+    pub aspect_ratio: Option<(u32, u32)>,
+    pub overflow_hidden: bool,
+    pub text_ellipsis: bool,
+    pub transform_tx: i32,
+    pub transform_ty: i32,
+    pub transform_tx_pct: i32,
+    pub transform_ty_pct: i32,
+    pub has_transform: bool,
     pub background: ColorRgba,
     pub bg_clip_text: bool,
     pub color: ColorRgba,
@@ -83,15 +94,17 @@ impl Default for StyleV2 {
     fn default() -> Self {
         Self {
             display: DisplayV2::Block, inline_flex: false, position: PositionV2::Static,
-            top: None, left: None, right: None, bottom: None, z_index: 0, flex_dir: FlexDirV2::Row, flex_wrap: false,
-            flex_grow: 0, flex_shrink: 1, flex_basis: None, justify: JustifyV2::Start,
-            align: AlignV2::Stretch, row_gap: 0, col_gap: 0, grid_cols: Vec::new(),
-            grid_col_span: 1, margin: [0; 4], margin_auto_x: false, margin_left_auto: false,
-            margin_right_auto: false, padding: [0; 4], width: None, fit_content: false,
-            height: None, max_width: None, min_width: None, min_height: None,
-            background: ColorRgba::TRANSPARENT, bg_clip_text: false, color: ColorRgba::BLACK, border_color: None,
-            border_radius: 0, font_size: 16, line_height: 22, line_height_mult: None,
-            font_bold: false,
+            top: None, left: None, right: None, bottom: None, z_index: 0, z_index_auto: true,
+            flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0, flex_shrink: 1,
+            flex_basis: None, justify: JustifyV2::Start, align: AlignV2::Stretch,
+            row_gap: 0, col_gap: 0, grid_cols: Vec::new(), grid_col_span: 1,
+            margin: [0; 4], margin_auto_x: false, margin_left_auto: false, margin_right_auto: false,
+            padding: [0; 4], width: None, fit_content: false, height: None, max_width: None,
+            min_width: None, min_height: None, aspect_ratio: None, overflow_hidden: false,
+            text_ellipsis: false, transform_tx: 0, transform_ty: 0, transform_tx_pct: 0,
+            transform_ty_pct: 0, has_transform: false, background: ColorRgba::TRANSPARENT,
+            bg_clip_text: false, color: ColorRgba::BLACK, border_color: None, border_radius: 0,
+            font_size: 16, line_height: 22, line_height_mult: None, font_bold: false,
             text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
             custom_vars: BTreeMap::new(),
         }
@@ -107,27 +120,73 @@ pub fn compute_style_v2(
     ph: u32,
     env: &MediaEnv,
 ) -> StyleV2 {
+    compute_style_v2_in_scope(doc, id, parent, rules, (pw, ph), env, None)
+}
+
+pub fn compute_style_v2_in_scope(
+    doc: &Document,
+    id: NodeId,
+    parent: &StyleV2,
+    rules: &[CssRuleV2],
+    parent_sz: (u32, u32),
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+) -> StyleV2 {
+    compute_style_v2_scoped_with_host(doc, id, parent, (rules, &[]), parent_sz, env, scope_root)
+}
+
+pub(crate) fn compute_style_v2_scoped_with_host(
+    doc: &Document,
+    id: NodeId,
+    parent: &StyleV2,
+    rule_sets: (&[CssRuleV2], &[CssRuleV2]),
+    parent_sz: (u32, u32),
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+) -> StyleV2 {
+    let (rules, host_rules) = rule_sets;
+    let (pw, ph) = parent_sz;
     let tag = doc.element(id).map(|e| e.tag.as_str()).unwrap_or("");
     let mut st = default_style_v2(doc, id, tag, parent);
     let (mut norm, mut imp) = (Vec::new(), Vec::new());
-    for (ord, r) in rules.iter().enumerate() {
-        if selector_matches_v2(doc, id, &r.selector, env) {
+    for (ord, r) in host_rules.iter().enumerate() {
+        if selector_matches_in_scope(doc, id, &r.selector, env, Some(id)) {
             for d in &r.decls {
-                if d.important { imp.push((r.specificity, ord, d)); }
-                else { norm.push((r.specificity, ord, d)); }
+                if d.important { imp.push((1u8, r.specificity, ord, d)); }
+                else { norm.push((0u8, r.specificity, ord, d)); }
             }
         }
     }
-    norm.sort_by_key(|(s, o, _)| (*s, *o));
-    imp.sort_by_key(|(s, o, _)| (*s, *o));
+    for (ord, r) in rules.iter().enumerate() {
+        if selector_matches_in_scope(doc, id, &r.selector, env, scope_root) {
+            for d in &r.decls {
+                if d.important { imp.push((0u8, r.specificity, ord, d)); }
+                else { norm.push((1u8, r.specificity, ord, d)); }
+            }
+        }
+    }
+    norm.sort_by_key(|(orig, s, o, _)| (*orig, *s, *o));
+    imp.sort_by_key(|(orig, s, o, _)| (*orig, *s, *o));
     let inline = doc.element(id).map(|e| parse_decls_v2(&e.inline_style)).unwrap_or_default();
-    let mut ordered: Vec<CssDeclV2> = norm.into_iter().map(|(_, _, d)| d.clone()).collect();
+    let mut ordered: Vec<CssDeclV2> = norm.into_iter().map(|(_, _, _, d)| d.clone()).collect();
     ordered.extend(inline.iter().filter(|d| !d.important).cloned());
-    ordered.extend(imp.into_iter().map(|(_, _, d)| d.clone()));
+    ordered.extend(imp.into_iter().map(|(_, _, _, d)| d.clone()));
     ordered.extend(inline.into_iter().filter(|d| d.important));
     for d in &ordered {
         if d.prop.starts_with("--") {
             st.custom_vars.insert(d.prop.clone(), d.val.clone());
+        }
+    }
+    let var_snap = st.custom_vars.clone();
+    for d in &ordered {
+        if d.prop.starts_with("--") && d.val.contains("var(") {
+            let mut lookup = var_snap.clone();
+            match parent.custom_vars.get(&d.prop) {
+                Some(pv) => { lookup.insert(d.prop.clone(), pv.clone()); }
+                None => { lookup.remove(&d.prop); }
+            }
+            let resolved = resolve_var_expr(&d.val, &lookup, 0);
+            st.custom_vars.insert(d.prop.clone(), resolved);
         }
     }
     for d in &ordered {
@@ -157,8 +216,15 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
         return st;
     }
     match tag {
-        "head" | "title" | "script" | "style" | "meta" | "link" | "noscript" | "template" => {
+        "head" | "title" | "script" | "style" | "meta" | "link" | "noscript" => {
             st.display = DisplayV2::None;
+        }
+        "template" => {
+            if doc.get_attr(id, "shadowrootmode").is_none()
+                && doc.get_attr(id, "shadowroot").is_none()
+            {
+                st.display = DisplayV2::None;
+            }
         }
         "svg" => {
             st.display = DisplayV2::InlineBlock;

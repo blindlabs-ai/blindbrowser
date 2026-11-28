@@ -1,8 +1,8 @@
 //! Lexical register compiler: compiles JS/TS AST statements into 32-bit register bytecode
-//! with flat r0..r255 local slots, closure upvalues, switch, and try/catch/finally.
+//! with flat r0..r255 local slots, closure upvalues, switch, for..in, classes, and try/catch.
 
 use crate::nanbox::SymbolTable;
-use crate::reg_ast::{Pattern, RExpr, RProgram, RStmt, SwitchCase};
+use crate::reg_ast::{Pattern, RExpr, RProgram, RStmt, RTarget, SwitchCase};
 use crate::reg_bytecode::{ClassSpec, CompiledUnit, Inst, RegOp};
 use crate::reg_compile_ctx::{Compiler, LoopCtx};
 use crate::reg_compile_ctrl::{compile_do_while, compile_for, compile_for_of, compile_while};
@@ -61,7 +61,9 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                         c.cur()?.next_reg = saved_reg;
                     } else {
                         let r = c.alloc_local(name, *is_const)?;
-                        if r != val_r { c.emit(Inst::abc(RegOp::Move, r, val_r, 0)); }
+                        if r != val_r {
+                            c.emit(Inst::abc(RegOp::Move, r, val_r, 0));
+                        }
                     }
                 }
                 Pattern::Array(names) => {
@@ -74,18 +76,22 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                             emit_global_store(c, name, tmp, *is_const)?;
                         }
                     }
-                    if top_level { c.cur()?.next_reg = saved_reg; }
+                    if top_level {
+                        c.cur()?.next_reg = saved_reg;
+                    }
                 }
                 Pattern::Object(pairs) => {
                     for (key, alias) in pairs {
                         let tmp = if top_level { c.alloc_reg()? } else { c.alloc_local(alias, *is_const)? };
                         let site = c.add_prop_site(key)?;
-                        c.emit(Inst::abc(RegOp::GetPropIC, tmp, val_r, site));
+                        c.emit_get_prop(tmp, val_r, site, false);
                         if top_level {
                             emit_global_store(c, alias, tmp, *is_const)?;
                         }
                     }
-                    if top_level { c.cur()?.next_reg = saved_reg; }
+                    if top_level {
+                        c.cur()?.next_reg = saved_reg;
+                    }
                 }
             }
             Ok(0)
@@ -101,7 +107,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             }
             Ok(r)
         }
-        RStmt::ClassDecl { name, parent, methods } => {
+        RStmt::ClassDecl { name, parent, fields, methods } => {
             let r = if top_level { c.alloc_reg()? } else { c.alloc_local(name, true)? };
             let sym = c.syms.intern(name);
             let parent_name = parent.as_ref().map(|p| c.syms.intern(p));
@@ -110,10 +116,32 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             c.classes.push(ClassSpec { name: sym, parent_name, ctor_proto: None, methods: Vec::new() });
             let mut ctor_proto = None;
             let mut meth_list = Vec::new();
+            let mut field_stmts = Vec::new();
+            for f in fields {
+                if !f.is_static {
+                    let val = f.init.clone().unwrap_or(RExpr::Undefined);
+                    field_stmts.push(RStmt::Expr(RExpr::Assign {
+                        target: RTarget::Prop { obj: Box::new(RExpr::This), prop: f.name.clone() },
+                        value: Box::new(val),
+                    }));
+                }
+            }
+            if !field_stmts.is_empty() {
+                let init_pid = c.compile_method_body(&[], &field_stmts, false, Some(cid))?;
+                meth_list.push((c.syms.intern("\x01__fields__"), init_pid));
+            }
             for m in methods {
                 let pid = c.compile_method_body(&m.params, &m.body, m.is_async, Some(cid))?;
-                if m.name == "constructor" { ctor_proto = Some(pid); }
-                else { meth_list.push((c.syms.intern(&m.name), pid)); }
+                if m.name == "constructor" && !m.is_static {
+                    ctor_proto = Some(pid);
+                } else {
+                    let msym = if m.name.starts_with('#') {
+                        c.syms.intern(&format!("\x01p{cid}:{}", m.name))
+                    } else {
+                        c.syms.intern(&m.name)
+                    };
+                    meth_list.push((msym, pid));
+                }
             }
             if let Some(slot) = c.classes.get_mut(local_idx) {
                 slot.ctor_proto = ctor_proto;
@@ -128,7 +156,9 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             Ok(r)
         }
         RStmt::Return(expr) => {
-            let r = if let Some(e) = expr { compile_expr(c, e, None)? } else {
+            let r = if let Some(e) = expr {
+                compile_expr(c, e, None)?
+            } else {
                 let u = c.alloc_reg()?;
                 c.emit(Inst::abc(RegOp::LoadSpec, u, 0, 0));
                 u
@@ -158,6 +188,9 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             compile_for(c, init.as_deref(), cond.as_ref(), step.as_ref(), body)
         }
         RStmt::ForOf { var, iter, body } => compile_for_of(c, var, iter, body),
+        RStmt::ForIn { var, is_decl, is_const, obj, body } => {
+            compile_for_in(c, var, *is_decl, *is_const, obj, body)
+        }
         RStmt::Switch { disc, cases } => compile_switch(c, disc, cases),
         RStmt::Try { try_b, catch_var, catch_b, finally_b } => {
             compile_try(c, try_b, catch_var.as_deref(), catch_b, finally_b)
@@ -170,21 +203,100 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
         }
         RStmt::Break => {
             let j = c.emit_jump(RegOp::Jump, 0)?;
-            if let Some(lp) = c.cur()?.loops.last_mut() { lp.breaks.push(j); }
+            if let Some(lp) = c.cur()?.loops.last_mut() {
+                lp.breaks.push(j);
+            }
             Ok(0)
         }
         RStmt::Continue => {
             let j = c.emit_jump(RegOp::Jump, 0)?;
-            if let Some(lp) = c.cur()?.loops.last_mut() { lp.continues.push(j); }
+            if let Some(lp) = c.cur()?.loops.last_mut() {
+                lp.continues.push(j);
+            }
             Ok(0)
         }
-        RStmt::Block(stmts) => { compile_block_scoped(c, stmts)?; Ok(0) }
+        RStmt::Block(stmts) => {
+            compile_block_scoped(c, stmts)?;
+            Ok(0)
+        }
         RStmt::Seq(stmts) => {
-            for s in stmts { let _ = compile_stmt(c, s)?; }
+            for s in stmts {
+                let _ = compile_stmt(c, s)?;
+            }
             Ok(0)
         }
         RStmt::Expr(e) => compile_expr(c, e, None),
     }
+}
+
+fn compile_for_in(
+    c: &mut Compiler<'_>,
+    var: &str,
+    is_decl: bool,
+    is_const: bool,
+    obj: &RExpr,
+    body: &[RStmt],
+) -> Result<u8, JsTrap> {
+    let prev_locals = c.cur()?.locals.len();
+    let prev_reg = c.cur()?.next_reg;
+    let obj_r = compile_expr(c, obj, None)?;
+    let keys_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::ObjKeys, keys_r, obj_r, 0));
+    let len_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::IterLen, len_r, keys_r, 0));
+    let idx_r = c.alloc_reg()?;
+    c.emit(Inst::asbx(RegOp::LoadInt, idx_r, 0));
+    let local_var_r = if is_decl && !c.is_top_level() {
+        Some(c.alloc_local(var, is_const)?)
+    } else {
+        None
+    };
+    let head = c.cur()?.ops.len();
+    c.cur()?.loops.push(LoopCtx::default());
+    let cmp_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::Lt, cmp_r, idx_r, len_r));
+    let j_exit = c.emit_jump(RegOp::JumpIfFalse, cmp_r)?;
+    let elem_r = local_var_r.unwrap_or(c.alloc_reg()?);
+    c.emit(Inst::abc(RegOp::GetIndex, elem_r, keys_r, idx_r));
+    if local_var_r.is_none() {
+        let fi = c.stack.len().saturating_sub(1);
+        if !is_decl {
+            if let Some((lr, _)) = c.resolve_local(fi, var) {
+                if lr != elem_r {
+                    c.emit(Inst::abc(RegOp::Move, lr, elem_r, 0));
+                }
+            } else if let Some(up) = c.resolve_upval(fi, var) {
+                c.emit(Inst::abx(RegOp::StoreUpval, elem_r, u16::from(up)));
+            } else {
+                emit_global_store(c, var, elem_r, false)?;
+            }
+        } else {
+            emit_global_store(c, var, elem_r, is_const)?;
+        }
+    }
+    compile_block_scoped(c, body)?;
+    let cont_pos = c.cur()?.ops.len();
+    let one = c.alloc_reg()?;
+    c.emit(Inst::asbx(RegOp::LoadInt, one, 1));
+    c.emit(Inst::abc(RegOp::AddInt, idx_r, idx_r, one));
+    let back = (head as i32) - (c.cur()?.ops.len() as i32) - 1;
+    let back_i16 = i16::try_from(back).map_err(|_| JsTrap::RuntimeError("jump overflow".to_string()))?;
+    c.emit(Inst::asbx(RegOp::Jump, 0, back_i16));
+    c.patch_jump(j_exit)?;
+    let lp = c.cur()?.loops.pop().unwrap_or_default();
+    for brk in lp.breaks {
+        c.patch_jump(brk)?;
+    }
+    for cnt in lp.continues {
+        c.patch_jump_to(cnt, cont_pos)?;
+    }
+    let fb = c.cur()?;
+    let any_cap = fb.locals.get(prev_locals..).is_some_and(|sl| sl.iter().any(|l| l.captured));
+    fb.locals.truncate(prev_locals);
+    if !any_cap {
+        fb.next_reg = prev_reg;
+    }
+    Ok(0)
 }
 
 pub(crate) fn compile_block_scoped(c: &mut Compiler<'_>, stmts: &[RStmt]) -> Result<(), JsTrap> {
@@ -202,7 +314,9 @@ pub(crate) fn compile_block_scoped(c: &mut Compiler<'_>, stmts: &[RStmt]) -> Res
     fb.scope_depth = fb.scope_depth.saturating_sub(1);
     let any_cap = fb.locals.get(prev_locals..).is_some_and(|sl| sl.iter().any(|l| l.captured));
     fb.locals.truncate(prev_locals);
-    if !any_cap { fb.next_reg = prev_reg; }
+    if !any_cap {
+        fb.next_reg = prev_reg;
+    }
     Ok(())
 }
 
@@ -225,18 +339,26 @@ fn compile_switch(c: &mut Compiler<'_>, disc: &RExpr, cases: &[SwitchCase]) -> R
     let mut body_pos = Vec::new();
     for cs in cases {
         body_pos.push(c.cur()?.ops.len());
-        for s in &cs.body { let _ = compile_stmt(c, s)?; }
+        for s in &cs.body {
+            let _ = compile_stmt(c, s)?;
+        }
     }
     for (idx, j) in j_bodies {
-        if let Some(&pos) = body_pos.get(idx) { c.patch_jump_to(j, pos)?; }
+        if let Some(&pos) = body_pos.get(idx) {
+            c.patch_jump_to(j, pos)?;
+        }
     }
     if let Some(di) = def_idx {
-        if let Some(&pos) = body_pos.get(di) { c.patch_jump_to(j_def, pos)?; }
+        if let Some(&pos) = body_pos.get(di) {
+            c.patch_jump_to(j_def, pos)?;
+        }
     } else {
         c.patch_jump(j_def)?;
     }
     let lp = c.cur()?.loops.pop().unwrap_or_default();
-    for brk in lp.breaks { c.patch_jump(brk)?; }
+    for brk in lp.breaks {
+        c.patch_jump(brk)?;
+    }
     Ok(0)
 }
 
@@ -263,6 +385,8 @@ fn compile_try(
     fb.locals.truncate(prev_locals);
     fb.next_reg = prev_reg;
     c.patch_jump(j_after_catch)?;
-    if !finally_b.is_empty() { compile_block_scoped(c, finally_b)?; }
+    if !finally_b.is_empty() {
+        compile_block_scoped(c, finally_b)?;
+    }
     Ok(0)
 }

@@ -140,3 +140,46 @@ pub fn wrap_text_lines_styled(
     }
     lines
 }
+
+pub fn clip_text_to_width(text: &str, font_size: u32, bold: bool, max_w: u32) -> String {
+    let limit_256 = max_w.saturating_mul(256);
+    if text_width_256(text, font_size, bold) <= limit_256 {
+        return text.to_string();
+    }
+    let (mut out, mut cur_256) = (String::new(), 0u32);
+    for ch in text.chars() {
+        let g = glyph_advance_256(ch, bold).saturating_mul(font_size);
+        if cur_256.saturating_add(g) > limit_256 {
+            break;
+        }
+        out.push(ch);
+        cur_256 = cur_256.saturating_add(g);
+    }
+    out
+}
+
+pub fn truncate_text_ellipsis(text: &str, font_size: u32, bold: bool, max_w: u32) -> String {
+    let limit_256 = max_w.saturating_mul(256);
+    if text_width_256(text, font_size, bold) <= limit_256 {
+        return text.to_string();
+    }
+    let ell_256 = text_width_256("...", font_size, bold);
+    if limit_256 <= ell_256 {
+        return if max_w > 0 { "...".to_string() } else { String::new() };
+    }
+    let budget_256 = limit_256.saturating_sub(ell_256);
+    let (mut out, mut cur_256) = (String::new(), 0u32);
+    for ch in text.chars() {
+        let g = glyph_advance_256(ch, bold).saturating_mul(font_size);
+        if cur_256.saturating_add(g) > budget_256 {
+            break;
+        }
+        out.push(ch);
+        cur_256 = cur_256.saturating_add(g);
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str("...");
+    out
+}

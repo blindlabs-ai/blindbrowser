@@ -1,6 +1,9 @@
-//! Element DOM method dispatch and event binding helpers for ZeroJS.
+//! Element DOM method dispatch, Shadow DOM, classList/dataset/innerHTML, and event binding helpers for ZeroJS.
 
-use crate::html_dom::{Document, NodeId};
+use crate::html_dom::{
+    composed_event_path, Document, DomEventPhase, EventDispatchResult, EventTraceEntry, NodeId,
+    ShadowMode,
+};
 use crate::zero_js_ast::JsTrap;
 use crate::zero_js_dom::JsVal;
 use crate::zero_js_vm::{EventBinding, ListenerTarget, ZeroJsVm};
@@ -39,6 +42,41 @@ impl ZeroJsVm {
         Ok(fired)
     }
 
+    /// Dispatches an event along the Shadow-DOM-composed path (Target -> Bubble)
+    /// for React/Meta synthetic root event delegation.
+    pub fn dispatch_event_composed(
+        &mut self,
+        target: NodeId,
+        event: &str,
+        bubbles: bool,
+        composed: bool,
+        doc: &mut Document,
+    ) -> Result<EventDispatchResult, JsTrap> {
+        let path = composed_event_path(doc, target, composed);
+        let mut result = EventDispatchResult::default();
+        for (idx, &(nid, retarget)) in path.iter().enumerate() {
+            if idx > 0 && !bubbles {
+                break;
+            }
+            let phase = if idx == 0 {
+                DomEventPhase::AtTarget
+            } else {
+                DomEventPhase::Bubbling
+            };
+            let fired_here = self.dispatch_event(nid, event, doc)?;
+            if fired_here > 0 {
+                result.fired = result.fired.saturating_add(fired_here);
+                result.trace.push(EventTraceEntry {
+                    node_id: nid,
+                    phase,
+                    retargeted_target: retarget,
+                    handler_tag: event.to_ascii_lowercase(),
+                });
+            }
+        }
+        Ok(result)
+    }
+
     pub(crate) fn call_element_method(
         &mut self,
         nid: NodeId,
@@ -71,22 +109,113 @@ impl ZeroJsVm {
                 let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
                 Ok(doc.get_attr(nid, &k).map_or(JsVal::Null, |s| JsVal::Str(s.to_string())))
             }
+            "removeAttribute" => {
+                let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                Ok(JsVal::Bool(doc.remove_attr(nid, &k)))
+            }
+            "hasAttribute" => {
+                let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                Ok(JsVal::Bool(doc.has_attr(nid, &k)))
+            }
+            "classListAdd" => {
+                let tok = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                Ok(JsVal::Bool(doc.class_list_add(nid, &tok)))
+            }
+            "classListRemove" => {
+                let tok = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                Ok(JsVal::Bool(doc.class_list_remove(nid, &tok)))
+            }
+            "classListToggle" => {
+                let tok = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                let force = args.get(1).map(JsVal::is_truthy);
+                Ok(JsVal::Bool(doc.class_list_toggle(nid, &tok, force)))
+            }
+            "classListContains" => {
+                let tok = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                Ok(JsVal::Bool(doc.class_list_contains(nid, &tok)))
+            }
+            "setDataset" => {
+                let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                let v = args.get(1).map(JsVal::to_display_string).unwrap_or_default();
+                Ok(JsVal::Bool(doc.dataset_set(nid, &k, &v)))
+            }
+            "getDataset" => {
+                let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                Ok(doc
+                    .dataset_get(nid, &k)
+                    .map_or(JsVal::Null, |s| JsVal::Str(s.to_string())))
+            }
+            "deleteDataset" => {
+                let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                Ok(JsVal::Bool(doc.dataset_delete(nid, &k)))
+            }
+            "setInnerHTML" => {
+                let html = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                let mask = doc.set_inner_html(nid, &html)?;
+                Ok(JsVal::Bool(!mask.is_empty()))
+            }
+            "getInnerHTML" => Ok(JsVal::Str(doc.get_inner_html(nid))),
+            "attachShadow" => {
+                let mode = self.parse_shadow_mode(args.first());
+                let sr = doc.attach_shadow(nid, mode)?;
+                Ok(JsVal::Element(sr))
+            }
+            "shadowRoot" => Ok(doc
+                .shadow_root_of(nid)
+                .map_or(JsVal::Null, JsVal::Element)),
+            "assignedNodes" => {
+                let items: Vec<JsVal> = doc
+                    .assigned_nodes(nid)
+                    .into_iter()
+                    .map(JsVal::Element)
+                    .collect();
+                self.alloc_array(items)
+            }
             "appendChild" => {
                 let Some(&JsVal::Element(cid)) = args.first() else {
                     return Err(JsTrap::TypeError("appendChild requires DOM element".to_string()));
                 };
-                let mut cur = Some(nid);
-                for _ in 0..512 {
-                    let Some(anc) = cur else { break };
-                    if anc == cid {
-                        return Err(JsTrap::TypeError("appendChild cycle rejected".to_string()));
-                    }
-                    cur = doc.node(anc).and_then(|n| n.parent);
-                }
-                if !doc.append_child(nid, cid) {
-                    return Err(JsTrap::TypeError("appendChild failed".to_string()));
-                }
+                let _ = doc.insert_before(nid, cid, None)?;
                 Ok(JsVal::Element(cid))
+            }
+            "insertBefore" => {
+                let Some(&JsVal::Element(cid)) = args.first() else {
+                    return Err(JsTrap::TypeError("insertBefore requires DOM element".to_string()));
+                };
+                let ref_child = match args.get(1) {
+                    Some(&JsVal::Element(rid)) => Some(rid),
+                    Some(JsVal::Null) | None => None,
+                    _ => {
+                        return Err(JsTrap::TypeError(
+                            "insertBefore reference must be element or null".to_string(),
+                        ));
+                    }
+                };
+                let _ = doc.insert_before(nid, cid, ref_child)?;
+                Ok(JsVal::Element(cid))
+            }
+            "removeChild" => {
+                let Some(&JsVal::Element(cid)) = args.first() else {
+                    return Err(JsTrap::TypeError("removeChild requires DOM element".to_string()));
+                };
+                let _ = doc.remove_child(nid, cid)?;
+                Ok(JsVal::Element(cid))
+            }
+            "replaceChild" => {
+                let (Some(&JsVal::Element(new_id)), Some(&JsVal::Element(old_id))) =
+                    (args.first(), args.get(1))
+                else {
+                    return Err(JsTrap::TypeError(
+                        "replaceChild requires (newChild, oldChild) elements".to_string(),
+                    ));
+                };
+                let _ = doc.replace_child(nid, new_id, old_id)?;
+                Ok(JsVal::Element(old_id))
+            }
+            "cloneNode" => {
+                let deep = args.first().is_some_and(JsVal::is_truthy);
+                let cloned = doc.clone_node(nid, deep)?;
+                Ok(JsVal::Element(cloned))
             }
             "addEventListener" => {
                 let ev = args
@@ -107,6 +236,26 @@ impl ZeroJsVm {
                 Ok(JsVal::Bool(true))
             }
             _ => Err(JsTrap::TypeError(format!("unknown element method: {name}"))),
+        }
+    }
+
+    fn parse_shadow_mode(&self, arg: Option<&JsVal>) -> ShadowMode {
+        match arg {
+            Some(JsVal::Str(s)) if s.trim().eq_ignore_ascii_case("closed") => ShadowMode::Closed,
+            Some(JsVal::Obj(oid)) => {
+                let mode_str = self
+                    .objects
+                    .get(*oid)
+                    .and_then(|m| m.get("mode"))
+                    .map(JsVal::to_display_string)
+                    .unwrap_or_default();
+                if mode_str.trim().eq_ignore_ascii_case("closed") {
+                    ShadowMode::Closed
+                } else {
+                    ShadowMode::Open
+                }
+            }
+            _ => ShadowMode::Open,
         }
     }
 

@@ -3,7 +3,7 @@
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, SymId};
 use crate::reg_bytecode::{Inst, RegOp, RegProtoCode};
-use crate::reg_vm::RegVm;
+use crate::reg_vm::{NativeFn, RegVm};
 use crate::zero_js_ast::{is_forbidden_global, is_forbidden_prop, JsTrap};
 
 pub(crate) struct FrameExec<'a> {
@@ -11,6 +11,7 @@ pub(crate) struct FrameExec<'a> {
     pub code: &'a RegProtoCode,
     pub regs: &'a mut [JsWord; 256],
     pub upvals: &'a [u32],
+    pub call_args: &'a [JsWord],
     pub open_upvals: &'a mut Vec<(u8, u32)>,
     pub pc: &'a mut usize,
     pub try_stack: &'a mut Vec<usize>,
@@ -36,7 +37,12 @@ impl RegVm {
             RegOp::Move => set_r(fx.regs, a, rb),
             RegOp::LoadGlobal => {
                 let sym = fx.code.syms.get(inst.bx()).copied().unwrap_or(SymId(0));
-                set_r(fx.regs, a, self.globals.get(&sym).copied().unwrap_or(JsWord::UNDEFINED));
+                let val = if let Some(&v) = self.globals.get(&sym) {
+                    v
+                } else {
+                    self.get_prop_non_obj(JsWord::from_host(HostBuiltin::Window), sym, doc.as_deref())?
+                };
+                set_r(fx.regs, a, val);
             }
             RegOp::StoreGlobal => {
                 let sym = fx.code.syms.get(inst.bx()).copied().unwrap_or(SymId(0));
@@ -232,9 +238,196 @@ impl RegVm {
                 else { 0 };
                 set_r(fx.regs, a, JsWord::from_int(n as i32));
             }
+            RegOp::GetPropICWide => {
+                let site = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let v = self.get_prop_ic(rb, fx.proto_id, site, false, doc.as_deref())?;
+                set_r(fx.regs, a, v);
+            }
+            RegOp::GetPropOptWide => {
+                let site = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let v = self.get_prop_ic(rb, fx.proto_id, site, true, doc.as_deref())?;
+                set_r(fx.regs, a, v);
+            }
+            RegOp::SetPropICWide => {
+                let site = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let obj = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
+                self.set_prop_ic(obj, rb, fx.proto_id, site, doc)?;
+            }
+            RegOp::CallMethodWide => {
+                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let site = fx.code.call_sites.get(site_idx).copied()
+                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
+                if site.optional && rb.is_nullish() {
+                    set_r(fx.regs, a, JsWord::UNDEFINED);
+                    return Ok(());
+                }
+                let mut args = Vec::with_capacity(usize::from(site.argc));
+                for i in 1..=usize::from(site.argc) {
+                    args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED));
+                }
+                if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
+                let out = self.call_method_sym(rb, site.sym, &args, doc)?;
+                if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
+                set_r(fx.regs, a, out);
+            }
+            RegOp::SuperMethodWide => {
+                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let owner_cid = fx.code.owner_class
+                    .ok_or_else(|| JsTrap::TypeError("super outside class".to_string()))?;
+                let site = fx.code.call_sites.get(site_idx).copied()
+                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
+                let mut args = Vec::with_capacity(usize::from(site.argc));
+                for i in 0..usize::from(site.argc) {
+                    args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED));
+                }
+                let this_val = fx.regs.first().copied().unwrap_or(JsWord::UNDEFINED);
+                if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
+                let out = self.call_super_method(owner_cid, site.sym, this_val, &args, doc)?;
+                if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
+                set_r(fx.regs, a, out);
+            }
+            RegOp::LoadArgs => {
+                let arr = self.alloc_arr(fx.call_args.to_vec())?;
+                set_r(fx.regs, a, arr);
+            }
+            RegOp::NewRegex => {
+                let pat = self.format_word(rb);
+                let flg = self.format_word(rc);
+                let re = self.alloc_regexp(&pat, &flg)?;
+                set_r(fx.regs, a, re);
+            }
+            RegOp::ObjKeys => {
+                let keys = self.collect_obj_keys(rb);
+                let arr = self.alloc_arr(keys)?;
+                set_r(fx.regs, a, arr);
+            }
+            RegOp::DeleteProp | RegOp::DeleteIndex => {
+                let k = self.format_word(rc);
+                let ok = self.delete_prop_name(rb, &k)?;
+                set_r(fx.regs, a, JsWord::from_bool(ok));
+            }
+            RegOp::Instanceof => {
+                let matched = self.eval_instanceof(rb, rc);
+                set_r(fx.regs, a, JsWord::from_bool(matched));
+            }
+            RegOp::ArrayPush => {
+                let arr_w = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
+                if let Some(aid) = arr_w.as_arr_id() {
+                    if let Some(v) = self.arrays.get_mut(aid as usize) {
+                        v.push(rb);
+                    }
+                }
+            }
             RegOp::ForLoopRange | RegOp::Return => {}
         }
         Ok(())
+    }
+
+    fn collect_obj_keys(&mut self, obj_w: JsWord) -> Vec<JsWord> {
+        if let Some(oid) = obj_w.as_obj_id() {
+            let names: Vec<String> = self
+                .objects
+                .get(oid as usize)
+                .map(|o| {
+                    self.shapes
+                        .prop_syms(o.shape)
+                        .iter()
+                        .map(|&s| self.syms.resolve(s).to_string())
+                        .filter(|k| !k.starts_with('\x01'))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return names.into_iter().map(|s| self.alloc_str(s)).collect();
+        }
+        if let Some(aid) = obj_w.as_arr_id() {
+            let len = self.arrays.get(aid as usize).map_or(0, Vec::len);
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(self.alloc_str(i.to_string()));
+            }
+            return out;
+        }
+        if obj_w.as_host() == Some(HostBuiltin::Window) {
+            let mut names: Vec<String> = self
+                .globals
+                .keys()
+                .map(|&s| self.syms.resolve(s).to_string())
+                .filter(|k| !k.starts_with('\x01'))
+                .collect();
+            names.sort();
+            return names.into_iter().map(|s| self.alloc_str(s)).collect();
+        }
+        Vec::new()
+    }
+
+    fn eval_instanceof(&self, lhs: JsWord, rhs: JsWord) -> bool {
+        if let Some(target_cid) = rhs.as_class_id() {
+            if let Some(oid) = lhs.as_obj_id() {
+                let mut cur = self.objects.get(oid as usize).and_then(|o| o.class_id);
+                for _ in 0..16 {
+                    let Some(cid) = cur else { break; };
+                    if cid == target_cid {
+                        return true;
+                    }
+                    cur = self.resolve_parent_class(cid);
+                }
+            }
+            return false;
+        }
+        if let Some(host) = rhs.as_host() {
+            return match host {
+                HostBuiltin::Array => lhs.as_arr_id().is_some(),
+                HostBuiltin::MapCtor => lhs.as_map_id().is_some(),
+                HostBuiltin::SetCtor => lhs.as_set_id().is_some(),
+                HostBuiltin::Uint8ArrayCtor => lhs.as_u8a_id().is_some(),
+                HostBuiltin::Promise => lhs.as_prom_id().is_some(),
+                HostBuiltin::Object => {
+                    lhs.as_obj_id().is_some()
+                        || lhs.as_arr_id().is_some()
+                        || lhs.as_map_id().is_some()
+                        || lhs.as_set_id().is_some()
+                        || lhs.as_u8a_id().is_some()
+                        || lhs.as_prom_id().is_some()
+                }
+                _ => false,
+            };
+        }
+        if let Some(nid) = rhs.as_nat_id() {
+            let Some(oid) = lhs.as_obj_id() else { return false; };
+            let Some(o) = self.objects.get(oid as usize) else { return false; };
+            return match self.native_fns.get(nid as usize) {
+                Some(NativeFn::ErrorCtor(kind)) => {
+                    let has_msg = self.syms.get("message").is_some_and(|s| self.shapes.lookup(o.shape, s).is_some());
+                    let name_slot = self.syms.get("name").and_then(|s| self.shapes.lookup(o.shape, s));
+                    if !has_msg {
+                        return false;
+                    }
+                    let Some(ns) = name_slot else { return false; };
+                    if *kind == "Error" {
+                        return true;
+                    }
+                    o.slots
+                        .get(usize::from(ns))
+                        .and_then(|w| w.as_str_id())
+                        .and_then(|sid| self.strings.get(sid as usize))
+                        .is_some_and(|s| s == kind)
+                }
+                Some(NativeFn::DateCtor) => {
+                    self.syms.get("__date_ms").is_some_and(|s| self.shapes.lookup(o.shape, s).is_some())
+                }
+                Some(NativeFn::RegExpCtor) => {
+                    self.syms.get("source").is_some_and(|s| self.shapes.lookup(o.shape, s).is_some())
+                        && self.syms.get("flags").is_some_and(|s| self.shapes.lookup(o.shape, s).is_some())
+                }
+                _ => false,
+            };
+        }
+        false
     }
 
     fn eval_in_op(&mut self, key_w: JsWord, obj_w: JsWord) -> Result<bool, JsTrap> {
