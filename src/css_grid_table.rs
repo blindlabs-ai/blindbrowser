@@ -45,7 +45,7 @@ static DEFAULT_STYLE: StyleV2 = StyleV2 {
     row_gap: 0, col_gap: 0, grid_cols: Vec::new(), grid_col_span: 1, margin: [0; 4],
     margin_auto_x: false, margin_left_auto: false, margin_right_auto: false, padding: [0; 4],
     width: None, fit_content: false, height: None, max_width: None,
-    min_width: None, min_height: None, background: ColorRgba::TRANSPARENT, color: ColorRgba::BLACK,
+    min_width: None, min_height: None, background: ColorRgba::TRANSPARENT, bg_clip_text: false, color: ColorRgba::BLACK,
     border_color: None, border_radius: 0, font_size: 16, line_height: 22, line_height_mult: None,
     font_bold: false, text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
     custom_vars: std::collections::BTreeMap::new(),
@@ -71,7 +71,13 @@ pub fn layout_document_v2(doc: &Document, stylesheet: &str, env: &MediaEnv) -> L
     let vp = RectU32 { x: 0, y: 0, w: env.viewport_w, h: env.viewport_h };
     let canvas_bg = find_canvas_bg(&ctx);
     let total_h = layout_block(&mut ctx, doc.root, vp, vp, 0, 0);
-    let full_h = total_h.max(env.viewport_h);
+    let painted_h = ctx.paints.iter().fold(total_h, |acc, (_, _, cmd)| match cmd {
+        PaintCmd::FillRect { rect, .. } | PaintCmd::StrokeRect { rect, .. } => {
+            acc.max(rect.y.saturating_add(rect.h))
+        }
+        PaintCmd::TextRun { y, font_size, .. } => acc.max(y.saturating_add(*font_size).saturating_add(8)),
+    });
+    let full_h = painted_h.max(env.viewport_h);
     let bg_rect = RectU32 { x: 0, y: 0, w: env.viewport_w, h: full_h };
     ctx.paints.push((i32::MIN, 0, PaintCmd::FillRect { rect: bg_rect, color: canvas_bg, radius: 0 }));
     ctx.paints.sort_by_key(|(z, ord, _)| (*z, *ord));
@@ -97,12 +103,13 @@ fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, z: i
             let base = if cst.position == PositionV2::Fixed {
                 RectU32 { x: 0, y: 0, w: ctx.env.viewport_w, h: ctx.env.viewport_h }
             } else { cb };
+            let (amw, amh) = measure_v2(ctx, cid, base.w.max(area.w), d.saturating_add(1));
             let slot = RectU32 {
                 x: add_i32(base.x, cst.left.unwrap_or(0)),
                 y: add_i32(base.y, cst.top.unwrap_or(0)),
-                w: mw, h: mh,
+                w: amw, h: amh,
             };
-            let _ = layout_node(ctx, cid, slot, cb, Some((mw, mh)), (z, d.saturating_add(1)));
+            let _ = layout_node(ctx, cid, slot, cb, Some((amw, amh)), (z, d.saturating_add(1)));
             continue;
         }
         if (matches!(cst.display, DisplayV2::Inline | DisplayV2::InlineBlock) || cst.inline_flex)

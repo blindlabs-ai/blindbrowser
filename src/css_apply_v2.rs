@@ -5,13 +5,52 @@ use crate::css_props::parse_color;
 use crate::css_selectors::MediaEnv;
 use crate::css_values::{eval_length_px, parse_edges_v2, parse_grid_tracks, split_top_level};
 
+fn extract_gradient_color(tok: &str) -> Option<crate::css_layout::ColorRgba> {
+    let open = tok.find('(')?;
+    let prefix = &tok[..open];
+    if !matches!(
+        prefix,
+        "linear-gradient" | "radial-gradient" | "repeating-linear-gradient" | "repeating-radial-gradient"
+    ) || !tok.ends_with(')')
+    {
+        return None;
+    }
+    let inner = tok.get(open.saturating_add(1)..tok.len().saturating_sub(1))?;
+    let mut fallback = None;
+    for stop in split_top_level(inner, b',') {
+        for part in split_top_level(stop, b' ') {
+            if let Some(c) = parse_color(part) {
+                if c.a == 255 {
+                    return Some(c);
+                }
+                if c.a > 0 && fallback.is_none() {
+                    fallback = Some(c);
+                }
+            }
+        }
+    }
+    fallback
+}
+
 fn find_color_token(low: &str) -> Option<crate::css_layout::ColorRgba> {
     if let Some(c) = parse_color(low) {
         return Some(c);
     }
-    for tok in split_top_level(low, b' ') {
-        if let Some(c) = parse_color(tok) {
-            return Some(c);
+    let layers = split_top_level(low, b',');
+    for layer in layers.iter().rev() {
+        for tok in split_top_level(layer, b' ') {
+            if let Some(c) = parse_color(tok) {
+                if c.a > 0 {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    for layer in layers.iter().rev() {
+        for tok in split_top_level(layer, b' ') {
+            if let Some(c) = extract_gradient_color(tok) {
+                return Some(c);
+            }
         }
     }
     None
@@ -44,6 +83,16 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
         },
         "top" => st.top = eval_length_px(&low, ph, st.font_size, env),
         "left" => st.left = eval_length_px(&low, pw, st.font_size, env),
+        "inset" => {
+            let p = split_top_level(&low, b' ');
+            if let Some(t) = p.first().and_then(|v| eval_length_px(v, ph, st.font_size, env)) {
+                st.top = Some(t);
+            }
+            let l_tok = p.get(3).or_else(|| p.get(1)).or_else(|| p.first());
+            if let Some(l) = l_tok.and_then(|v| eval_length_px(v, pw, st.font_size, env)) {
+                st.left = Some(l);
+            }
+        }
         "z-index" => if let Ok(z) = low.parse::<i32>() { st.z_index = z; },
         "flex-direction" => st.flex_dir = if low == "column" { FlexDirV2::Column } else { FlexDirV2::Row },
         "flex-wrap" => st.flex_wrap = low.starts_with("wrap"),
@@ -137,8 +186,17 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
         "max-width" => st.max_width = if low == "none" { None } else { px_w(&low) },
         "min-width" => st.min_width = px_w(&low),
         "min-height" => st.min_height = px_h(&low),
-        "background" | "background-color" => if let Some(c) = find_color_token(&low) { st.background = c; },
-        "color" => if let Some(c) = parse_color(&low) { st.color = c; },
+        "background" | "background-color" => if let Some(c) = find_color_token(&low) {
+            if st.bg_clip_text && c.a > 0 { st.color = c; st.background = crate::css_layout::ColorRgba::TRANSPARENT; }
+            else { st.background = c; }
+        },
+        "background-clip" | "-webkit-background-clip" => if low == "text" {
+            st.bg_clip_text = true;
+            if st.background.a > 0 { st.color = st.background; st.background = crate::css_layout::ColorRgba::TRANSPARENT; }
+        },
+        "color" | "-webkit-text-fill-color" => if let Some(c) = parse_color(&low) {
+            if !(st.bg_clip_text && c.a == 0) { st.color = c; }
+        },
         "border-color" => st.border_color = parse_color(&low),
         "border" => {
             if low == "none" || low == "0" { st.border_color = None; }
