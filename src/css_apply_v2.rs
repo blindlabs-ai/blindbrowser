@@ -84,18 +84,38 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
         },
         "margin" => {
             let toks = split_top_level(&low, b' ');
-            st.margin_auto_x = toks.get(1).copied() == Some("auto");
+            let (l_auto, r_auto) = match toks.len() {
+                1 => (toks[0] == "auto", toks[0] == "auto"),
+                2 | 3 => (toks[1] == "auto", toks[1] == "auto"),
+                4 => (toks[3] == "auto", toks[1] == "auto"),
+                _ => (false, false),
+            };
+            st.margin_left_auto = l_auto;
+            st.margin_right_auto = r_auto;
+            st.margin_auto_x = l_auto && r_auto;
             st.margin = parse_edges_v2(&low, pw, st.font_size, env);
         }
         "margin-top" => if let Some(v) = px_h(&low) { st.margin[0] = v; },
         "margin-right" => {
-            if low == "auto" { st.margin_auto_x = true; }
-            else if let Some(v) = px_w(&low) { st.margin[1] = v; }
+            if low == "auto" {
+                st.margin_right_auto = true;
+                st.margin_auto_x = st.margin_left_auto && st.margin_right_auto;
+            } else if let Some(v) = px_w(&low) {
+                st.margin_right_auto = false;
+                st.margin_auto_x = false;
+                st.margin[1] = v;
+            }
         }
         "margin-bottom" => if let Some(v) = px_h(&low) { st.margin[2] = v; },
         "margin-left" => {
-            if low == "auto" { st.margin_auto_x = true; }
-            else if let Some(v) = px_w(&low) { st.margin[3] = v; }
+            if low == "auto" {
+                st.margin_left_auto = true;
+                st.margin_auto_x = st.margin_left_auto && st.margin_right_auto;
+            } else if let Some(v) = px_w(&low) {
+                st.margin_left_auto = false;
+                st.margin_auto_x = false;
+                st.margin[3] = v;
+            }
         }
         "padding" => st.padding = parse_edges_v2(&low, pw, st.font_size, env),
         "padding-top" => if let Some(v) = px_h(&low) { st.padding[0] = v; },
@@ -104,7 +124,15 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
         "padding-left" => if let Some(v) = px_w(&low) { st.padding[3] = v; },
         "padding-inline" => if let Some(v) = px_w(&low) { st.padding[1] = v; st.padding[3] = v; },
         "padding-block" => if let Some(v) = px_h(&low) { st.padding[0] = v; st.padding[2] = v; },
-        "width" => st.width = if low == "auto" { None } else { px_w(&low) },
+        "width" => {
+            if matches!(low.as_str(), "fit-content" | "max-content" | "min-content") {
+                st.fit_content = true;
+                st.width = None;
+            } else {
+                st.fit_content = false;
+                st.width = if low == "auto" { None } else { px_w(&low) };
+            }
+        }
         "height" => st.height = if low == "auto" { None } else { px_h(&low) },
         "max-width" => st.max_width = if low == "none" { None } else { px_w(&low) },
         "min-width" => st.min_width = px_w(&low),
@@ -122,13 +150,22 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
         "border-radius" => if let Some(r) = px_w(&low) { st.border_radius = r; },
         "font-size" => if let Some(fs) = px_w(&low) {
             st.font_size = fs.max(8);
-            st.line_height = ((st.font_size as f32 * 1.32).round() as u32).max(st.font_size.saturating_add(4));
+            st.line_height = match st.line_height_mult {
+                Some(m) => (st.font_size.saturating_mul(u32::from(m)).saturating_add(50) / 100).max(st.font_size),
+                None => ((st.font_size as f32 * 1.32).round() as u32).max(st.font_size.saturating_add(4)),
+            };
         },
         "line-height" => {
             if let Ok(mult) = low.parse::<f32>() {
-                let lh = if mult <= 4.0 { (mult * st.font_size as f32).round() as u32 } else { mult.round() as u32 };
-                st.line_height = lh.max(st.font_size);
+                if mult <= 4.0 {
+                    st.line_height_mult = Some((mult * 100.0).round().max(100.0) as u16);
+                    st.line_height = ((mult * st.font_size as f32).round() as u32).max(st.font_size);
+                } else {
+                    st.line_height_mult = None;
+                    st.line_height = (mult.round() as u32).max(st.font_size);
+                }
             } else if let Some(lh) = px_w(&low) {
+                st.line_height_mult = None;
                 st.line_height = lh.max(st.font_size);
             }
         }
@@ -136,7 +173,10 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
         "text-align" => st.text_align = match low.as_str() {
             "center" => TextAlign::Center, "right" => TextAlign::Right, _ => TextAlign::Left,
         },
-        "white-space" => st.preserve_newlines = matches!(low.as_str(), "pre" | "pre-wrap" | "pre-line"),
+        "white-space" => {
+            st.preserve_newlines = matches!(low.as_str(), "pre" | "pre-wrap" | "pre-line");
+            st.nowrap = low == "nowrap";
+        }
         "clip" => if low.starts_with("rect(0") { st.display = DisplayV2::None; },
         _ => {}
     }

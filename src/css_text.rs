@@ -1,0 +1,142 @@
+//! Proportional TrueType-calibrated ASCII text measurement and word/pre wrapping.
+//! Calibrated in 1/256 em units to LiberationSans Regular and Bold hmtx metrics.
+
+#[rustfmt::skip]
+const ADV_REG_256: [u16; 95] = [
+    71, 71, 91, 142, 142, 228, 171, 49, 85, 85, 100, 150, 71, 85, 71, 71,
+    142, 142, 142, 142, 142, 142, 142, 142, 142, 142, 71, 71, 150, 150, 150, 142, 260,
+    171, 171, 185, 185, 171, 156, 199, 185, 71, 128, 171, 142, 213, 185, 199, 171, 199, 185, 171,
+    156, 185, 171, 242, 171, 171, 156, 71, 71, 71, 120, 142, 85,
+    142, 142, 128, 142, 142, 71, 142, 142, 57, 57, 128, 57, 213, 142, 142, 142, 142, 85, 128, 71,
+    142, 128, 185, 128, 128, 128, 86, 66, 86, 150,
+];
+
+#[rustfmt::skip]
+const ADV_BOLD_256: [u16; 95] = [
+    71, 85, 121, 142, 142, 228, 185, 61, 85, 85, 100, 150, 71, 85, 71, 71,
+    142, 142, 142, 142, 142, 142, 142, 142, 142, 142, 85, 85, 150, 150, 150, 156, 250,
+    185, 185, 185, 185, 171, 156, 199, 185, 71, 142, 185, 156, 213, 185, 199, 171, 199, 185, 171,
+    156, 185, 171, 242, 171, 171, 156, 85, 71, 85, 150, 142, 85,
+    142, 156, 142, 156, 142, 85, 156, 156, 71, 71, 142, 71, 228, 156, 156, 156, 156, 100, 142, 85,
+    156, 142, 199, 142, 142, 128, 100, 72, 100, 150,
+];
+
+pub fn char_advance_v2(font_size: u32) -> u32 {
+    font_size.saturating_mul(6).checked_div(10).unwrap_or(8).max(6)
+}
+
+pub fn glyph_advance_256(ch: char, bold: bool) -> u32 {
+    let code = ch as u32;
+    if (0x20..=0x7E).contains(&code) {
+        let idx = (code - 0x20) as usize;
+        u32::from(if bold { ADV_BOLD_256[idx] } else { ADV_REG_256[idx] })
+    } else {
+        142
+    }
+}
+
+fn text_width_256(text: &str, font_size: u32, bold: bool) -> u32 {
+    let mut sum_256 = 0u32;
+    for ch in text.chars() {
+        sum_256 = sum_256.saturating_add(glyph_advance_256(ch, bold));
+    }
+    sum_256.saturating_mul(font_size)
+}
+
+pub fn text_width_px(text: &str, font_size: u32, bold: bool) -> u32 {
+    text_width_256(text, font_size, bold).saturating_add(255) / 256
+}
+
+pub fn wrap_text_lines(text: &str, font_size: u32, max_w: u32) -> Vec<String> {
+    wrap_text_lines_styled(text, font_size, false, max_w, false, false)
+}
+
+pub fn wrap_text_lines_pre(text: &str, font_size: u32, max_w: u32, preserve_nl: bool) -> Vec<String> {
+    wrap_text_lines_styled(text, font_size, false, max_w, preserve_nl, false)
+}
+
+fn push_char_wrapped(s: &str, font_size: u32, bold: bool, max_w: u32, lines: &mut Vec<String>) {
+    let mut cur = String::new();
+    let mut cur_256 = 0u32;
+    let limit_256 = max_w.saturating_mul(256);
+    for ch in s.chars() {
+        let g = glyph_advance_256(ch, bold).saturating_mul(font_size);
+        if !cur.is_empty() && cur_256.saturating_add(g) > limit_256 {
+            lines.push(core::mem::take(&mut cur));
+            cur_256 = 0;
+        }
+        cur.push(ch);
+        cur_256 = cur_256.saturating_add(g);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+}
+
+pub fn wrap_text_lines_styled(
+    text: &str,
+    font_size: u32,
+    bold: bool,
+    max_w: u32,
+    preserve_nl: bool,
+    nowrap: bool,
+) -> Vec<String> {
+    let eff_w = max_w.max(font_size.max(8));
+    if preserve_nl {
+        let mut lines = Vec::new();
+        for raw_line in text.split('\n') {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                continue;
+            }
+            push_char_wrapped(line, font_size, bold, eff_w, &mut lines);
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        return lines;
+    }
+    if nowrap {
+        let joined: Vec<&str> = text.split_whitespace().collect();
+        return if joined.is_empty() { Vec::new() } else { vec![joined.join(" ")] };
+    }
+    let (mut lines, mut cur) = (Vec::new(), String::new());
+    let limit_256 = eff_w.saturating_mul(256);
+    let sp_256 = glyph_advance_256(' ', bold).saturating_mul(font_size);
+    let mut cur_256 = 0u32;
+    for word in text.split_whitespace() {
+        let w_256 = text_width_256(word, font_size, bold);
+        if cur.is_empty() {
+            if w_256 <= limit_256 {
+                cur.push_str(word);
+                cur_256 = w_256;
+            } else {
+                push_char_wrapped(word, font_size, bold, eff_w, &mut lines);
+                if let Some(last) = lines.pop() {
+                    cur_256 = text_width_256(&last, font_size, bold);
+                    cur = last;
+                }
+            }
+        } else if cur_256.saturating_add(sp_256).saturating_add(w_256) <= limit_256 {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_256 = cur_256.saturating_add(sp_256).saturating_add(w_256);
+        } else {
+            lines.push(core::mem::take(&mut cur));
+            if w_256 <= limit_256 {
+                cur.push_str(word);
+                cur_256 = w_256;
+            } else {
+                push_char_wrapped(word, font_size, bold, eff_w, &mut lines);
+                cur_256 = 0;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}

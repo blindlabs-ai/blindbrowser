@@ -19,6 +19,7 @@ pub mod css_measure;
 mod css_parse;
 mod css_props;
 pub mod css_selectors;
+pub mod css_text;
 pub mod css_values;
 pub mod html5_entities;
 pub mod html5_forms;

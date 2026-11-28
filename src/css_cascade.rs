@@ -53,8 +53,11 @@ pub struct StyleV2 {
     pub grid_col_span: u32,
     pub margin: [u32; 4],
     pub margin_auto_x: bool,
+    pub margin_left_auto: bool,
+    pub margin_right_auto: bool,
     pub padding: [u32; 4],
     pub width: Option<u32>,
+    pub fit_content: bool,
     pub height: Option<u32>,
     pub max_width: Option<u32>,
     pub min_width: Option<u32>,
@@ -65,9 +68,11 @@ pub struct StyleV2 {
     pub border_radius: u32,
     pub font_size: u32,
     pub line_height: u32,
+    pub line_height_mult: Option<u16>,
     pub font_bold: bool,
     pub text_align: TextAlign,
     pub preserve_newlines: bool,
+    pub nowrap: bool,
     pub custom_vars: BTreeMap<String, String>,
 }
 
@@ -78,11 +83,14 @@ impl Default for StyleV2 {
             top: None, left: None, z_index: 0, flex_dir: FlexDirV2::Row, flex_wrap: false,
             flex_grow: 0, flex_shrink: 1, flex_basis: None, justify: JustifyV2::Start,
             align: AlignV2::Stretch, row_gap: 0, col_gap: 0, grid_cols: Vec::new(),
-            grid_col_span: 1, margin: [0; 4], margin_auto_x: false, padding: [0; 4],
-            width: None, height: None, max_width: None, min_width: None, min_height: None,
+            grid_col_span: 1, margin: [0; 4], margin_auto_x: false, margin_left_auto: false,
+            margin_right_auto: false, padding: [0; 4], width: None, fit_content: false,
+            height: None, max_width: None, min_width: None, min_height: None,
             background: ColorRgba::TRANSPARENT, color: ColorRgba::BLACK, border_color: None,
-            border_radius: 0, font_size: 16, line_height: 22, font_bold: false,
-            text_align: TextAlign::Left, preserve_newlines: false, custom_vars: BTreeMap::new(),
+            border_radius: 0, font_size: 16, line_height: 22, line_height_mult: None,
+            font_bold: false,
+            text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
+            custom_vars: BTreeMap::new(),
         }
     }
 }
@@ -127,7 +135,6 @@ pub fn compute_style_v2(
     }
     if doc.get_attr(id, "hidden").is_some()
         || (st.width == Some(1) && st.height == Some(1))
-        || (tag == "svg" && doc.get_attr(id, "aria-hidden") == Some("true"))
     {
         st.display = DisplayV2::None;
     }
@@ -137,8 +144,9 @@ pub fn compute_style_v2(
 fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> StyleV2 {
     let mut st = StyleV2 {
         color: p.color, font_size: p.font_size, line_height: p.line_height,
-        font_bold: p.font_bold, text_align: p.text_align,
-        preserve_newlines: p.preserve_newlines, custom_vars: p.custom_vars.clone(),
+        line_height_mult: p.line_height_mult, font_bold: p.font_bold, text_align: p.text_align,
+        preserve_newlines: p.preserve_newlines, nowrap: p.nowrap,
+        custom_vars: p.custom_vars.clone(),
         ..StyleV2::default()
     };
     if doc.get_attr(id, "hidden").is_some() {
@@ -149,8 +157,8 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
         "head" | "title" | "script" | "style" | "meta" | "link" | "noscript" | "template" => {
             st.display = DisplayV2::None;
         }
-        "svg" if doc.get_attr(id, "aria-hidden") == Some("true") => {
-            st.display = DisplayV2::None;
+        "svg" => {
+            st.display = DisplayV2::InlineBlock;
         }
         "pre" => {
             st.display = DisplayV2::Block;
@@ -165,9 +173,9 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
             st.padding = [4, 8, 4, 8];
             if tag == "th" { st.font_bold = true; }
         }
-        "h1" => { st.font_size = 26; st.line_height = 32; st.font_bold = true; }
-        "h2" => { st.font_size = 20; st.line_height = 26; st.font_bold = true; }
-        "h3" => { st.font_size = 17; st.line_height = 23; st.font_bold = true; }
+        "h1" => { st.font_size = 26; st.line_height = 32; st.line_height_mult = None; st.font_bold = true; }
+        "h2" => { st.font_size = 20; st.line_height = 26; st.line_height_mult = None; st.font_bold = true; }
+        "h3" => { st.font_size = 17; st.line_height = 23; st.line_height_mult = None; st.font_bold = true; }
         "button" => {
             st.display = DisplayV2::InlineBlock;
             st.padding = [6, 12, 6, 12];

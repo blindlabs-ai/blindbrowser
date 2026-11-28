@@ -224,7 +224,10 @@ pub(crate) fn parse_grid_tracks(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> 
         if let Some(inner) = tok.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
             let parts = split_top_level(inner, b',');
             if parts.len() >= 2 {
-                let cnt = parts[0].trim().parse::<usize>().unwrap_or_else(|_| (pw / 220).max(1).min(4) as usize).min(32);
+                let cnt = parts[0].trim().parse::<usize>().unwrap_or_else(|_| {
+                    let auto_c = pw / 220;
+                    if auto_c < 1 { 1 } else if auto_c > 4 { 4 } else { auto_c as usize }
+                }).min(32);
                 let sub = parse_grid_tracks(parts[1], pw, fs, env);
                 for _ in 0..cnt { out.extend_from_slice(&sub); }
                 continue;

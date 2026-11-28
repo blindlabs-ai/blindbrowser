@@ -111,22 +111,26 @@ fn parse_rgb_color(low: &str) -> Option<ColorRgba> {
     if parts.len() < 3 {
         return None;
     }
+    let bound_u8 = |v: f32| -> u8 {
+        let r = v.round();
+        if r <= 0.0 { 0 } else if r >= 255.0 { 255 } else { r as u8 }
+    };
     let ch = |tok: &str| -> Option<u8> {
         if let Some(p) = tok.strip_suffix('%') {
-            return p.parse::<f32>().ok().map(|v| (v * 2.55).round().max(0.0).min(255.0) as u8);
+            return p.parse::<f32>().ok().map(|v| bound_u8(v * 2.55));
         }
-        tok.parse::<f32>().ok().map(|v| v.round().max(0.0).min(255.0) as u8)
+        tok.parse::<f32>().ok().map(bound_u8)
     };
     let (r, g, b) = (ch(parts[0])?, ch(parts[1])?, ch(parts[2])?);
     let a = match parts.get(3).copied() {
         None => 255,
         Some(t) => {
             if let Some(p) = t.strip_suffix('%') {
-                p.parse::<f32>().ok().map(|v| (v * 2.55).round().max(0.0).min(255.0) as u8)?
+                p.parse::<f32>().ok().map(|v| bound_u8(v * 2.55))?
             } else {
                 let v = t.parse::<f32>().ok()?;
                 let scaled = if v <= 1.0 { v * 255.0 } else { v };
-                scaled.round().max(0.0).min(255.0) as u8
+                bound_u8(scaled)
             }
         }
     };

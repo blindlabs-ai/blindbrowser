@@ -1,7 +1,7 @@
 //! Stateful Canvas2dContext and inline SVG compiler facade lowering to Stage 1 PaintCmds.
 
 pub use crate::svg_parse::{parse_viewbox, ViewBox};
-pub use crate::svg_raster::compile_svg_element;
+pub use crate::svg_raster::{compile_svg_element, compile_svg_element_with_color};
 
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
 use crate::css_props::parse_color;

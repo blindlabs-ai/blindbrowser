@@ -1,64 +1,15 @@
-//! Intrinsic box measurement, word/pre wrapping, grid track resolution, and style tree builder.
+//! Intrinsic box measurement, grid track resolution, and style tree builder.
+
+pub use crate::css_text::{
+    char_advance_v2, text_width_px, wrap_text_lines, wrap_text_lines_pre, wrap_text_lines_styled,
+};
 
 use crate::css_cascade::{
-    compute_style_v2, parse_stylesheet_v2, CssRuleV2, DisplayV2, FlexDirV2, GridTrack, MediaEnv,
-    PositionV2, StyleV2,
+    compute_style_v2, parse_stylesheet_v2, AlignV2, CssRuleV2, DisplayV2, FlexDirV2, GridTrack,
+    MediaEnv, PositionV2, StyleV2,
 };
 use crate::css_grid_table::Ctx;
 use crate::html_dom::{Document, NodeId, NodeKind};
-
-pub fn char_advance_v2(font_size: u32) -> u32 {
-    font_size.saturating_mul(6).checked_div(10).unwrap_or(8).max(6)
-}
-
-pub fn wrap_text_lines(text: &str, font_size: u32, max_w: u32) -> Vec<String> {
-    wrap_text_lines_pre(text, font_size, max_w, false)
-}
-
-pub fn wrap_text_lines_pre(text: &str, font_size: u32, max_w: u32, preserve_nl: bool) -> Vec<String> {
-    let adv = char_advance_v2(font_size);
-    let cap = (max_w.max(adv) / adv).max(1) as usize;
-    if preserve_nl {
-        let mut lines = Vec::new();
-        for raw_line in text.split('\n') {
-            let line = raw_line.trim_end_matches('\r');
-            if line.is_empty() {
-                if !lines.is_empty() { lines.push(String::new()); }
-                continue;
-            }
-            let mut cur = String::new();
-            for ch in line.chars() {
-                if cur.chars().count() >= cap { lines.push(core::mem::take(&mut cur)); }
-                cur.push(ch);
-            }
-            lines.push(cur);
-        }
-        while lines.last().is_some_and(|l| l.is_empty()) { lines.pop(); }
-        return lines;
-    }
-    let (mut lines, mut cur) = (Vec::new(), String::new());
-    for word in text.split_whitespace() {
-        let wlen = word.chars().count();
-        if cur.is_empty() {
-            if wlen <= cap {
-                cur.push_str(word);
-            } else {
-                for ch in word.chars() {
-                    if cur.chars().count() >= cap { lines.push(core::mem::take(&mut cur)); }
-                    cur.push(ch);
-                }
-            }
-        } else if cur.chars().count().saturating_add(1).saturating_add(wlen) <= cap {
-            cur.push(' ');
-            cur.push_str(word);
-        } else {
-            lines.push(core::mem::take(&mut cur));
-            cur.push_str(word);
-        }
-    }
-    if !cur.is_empty() { lines.push(cur); }
-    lines
-}
 
 pub fn resolve_grid_tracks(tracks: &[GridTrack], avail_w: u32, col_gap: u32) -> Vec<u32> {
     if tracks.is_empty() { return vec![avail_w]; }
@@ -109,7 +60,21 @@ pub fn compute_box_styles(doc: &Document, stylesheet: &str, env: &MediaEnv) -> V
 fn fill_styles(doc: &Document, id: NodeId, rules: &[CssRuleV2], env: &MediaEnv, sz: (u32, u32), out: &mut [StyleV2], d: usize) {
     if d > 48 { return; }
     let parent_st = doc.node(id).and_then(|n| n.parent).and_then(|p| out.get(p)).cloned().unwrap_or_default();
-    let st = if doc.element(id).is_some() { compute_style_v2(doc, id, &parent_st, rules, sz.0, sz.1, env) } else { parent_st };
+    let st = if doc.element(id).is_some() {
+        compute_style_v2(doc, id, &parent_st, rules, sz.0, sz.1, env)
+    } else {
+        StyleV2 {
+            color: parent_st.color,
+            font_size: parent_st.font_size,
+            line_height: parent_st.line_height,
+            line_height_mult: parent_st.line_height_mult,
+            font_bold: parent_st.font_bold,
+            text_align: parent_st.text_align,
+            preserve_newlines: parent_st.preserve_newlines,
+            nowrap: parent_st.nowrap,
+            ..StyleV2::default()
+        }
+    };
     let mut eff_w = st.width.unwrap_or(sz.0);
     if let Some(mx) = st.max_width { eff_w = eff_w.min(mx); }
     let next_sz = (
@@ -133,9 +98,8 @@ pub(crate) fn measure_v2_ex(ctx: &Ctx<'_>, id: NodeId, aw: u32, d: usize, shrink
     match &node.kind {
         NodeKind::Document => (aw, 0),
         NodeKind::Text(t) => {
-            let lines = wrap_text_lines_pre(t, st.font_size, aw, st.preserve_newlines);
-            let adv = char_advance_v2(st.font_size);
-            let mw = lines.iter().map(|l| (l.chars().count() as u32).saturating_mul(adv)).max().unwrap_or(0);
+            let lines = wrap_text_lines_styled(t, st.font_size, st.font_bold, aw, st.preserve_newlines, st.nowrap);
+            let mw = lines.iter().map(|l| text_width_px(l, st.font_size, st.font_bold)).max().unwrap_or(0);
             (mw.min(aw), (lines.len() as u32).saturating_mul(st.line_height))
         }
         NodeKind::Element(el) => {
@@ -144,8 +108,8 @@ pub(crate) fn measure_v2_ex(ctx: &Ctx<'_>, id: NodeId, aw: u32, d: usize, shrink
                 return (st.width.unwrap_or(220).min(aw), st.height.unwrap_or(30));
             }
             if el.tag == "svg" || el.tag == "canvas" {
-                let aw_attr = st.width.or_else(|| ctx.doc.get_attr(id, "width").and_then(|v| v.parse::<u32>().ok()));
-                let ah_attr = st.height.or_else(|| ctx.doc.get_attr(id, "height").and_then(|v| v.parse::<u32>().ok()));
+                let aw_attr = st.width.or_else(|| ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
+                let ah_attr = st.height.or_else(|| ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
                 if el.tag == "svg" && aw_attr.is_none() && ah_attr.is_none() && ctx.doc.get_attr(id, "viewbox").is_none() {
                     return (0, 0);
                 }
@@ -191,32 +155,36 @@ pub(crate) fn measure_v2_ex(ctx: &Ctx<'_>, id: NodeId, aw: u32, d: usize, shrink
                     let cst = ctx.style(cid);
                     if cst.display == DisplayV2::None || matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed) { continue; }
                     let (w, h) = measure_v2_ex(ctx, cid, iw, d.saturating_add(1), true);
-                    let add = w.saturating_add(if lw > 0 { st.col_gap } else { 0 });
+                    let wm = w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
+                    let hm = h.saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
+                    let add = wm.saturating_add(if lw > 0 { st.col_gap } else { 0 });
                     if st.flex_wrap && lw > 0 && lw.saturating_add(add) > iw {
                         cw = cw.max(lw); ch = ch.saturating_add(lh).saturating_add(st.row_gap);
-                        lw = w; lh = h;
+                        lw = wm; lh = hm;
                     } else {
-                        lw = lw.saturating_add(add); lh = lh.max(h);
+                        lw = lw.saturating_add(add); lh = lh.max(hm);
                     }
                 }
                 cw = cw.max(lw); ch = ch.saturating_add(lh);
             } else {
                 let is_col_flex = st.display == DisplayV2::Flex && st.flex_dir == FlexDirV2::Column;
+                let kid_shrink = shrink || (is_col_flex && st.align != AlignV2::Stretch);
                 let mut vis = 0u32;
                 for &cid in &node.children {
                     let cst = ctx.style(cid);
                     if cst.display == DisplayV2::None || matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed) { continue; }
-                    let (w, h) = measure_v2_ex(ctx, cid, iw, d.saturating_add(1), shrink);
+                    let (w, h) = measure_v2_ex(ctx, cid, iw, d.saturating_add(1), kid_shrink);
                     if is_col_flex && vis > 0 { ch = ch.saturating_add(st.row_gap); }
                     vis = vis.saturating_add(1);
-                    cw = cw.max(w);
+                    cw = cw.max(w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]));
                     ch = ch.saturating_add(h).saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
                 }
             }
-            let fw = if let Some(ew) = st.width { ew.min(bw) }
-                else if shrink || matches!(st.display, DisplayV2::Inline | DisplayV2::InlineBlock) || st.inline_flex {
+            let mut fw = if let Some(ew) = st.width { ew.min(bw) }
+                else if shrink || st.fit_content || matches!(st.display, DisplayV2::Inline | DisplayV2::InlineBlock) || st.inline_flex {
                     cw.saturating_add(hp).min(bw)
                 } else { bw };
+            if let Some(mn) = st.min_width { fw = fw.max(mn).min(bw); }
             let fh = st.height.unwrap_or_else(|| ch.saturating_add(vp)).max(st.min_height.unwrap_or(0));
             (fw, fh)
         }

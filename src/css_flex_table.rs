@@ -1,6 +1,6 @@
 //! Flexbox, CSS Grid, and HTML Table layout solvers for the V2 layout engine.
 
-use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, JustifyV2, StyleV2};
+use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, JustifyV2, PositionV2, StyleV2};
 use crate::css_grid_table::{layout_node, Ctx};
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
 use crate::css_measure::{
@@ -16,47 +16,68 @@ pub(crate) fn layout_flex(
     inner: RectU32,
     cb: RectU32,
     zd: (i32, usize),
-) {
+) -> u32 {
     let kids = ctx.doc.node(pid).map(|n| n.children.clone()).unwrap_or_default();
     let is_row = st.flex_dir == FlexDirV2::Row;
+    let shrink_kids = is_row || st.align != AlignV2::Stretch;
     let mut items = Vec::new();
     for cid in kids {
         let cst = ctx.style(cid).clone();
-        if cst.display != DisplayV2::None {
-            let (cw, ch) = measure_v2_ex(ctx, cid, inner.w, zd.1.saturating_add(1), is_row);
+        if cst.display != DisplayV2::None && !matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed) {
+            let (cw, ch) = measure_v2_ex(ctx, cid, inner.w, zd.1.saturating_add(1), shrink_kids);
             items.push((cid, cst.flex_basis.unwrap_or(cw), ch, cst));
         }
     }
     if !is_row {
         let mut cy = inner.y;
+        let mut laid = 0usize;
         for (cid, cw, ch, cst) in items {
-            let fw = if st.align == AlignV2::Stretch && cst.width.is_none() { inner.w } else { cw };
-            let slot = RectU32 { x: inner.x, y: cy, w: fw, h: ch };
-            let _ = layout_node(ctx, cid, slot, cb, Some((fw, ch)), (zd.0, zd.1.saturating_add(1)));
-            cy = cy.saturating_add(ch).saturating_add(st.row_gap);
+            let hm = cst.margin[1].saturating_add(cst.margin[3]);
+            let fw = if st.align == AlignV2::Stretch && cst.width.is_none() && !cst.fit_content {
+                inner.w.saturating_sub(hm)
+            } else {
+                cw.min(inner.w)
+            };
+            let x_off = match st.align {
+                AlignV2::Center => inner.w.saturating_sub(fw.saturating_add(hm)) / 2,
+                AlignV2::End => inner.w.saturating_sub(fw.saturating_add(hm)),
+                _ => 0,
+            };
+            if laid > 0 { cy = cy.saturating_add(st.row_gap); }
+            let slot = RectU32 { x: inner.x.saturating_add(x_off), y: cy, w: fw, h: ch };
+            let used_h = layout_node(ctx, cid, slot, cb, Some((fw, ch)), (zd.0, zd.1.saturating_add(1)));
+            cy = cy.saturating_add(used_h);
+            laid = laid.saturating_add(1);
         }
-        return;
+        return cy.saturating_sub(inner.y);
     }
     let (mut lines, mut lw) = (vec![Vec::new()], 0u32);
     for item in items {
-        let add = item.1.saturating_add(if lw > 0 { st.col_gap } else { 0 });
+        let iw_item = item.1.saturating_add(item.3.margin[1]).saturating_add(item.3.margin[3]);
+        let add = iw_item.saturating_add(if lw > 0 { st.col_gap } else { 0 });
         if st.flex_wrap && lw > 0 && lw.saturating_add(add) > inner.w {
             lines.push(Vec::new());
             lw = 0;
         }
-        lw = lw.saturating_add(item.1).saturating_add(if lw > 0 { st.col_gap } else { 0 });
+        lw = lw.saturating_add(iw_item).saturating_add(if lw > 0 { st.col_gap } else { 0 });
         if let Some(last) = lines.last_mut() { last.push(item); }
     }
+    let single_line = lines.len() == 1;
     let mut cy = inner.y;
+    let mut row_idx = 0usize;
     for line in lines {
         let cnt = line.len() as u32;
         if cnt == 0 { continue; }
-        let used = line.iter().map(|x| x.1).sum::<u32>()
+        if row_idx > 0 { cy = cy.saturating_add(st.row_gap); }
+        let used = line.iter().map(|x| x.1.saturating_add(x.3.margin[1]).saturating_add(x.3.margin[3])).sum::<u32>()
             .saturating_add(st.col_gap.saturating_mul(cnt.saturating_sub(1)));
         let free = inner.w.saturating_sub(used);
         let grow: u32 = line.iter().map(|x| x.3.flex_grow).sum();
-        let line_h = line.iter().map(|x| x.2).max().unwrap_or(0);
-        let (ox, eg) = if grow > 0 {
+        let auto_cnt: u32 = line.iter().map(|x| u32::from(x.3.margin_left_auto) + u32::from(x.3.margin_right_auto)).sum();
+        let raw_lh = line.iter().map(|x| x.2.saturating_add(x.3.margin[0]).saturating_add(x.3.margin[2])).max().unwrap_or(0);
+        let line_h = if single_line { raw_lh.max(inner.h) } else { raw_lh };
+        let auto_unit = if grow == 0 && auto_cnt > 0 { free / auto_cnt } else { 0 };
+        let (ox, eg) = if grow > 0 || auto_cnt > 0 {
             (0, 0)
         } else {
             match st.justify {
@@ -68,23 +89,32 @@ pub(crate) fn layout_flex(
             }
         };
         let mut cx = inner.x.saturating_add(ox);
+        let mut actual_lh = line_h;
         for (cid, cw, ch, cst) in line {
             let fw = if grow > 0 {
                 cw.saturating_add(free.saturating_mul(cst.flex_grow) / grow)
             } else {
                 cw
             };
+            let ml_auto = if cst.margin_left_auto { auto_unit } else { 0 };
+            let mr_auto = if cst.margin_right_auto { auto_unit } else { 0 };
+            let hm = cst.margin[1].saturating_add(cst.margin[3]);
+            let ch_m = ch.saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
             let y_off = match st.align {
-                AlignV2::Center => line_h.saturating_sub(ch) / 2,
-                AlignV2::End => line_h.saturating_sub(ch),
+                AlignV2::Center => line_h.saturating_sub(ch_m) / 2,
+                AlignV2::End => line_h.saturating_sub(ch_m),
                 _ => 0,
             };
-            let slot = RectU32 { x: cx, y: cy.saturating_add(y_off), w: fw, h: ch };
-            let _ = layout_node(ctx, cid, slot, cb, Some((fw, ch)), (zd.0, zd.1.saturating_add(1)));
-            cx = cx.saturating_add(fw).saturating_add(st.col_gap).saturating_add(eg);
+            let slot = RectU32 { x: cx.saturating_add(ml_auto), y: cy.saturating_add(y_off), w: fw, h: ch };
+            let used_h = layout_node(ctx, cid, slot, cb, Some((fw, ch)), (zd.0, zd.1.saturating_add(1)));
+            actual_lh = actual_lh.max(used_h);
+            cx = cx.saturating_add(ml_auto).saturating_add(fw).saturating_add(hm)
+                .saturating_add(mr_auto).saturating_add(st.col_gap).saturating_add(eg);
         }
-        cy = cy.saturating_add(line_h).saturating_add(st.row_gap);
+        cy = cy.saturating_add(actual_lh);
+        row_idx = row_idx.saturating_add(1);
     }
+    cy.saturating_sub(inner.y)
 }
 
 pub(crate) fn layout_grid(
@@ -94,7 +124,7 @@ pub(crate) fn layout_grid(
     inner: RectU32,
     cb: RectU32,
     zd: (i32, usize),
-) {
+) -> u32 {
     let kids = ctx.doc.node(pid).map(|n| n.children.clone()).unwrap_or_default();
     let tracks = resolve_grid_tracks(&st.grid_cols, inner.w, st.col_gap);
     let cols = tracks.len().max(1);
@@ -113,10 +143,11 @@ pub(crate) fn layout_grid(
         let sw = span_track_width(&tracks, col, span, st.col_gap);
         let (_, ch) = measure_v2(ctx, cid, sw, zd.1.saturating_add(1));
         let slot = RectU32 { x, y: cy, w: sw, h: ch };
-        let _ = layout_node(ctx, cid, slot, cb, Some((sw, ch)), (zd.0, zd.1.saturating_add(1)));
-        rh = rh.max(ch);
+        let used_h = layout_node(ctx, cid, slot, cb, Some((sw, ch)), (zd.0, zd.1.saturating_add(1)));
+        rh = rh.max(used_h);
         col = col.saturating_add(span);
     }
+    cy.saturating_add(rh).saturating_sub(inner.y)
 }
 
 pub(crate) fn layout_table(
@@ -125,7 +156,7 @@ pub(crate) fn layout_table(
     inner: RectU32,
     cb: RectU32,
     zd: (i32, usize),
-) {
+) -> u32 {
     let grid: Vec<Vec<NodeId>> = collect_table_rows(ctx.doc, tid)
         .into_iter()
         .map(|r| collect_row_cells(ctx.doc, r))
@@ -151,6 +182,7 @@ pub(crate) fn layout_table(
             rh = rh.max(measure_v2(ctx, cell, cw, zd.1.saturating_add(1)).1);
         }
         let mut cx = inner.x;
+        let mut actual_rh = rh;
         for (ci, &cell) in cells.iter().enumerate() {
             let cw = col_w.get(ci).copied().unwrap_or(60);
             let rect = RectU32 { x: cx, y: cy, w: cw, h: rh };
@@ -162,9 +194,11 @@ pub(crate) fn layout_table(
                 ColorRgba { r: 203, g: 213, b: 225, a: 255 }
             });
             ctx.push_paint(zd.0, PaintCmd::StrokeRect { rect, color: border, radius: 0 });
-            let _ = layout_node(ctx, cell, rect, cb, Some((cw, rh)), (zd.0, zd.1.saturating_add(1)));
+            let used_h = layout_node(ctx, cell, rect, cb, Some((cw, rh)), (zd.0, zd.1.saturating_add(1)));
+            actual_rh = actual_rh.max(used_h);
             cx = cx.saturating_add(cw);
         }
-        cy = cy.saturating_add(rh);
+        cy = cy.saturating_add(actual_rh);
     }
+    cy.saturating_sub(inner.y)
 }

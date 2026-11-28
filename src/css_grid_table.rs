@@ -9,9 +9,9 @@ use crate::css_cascade::{
 };
 use crate::css_flex_table::{layout_flex, layout_grid, layout_table};
 use crate::css_layout::{ColorRgba, HitRegion, LayoutScene, PaintCmd, RectU32};
-use crate::css_measure::measure_v2;
+use crate::css_measure::{measure_v2, text_width_px, wrap_text_lines_styled};
 use crate::html_dom::{Document, NodeId, NodeKind};
-use crate::svg_canvas::compile_svg_element;
+use crate::svg_canvas::compile_svg_element_with_color;
 
 pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
@@ -43,10 +43,11 @@ static DEFAULT_STYLE: StyleV2 = StyleV2 {
     left: None, z_index: 0, flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0,
     flex_shrink: 1, flex_basis: None, justify: JustifyV2::Start, align: AlignV2::Stretch,
     row_gap: 0, col_gap: 0, grid_cols: Vec::new(), grid_col_span: 1, margin: [0; 4],
-    margin_auto_x: false, padding: [0; 4], width: None, height: None, max_width: None,
+    margin_auto_x: false, margin_left_auto: false, margin_right_auto: false, padding: [0; 4],
+    width: None, fit_content: false, height: None, max_width: None,
     min_width: None, min_height: None, background: ColorRgba::TRANSPARENT, color: ColorRgba::BLACK,
-    border_color: None, border_radius: 0, font_size: 16, line_height: 22,
-    font_bold: false, text_align: TextAlign::Left, preserve_newlines: false,
+    border_color: None, border_radius: 0, font_size: 16, line_height: 22, line_height_mult: None,
+    font_bold: false, text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
     custom_vars: std::collections::BTreeMap::new(),
 };
 
@@ -138,17 +139,18 @@ pub(crate) fn layout_node(
     match &node.kind {
         NodeKind::Document => 0,
         NodeKind::Text(t) => {
-            let lines = wrap_text_lines_pre(t, st.font_size, area.w, st.preserve_newlines);
-            let (adv, mut ty) = (char_advance_v2(st.font_size), area.y);
+            let lines = wrap_text_lines_styled(t, st.font_size, st.font_bold, area.w, st.preserve_newlines, st.nowrap);
+            let lead = st.line_height.saturating_sub(st.font_size) / 2;
+            let mut ty = area.y;
             for line in &lines {
-                let lw = (line.chars().count() as u32).saturating_mul(adv);
+                let lw = text_width_px(line, st.font_size, st.font_bold);
                 let tx = match st.text_align {
                     TextAlign::Center => area.x.saturating_add(area.w.saturating_sub(lw) / 2),
                     TextAlign::Right => area.x.saturating_add(area.w.saturating_sub(lw)),
                     TextAlign::Left => area.x,
                 };
                 ctx.push_paint(zd.0, PaintCmd::TextRun {
-                    x: tx, y: ty, text: line.clone(),
+                    x: tx, y: ty.saturating_add(lead), text: line.clone(),
                     color: st.color, font_size: st.font_size, bold: st.font_bold,
                 });
                 ty = ty.saturating_add(st.line_height);
@@ -184,10 +186,13 @@ pub(crate) fn layout_node(
                 w: bw.saturating_sub(st.padding[1]).saturating_sub(st.padding[3]),
                 h: bh.saturating_sub(st.padding[0]).saturating_sub(st.padding[2]),
             };
-            if el.tag == "svg" {
-                if inner.w > 0 && inner.h > 0 && ctx.doc.get_attr(id, "aria-hidden") != Some("true") {
-                    for cmd in compile_svg_element(ctx.doc, id, inner) { ctx.push_paint(z, cmd); }
+            let used_inner_h = if el.tag == "svg" {
+                if inner.w > 0 && inner.h > 0 {
+                    for cmd in compile_svg_element_with_color(ctx.doc, id, inner, st.color) {
+                        ctx.push_paint(z, cmd);
+                    }
                 }
+                inner.h
             } else if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
                 let txt = if !el.value.is_empty() { el.value.as_str() }
                     else { ctx.doc.get_attr(id, "placeholder").unwrap_or("") };
@@ -197,15 +202,21 @@ pub(crate) fn layout_node(
                         color: st.color, font_size: st.font_size, bold: st.font_bold,
                     });
                 }
+                inner.h
             } else {
                 match st.display {
                     DisplayV2::Flex => layout_flex(ctx, id, &st, inner, ncb, (z, zd.1)),
                     DisplayV2::Grid => layout_grid(ctx, id, &st, inner, ncb, (z, zd.1)),
                     DisplayV2::Table => layout_table(ctx, id, inner, ncb, (z, zd.1)),
-                    _ => { let _ = layout_block(ctx, id, inner, ncb, z, zd.1); }
+                    _ => layout_block(ctx, id, inner, ncb, z, zd.1),
                 }
-            }
-            bh.saturating_add(st.margin[0]).saturating_add(st.margin[2])
+            };
+            let actual_bh = if st.height.is_some() {
+                bh
+            } else {
+                bh.max(used_inner_h.saturating_add(st.padding[0]).saturating_add(st.padding[2]))
+            };
+            actual_bh.saturating_add(st.margin[0]).saturating_add(st.margin[2])
         }
     }
 }

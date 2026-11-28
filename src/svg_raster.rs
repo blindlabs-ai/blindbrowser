@@ -3,11 +3,20 @@
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
 use crate::html_dom::{Document, NodeId};
 use crate::svg_parse::{
-    attr_f32, mk_rect, parse_f32_list, parse_svg_path, parse_viewbox, resolve_paint_attr, to_u32,
-    SvgCtx, ViewBox,
+    attr_f32, mk_rect, parse_f32_list, parse_rotate_attr, parse_svg_paths, parse_viewbox,
+    resolve_paint_attr, to_u32, SvgCtx, ViewBox,
 };
 
 pub fn compile_svg_element(doc: &Document, svg_id: NodeId, dst: RectU32) -> Vec<PaintCmd> {
+    compile_svg_element_with_color(doc, svg_id, dst, ColorRgba::BLACK)
+}
+
+pub fn compile_svg_element_with_color(
+    doc: &Document,
+    svg_id: NodeId,
+    dst: RectU32,
+    current_color: ColorRgba,
+) -> Vec<PaintCmd> {
     if dst.w == 0 || dst.h == 0 {
         return Vec::new();
     }
@@ -17,8 +26,17 @@ pub fn compile_svg_element(doc: &Document, svg_id: NodeId, dst: RectU32) -> Vec<
         width: attr_f32(doc, svg_id, "width", dst.w as f32).max(1.0),
         height: attr_f32(doc, svg_id, "height", dst.h as f32).max(1.0),
     });
+    let scale = (dst.w as f32 / vb.width).min(dst.h as f32 / vb.height);
+    let sw_raw = attr_f32(doc, svg_id, "stroke-width", 1.0);
+    let root = SvgCtx {
+        vb,
+        dst,
+        current_color,
+        fill: resolve_paint_attr(doc, svg_id, "fill", Some(current_color), current_color),
+        stroke: resolve_paint_attr(doc, svg_id, "stroke", None, current_color),
+        stroke_w: (sw_raw * scale).round().max(1.0) as u32,
+    };
     let mut out = Vec::new();
-    let root = SvgCtx { vb, dst, fill: Some(ColorRgba::BLACK), stroke: None, stroke_w: 1 };
     compile_svg_children(doc, svg_id, root, &mut out, 0);
     out
 }
@@ -32,12 +50,18 @@ fn compile_svg_children(
 ) {
     if depth > 32 { return; }
     let Some(node) = doc.node(id) else { return };
+    let scale = (parent.dst.w as f32 / parent.vb.width).min(parent.dst.h as f32 / parent.vb.height);
     for &cid in &node.children {
         let Some(el) = doc.element(cid) else { continue };
+        let sw_eff = if doc.get_attr(cid, "stroke-width").is_some() {
+            (attr_f32(doc, cid, "stroke-width", 1.0) * scale).round().max(1.0) as u32
+        } else {
+            parent.stroke_w
+        };
         let ctx = SvgCtx {
-            fill: resolve_paint_attr(doc, cid, "fill", parent.fill),
-            stroke: resolve_paint_attr(doc, cid, "stroke", parent.stroke),
-            stroke_w: attr_f32(doc, cid, "stroke-width", parent.stroke_w as f32).max(1.0) as u32,
+            fill: resolve_paint_attr(doc, cid, "fill", parent.fill, parent.current_color),
+            stroke: resolve_paint_attr(doc, cid, "stroke", parent.stroke, parent.current_color),
+            stroke_w: sw_eff,
             ..parent
         };
         match el.tag.as_str() {
@@ -62,6 +86,26 @@ fn compile_svg_children(
                 if let Some(c) = ctx.fill { out.push(PaintCmd::FillRect { rect, color: c, radius: rad }); }
                 if let Some(c) = ctx.stroke { out.push(PaintCmd::StrokeRect { rect, color: c, radius: rad }); }
             }
+            "ellipse" => {
+                let cx = attr_f32(doc, cid, "cx", 0.0);
+                let cy = attr_f32(doc, cid, "cy", 0.0);
+                let rx = attr_f32(doc, cid, "rx", 0.0);
+                let ry = attr_f32(doc, cid, "ry", 0.0);
+                let rot = doc.get_attr(cid, "transform").and_then(parse_rotate_attr);
+                let mut pts = Vec::with_capacity(20);
+                for step in 0..20u32 {
+                    let ang = (step as f32) * (core::f32::consts::TAU / 20.0);
+                    let (mut px, mut py) = (cx + rx * ang.cos(), cy + ry * ang.sin());
+                    if let Some((rad, rcx, rcy)) = rot {
+                        let (dx, dy) = (px - rcx, py - rcy);
+                        px = rcx + dx * rad.cos() - dy * rad.sin();
+                        py = rcy + dx * rad.sin() + dy * rad.cos();
+                    }
+                    pts.push((ctx.sx(px), ctx.sy(py)));
+                }
+                if let Some(c) = ctx.fill { raster_fill_poly(out, &pts, c, ctx.dst); }
+                if let Some(c) = ctx.stroke { raster_stroke_poly(out, &pts, true, ctx.stroke_w, c, ctx.dst); }
+            }
             "line" => {
                 if let Some(c) = ctx.stroke.or(ctx.fill) {
                     let p0 = (ctx.sx(attr_f32(doc, cid, "x1", 0.0)), ctx.sy(attr_f32(doc, cid, "y1", 0.0)));
@@ -82,9 +126,10 @@ fn compile_svg_children(
                 if let Some(c) = ctx.stroke { raster_stroke_poly(out, &pts, closed, ctx.stroke_w, c, ctx.dst); }
             }
             "path" => {
-                let (pts, closed) = parse_svg_path(doc.get_attr(cid, "d").unwrap_or(""), ctx);
-                if let Some(c) = ctx.fill { raster_fill_poly(out, &pts, c, ctx.dst); }
-                if let Some(c) = ctx.stroke { raster_stroke_poly(out, &pts, closed, ctx.stroke_w, c, ctx.dst); }
+                for (pts, closed) in parse_svg_paths(doc.get_attr(cid, "d").unwrap_or(""), ctx) {
+                    if let Some(c) = ctx.fill { raster_fill_poly(out, &pts, c, ctx.dst); }
+                    if let Some(c) = ctx.stroke { raster_stroke_poly(out, &pts, closed, ctx.stroke_w, c, ctx.dst); }
+                }
             }
             "text" => {
                 let txt = doc.text_content(cid);
@@ -94,7 +139,7 @@ fn compile_svg_children(
                         x: to_u32(ctx.sx(attr_f32(doc, cid, "x", 0.0))),
                         y: to_u32(ctx.sy(attr_f32(doc, cid, "y", 0.0))),
                         text: trimmed.to_string(),
-                        color: ctx.fill.unwrap_or(ColorRgba::BLACK),
+                        color: ctx.fill.unwrap_or(ctx.current_color),
                         font_size: to_u32(ctx.sh(attr_f32(doc, cid, "font-size", 14.0))).max(8),
                         bold: false,
                     });
@@ -137,11 +182,12 @@ pub(crate) fn raster_line(
         .min(clip.w.max(clip.h).max(1))
         .max(1);
     let (stride, thick, mut s) = ((steps / 64).max(1), w.max(1), 0u32);
+    let half = (thick as f32) * 0.5;
     while s <= steps {
         let t = (s as f32) / (steps as f32);
         let rect = RectU32 {
-            x: to_u32(p0.0 + (p1.0 - p0.0) * t),
-            y: to_u32(p0.1 + (p1.1 - p0.1) * t),
+            x: to_u32(p0.0 + (p1.0 - p0.0) * t - half),
+            y: to_u32(p0.1 + (p1.1 - p0.1) * t - half),
             w: thick,
             h: thick,
         };
