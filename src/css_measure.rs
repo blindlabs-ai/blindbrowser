@@ -107,6 +107,22 @@ pub(crate) fn measure_v2_ex(ctx: &Ctx<'_>, id: NodeId, aw: u32, d: usize, shrink
             if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
                 return (st.width.unwrap_or(220).min(aw), st.height.unwrap_or(30));
             }
+            if el.tag == "img" {
+                let aw_attr = ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
+                let ah_attr = ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
+                let cap_w = st.max_width.map_or(aw, |mx| aw.min(mx));
+                let fw = st.width.or(aw_attr).unwrap_or(cap_w).min(cap_w);
+                let fh = if let Some(eh) = st.height {
+                    eh
+                } else if let (Some(aw0), Some(ah0)) = (aw_attr, ah_attr) {
+                    if aw0 > 0 { fw.saturating_mul(ah0) / aw0 } else { ah0 }
+                } else if let Some(ah0) = ah_attr {
+                    ah0
+                } else {
+                    fw.saturating_mul(9) / 16
+                };
+                return (fw, fh.max(st.min_height.unwrap_or(0)));
+            }
             if el.tag == "svg" || el.tag == "canvas" {
                 let aw_attr = st.width.or_else(|| ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
                 let ah_attr = st.height.or_else(|| ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));

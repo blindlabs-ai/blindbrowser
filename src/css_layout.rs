@@ -33,6 +33,12 @@ pub enum PaintCmd {
         font_size: u32,
         bold: bool,
     },
+    DrawImage {
+        rect: RectU32,
+        src: String,
+        alt: String,
+        radius: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

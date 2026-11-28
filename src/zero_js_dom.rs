@@ -1,6 +1,7 @@
 //! Capability-gated ZeroJS value model, DOM bindings, Math, console, and blindFetch gate.
 
 use crate::html_dom::{Document, NodeId};
+use crate::html_sanitize::is_blocked_tag;
 use crate::zero_js_ast::{BinOp, JsTrap, UnOp};
 use std::collections::BTreeMap;
 
@@ -209,12 +210,34 @@ pub fn eval_math_method(name: &str, args: &[JsVal]) -> Result<JsVal, JsTrap> {
 pub fn eval_document_method(
     name: &str,
     args: &[JsVal],
-    doc: &Document,
+    doc: &mut Document,
 ) -> Result<JsVal, JsTrap> {
     let arg = args.first().map(JsVal::to_display_string).unwrap_or_default();
     match name {
         "getElementById" => Ok(doc.get_element_by_id(&arg).map_or(JsVal::Null, JsVal::Element)),
         "querySelector" => Ok(doc.query_selector(&arg).map_or(JsVal::Null, JsVal::Element)),
+        "createElement" => {
+            let tag = arg.trim().to_ascii_lowercase();
+            if tag.is_empty()
+                || tag.len() > 32
+                || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || is_blocked_tag(&tag)
+                || tag == "script"
+                || tag == "style"
+            {
+                return Err(JsTrap::TypeError(format!("disallowed element tag: {tag}")));
+            }
+            if doc.nodes.len() >= 8_192 {
+                return Err(JsTrap::HeapLimitExceeded);
+            }
+            Ok(JsVal::Element(doc.create_element(&tag)))
+        }
+        "createTextNode" => {
+            if doc.nodes.len() >= 8_192 {
+                return Err(JsTrap::HeapLimitExceeded);
+            }
+            Ok(JsVal::Element(doc.create_text(&arg)))
+        }
         _ => Err(JsTrap::TypeError(format!("unknown document.{name}"))),
     }
 }

@@ -83,6 +83,8 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
         },
         "top" => st.top = eval_length_px(&low, ph, st.font_size, env),
         "left" => st.left = eval_length_px(&low, pw, st.font_size, env),
+        "right" => st.right = eval_length_px(&low, pw, st.font_size, env),
+        "bottom" => st.bottom = eval_length_px(&low, ph, st.font_size, env),
         "inset" => {
             let p = split_top_level(&low, b' ');
             if let Some(t) = p.first().and_then(|v| eval_length_px(v, ph, st.font_size, env)) {

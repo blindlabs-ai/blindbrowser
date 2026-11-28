@@ -9,7 +9,7 @@ use crate::css_cascade::{
 };
 use crate::css_flex_table::{layout_flex, layout_grid, layout_table};
 use crate::css_layout::{ColorRgba, HitRegion, LayoutScene, PaintCmd, RectU32};
-use crate::css_measure::{measure_v2, text_width_px, wrap_text_lines_styled};
+use crate::css_measure::{measure_v2, measure_v2_ex, text_width_px, wrap_text_lines_styled};
 use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::svg_canvas::compile_svg_element_with_color;
 
@@ -40,7 +40,7 @@ impl Ctx<'_> {
 
 static DEFAULT_STYLE: StyleV2 = StyleV2 {
     display: DisplayV2::Block, inline_flex: false, position: PositionV2::Static, top: None,
-    left: None, z_index: 0, flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0,
+    left: None, right: None, bottom: None, z_index: 0, flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0,
     flex_shrink: 1, flex_basis: None, justify: JustifyV2::Start, align: AlignV2::Stretch,
     row_gap: 0, col_gap: 0, grid_cols: Vec::new(), grid_col_span: 1, margin: [0; 4],
     margin_auto_x: false, margin_left_auto: false, margin_right_auto: false, padding: [0; 4],
@@ -72,7 +72,9 @@ pub fn layout_document_v2(doc: &Document, stylesheet: &str, env: &MediaEnv) -> L
     let canvas_bg = find_canvas_bg(&ctx);
     let total_h = layout_block(&mut ctx, doc.root, vp, vp, 0, 0);
     let painted_h = ctx.paints.iter().fold(total_h, |acc, (_, _, cmd)| match cmd {
-        PaintCmd::FillRect { rect, .. } | PaintCmd::StrokeRect { rect, .. } => {
+        PaintCmd::FillRect { rect, .. }
+        | PaintCmd::StrokeRect { rect, .. }
+        | PaintCmd::DrawImage { rect, .. } => {
             acc.max(rect.y.saturating_add(rect.h))
         }
         PaintCmd::TextRun { y, font_size, .. } => acc.max(y.saturating_add(*font_size).saturating_add(8)),
@@ -103,12 +105,19 @@ fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, z: i
             let base = if cst.position == PositionV2::Fixed {
                 RectU32 { x: 0, y: 0, w: ctx.env.viewport_w, h: ctx.env.viewport_h }
             } else { cb };
-            let (amw, amh) = measure_v2(ctx, cid, base.w.max(area.w), d.saturating_add(1));
-            let slot = RectU32 {
-                x: add_i32(base.x, cst.left.unwrap_or(0)),
-                y: add_i32(base.y, cst.top.unwrap_or(0)),
-                w: amw, h: amh,
-            };
+            let abs_shrink = cst.width.is_none() && (cst.left.is_none() || cst.right.is_none());
+            let (amw, amh) = measure_v2_ex(ctx, cid, base.w.max(area.w), d.saturating_add(1), abs_shrink);
+            let ax = if let Some(l) = cst.left {
+                add_i32(base.x, l)
+            } else if let Some(r) = cst.right {
+                add_i32(base.x.saturating_add(base.w).saturating_sub(amw), r.saturating_neg())
+            } else { base.x };
+            let ay = if let Some(t) = cst.top {
+                add_i32(base.y, t)
+            } else if let Some(b) = cst.bottom {
+                add_i32(base.y.saturating_add(base.h).saturating_sub(amh), b.saturating_neg())
+            } else { base.y };
+            let slot = RectU32 { x: ax, y: ay, w: amw, h: amh };
             let _ = layout_node(ctx, cid, slot, cb, Some((amw, amh)), (z, d.saturating_add(1)));
             continue;
         }
@@ -193,7 +202,16 @@ pub(crate) fn layout_node(
                 w: bw.saturating_sub(st.padding[1]).saturating_sub(st.padding[3]),
                 h: bh.saturating_sub(st.padding[0]).saturating_sub(st.padding[2]),
             };
-            let used_inner_h = if el.tag == "svg" {
+            let used_inner_h = if el.tag == "img" {
+                let src = ctx.doc.get_attr(id, "src").unwrap_or("").to_string();
+                let alt = ctx.doc.get_attr(id, "alt").unwrap_or("").to_string();
+                if inner.w > 0 && inner.h > 0 && !src.is_empty() {
+                    ctx.push_paint(z, PaintCmd::DrawImage {
+                        rect: inner, src, alt, radius: st.border_radius,
+                    });
+                }
+                inner.h
+            } else if el.tag == "svg" {
                 if inner.w > 0 && inner.h > 0 {
                     for cmd in compile_svg_element_with_color(ctx.doc, id, inner, st.color) {
                         ctx.push_paint(z, cmd);

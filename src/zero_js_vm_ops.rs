@@ -34,7 +34,7 @@ impl ZeroJsVm {
         Err(JsTrap::RuntimeError(format!("cannot assign undeclared var: {name}")))
     }
 
-    pub(crate) fn get_prop(&self, obj: &JsVal, prop: &str) -> Result<JsVal, JsTrap> {
+    pub(crate) fn get_prop(&self, obj: &JsVal, prop: &str, doc: &Document) -> Result<JsVal, JsTrap> {
         if is_forbidden_prop(prop) {
             return Err(JsTrap::PrototypePollutionBlocked);
         }
@@ -49,13 +49,67 @@ impl ZeroJsVm {
                 Ok(JsVal::Num(self.arrays.get(*id).map_or(0, Vec::len) as f64))
             }
             JsVal::Str(s) if prop == "length" => Ok(JsVal::Num(s.chars().count() as f64)),
+            JsVal::Host(HostTag::Document) if prop == "body" => {
+                let body_id = doc
+                    .nodes
+                    .iter()
+                    .find(|n| doc.element(n.id).is_some_and(|e| e.tag == "body"))
+                    .map(|n| n.id)
+                    .unwrap_or(doc.root);
+                Ok(JsVal::Element(body_id))
+            }
+            JsVal::Element(nid) => match prop {
+                "textContent" => Ok(JsVal::Str(doc.text_content(*nid))),
+                "value" => Ok(JsVal::Str(doc.get_value(*nid).unwrap_or("").to_string())),
+                "id" => Ok(JsVal::Str(doc.get_attr(*nid, "id").unwrap_or("").to_string())),
+                "className" => Ok(JsVal::Str(doc.get_attr(*nid, "class").unwrap_or("").to_string())),
+                "src" => Ok(JsVal::Str(doc.get_attr(*nid, "src").unwrap_or("").to_string())),
+                "tagName" => Ok(JsVal::Str(
+                    doc.element(*nid).map(|e| e.tag.to_ascii_uppercase()).unwrap_or_default(),
+                )),
+                _ => Ok(JsVal::Null),
+            },
             _ => Ok(JsVal::Null),
         }
     }
 
-    pub(crate) fn set_prop(&mut self, obj: &JsVal, prop: &str, val: JsVal) -> Result<(), JsTrap> {
+    pub(crate) fn set_prop(
+        &mut self,
+        obj: &JsVal,
+        prop: &str,
+        val: JsVal,
+        doc: &mut Document,
+    ) -> Result<(), JsTrap> {
         if is_forbidden_prop(prop) {
             return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        if let JsVal::Element(nid) = obj {
+            let s = val.to_display_string();
+            match prop {
+                "textContent" => {
+                    let _ = doc.set_text_content(*nid, &s);
+                    return Ok(());
+                }
+                "value" => {
+                    let _ = doc.set_value(*nid, &s);
+                    return Ok(());
+                }
+                "id" => {
+                    let _ = doc.set_attr(*nid, "id", &s);
+                    return Ok(());
+                }
+                "className" => {
+                    let _ = doc.set_attr(*nid, "class", &s);
+                    return Ok(());
+                }
+                "src" => {
+                    let _ = doc.set_attr(*nid, "src", &s);
+                    return Ok(());
+                }
+                _ => {
+                    return Err(JsTrap::TypeError(format!("unsupported element property: {prop}")));
+                }
+            }
         }
         let JsVal::Obj(id) = obj else {
             return Err(JsTrap::TypeError("property assignment requires object".to_string()));
@@ -68,9 +122,16 @@ impl ZeroJsVm {
         Ok(())
     }
 
-    pub(crate) fn get_index(&self, obj: &JsVal, idx: &JsVal) -> Result<JsVal, JsTrap> {
+    pub(crate) fn get_index(
+        &self,
+        obj: &JsVal,
+        idx: &JsVal,
+        doc: &Document,
+    ) -> Result<JsVal, JsTrap> {
         match obj {
-            JsVal::Obj(_) => self.get_prop(obj, &idx.to_display_string()),
+            JsVal::Obj(_) | JsVal::Element(_) | JsVal::Host(HostTag::Document) => {
+                self.get_prop(obj, &idx.to_display_string(), doc)
+            }
             JsVal::Array(id) => {
                 let n = idx.as_num();
                 if n < 0.0 || n.is_nan() {
@@ -92,9 +153,10 @@ impl ZeroJsVm {
         obj: &JsVal,
         idx: &JsVal,
         val: JsVal,
+        doc: &mut Document,
     ) -> Result<(), JsTrap> {
         match obj {
-            JsVal::Obj(_) => self.set_prop(obj, &idx.to_display_string(), val),
+            JsVal::Obj(_) | JsVal::Element(_) => self.set_prop(obj, &idx.to_display_string(), val, doc),
             JsVal::Array(id) => {
                 let n = idx.as_num();
                 if n < 0.0 || n.is_nan() {
@@ -215,7 +277,7 @@ impl ZeroJsVm {
                 _ => Err(JsTrap::TypeError(format!("unknown string method: {name}"))),
             },
             JsVal::Obj(_) => {
-                let func = self.get_prop(recv, name)?;
+                let func = self.get_prop(recv, name, doc)?;
                 self.call_value(&func, args, doc)
             }
             _ => Err(JsTrap::TypeError(format!("cannot call method {name}"))),

@@ -39,6 +39,8 @@ pub struct StyleV2 {
     pub position: PositionV2,
     pub top: Option<i32>,
     pub left: Option<i32>,
+    pub right: Option<i32>,
+    pub bottom: Option<i32>,
     pub z_index: i32,
     pub flex_dir: FlexDirV2,
     pub flex_wrap: bool,
@@ -81,7 +83,7 @@ impl Default for StyleV2 {
     fn default() -> Self {
         Self {
             display: DisplayV2::Block, inline_flex: false, position: PositionV2::Static,
-            top: None, left: None, z_index: 0, flex_dir: FlexDirV2::Row, flex_wrap: false,
+            top: None, left: None, right: None, bottom: None, z_index: 0, flex_dir: FlexDirV2::Row, flex_wrap: false,
             flex_grow: 0, flex_shrink: 1, flex_basis: None, justify: JustifyV2::Start,
             align: AlignV2::Stretch, row_gap: 0, col_gap: 0, grid_cols: Vec::new(),
             grid_col_span: 1, margin: [0; 4], margin_auto_x: false, margin_left_auto: false,

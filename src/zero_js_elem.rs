@@ -62,6 +62,32 @@ impl ZeroJsVm {
                 let v = args.get(1).map(JsVal::to_display_string).unwrap_or_default();
                 Ok(JsVal::Bool(doc.set_inline_style(nid, &k, &v)))
             }
+            "setAttribute" => {
+                let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                let v = args.get(1).map(JsVal::to_display_string).unwrap_or_default();
+                Ok(JsVal::Bool(doc.set_attr(nid, &k, &v)))
+            }
+            "getAttribute" => {
+                let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                Ok(doc.get_attr(nid, &k).map_or(JsVal::Null, |s| JsVal::Str(s.to_string())))
+            }
+            "appendChild" => {
+                let Some(&JsVal::Element(cid)) = args.first() else {
+                    return Err(JsTrap::TypeError("appendChild requires DOM element".to_string()));
+                };
+                let mut cur = Some(nid);
+                for _ in 0..512 {
+                    let Some(anc) = cur else { break };
+                    if anc == cid {
+                        return Err(JsTrap::TypeError("appendChild cycle rejected".to_string()));
+                    }
+                    cur = doc.node(anc).and_then(|n| n.parent);
+                }
+                if !doc.append_child(nid, cid) {
+                    return Err(JsTrap::TypeError("appendChild failed".to_string()));
+                }
+                Ok(JsVal::Element(cid))
+            }
             "addEventListener" => {
                 let ev = args
                     .first()

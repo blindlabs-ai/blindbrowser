@@ -163,24 +163,24 @@ impl ZeroJsVm {
                 Op::MakeClosure(pid) => stack.push(self.alloc_closure(*pid)?),
                 Op::GetProp(prop) => {
                     let obj = stack.pop().unwrap_or(JsVal::Null);
-                    stack.push(self.get_prop(&obj, prop)?);
+                    stack.push(self.get_prop(&obj, prop, doc)?);
                 }
                 Op::SetProp(prop) => {
                     let val = stack.pop().unwrap_or(JsVal::Null);
                     let obj = stack.pop().unwrap_or(JsVal::Null);
-                    self.set_prop(&obj, prop, val.clone())?;
+                    self.set_prop(&obj, prop, val.clone(), doc)?;
                     stack.push(val);
                 }
                 Op::GetIndex => {
                     let idx = stack.pop().unwrap_or(JsVal::Null);
                     let obj = stack.pop().unwrap_or(JsVal::Null);
-                    stack.push(self.get_index(&obj, &idx)?);
+                    stack.push(self.get_index(&obj, &idx, doc)?);
                 }
                 Op::SetIndex => {
                     let val = stack.pop().unwrap_or(JsVal::Null);
                     let idx = stack.pop().unwrap_or(JsVal::Null);
                     let obj = stack.pop().unwrap_or(JsVal::Null);
-                    self.set_index(&obj, &idx, val.clone())?;
+                    self.set_index(&obj, &idx, val.clone(), doc)?;
                     stack.push(val);
                 }
                 Op::BinOp(bop) => {
