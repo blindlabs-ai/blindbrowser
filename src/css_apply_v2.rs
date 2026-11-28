@@ -1,0 +1,143 @@
+//! CSS3 V2 property declaration application helper (keeps css_cascade.rs <= 245L).
+
+use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, JustifyV2, PositionV2, StyleV2, TextAlign};
+use crate::css_props::parse_color;
+use crate::css_selectors::MediaEnv;
+use crate::css_values::{eval_length_px, parse_edges_v2, parse_grid_tracks, split_top_level};
+
+fn find_color_token(low: &str) -> Option<crate::css_layout::ColorRgba> {
+    if let Some(c) = parse_color(low) {
+        return Some(c);
+    }
+    for tok in split_top_level(low, b' ') {
+        if let Some(c) = parse_color(tok) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u32, env: &MediaEnv) {
+    let low = raw.trim().to_ascii_lowercase();
+    let px_w = |v: &str| eval_length_px(v, pw, st.font_size, env).map(|n| n.max(0) as u32);
+    let px_h = |v: &str| eval_length_px(v, ph, st.font_size, env).map(|n| n.max(0) as u32);
+    match k {
+        "display" => {
+            st.inline_flex = low == "inline-flex";
+            st.display = match low.as_str() {
+                "none" => DisplayV2::None,
+                "inline" => DisplayV2::Inline,
+                "inline-block" => DisplayV2::InlineBlock,
+                "flex" | "inline-flex" => DisplayV2::Flex,
+                "grid" | "inline-grid" => DisplayV2::Grid,
+                "table" => DisplayV2::Table,
+                "table-row" => DisplayV2::TableRow,
+                "table-cell" => DisplayV2::TableCell,
+                _ => DisplayV2::Block,
+            };
+        }
+        "position" => st.position = match low.as_str() {
+            "relative" => PositionV2::Relative,
+            "absolute" => PositionV2::Absolute,
+            "fixed" => PositionV2::Fixed,
+            _ => PositionV2::Static,
+        },
+        "top" => st.top = eval_length_px(&low, ph, st.font_size, env),
+        "left" => st.left = eval_length_px(&low, pw, st.font_size, env),
+        "z-index" => if let Ok(z) = low.parse::<i32>() { st.z_index = z; },
+        "flex-direction" => st.flex_dir = if low == "column" { FlexDirV2::Column } else { FlexDirV2::Row },
+        "flex-wrap" => st.flex_wrap = low.starts_with("wrap"),
+        "flex-grow" => if let Ok(g) = low.parse::<u32>() { st.flex_grow = g; },
+        "flex-shrink" => if let Ok(s) = low.parse::<u32>() { st.flex_shrink = s; },
+        "flex-basis" => st.flex_basis = px_w(&low),
+        "flex" => {
+            let p = split_top_level(&low, b' ');
+            if let Some(g) = p.first().and_then(|s| s.parse::<u32>().ok()) { st.flex_grow = g; }
+            if let Some(s) = p.get(1).and_then(|s| s.parse::<u32>().ok()) { st.flex_shrink = s; }
+            if let Some(b) = p.get(2).and_then(|s| px_w(s)) { st.flex_basis = Some(b); }
+        }
+        "justify-content" => st.justify = match low.as_str() {
+            "center" => JustifyV2::Center,
+            "flex-end" | "end" => JustifyV2::End,
+            "space-between" => JustifyV2::SpaceBetween,
+            "space-around" => JustifyV2::SpaceAround,
+            _ => JustifyV2::Start,
+        },
+        "align-items" => st.align = match low.as_str() {
+            "flex-start" | "start" => AlignV2::Start,
+            "center" => AlignV2::Center,
+            "flex-end" | "end" => AlignV2::End,
+            _ => AlignV2::Stretch,
+        },
+        "gap" => {
+            let p = split_top_level(&low, b' ');
+            if let Some(r) = p.first().and_then(|t| px_h(t)) {
+                st.row_gap = r;
+                st.col_gap = p.get(1).and_then(|t| px_w(t)).unwrap_or(r);
+            }
+        }
+        "row-gap" => if let Some(g) = px_h(&low) { st.row_gap = g; },
+        "column-gap" => if let Some(g) = px_w(&low) { st.col_gap = g; },
+        "grid-template-columns" => st.grid_cols = parse_grid_tracks(&low, pw, st.font_size, env),
+        "grid-column" => if let Some(n) = low.strip_prefix("span").and_then(|s| s.trim().parse::<u32>().ok()) {
+            st.grid_col_span = n.max(1);
+        },
+        "margin" => {
+            let toks = split_top_level(&low, b' ');
+            st.margin_auto_x = toks.get(1).copied() == Some("auto");
+            st.margin = parse_edges_v2(&low, pw, st.font_size, env);
+        }
+        "margin-top" => if let Some(v) = px_h(&low) { st.margin[0] = v; },
+        "margin-right" => {
+            if low == "auto" { st.margin_auto_x = true; }
+            else if let Some(v) = px_w(&low) { st.margin[1] = v; }
+        }
+        "margin-bottom" => if let Some(v) = px_h(&low) { st.margin[2] = v; },
+        "margin-left" => {
+            if low == "auto" { st.margin_auto_x = true; }
+            else if let Some(v) = px_w(&low) { st.margin[3] = v; }
+        }
+        "padding" => st.padding = parse_edges_v2(&low, pw, st.font_size, env),
+        "padding-top" => if let Some(v) = px_h(&low) { st.padding[0] = v; },
+        "padding-right" => if let Some(v) = px_w(&low) { st.padding[1] = v; },
+        "padding-bottom" => if let Some(v) = px_h(&low) { st.padding[2] = v; },
+        "padding-left" => if let Some(v) = px_w(&low) { st.padding[3] = v; },
+        "padding-inline" => if let Some(v) = px_w(&low) { st.padding[1] = v; st.padding[3] = v; },
+        "padding-block" => if let Some(v) = px_h(&low) { st.padding[0] = v; st.padding[2] = v; },
+        "width" => st.width = if low == "auto" { None } else { px_w(&low) },
+        "height" => st.height = if low == "auto" { None } else { px_h(&low) },
+        "max-width" => st.max_width = if low == "none" { None } else { px_w(&low) },
+        "min-width" => st.min_width = px_w(&low),
+        "min-height" => st.min_height = px_h(&low),
+        "background" | "background-color" => if let Some(c) = find_color_token(&low) { st.background = c; },
+        "color" => if let Some(c) = parse_color(&low) { st.color = c; },
+        "border-color" => st.border_color = parse_color(&low),
+        "border" => {
+            if low == "none" || low == "0" { st.border_color = None; }
+            else if let Some(c) = find_color_token(&low) { st.border_color = Some(c); }
+        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            if let Some(c) = find_color_token(&low) { st.border_color = Some(c); }
+        }
+        "border-radius" => if let Some(r) = px_w(&low) { st.border_radius = r; },
+        "font-size" => if let Some(fs) = px_w(&low) {
+            st.font_size = fs.max(8);
+            st.line_height = ((st.font_size as f32 * 1.32).round() as u32).max(st.font_size.saturating_add(4));
+        },
+        "line-height" => {
+            if let Ok(mult) = low.parse::<f32>() {
+                let lh = if mult <= 4.0 { (mult * st.font_size as f32).round() as u32 } else { mult.round() as u32 };
+                st.line_height = lh.max(st.font_size);
+            } else if let Some(lh) = px_w(&low) {
+                st.line_height = lh.max(st.font_size);
+            }
+        }
+        "font-weight" => st.font_bold = low == "bold" || low.parse::<u32>().is_ok_and(|n| n >= 600),
+        "text-align" => st.text_align = match low.as_str() {
+            "center" => TextAlign::Center, "right" => TextAlign::Right, _ => TextAlign::Left,
+        },
+        "white-space" => st.preserve_newlines = matches!(low.as_str(), "pre" | "pre-wrap" | "pre-line"),
+        "clip" => if low.starts_with("rect(0") { st.display = DisplayV2::None; },
+        _ => {}
+    }
+}

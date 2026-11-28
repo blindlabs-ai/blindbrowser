@@ -4,8 +4,11 @@ pub use crate::agent_types::{
     ActionReceipt, AgentAction, AgentNode, AgentRole, AgentSnapshot, BrowserError, PageLoadReport,
 };
 use crate::agent_types::{classify_agent_role, compute_label, hash_tab_state};
-use crate::css_layout::{compute_layout, LayoutScene};
-use crate::html_dom::{parse_html_sanitized, Document, NodeKind};
+use crate::css_grid_table::layout_document_v2;
+use crate::css_layout::LayoutScene;
+use crate::css_selectors::MediaEnv;
+use crate::html5_tree::parse_html5;
+use crate::html_dom::{Document, NodeKind};
 use crate::zero_js_ast::JsTrap;
 use crate::zero_js_dom::{JsPolicy, JsVal};
 use crate::zero_js_vm::ZeroJsVm;
@@ -28,7 +31,7 @@ pub struct BrowserTab {
 impl BrowserTab {
     pub fn new(viewport_w: u32, viewport_h: u32) -> Self {
         let doc = Document::empty();
-        let layout = compute_layout(&doc, "", viewport_w, viewport_h);
+        let layout = layout_document_v2(&doc, "", &MediaEnv::new(viewport_w, viewport_h));
         let vm = ZeroJsVm::new(JsPolicy::default());
         let mut tab = Self {
             url: "about:blank".to_string(),
@@ -46,6 +49,11 @@ impl BrowserTab {
         tab
     }
 
+    fn relayout(&mut self) {
+        let env = MediaEnv::new(self.viewport_w, self.viewport_h);
+        self.layout = layout_document_v2(&self.doc, &self.stylesheet, &env);
+    }
+
     pub fn register_fetch_fixture(&mut self, url: &str, body: &str) {
         self.fixtures.insert(url.to_string(), body.to_string());
         self.vm.register_fetch_fixture(url, body);
@@ -54,7 +62,7 @@ impl BrowserTab {
     pub fn set_viewport(&mut self, viewport_w: u32, viewport_h: u32) {
         self.viewport_w = viewport_w;
         self.viewport_h = viewport_h;
-        self.layout = compute_layout(&self.doc, &self.stylesheet, self.viewport_w, self.viewport_h);
+        self.relayout();
         self.recompute_state_hash();
     }
 
@@ -68,7 +76,7 @@ impl BrowserTab {
         self.url = url.to_string();
         self.epoch = self.epoch.saturating_add(1);
         self.stylesheet = css.to_string();
-        self.doc = parse_html_sanitized(html);
+        self.doc = parse_html5(html);
         self.vm = ZeroJsVm::new(policy);
         for (k, v) in &self.fixtures {
             self.vm.register_fetch_fixture(k, v);
@@ -82,7 +90,7 @@ impl BrowserTab {
             }
         }
 
-        self.layout = compute_layout(&self.doc, &self.stylesheet, self.viewport_w, self.viewport_h);
+        self.relayout();
         self.recompute_state_hash();
         let snap = self.agent_snapshot();
 
@@ -103,7 +111,7 @@ impl BrowserTab {
 
     pub fn eval_zerojs(&mut self, script: &str) -> Result<JsVal, JsTrap> {
         let res = self.vm.eval_script(script, &mut self.doc);
-        self.layout = compute_layout(&self.doc, &self.stylesheet, self.viewport_w, self.viewport_h);
+        self.relayout();
         self.recompute_state_hash();
         res
     }
@@ -195,7 +203,7 @@ impl BrowserTab {
                 handlers_fired = handlers_fired.saturating_add(n);
             }
         }
-        self.layout = compute_layout(&self.doc, &self.stylesheet, self.viewport_w, self.viewport_h);
+        self.relayout();
         self.recompute_state_hash();
 
         Ok(ActionReceipt {

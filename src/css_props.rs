@@ -82,6 +82,9 @@ pub fn parse_color(s: &str) -> Option<ColorRgba> {
     if let Some(hex) = low.strip_prefix('#') {
         return parse_hex_color(hex);
     }
+    if low.starts_with("rgb(") || low.starts_with("rgba(") {
+        return parse_rgb_color(&low);
+    }
     match low.as_str() {
         "transparent" => Some(ColorRgba::TRANSPARENT),
         "white" => Some(ColorRgba::WHITE),
@@ -96,6 +99,38 @@ pub fn parse_color(s: &str) -> Option<ColorRgba> {
         "navy" => Some(ColorRgba { r: 30, g: 58, b: 138, a: 255 }),
         _ => None,
     }
+}
+
+fn parse_rgb_color(low: &str) -> Option<ColorRgba> {
+    let open = low.find('(')?;
+    let inner = low.get(open.saturating_add(1)..low.rfind(')')?)?;
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let ch = |tok: &str| -> Option<u8> {
+        if let Some(p) = tok.strip_suffix('%') {
+            return p.parse::<f32>().ok().map(|v| (v * 2.55).round().max(0.0).min(255.0) as u8);
+        }
+        tok.parse::<f32>().ok().map(|v| v.round().max(0.0).min(255.0) as u8)
+    };
+    let (r, g, b) = (ch(parts[0])?, ch(parts[1])?, ch(parts[2])?);
+    let a = match parts.get(3).copied() {
+        None => 255,
+        Some(t) => {
+            if let Some(p) = t.strip_suffix('%') {
+                p.parse::<f32>().ok().map(|v| (v * 2.55).round().max(0.0).min(255.0) as u8)?
+            } else {
+                let v = t.parse::<f32>().ok()?;
+                let scaled = if v <= 1.0 { v * 255.0 } else { v };
+                scaled.round().max(0.0).min(255.0) as u8
+            }
+        }
+    };
+    Some(ColorRgba { r, g, b, a })
 }
 
 fn parse_hex_color(hex: &str) -> Option<ColorRgba> {

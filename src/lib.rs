@@ -9,6 +9,7 @@ mod agent_types;
 pub mod browser_chrome;
 pub mod browser_events;
 pub mod browser_storage;
+mod css_apply_v2;
 pub mod css_cascade;
 mod css_flex;
 pub mod css_flex_table;

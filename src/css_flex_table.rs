@@ -3,7 +3,10 @@
 use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, JustifyV2, StyleV2};
 use crate::css_grid_table::{layout_node, Ctx};
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
-use crate::css_measure::{collect_row_cells, collect_table_rows, measure_v2, resolve_grid_tracks};
+use crate::css_measure::{
+    collect_row_cells, collect_table_rows, measure_v2, measure_v2_ex, resolve_grid_tracks,
+    span_track_width,
+};
 use crate::html_dom::NodeId;
 
 pub(crate) fn layout_flex(
@@ -15,15 +18,16 @@ pub(crate) fn layout_flex(
     zd: (i32, usize),
 ) {
     let kids = ctx.doc.node(pid).map(|n| n.children.clone()).unwrap_or_default();
+    let is_row = st.flex_dir == FlexDirV2::Row;
     let mut items = Vec::new();
     for cid in kids {
         let cst = ctx.style(cid).clone();
         if cst.display != DisplayV2::None {
-            let (cw, ch) = measure_v2(ctx, cid, inner.w, zd.1.saturating_add(1));
+            let (cw, ch) = measure_v2_ex(ctx, cid, inner.w, zd.1.saturating_add(1), is_row);
             items.push((cid, cst.flex_basis.unwrap_or(cw), ch, cst));
         }
     }
-    if st.flex_dir == FlexDirV2::Column {
+    if !is_row {
         let mut cy = inner.y;
         for (cid, cw, ch, cst) in items {
             let fw = if st.align == AlignV2::Stretch && cst.width.is_none() { inner.w } else { cw };
@@ -40,22 +44,18 @@ pub(crate) fn layout_flex(
             lines.push(Vec::new());
             lw = 0;
         }
-        lw = lw.saturating_add(item.1).saturating_add(st.col_gap);
-        if let Some(last) = lines.last_mut() {
-            last.push(item);
-        }
+        lw = lw.saturating_add(item.1).saturating_add(if lw > 0 { st.col_gap } else { 0 });
+        if let Some(last) = lines.last_mut() { last.push(item); }
     }
     let mut cy = inner.y;
     for line in lines {
         let cnt = line.len() as u32;
         if cnt == 0 { continue; }
-        let used = line
-            .iter()
-            .map(|x| x.1)
-            .sum::<u32>()
+        let used = line.iter().map(|x| x.1).sum::<u32>()
             .saturating_add(st.col_gap.saturating_mul(cnt.saturating_sub(1)));
         let free = inner.w.saturating_sub(used);
         let grow: u32 = line.iter().map(|x| x.3.flex_grow).sum();
+        let line_h = line.iter().map(|x| x.2).max().unwrap_or(0);
         let (ox, eg) = if grow > 0 {
             (0, 0)
         } else {
@@ -67,19 +67,23 @@ pub(crate) fn layout_flex(
                 _ => (0, 0),
             }
         };
-        let (mut cx, mut lh) = (inner.x.saturating_add(ox), 0u32);
+        let mut cx = inner.x.saturating_add(ox);
         for (cid, cw, ch, cst) in line {
             let fw = if grow > 0 {
                 cw.saturating_add(free.saturating_mul(cst.flex_grow) / grow)
             } else {
                 cw
             };
-            let slot = RectU32 { x: cx, y: cy, w: fw, h: ch };
+            let y_off = match st.align {
+                AlignV2::Center => line_h.saturating_sub(ch) / 2,
+                AlignV2::End => line_h.saturating_sub(ch),
+                _ => 0,
+            };
+            let slot = RectU32 { x: cx, y: cy.saturating_add(y_off), w: fw, h: ch };
             let _ = layout_node(ctx, cid, slot, cb, Some((fw, ch)), (zd.0, zd.1.saturating_add(1)));
             cx = cx.saturating_add(fw).saturating_add(st.col_gap).saturating_add(eg);
-            lh = lh.max(ch);
         }
-        cy = cy.saturating_add(lh).saturating_add(st.row_gap);
+        cy = cy.saturating_add(line_h).saturating_add(st.row_gap);
     }
 }
 
@@ -105,13 +109,8 @@ pub(crate) fn layout_grid(
             rh = 0;
         }
         let mut x = inner.x;
-        for t in tracks.iter().take(col) {
-            x = x.saturating_add(*t).saturating_add(st.col_gap);
-        }
-        let mut sw = st.col_gap.saturating_mul((span.saturating_sub(1)) as u32);
-        for t in tracks.iter().skip(col).take(span) {
-            sw = sw.saturating_add(*t);
-        }
+        for t in tracks.iter().take(col) { x = x.saturating_add(*t).saturating_add(st.col_gap); }
+        let sw = span_track_width(&tracks, col, span, st.col_gap);
         let (_, ch) = measure_v2(ctx, cid, sw, zd.1.saturating_add(1));
         let slot = RectU32 { x, y: cy, w: sw, h: ch };
         let _ = layout_node(ctx, cid, slot, cb, Some((sw, ch)), (zd.0, zd.1.saturating_add(1)));
@@ -143,6 +142,7 @@ pub(crate) fn layout_table(
     if total > inner.w && total > 0 {
         for w in &mut col_w { *w = (*w).saturating_mul(inner.w) / total; }
     }
+    let tbl_st = ctx.style(tid).clone();
     let mut cy = inner.y;
     for cells in grid {
         let mut rh = 24u32;
@@ -154,7 +154,13 @@ pub(crate) fn layout_table(
         for (ci, &cell) in cells.iter().enumerate() {
             let cw = col_w.get(ci).copied().unwrap_or(60);
             let rect = RectU32 { x: cx, y: cy, w: cw, h: rh };
-            let border = ColorRgba { r: 203, g: 213, b: 225, a: 255 };
+            let cst = ctx.style(cell);
+            let is_dark = u16::from(cst.color.r) + u16::from(cst.color.g) + u16::from(cst.color.b) > 380;
+            let border = cst.border_color.or(tbl_st.border_color).unwrap_or(if is_dark {
+                ColorRgba { r: 38, g: 50, b: 82, a: 255 }
+            } else {
+                ColorRgba { r: 203, g: 213, b: 225, a: 255 }
+            });
             ctx.push_paint(zd.0, PaintCmd::StrokeRect { rect, color: border, radius: 0 });
             let _ = layout_node(ctx, cell, rect, cb, Some((cw, rh)), (zd.0, zd.1.saturating_add(1)));
             cx = cx.saturating_add(cw);

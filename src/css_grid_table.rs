@@ -1,7 +1,7 @@
 //! Multi-mode V2 layout engine: Word-Wrap Inline, Block, Flexbox, CSS Grid, Table, SVG, z-index.
 
 pub use crate::css_measure::{
-    char_advance_v2, compute_box_styles, resolve_grid_tracks, wrap_text_lines,
+    char_advance_v2, compute_box_styles, resolve_grid_tracks, wrap_text_lines, wrap_text_lines_pre,
 };
 
 use crate::css_cascade::{
@@ -39,27 +39,46 @@ impl Ctx<'_> {
 }
 
 static DEFAULT_STYLE: StyleV2 = StyleV2 {
-    display: DisplayV2::Block, position: PositionV2::Static, top: None, left: None, z_index: 0,
-    flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0, flex_shrink: 1, flex_basis: None,
-    justify: JustifyV2::Start, align: AlignV2::Stretch, row_gap: 0, col_gap: 0,
-    grid_cols: Vec::new(), grid_col_span: 1, margin: [0; 4], padding: [0; 4],
-    width: None, height: None, background: ColorRgba::TRANSPARENT, color: ColorRgba::BLACK,
+    display: DisplayV2::Block, inline_flex: false, position: PositionV2::Static, top: None,
+    left: None, z_index: 0, flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0,
+    flex_shrink: 1, flex_basis: None, justify: JustifyV2::Start, align: AlignV2::Stretch,
+    row_gap: 0, col_gap: 0, grid_cols: Vec::new(), grid_col_span: 1, margin: [0; 4],
+    margin_auto_x: false, padding: [0; 4], width: None, height: None, max_width: None,
+    min_width: None, min_height: None, background: ColorRgba::TRANSPARENT, color: ColorRgba::BLACK,
     border_color: None, border_radius: 0, font_size: 16, line_height: 22,
-    font_bold: false, text_align: TextAlign::Left, custom_vars: std::collections::BTreeMap::new(),
+    font_bold: false, text_align: TextAlign::Left, preserve_newlines: false,
+    custom_vars: std::collections::BTreeMap::new(),
 };
+
+fn find_canvas_bg(ctx: &Ctx<'_>) -> ColorRgba {
+    for want in ["body", "html"] {
+        for n in &ctx.doc.nodes {
+            if let NodeKind::Element(el) = &n.kind {
+                if el.tag == want {
+                    let bg = ctx.style(n.id).background;
+                    if bg.a > 0 { return bg; }
+                }
+            }
+        }
+    }
+    ColorRgba::WHITE
+}
 
 pub fn layout_document_v2(doc: &Document, stylesheet: &str, env: &MediaEnv) -> LayoutScene {
     let styles = compute_box_styles(doc, stylesheet, env);
     let mut ctx = Ctx { doc, styles, env, paints: Vec::new(), hits: Vec::new(), seq: 0 };
     let vp = RectU32 { x: 0, y: 0, w: env.viewport_w, h: env.viewport_h };
-    ctx.push_paint(i32::MIN, PaintCmd::FillRect { rect: vp, color: ColorRgba::WHITE, radius: 0 });
+    let canvas_bg = find_canvas_bg(&ctx);
     let total_h = layout_block(&mut ctx, doc.root, vp, vp, 0, 0);
+    let full_h = total_h.max(env.viewport_h);
+    let bg_rect = RectU32 { x: 0, y: 0, w: env.viewport_w, h: full_h };
+    ctx.paints.push((i32::MIN, 0, PaintCmd::FillRect { rect: bg_rect, color: canvas_bg, radius: 0 }));
     ctx.paints.sort_by_key(|(z, ord, _)| (*z, *ord));
     ctx.hits.sort_by_key(|(z, ord, _)| (*z, *ord));
     LayoutScene {
         viewport_w: env.viewport_w,
         viewport_h: env.viewport_h,
-        content_h: total_h.max(env.viewport_h),
+        content_h: full_h,
         paint_cmds: ctx.paints.into_iter().map(|(_, _, c)| c).collect(),
         hit_regions: ctx.hits.into_iter().map(|(_, _, h)| h).collect(),
     }
@@ -76,23 +95,20 @@ fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, z: i
         if matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed) {
             let base = if cst.position == PositionV2::Fixed {
                 RectU32 { x: 0, y: 0, w: ctx.env.viewport_w, h: ctx.env.viewport_h }
-            } else {
-                cb
-            };
+            } else { cb };
             let slot = RectU32 {
                 x: add_i32(base.x, cst.left.unwrap_or(0)),
                 y: add_i32(base.y, cst.top.unwrap_or(0)),
-                w: mw,
-                h: mh,
+                w: mw, h: mh,
             };
             let _ = layout_node(ctx, cid, slot, cb, Some((mw, mh)), (z, d.saturating_add(1)));
             continue;
         }
-        if matches!(cst.display, DisplayV2::Inline | DisplayV2::InlineBlock) && ctx.doc.element(cid).is_some() {
+        if (matches!(cst.display, DisplayV2::Inline | DisplayV2::InlineBlock) || cst.inline_flex)
+            && ctx.doc.element(cid).is_some()
+        {
             if ix > area.x && ix.saturating_add(mw) > area.x.saturating_add(area.w) {
-                cy = cy.saturating_add(lh);
-                ix = area.x;
-                lh = 0;
+                cy = cy.saturating_add(lh); ix = area.x; lh = 0;
             }
             let slot = RectU32 { x: ix, y: cy, w: mw, h: mh };
             let h = layout_node(ctx, cid, slot, cb, Some((mw, mh)), (z, d.saturating_add(1)));
@@ -122,7 +138,7 @@ pub(crate) fn layout_node(
     match &node.kind {
         NodeKind::Document => 0,
         NodeKind::Text(t) => {
-            let lines = wrap_text_lines(t, st.font_size, area.w);
+            let lines = wrap_text_lines_pre(t, st.font_size, area.w, st.preserve_newlines);
             let (adv, mut ty) = (char_advance_v2(st.font_size), area.y);
             for line in &lines {
                 let lw = (line.chars().count() as u32).saturating_mul(adv);
@@ -142,7 +158,12 @@ pub(crate) fn layout_node(
         NodeKind::Element(el) => {
             if st.display == DisplayV2::None { return 0; }
             let (bw, bh) = forced.unwrap_or_else(|| measure_v2(ctx, id, area.w, zd.1));
-            let (mut bx, mut by) = (area.x.saturating_add(st.margin[3]), area.y.saturating_add(st.margin[0]));
+            let mut bx = if st.margin_auto_x && bw < area.w {
+                area.x.saturating_add(area.w.saturating_sub(bw) / 2)
+            } else {
+                area.x.saturating_add(st.margin[3])
+            };
+            let mut by = area.y.saturating_add(st.margin[0]);
             if st.position == PositionV2::Relative {
                 bx = add_i32(bx, st.left.unwrap_or(0));
                 by = add_i32(by, st.top.unwrap_or(0));
@@ -164,13 +185,12 @@ pub(crate) fn layout_node(
                 h: bh.saturating_sub(st.padding[0]).saturating_sub(st.padding[2]),
             };
             if el.tag == "svg" {
-                for cmd in compile_svg_element(ctx.doc, id, inner) { ctx.push_paint(z, cmd); }
+                if inner.w > 0 && inner.h > 0 && ctx.doc.get_attr(id, "aria-hidden") != Some("true") {
+                    for cmd in compile_svg_element(ctx.doc, id, inner) { ctx.push_paint(z, cmd); }
+                }
             } else if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
-                let txt = if !el.value.is_empty() {
-                    el.value.as_str()
-                } else {
-                    ctx.doc.get_attr(id, "placeholder").unwrap_or("")
-                };
+                let txt = if !el.value.is_empty() { el.value.as_str() }
+                    else { ctx.doc.get_attr(id, "placeholder").unwrap_or("") };
                 if !txt.is_empty() {
                     ctx.push_paint(z, PaintCmd::TextRun {
                         x: inner.x, y: inner.y, text: txt.to_string(),

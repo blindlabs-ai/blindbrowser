@@ -115,62 +115,80 @@ pub fn resolve_var_expr(raw: &str, vars: &BTreeMap<String, String>, depth: usize
     let repl = resolve_var_expr(src, vars, depth.saturating_add(1));
     let merged = format!(
         "{}{}{}",
-        raw.get(..pos).unwrap_or(""),
-        repl,
-        after.get(end_i.saturating_add(1)..).unwrap_or("")
+        raw.get(..pos).unwrap_or(""), repl, after.get(end_i.saturating_add(1)..).unwrap_or("")
     );
     resolve_var_expr(&merged, vars, depth.saturating_add(1))
 }
 
+pub(crate) fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
+    let (mut depth, mut start, mut out) = (0usize, 0usize, Vec::new());
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if b == b'(' { depth = depth.saturating_add(1); }
+        else if b == b')' { depth = depth.saturating_sub(1); }
+        else if depth == 0 && ((sep == b' ' && b.is_ascii_whitespace()) || (sep != b' ' && b == sep)) {
+            let tok = s.get(start..i).unwrap_or("").trim();
+            if !tok.is_empty() { out.push(tok); }
+            start = i.saturating_add(1);
+        }
+    }
+    let tail = s.get(start..).unwrap_or("").trim();
+    if !tail.is_empty() { out.push(tail); }
+    out
+}
+
 pub fn eval_length_px(raw: &str, parent_px: u32, font_px: u32, env: &MediaEnv) -> Option<i32> {
     let s = raw.trim();
+    if let Some(inner) = s.strip_prefix("env(").and_then(|t| t.strip_suffix(')')) {
+        let parts = split_top_level(inner, b',');
+        return parts.get(1).and_then(|fb| eval_length_px(fb, parent_px, font_px, env)).or(Some(0));
+    }
+    for (prefix, is_max) in [("max(", true), ("min(", false)] {
+        if let Some(inner) = s.strip_prefix(prefix).and_then(|t| t.strip_suffix(')')) {
+            let it = split_top_level(inner, b',').into_iter()
+                .filter_map(|t| eval_length_px(t, parent_px, font_px, env));
+            return if is_max { it.max() } else { it.min() };
+        }
+    }
+    if let Some(inner) = s.strip_prefix("clamp(").and_then(|t| t.strip_suffix(')')) {
+        let vals: Vec<i32> = split_top_level(inner, b',').into_iter()
+            .filter_map(|t| eval_length_px(t, parent_px, font_px, env))
+            .collect();
+        if vals.len() >= 3 { return Some(vals[1].max(vals[0]).min(vals[2])); }
+    }
     if let Some(inner) = s.strip_prefix("calc(").and_then(|t| t.strip_suffix(')')) {
-        let toks: Vec<&str> = inner.split_whitespace().collect();
+        let toks = split_top_level(inner, b' ');
         let mut acc = eval_length_px(toks.first()?, parent_px, font_px, env)? as f32;
         let mut i: usize = 1;
         while i.saturating_add(1) < toks.len() {
             let (op, rhs_s) = (*toks.get(i)?, *toks.get(i.saturating_add(1))?);
-            let rhs = rhs_s
-                .parse::<f32>()
-                .ok()
+            let rhs = rhs_s.parse::<f32>().ok()
                 .or_else(|| eval_length_px(rhs_s, parent_px, font_px, env).map(|v| v as f32))?;
             acc = match op {
-                "+" => acc + rhs,
-                "-" => acc - rhs,
-                "*" => acc * rhs,
-                "/" if rhs != 0.0 => acc / rhs,
-                _ => acc,
+                "+" => acc + rhs, "-" => acc - rhs, "*" => acc * rhs,
+                "/" if rhs != 0.0 => acc / rhs, _ => acc,
             };
             i = i.saturating_add(2);
         }
         return Some(acc.round() as i32);
     }
-    if let Some(v) = s.strip_suffix("px").and_then(|n| n.trim().parse::<f32>().ok()) {
-        return Some(v.round() as i32);
-    }
-    if let Some(v) = s.strip_suffix("rem").and_then(|n| n.trim().parse::<f32>().ok()) {
-        return Some((v * env.root_font_px as f32).round() as i32);
-    }
-    if let Some(v) = s.strip_suffix("em").and_then(|n| n.trim().parse::<f32>().ok()) {
-        return Some((v * font_px as f32).round() as i32);
-    }
-    if let Some(v) = s.strip_suffix("vw").and_then(|n| n.trim().parse::<f32>().ok()) {
-        return Some((v * env.viewport_w as f32 / 100.0).round() as i32);
-    }
-    if let Some(v) = s.strip_suffix("vh").and_then(|n| n.trim().parse::<f32>().ok()) {
-        return Some((v * env.viewport_h as f32 / 100.0).round() as i32);
-    }
-    if let Some(v) = s.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()) {
-        return Some((v * parent_px as f32 / 100.0).round() as i32);
+    let units: [(&str, f32); 8] = [
+        ("px", 1.0), ("rem", env.root_font_px as f32), ("em", font_px as f32),
+        ("vw", env.viewport_w as f32 / 100.0), ("dvh", env.viewport_h as f32 / 100.0),
+        ("svh", env.viewport_h as f32 / 100.0), ("vh", env.viewport_h as f32 / 100.0),
+        ("%", parent_px as f32 / 100.0),
+    ];
+    for (u, mul) in units {
+        if let Some(v) = s.strip_suffix(u).and_then(|n| n.trim().parse::<f32>().ok()) {
+            return Some((v * mul).round() as i32);
+        }
     }
     s.parse::<f32>().ok().map(|v| v.round() as i32)
 }
 
 pub(crate) fn parse_edges_v2(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> [u32; 4] {
-    let vals: Vec<u32> = raw
-        .split_whitespace()
-        .filter_map(|t| eval_length_px(t, pw, fs, env))
-        .map(|n| n.max(0) as u32)
+    let vals: Vec<u32> = split_top_level(raw, b' ')
+        .into_iter()
+        .filter_map(|t| if t == "auto" { Some(0) } else { eval_length_px(t, pw, fs, env).map(|n| n.max(0) as u32) })
         .collect();
     match vals.as_slice() {
         [a] => [*a, *a, *a, *a],
@@ -181,24 +199,40 @@ pub(crate) fn parse_edges_v2(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> [u3
     }
 }
 
+fn parse_single_track(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> Option<GridTrack> {
+    let t = raw.trim();
+    if let Some(inner) = t.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')')) {
+        let parts = split_top_level(inner, b',');
+        return parts.get(1).or(parts.first()).and_then(|m| parse_single_track(m, pw, fs, env));
+    }
+    if let Some(inner) = t.strip_prefix("fit-content(").and_then(|s| s.strip_suffix(')')) {
+        return parse_single_track(inner, pw, fs, env);
+    }
+    if matches!(t, "auto" | "min-content" | "max-content") { return Some(GridTrack::Fr(100)); }
+    if let Some(f) = t.strip_suffix("fr").and_then(|n| n.trim().parse::<f32>().ok()) {
+        return Some(GridTrack::Fr(((f * 100.0).round() as u32).max(1)));
+    }
+    if let Some(p) = t.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()) {
+        return Some(GridTrack::Pct(p.round().max(0.0) as u32));
+    }
+    eval_length_px(t, pw, fs, env).map(|px| GridTrack::Px(px.max(0) as u32))
+}
+
 pub(crate) fn parse_grid_tracks(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> Vec<GridTrack> {
-    let one = |t: &str| -> Option<GridTrack> {
-        if let Some(f) = t.strip_suffix("fr").and_then(|n| n.parse::<u32>().ok()) {
-            return Some(GridTrack::Fr(f.max(1)));
+    let mut out = Vec::new();
+    for tok in split_top_level(raw, b' ') {
+        if let Some(inner) = tok.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
+            let parts = split_top_level(inner, b',');
+            if parts.len() >= 2 {
+                let cnt = parts[0].trim().parse::<usize>().unwrap_or_else(|_| (pw / 220).max(1).min(4) as usize).min(32);
+                let sub = parse_grid_tracks(parts[1], pw, fs, env);
+                for _ in 0..cnt { out.extend_from_slice(&sub); }
+                continue;
+            }
         }
-        if let Some(p) = t.strip_suffix('%').and_then(|n| n.parse::<u32>().ok()) {
-            return Some(GridTrack::Pct(p));
-        }
-        eval_length_px(t, pw, fs, env).map(|px| GridTrack::Px(px.max(0) as u32))
-    };
-    if let Some((c, tr)) = raw
-        .strip_prefix("repeat(")
-        .and_then(|s| s.strip_suffix(')'))
-        .and_then(|s| s.split_once(','))
-    {
-        if let Some(t) = one(tr.trim()) {
-            return vec![t; c.trim().parse::<usize>().unwrap_or(1).min(32)];
+        if let Some(tr) = parse_single_track(tok, pw, fs, env) {
+            out.push(tr);
         }
     }
-    raw.split_whitespace().filter_map(one).collect()
+    out
 }
