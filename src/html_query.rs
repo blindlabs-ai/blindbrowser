@@ -28,7 +28,11 @@ impl Document {
                 }
             }
             NodeKind::Element(el) => {
-                if depth > 0 && el.tag == "script" {
+                if depth > 0 && matches!(el.tag.as_str(), "script" | "style") {
+                    return;
+                }
+                if el.tag == "style" && node.children.is_empty() && !el.value.is_empty() {
+                    out.push_str(&el.value);
                     return;
                 }
                 for &child in &node.children {

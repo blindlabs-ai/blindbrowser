@@ -42,6 +42,7 @@ mod reg_intrinsics_std;
 mod reg_intrinsics_val;
 mod reg_json;
 mod reg_lex;
+mod reg_mop;
 mod reg_parse_expr;
 mod reg_parse_prim;
 mod reg_parse_stmt;

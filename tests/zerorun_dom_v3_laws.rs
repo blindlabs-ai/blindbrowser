@@ -1,7 +1,7 @@
 //! Counterfactual V3 tests for ZeroRun DOM bridge (`createElement`, `textContent`,
 //! `setAttribute`, `appendChild`, `document.body`), `FuelExhausted` trap, and `PaintCmd::DrawImage`.
 
-use blindbrowser::{BrowserTab, JsPolicy, JsTrap, PaintCmd};
+use blindbrowser::{BrowserTab, Document, JsPolicy, JsTrap, PaintCmd, RegVm};
 
 #[test]
 fn inline_script_dom_mutations_change_layout_scene_counterfactually() {
@@ -98,11 +98,29 @@ fn hostile_infinite_loop_traps_fuel_and_dom_guards_reject_cycles_and_script_tags
     let inf = tab.eval_zerojs("while (true) {}");
     assert_eq!(inf, Err(JsTrap::FuelExhausted));
 
-    // Fresh tab for security guards
+    // Fresh tab for Danger-Model security guards
     let mut tab2 = BrowserTab::new(800, 600);
     let _ = tab2.load_page("https://example.test/", "<body><div id=\"a\"></div></body>", "", JsPolicy::default());
-    let script_tag = tab2.eval_zerojs("document.createElement(\"script\")");
-    assert!(matches!(script_tag, Err(JsTrap::TypeError(_))), "script tag must be blocked: {script_tag:?}");
+    let iframe_tag = tab2.eval_zerojs("document.createElement(\"iframe\")");
+    assert!(matches!(iframe_tag, Err(JsTrap::TypeError(_))), "iframe tag must be blocked: {iframe_tag:?}");
+    let inline_script = tab2.eval_zerojs(
+        "const s = document.createElement(\"script\"); s.textContent = \"document.getElementById('a').textContent = 'PWNED'\"; document.body.appendChild(s); document.getElementById('a').textContent",
+    );
+    assert_eq!(inline_script, Ok(blindbrowser::JsVal::Str(String::new())));
+    let _ = tab2.tick_event_loop(16, 800.0, 600.0, 8_000);
+    let after_tick = tab2.eval_zerojs("document.getElementById('a').textContent");
+    assert!(
+        !matches!(after_tick, Ok(blindbrowser::JsVal::Str(ref s)) if s.contains("PWNED")),
+        "JS-created inline script must never execute: {after_tick:?}"
+    );
+    assert!(
+        !tab2.layout().paint_cmds.iter().any(|c| matches!(c, PaintCmd::TextRun { text, .. } if text.contains("PWNED"))),
+        "JS-created inline script must not paint PWNED"
+    );
+    let mut bare_vm = RegVm::new(JsPolicy::default());
+    let mut bare_doc = Document::empty();
+    let bare_script = bare_vm.eval_ts_with_doc("document.createElement(\"script\")", Some(&mut bare_doc));
+    assert!(matches!(bare_script, Err(JsTrap::TypeError(_))), "bare RegVm script tag must be blocked: {bare_script:?}");
     let cycle = tab2.eval_zerojs("const a = document.getElementById(\"a\"); a.appendChild(a);");
     assert!(matches!(cycle, Err(JsTrap::TypeError(_))), "self-cycle must be blocked: {cycle:?}");
     let xss_attr = tab2.eval_zerojs("const a = document.getElementById(\"a\"); a.setAttribute(\"onclick\", \"alert(1)\")");

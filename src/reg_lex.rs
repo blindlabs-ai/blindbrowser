@@ -4,7 +4,7 @@ use crate::zero_js_ast::JsTrap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TplPiece {
-    Lit(String),
+    Lit { cooked: String, raw: String },
     Expr(String),
 }
 
@@ -14,7 +14,7 @@ pub enum RegTok {
     Switch, Case, Default, Break, Continue, Try, Catch, Finally, Throw,
     Class, Extends, Super, New, This, Async, Await, Typeof, Delete, Void, Instanceof,
     True, False, Null, Undefined,
-    Num(f64), Str(String), Template(Vec<TplPiece>), Ident(String),
+    Num(f64), BigInt(String), Str(String), Template(Vec<TplPiece>), Ident(String),
     PrivateIdent(String), Regex(String, String),
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     Semi, Comma, Dot, Colon, Question, QDot, QQuestion, Arrow, Spread,
@@ -89,11 +89,12 @@ pub fn lex_reg(src: &str) -> Result<(Vec<RegTok>, Vec<bool>), JsTrap> {
                 continue;
             }
             if ch.is_whitespace() || ch == '\u{feff}' { i = i.saturating_add(step); continue; }
-            if ch.is_alphabetic() || ch == '_' || ch == '$' {
-                let start = i;
-                i = read_utf8_ident(src, b, i);
-                push_tok(&mut out, &mut nl_out, kw_or_ident(src.get(start..i).unwrap_or("")), &mut saw_nl);
-                continue;
+            if is_ident_start_char(ch) {
+                if let Some((tok, next)) = read_ident_tok(src, b, i)? {
+                    push_tok(&mut out, &mut nl_out, tok, &mut saw_nl);
+                    i = next;
+                    continue;
+                }
             }
             i = i.saturating_add(step);
             continue;
@@ -122,14 +123,16 @@ pub fn lex_reg(src: &str) -> Result<(Vec<RegTok>, Vec<bool>), JsTrap> {
             i = next;
             continue;
         }
-        if c == b'#'
-            && src.get(i.saturating_add(1)..).and_then(|s| s.chars().next())
-                .is_some_and(|ch| ch.is_alphabetic() || ch == '_' || ch == '$')
-        {
-            let start = i;
-            i = read_utf8_ident(src, b, i.saturating_add(1));
-            push_tok(&mut out, &mut nl_out, RegTok::PrivateIdent(src.get(start..i).unwrap_or("#").to_string()), &mut saw_nl);
-            continue;
+        if c == b'#' {
+            if let Some((ident, next)) = read_ident_slice(src, b, i.saturating_add(1))? {
+                let name = match ident {
+                    IdentSlice::Borrowed(w) => format!("#{}", w),
+                    IdentSlice::Escaped(s) => format!("#{}", s),
+                };
+                push_tok(&mut out, &mut nl_out, RegTok::PrivateIdent(name), &mut saw_nl);
+                i = next;
+                continue;
+            }
         }
         if c == b'"' || c == b'\'' {
             let (s, next) = read_str(src, b, i, c)?;
@@ -146,16 +149,17 @@ pub fn lex_reg(src: &str) -> Result<(Vec<RegTok>, Vec<bool>), JsTrap> {
         if c.is_ascii_digit()
             || (c == b'.' && b.get(i.saturating_add(1)).copied().is_some_and(|x| x.is_ascii_digit()))
         {
-            let (n, next) = read_num(src, b, i)?;
-            push_tok(&mut out, &mut nl_out, RegTok::Num(n), &mut saw_nl);
+            let (tok, next) = read_num(src, b, i)?;
+            push_tok(&mut out, &mut nl_out, tok, &mut saw_nl);
             i = next;
             continue;
         }
-        if is_ident_start(c) {
-            let start = i;
-            i = read_utf8_ident(src, b, i);
-            push_tok(&mut out, &mut nl_out, kw_or_ident(src.get(start..i).unwrap_or("")), &mut saw_nl);
-            continue;
+        if is_ident_start(c) || (c == b'\\' && b.get(i.saturating_add(1)).copied() == Some(b'u')) {
+            if let Some((tok, next)) = read_ident_tok(src, b, i)? {
+                push_tok(&mut out, &mut nl_out, tok, &mut saw_nl);
+                i = next;
+                continue;
+            }
         }
         let (tok, step) = read_op(b, i)?;
         if tok == RegTok::LParen {
@@ -177,8 +181,8 @@ fn prev_ends_expr(prev: Option<&RegTok>, last_rparen_ctrl: bool) -> bool {
         Some(RegTok::RParen) => !last_rparen_ctrl,
         Some(RegTok::Ident(s)) => s != "yield",
         Some(
-            RegTok::PrivateIdent(_) | RegTok::Num(_) | RegTok::Str(_) | RegTok::Template(_)
-            | RegTok::Regex(_, _) | RegTok::True | RegTok::False | RegTok::Null
+            RegTok::PrivateIdent(_) | RegTok::Num(_) | RegTok::BigInt(_) | RegTok::Str(_)
+            | RegTok::Template(_) | RegTok::Regex(_, _) | RegTok::True | RegTok::False | RegTok::Null
             | RegTok::Undefined | RegTok::This | RegTok::Super | RegTok::RBracket
             | RegTok::PlusPlus | RegTok::MinusMinus,
         ) => true,
@@ -186,23 +190,157 @@ fn prev_ends_expr(prev: Option<&RegTok>, last_rparen_ctrl: bool) -> bool {
     }
 }
 
-fn read_utf8_ident(src: &str, b: &[u8], mut i: usize) -> usize {
+enum IdentSlice<'a> {
+    Borrowed(&'a str),
+    Escaped(String),
+}
+
+fn is_ident_start_char(ch: char) -> bool {
+    ch.is_alphabetic()
+        || ch == '_'
+        || ch == '$'
+        || matches!(ch, '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}')
+}
+
+fn is_ident_cont_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+        || ch == '_'
+        || ch == '$'
+        || ch == '\u{200C}'
+        || ch == '\u{200D}'
+        || is_ident_start_char(ch)
+}
+
+fn decode_ident_unicode_escape(
+    src: &str,
+    b: &[u8],
+    esc_pos: usize,
+) -> Result<Option<(char, usize)>, JsTrap> {
+    if b.get(esc_pos).copied() != Some(b'\\') || b.get(esc_pos.saturating_add(1)).copied() != Some(b'u') {
+        return Ok(None);
+    }
+    let next = esc_pos.saturating_add(2);
+    if b.get(next).copied() == Some(b'{') {
+        let hstart = next.saturating_add(1);
+        let mut j = hstart;
+        while j < b.len() && b.get(j).copied().unwrap_or(0) != b'}' {
+            j = j.saturating_add(1);
+        }
+        if j == hstart || b.get(j).copied() != Some(b'}') {
+            return Err(JsTrap::ParseError("bad escape: invalid unicode escape in identifier".to_string()));
+        }
+        let hex = src.get(hstart..j).unwrap_or("");
+        if !hex.bytes().all(|x| x.is_ascii_hexdigit()) {
+            return Err(JsTrap::ParseError("bad escape: invalid unicode escape in identifier".to_string()));
+        }
+        let v = u32::from_str_radix(hex, 16)
+            .map_err(|_| JsTrap::ParseError("bad escape: unicode escape overflow in identifier".to_string()))?;
+        let ch = char::from_u32(v)
+            .ok_or_else(|| JsTrap::ParseError("bad escape: invalid unicode codepoint in identifier".to_string()))?;
+        return Ok(Some((ch, j.saturating_add(1))));
+    }
+    let hi = decode_hex_n(src, next, 4)
+        .ok_or_else(|| JsTrap::ParseError("bad escape: invalid unicode escape in identifier".to_string()))?;
+    let after_hi = next.saturating_add(4);
+    if (0xD800..=0xDBFF).contains(&hi)
+        && b.get(after_hi).copied() == Some(b'\\')
+        && b.get(after_hi.saturating_add(1)).copied() == Some(b'u')
+    {
+        if let Some(lo) = decode_hex_n(src, after_hi.saturating_add(2), 4) {
+            if (0xDC00..=0xDFFF).contains(&lo) {
+                let cp = 0x10000_u32
+                    .saturating_add((hi.saturating_sub(0xD800)) << 10)
+                    .saturating_add(lo.saturating_sub(0xDC00));
+                let ch = char::from_u32(cp)
+                    .ok_or_else(|| JsTrap::ParseError("invalid unicode pair in identifier".to_string()))?;
+                return Ok(Some((ch, after_hi.saturating_add(6))));
+            }
+        }
+    }
+    let ch = char::from_u32(hi)
+        .ok_or_else(|| JsTrap::ParseError("invalid unicode surrogate in identifier".to_string()))?;
+    Ok(Some((ch, after_hi)))
+}
+
+fn read_ident_slice<'a>(
+    src: &'a str,
+    b: &[u8],
+    start: usize,
+) -> Result<Option<(IdentSlice<'a>, usize)>, JsTrap> {
+    let c0 = match b.get(start).copied() {
+        Some(c) => c,
+        None => return Ok(None),
+    };
+    let mut i;
+    let mut escaped: Option<String> = None;
+    if is_ident_start(c0) {
+        i = start.saturating_add(1);
+    } else if c0 >= 0x80 {
+        let ch = src.get(start..).and_then(|s| s.chars().next()).unwrap_or('\0');
+        if !is_ident_start_char(ch) {
+            return Ok(None);
+        }
+        i = start.saturating_add(ch.len_utf8().max(1));
+    } else if c0 == b'\\' && b.get(start.saturating_add(1)).copied() == Some(b'u') {
+        let Some((ch, next)) = decode_ident_unicode_escape(src, b, start)? else {
+            return Ok(None);
+        };
+        if !is_ident_start_char(ch) {
+            return Err(JsTrap::ParseError("invalid unicode identifier start".to_string()));
+        }
+        let mut s = String::new();
+        s.push(ch);
+        escaped = Some(s);
+        i = next;
+    } else {
+        return Ok(None);
+    }
     while i < b.len() {
         let c = b.get(i).copied().unwrap_or(0);
         if is_ident_cont(c) {
+            if let Some(ref mut s) = escaped {
+                s.push(char::from(c));
+            }
             i = i.saturating_add(1);
         } else if c >= 0x80 {
             let ch = src.get(i..).and_then(|s| s.chars().next()).unwrap_or('\0');
-            if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            if is_ident_cont_char(ch) {
+                if let Some(ref mut s) = escaped {
+                    s.push(ch);
+                }
                 i = i.saturating_add(ch.len_utf8().max(1));
             } else {
                 break;
             }
+        } else if c == b'\\' && b.get(i.saturating_add(1)).copied() == Some(b'u') {
+            let Some((ch, next)) = decode_ident_unicode_escape(src, b, i)? else {
+                break;
+            };
+            if !is_ident_cont_char(ch) {
+                return Err(JsTrap::ParseError("invalid unicode identifier continue".to_string()));
+            }
+            let s = escaped.get_or_insert_with(|| src.get(start..i).unwrap_or("").to_string());
+            s.push(ch);
+            i = next;
         } else {
             break;
         }
     }
-    i
+    match escaped {
+        Some(s) => Ok(Some((IdentSlice::Escaped(s), i))),
+        None => Ok(Some((IdentSlice::Borrowed(src.get(start..i).unwrap_or("")), i))),
+    }
+}
+
+fn read_ident_tok(src: &str, b: &[u8], start: usize) -> Result<Option<(RegTok, usize)>, JsTrap> {
+    let Some((slice, next)) = read_ident_slice(src, b, start)? else {
+        return Ok(None);
+    };
+    let tok = match slice {
+        IdentSlice::Borrowed(w) => kw_or_ident(w),
+        IdentSlice::Escaped(s) => RegTok::Ident(s),
+    };
+    Ok(Some((tok, next)))
 }
 
 fn read_regex(src: &str, b: &[u8], start: usize) -> Result<(String, String, usize), JsTrap> {
@@ -517,13 +655,12 @@ fn scan_template_expr_end(
 fn read_template(src: &str, b: &[u8], start: usize) -> Result<(Vec<TplPiece>, usize), JsTrap> {
     let mut pieces = Vec::new();
     let mut lit = String::new();
+    let mut raw_lit = String::new();
     let mut i = start.saturating_add(1);
     while i < b.len() {
         let c = b.get(i).copied().unwrap_or(0);
         if c == b'`' {
-            if !lit.is_empty() || pieces.is_empty() {
-                pieces.push(TplPiece::Lit(lit));
-            }
+            pieces.push(TplPiece::Lit { cooked: lit, raw: raw_lit });
             return Ok((pieces, i.saturating_add(1)));
         }
         if c == b'\\' {
@@ -531,13 +668,37 @@ fn read_template(src: &str, b: &[u8], start: usize) -> Result<(Vec<TplPiece>, us
             if let Some(ch) = ch_opt {
                 lit.push(ch);
             }
+            if let Some(slice) = src.get(i..next) {
+                let mut chars = slice.chars().peekable();
+                while let Some(rc) = chars.next() {
+                    if rc == '\r' {
+                        if chars.peek() == Some(&'\n') {
+                            let _ = chars.next();
+                        }
+                        raw_lit.push('\n');
+                    } else {
+                        raw_lit.push(rc);
+                    }
+                }
+            }
             i = next;
             continue;
         }
+        if c == b'\r' {
+            lit.push('\n');
+            raw_lit.push('\n');
+            i = if b.get(i.saturating_add(1)).copied() == Some(b'\n') {
+                i.saturating_add(2)
+            } else {
+                i.saturating_add(1)
+            };
+            continue;
+        }
         if c == b'$' && b.get(i.saturating_add(1)).copied() == Some(b'{') {
-            if !lit.is_empty() {
-                pieces.push(TplPiece::Lit(std::mem::take(&mut lit)));
-            }
+            pieces.push(TplPiece::Lit {
+                cooked: std::mem::take(&mut lit),
+                raw: std::mem::take(&mut raw_lit),
+            });
             let expr_start = i.saturating_add(2);
             let expr_end = scan_template_expr_end(src, b, expr_start, 0)?;
             pieces.push(TplPiece::Expr(src.get(expr_start..expr_end).unwrap_or("").to_string()));
@@ -546,12 +707,13 @@ fn read_template(src: &str, b: &[u8], start: usize) -> Result<(Vec<TplPiece>, us
         }
         let ch = src.get(i..).and_then(|t| t.chars().next()).unwrap_or('\0');
         lit.push(ch);
+        raw_lit.push(ch);
         i = i.saturating_add(ch.len_utf8().max(1));
     }
     Err(JsTrap::ParseError("unterminated template literal".to_string()))
 }
 
-fn read_num(src: &str, b: &[u8], start: usize) -> Result<(f64, usize), JsTrap> {
+fn read_num(src: &str, b: &[u8], start: usize) -> Result<(RegTok, usize), JsTrap> {
     let mut i = start;
     if b.get(i).copied() == Some(b'0') {
         let p = b.get(i.saturating_add(1)).copied();
@@ -567,24 +729,30 @@ fn read_num(src: &str, b: &[u8], start: usize) -> Result<(f64, usize), JsTrap> {
                 i = i.saturating_add(1);
             }
             let clean: String = src.get(dstart..i).unwrap_or("").chars().filter(|&c| c != '_').collect();
-            if b.get(i).copied() == Some(b'n') {
-                i = i.saturating_add(1);
-            }
             if clean.is_empty() {
                 return Err(JsTrap::ParseError("bad radix num".to_string()));
             }
+            if b.get(i).copied() == Some(b'n') {
+                let pfx = match p {
+                    Some(b'x' | b'X') => "0x",
+                    Some(b'b' | b'B') => "0b",
+                    _ => "0o",
+                };
+                return Ok((RegTok::BigInt(format!("{pfx}{clean}")), i.saturating_add(1)));
+            }
             if let Ok(v) = u64::from_str_radix(&clean, radix) {
-                return Ok((v as f64, i));
+                return Ok((RegTok::Num(v as f64), i));
             }
             let (mut acc, base) = (0.0_f64, f64::from(radix));
             for ch in clean.chars() {
                 let d = ch.to_digit(radix).ok_or_else(|| JsTrap::ParseError("bad radix num".to_string()))?;
                 acc = acc * base + f64::from(d);
             }
-            return Ok((acc, i));
+            return Ok((RegTok::Num(acc), i));
         }
     }
     let mut saw_dot = false;
+    let mut saw_exp = false;
     while i < b.len() {
         let c = b.get(i).copied().unwrap_or(0);
         if c.is_ascii_digit() || c == b'_' {
@@ -604,6 +772,7 @@ fn read_num(src: &str, b: &[u8], start: usize) -> Result<(f64, usize), JsTrap> {
                 break;
             }
         } else if matches!(c, b'e' | b'E') {
+            saw_exp = true;
             i = i.saturating_add(1);
             if matches!(b.get(i).copied(), Some(b'+' | b'-')) {
                 i = i.saturating_add(1);
@@ -614,10 +783,13 @@ fn read_num(src: &str, b: &[u8], start: usize) -> Result<(f64, usize), JsTrap> {
     }
     let clean: String = src.get(start..i).unwrap_or("0").chars().filter(|&c| c != '_').collect();
     if b.get(i).copied() == Some(b'n') {
-        i = i.saturating_add(1);
+        if saw_dot || saw_exp {
+            return Err(JsTrap::ParseError(format!("bad bigint: {clean}n")));
+        }
+        return Ok((RegTok::BigInt(clean), i.saturating_add(1)));
     }
     let n = clean.parse::<f64>().map_err(|_| JsTrap::ParseError(format!("bad num: {clean}")))?;
-    Ok((n, i))
+    Ok((RegTok::Num(n), i))
 }
 
 fn is_ident_start(c: u8) -> bool {

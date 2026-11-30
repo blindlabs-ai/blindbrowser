@@ -1,8 +1,8 @@
 //! Statement parser for ZeroJS/ZeroTS V2 (classes, for..of, for..in, switch, try/catch, modules).
 
 use crate::reg_ast::{
-    ClassField, ClassMethod, PatKey, Pattern, RBinOp, RExpr, RParser, RStmt, RTarget, RUnOp,
-    RichPat, SwitchCase,
+    ClassField, ClassMethod, ClassMethodKind, PatKey, Pattern, RBinOp, RExpr, RParser, RStmt,
+    RTarget, RUnOp, RichPat, SwitchCase,
 };
 use crate::reg_lex::RegTok;
 use crate::reg_parse_expr::{desugar_destr_assign, parse_assign_expr, parse_reg_expr, to_target};
@@ -24,9 +24,10 @@ fn parse_stmt_inner(p: &mut RParser) -> Result<RStmt, JsTrap> {
             parse_export_decl(p)
         }
         RegTok::Ident(_) if matches!(p.peek_n(1), RegTok::Colon) => {
+            let label = p.expect_ident()?;
             let _ = p.bump();
-            let _ = p.bump();
-            parse_stmt_inner(p)
+            let stmt = parse_stmt_inner(p)?;
+            Ok(RStmt::Labeled { label, stmt: Box::new(stmt) })
         }
         RegTok::Let | RegTok::Const | RegTok::Var => parse_var_decl(p),
         RegTok::Async if matches!(p.peek_n(1), RegTok::Function) => {
@@ -75,14 +76,13 @@ fn parse_stmt_inner(p: &mut RParser) -> Result<RStmt, JsTrap> {
         }
         RegTok::Break | RegTok::Continue => {
             let is_break = matches!(p.bump(), RegTok::Break);
-            if !p.nl_before()
-                && matches!(p.peek(), RegTok::Ident(_))
-                && matches!(p.peek_n(1), RegTok::Semi | RegTok::RBrace)
-            {
-                let _ = p.bump();
-            }
+            let label = if !p.nl_before() && matches!(p.peek(), RegTok::Ident(_)) {
+                Some(p.expect_ident()?)
+            } else {
+                None
+            };
             let _ = p.eat(&RegTok::Semi);
-            Ok(if is_break { RStmt::Break } else { RStmt::Continue })
+            Ok(if is_break { RStmt::Break(label) } else { RStmt::Continue(label) })
         }
         RegTok::LBrace => Ok(RStmt::Block(p.parse_block()?)),
         RegTok::Semi => {
@@ -203,6 +203,7 @@ pub(crate) fn parse_pattern_rich(p: &mut RParser) -> Result<RichPat, JsTrap> {
                 let pk = match kexpr {
                     RExpr::Str(s) => PatKey::Static(s),
                     RExpr::Num(n) => PatKey::Static(format!("{n}")),
+                    RExpr::BigInt(s) => PatKey::Static(s),
                     other => PatKey::Dyn(other),
                 };
                 (pk, None)
@@ -210,6 +211,7 @@ pub(crate) fn parse_pattern_rich(p: &mut RParser) -> Result<RichPat, JsTrap> {
                 match p.peek().clone() {
                     RegTok::Str(s) => { let _ = p.bump(); (PatKey::Static(s), None) }
                     RegTok::Num(n) => { let _ = p.bump(); (PatKey::Static(format!("{n}")), None) }
+                    RegTok::BigInt(s) => { let _ = p.bump(); (PatKey::Static(s), None) }
                     RegTok::Ident(_) | RegTok::Default | RegTok::Of | RegTok::In | RegTok::Async => {
                         let k = p.expect_ident()?;
                         (PatKey::Static(k.clone()), Some(k))
@@ -480,17 +482,21 @@ pub(crate) fn parse_class_body(p: &mut RParser) -> Result<(Vec<ClassField>, Vec<
         if is_async {
             let _ = p.bump();
         }
-        let is_accessor = matches!(p.peek(), RegTok::Ident(s) if s == "get" || s == "set")
-            && !matches!(p.peek_n(1), RegTok::LParen | RegTok::Eq | RegTok::Semi | RegTok::RBrace);
-        if is_accessor {
-            let _ = p.bump();
-        }
+        let kind = if !matches!(p.peek_n(1), RegTok::LParen | RegTok::Eq | RegTok::Semi | RegTok::RBrace) {
+            match p.peek() {
+                RegTok::Ident(s) if s == "get" => { let _ = p.bump(); ClassMethodKind::Getter }
+                RegTok::Ident(s) if s == "set" => { let _ = p.bump(); ClassMethodKind::Setter }
+                _ => ClassMethodKind::Normal,
+            }
+        } else {
+            ClassMethodKind::Normal
+        };
         let _ = p.eat(&RegTok::Star);
-        let mname = p.parse_static_prop_key()?;
+        let (mname, computed_key) = p.parse_class_prop_key()?;
         if matches!(p.peek(), RegTok::LParen) {
             let (params, prologue) = p.parse_params()?;
             let body = prepend_stmts(prologue, p.parse_block()?);
-            methods.push(ClassMethod { name: mname, params, body, is_async, is_static });
+            methods.push(ClassMethod { name: mname, computed_key, params, body, is_async, is_static, kind });
         } else {
             let init = if p.eat(&RegTok::Eq) { Some(parse_assign_expr(p)?) } else { None };
             let _ = p.eat(&RegTok::Semi);

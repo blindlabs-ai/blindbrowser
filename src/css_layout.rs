@@ -2,8 +2,9 @@
 
 pub use crate::css_parse::ColorRgba;
 use crate::css_flex::{layout_children_block, LayoutCtx};
+use crate::css_grid_table::css_stack::collect_doc_style_nodes;
 use crate::css_parse::{compute_style, parse_stylesheet, ComputedStyle, CssRule, Display, FlexDir};
-use crate::html_dom::{Document, NodeId, NodeKind};
+use crate::html_dom::{composed_children, Document, NodeId, NodeKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RectU32 {
@@ -111,6 +112,11 @@ pub fn compute_layout(
         combined_css.push_str(block);
         combined_css.push('\n');
     }
+    let extra = collect_doc_style_nodes(doc);
+    if !extra.is_empty() {
+        combined_css.push_str(&extra);
+        combined_css.push('\n');
+    }
     combined_css.push_str(stylesheet);
     let rules = parse_stylesheet(&combined_css);
 
@@ -168,7 +174,7 @@ pub fn measure_text(text: &str, font_size: u32, max_w: u32) -> (u32, u32) {
 struct NodeMeasureFrame<'a> {
     st: ComputedStyle,
     tag: &'a str,
-    children: &'a [NodeId],
+    children: Vec<NodeId>,
     idx: usize,
     avail_w: u32,
     depth: usize,
@@ -218,7 +224,7 @@ fn measure_leaf_or_push<'a>(
             Err(NodeMeasureFrame {
                 st,
                 tag: el.tag.as_str(),
-                children: node.children.as_slice(),
+                children: composed_children(doc, id),
                 idx: 0,
                 avail_w,
                 depth,

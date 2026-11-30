@@ -1,6 +1,6 @@
 //! CSS3 selector specificity, combinators (descendant/child/adjacent), attributes, and pseudos.
 
-use crate::html_dom::{Document, NodeId};
+use crate::html_dom::{shadow_root_ancestor, Document, DomNodeRole, NodeId};
 
 pub type Specificity = (u16, u16, u16);
 
@@ -31,7 +31,7 @@ impl MediaEnv {
 
 pub fn selector_specificity(sel: &str) -> Specificity {
     let (mut ids, mut cls, mut tags) = (0u16, 0u16, 0u16);
-    for raw in sel.split_whitespace().filter(|t| *t != ">" && *t != "+") {
+    for raw in sel.split_whitespace().filter(|t| !matches!(*t, ">" | "+" | "~")) {
         let (bytes, mut i) = (raw.as_bytes(), 0usize);
         while i < bytes.len() {
             match bytes.get(i).copied() {
@@ -39,9 +39,18 @@ pub fn selector_specificity(sel: &str) -> Specificity {
                     ids = ids.saturating_add(1);
                     i = skip_ident(bytes, i.saturating_add(1));
                 }
-                Some(b'.') | Some(b':') => {
+                Some(b'.') => {
                     cls = cls.saturating_add(1);
                     i = skip_ident(bytes, i.saturating_add(1));
+                }
+                Some(b':') => {
+                    let start = if bytes.get(i.saturating_add(1)) == Some(&b':') {
+                        i.saturating_add(2)
+                    } else {
+                        i.saturating_add(1)
+                    };
+                    cls = cls.saturating_add(1);
+                    i = skip_ident(bytes, start);
                 }
                 Some(b'[') => {
                     cls = cls.saturating_add(1);
@@ -105,6 +114,48 @@ pub fn selector_matches_in_scope(
     !parts.is_empty() && match_chain(doc, id, &parts, parts.len().saturating_sub(1), env, scope_root)
 }
 
+fn is_host_compound(s: &str) -> bool {
+    let t = s.trim_start();
+    t == ":host"
+        || t.starts_with(":host(")
+        || t.starts_with(":host.")
+        || t.starts_with(":host#")
+        || t.starts_with(":host[")
+        || t.starts_with(":host:")
+}
+
+fn shadow_host_for_scope(doc: &Document, scope_id: NodeId) -> Option<NodeId> {
+    match doc.node(scope_id).map(|n| n.node_role) {
+        Some(DomNodeRole::ShadowRoot { host, .. }) => Some(host),
+        _ => {
+            if doc.element(scope_id).is_some_and(|el| {
+                matches!(el.tag.as_str(), "#shadow-root" | "shadow-root")
+                    || doc.get_attr(scope_id, "shadowrootmode").is_some()
+                    || doc.get_attr(scope_id, "shadowroot").is_some()
+                    || doc.get_attr(scope_id, "data-shadow-root").is_some()
+            }) {
+                doc.node(scope_id).and_then(|n| n.parent)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn parent_for_chain(
+    doc: &Document,
+    id: NodeId,
+    compound: &str,
+    scope_root: Option<NodeId>,
+) -> Option<NodeId> {
+    if scope_root.is_some() && compound.contains("::slotted(") {
+        if let Some(slot_id) = doc.node(id).and_then(|n| n.assigned_slot) {
+            return doc.node(slot_id).and_then(|n| n.parent);
+        }
+    }
+    doc.node(id).and_then(|n| n.parent)
+}
+
 fn match_chain(
     doc: &Document,
     id: NodeId,
@@ -121,10 +172,16 @@ fn match_chain(
         return true;
     }
     let prev = idx.saturating_sub(1);
+    let prev_compound = parts.get(prev).map(|(_, s)| s.as_str()).unwrap_or("");
     match *comb {
         '>' => {
             if scope_root == Some(id) { return false; }
-            doc.node(id).and_then(|n| n.parent).is_some_and(|p| match_chain(doc, p, parts, prev, env, scope_root))
+            let Some(p) = parent_for_chain(doc, id, compound, scope_root) else { return false };
+            if scope_root == Some(p) && prev == 0 && is_host_compound(prev_compound) {
+                return shadow_host_for_scope(doc, p)
+                    .is_some_and(|host| match_compound(doc, host, prev_compound, env, Some(host)));
+            }
+            match_chain(doc, p, parts, prev, env, scope_root)
         }
         '+' => {
             let mut sib = None;
@@ -149,8 +206,15 @@ fn match_chain(
         }
         _ => {
             if scope_root == Some(id) { return false; }
-            let mut cur = doc.node(id).and_then(|n| n.parent);
+            let mut cur = parent_for_chain(doc, id, compound, scope_root);
             while let Some(p) = cur {
+                if scope_root == Some(p) && prev == 0 && is_host_compound(prev_compound) {
+                    if shadow_host_for_scope(doc, p)
+                        .is_some_and(|host| match_compound(doc, host, prev_compound, env, Some(host)))
+                    {
+                        return true;
+                    }
+                }
                 if match_chain(doc, p, parts, prev, env, scope_root) { return true; }
                 if scope_root == Some(p) { break; }
                 cur = doc.node(p).and_then(|n| n.parent);
@@ -197,9 +261,11 @@ fn match_compound(
                 i = e.saturating_add(1);
             }
             Some(b':') => {
-                let e = skip_ident(bytes, i.saturating_add(1));
-                let p = raw.get(i.saturating_add(1)..e).unwrap_or("").to_ascii_lowercase();
-                if !match_pseudo(doc, id, &p, env, scope_root) { return false; }
+                let is_double = bytes.get(i.saturating_add(1)) == Some(&b':');
+                let start = i.saturating_add(if is_double { 2 } else { 1 });
+                let e = skip_ident(bytes, start);
+                let p = raw.get(start..e).unwrap_or("").to_ascii_lowercase();
+                if !match_pseudo(doc, id, &p, env, scope_root, is_double) { return false; }
                 i = e;
             }
             _ => {
@@ -218,7 +284,22 @@ fn match_pseudo(
     pseudo: &str,
     env: &MediaEnv,
     scope_root: Option<NodeId>,
+    is_double: bool,
 ) -> bool {
+    if is_double {
+        if let Some(arg) = pseudo.strip_prefix("slotted(").and_then(|s| s.strip_suffix(')')) {
+            let Some(slot_id) = doc.node(id).and_then(|n| n.assigned_slot) else {
+                return false;
+            };
+            if let Some(sr) = scope_root {
+                if shadow_root_ancestor(doc, slot_id) != Some(sr) {
+                    return false;
+                }
+            }
+            return match_compound(doc, id, arg.trim(), env, None);
+        }
+        return false;
+    }
     let elem_idx = || -> Option<(usize, usize)> {
         let p = doc.node(doc.node(id)?.parent?)?;
         let elems: Vec<NodeId> = p.children.iter().copied().filter(|&c| doc.element(c).is_some()).collect();

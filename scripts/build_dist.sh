@@ -123,8 +123,8 @@ PY
 fi
 
 mkdir -p "$DIST_DIR"
-TAR_OUT="$DIST_DIR/blindbrowser-v0.3-${ARCH}.tar.zst"
+TAR_OUT="$DIST_DIR/blindbrowser-v0.0.4-${ARCH}.tar.zst"
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
   -C "$STAGE" -cf - zerorun cosmic_bridge blindbrowser bb_media_kernels_zcc | zstd -19 -T0 -q -f -o "$TAR_OUT"
-(cd "$DIST_DIR" && sha256sum "blindbrowser-v0.3-${ARCH}.tar.zst") > "$DIST_DIR/SHA256SUMS.txt"
+(cd "$DIST_DIR" && sha256sum blindbrowser-v0.0.4-*.tar.zst) > "$DIST_DIR/SHA256SUMS.txt"
 echo "OK: $TAR_OUT (zcc=${ZCC_SZ}B in ${DT_MS}ms, blindbrowser=${BB_SZ}B)"

@@ -5,10 +5,10 @@ use crate::reg_ast::{RExpr, RUnOp, TplAst};
 use crate::reg_bytecode::{Inst, RegOp};
 use crate::reg_compile_ctx::{Compiler, LocalSlot, LocalVar};
 use crate::reg_compile_ops::{
-    compile_assign, compile_binary, compile_call, compile_opt_chain, compile_opt_delete,
-    compile_update, has_opt_step,
+    compile_assign, compile_binary, compile_call, compile_call_slots, compile_opt_chain,
+    compile_opt_delete, compile_update, has_opt_step, CALL_SPILL_THRESHOLD,
 };
-use crate::zero_js_ast::{is_forbidden_global, JsTrap};
+use crate::zero_js_ast::JsTrap;
 
 pub(crate) fn compile_expr(
     c: &mut Compiler<'_>,
@@ -33,6 +33,13 @@ pub(crate) fn compile_expr(
             c.emit(Inst::abx(RegOp::LoadConst, dst, k));
             Ok(dst)
         }
+        RExpr::BigInt(s) => {
+            let dst = dst_or_alloc(c, hint)?;
+            let v = crate::reg_vm::parse_bigint(s)?;
+            let k = c.add_bigint_const(v)?;
+            c.emit(Inst::abx(RegOp::LoadConst, dst, k));
+            Ok(dst)
+        }
         RExpr::Str(s) => {
             let dst = dst_or_alloc(c, hint)?;
             let k = c.add_str_const(s)?;
@@ -53,6 +60,19 @@ pub(crate) fn compile_expr(
             Ok(dst)
         }
         RExpr::Template(parts) => compile_template(c, parts, hint),
+        RExpr::TaggedStrings { cooked, raw } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let cooked_exprs: Vec<RExpr> = cooked.iter().cloned().map(RExpr::Str).collect();
+            let raw_exprs: Vec<RExpr> = raw.iter().cloned().map(RExpr::Str).collect();
+            compile_array_items(c, &cooked_exprs, dst)?;
+            let saved = c.cur()?.next_reg;
+            let raw_r = c.alloc_reg()?;
+            compile_array_items(c, &raw_exprs, raw_r)?;
+            let site = c.add_prop_site("raw")?;
+            c.emit_set_prop(dst, raw_r, site);
+            c.cur()?.next_reg = saved;
+            Ok(dst)
+        }
         RExpr::This => {
             let dst = dst_or_alloc(c, hint)?;
             if c.cur()?.is_arrow {
@@ -71,8 +91,10 @@ pub(crate) fn compile_expr(
             }
             Ok(dst)
         }
+        RExpr::NewTarget => emit_spec(c, hint, 4),
+        RExpr::Spread(inner) => compile_expr(c, inner, hint),
         RExpr::Ident(name) => {
-            if is_forbidden_global(name) {
+            if name == "eval" {
                 return Err(JsTrap::DynamicCodeForbidden);
             }
             let fi = c.stack.len().saturating_sub(1);
@@ -94,26 +116,7 @@ pub(crate) fn compile_expr(
         }
         RExpr::Array(items) => {
             let dst = dst_or_alloc(c, hint)?;
-            let cur_next = usize::from(c.cur()?.next_reg);
-            if items.len() <= 8 && cur_next.saturating_add(items.len()) < 216 {
-                let base = c.cur()?.next_reg;
-                for _ in items {
-                    let _ = c.alloc_reg()?;
-                }
-                for (i, item) in items.iter().enumerate() {
-                    compile_expr_into(c, item, base.saturating_add(i as u8))?;
-                }
-                c.emit(Inst::abc(RegOp::NewArr, dst, base, items.len() as u8));
-                c.cur()?.next_reg = base;
-            } else {
-                c.emit(Inst::abc(RegOp::NewArr, dst, 0, 0));
-                for item in items {
-                    let saved = c.cur()?.next_reg;
-                    let er = compile_expr(c, item, None)?;
-                    c.emit(Inst::abc(RegOp::ArrayPush, dst, er, 0));
-                    c.cur()?.next_reg = saved;
-                }
-            }
+            compile_array_items(c, items, dst)?;
             Ok(dst)
         }
         RExpr::Object(entries) => {
@@ -122,8 +125,12 @@ pub(crate) fn compile_expr(
             for (k, v) in entries {
                 let saved = c.cur()?.next_reg;
                 let vr = compile_expr(c, v, None)?;
-                let site = c.add_prop_site(k)?;
-                c.emit_set_prop(dst, vr, site);
+                if k == "__spread__" {
+                    c.emit(Inst::abc(RegOp::ObjectSpread, dst, vr, 0));
+                } else {
+                    let site = c.add_prop_site(k)?;
+                    c.emit_set_prop(dst, vr, site);
+                }
                 c.cur()?.next_reg = saved;
             }
             Ok(dst)
@@ -251,65 +258,83 @@ pub(crate) fn compile_expr(
             compile_update(c, target, *is_inc, *is_prefix, hint)
         }
         RExpr::Prop { obj, prop, optional } => {
-            let dst = dst_or_alloc(c, hint)?;
             let saved = c.cur()?.next_reg;
             let or = compile_expr(c, obj, None)?;
+            let dst = hint.unwrap_or(saved);
             let site = c.add_prop_site(prop)?;
             c.emit_get_prop(dst, or, site, *optional);
-            c.cur()?.next_reg = saved;
+            c.cur()?.next_reg = if hint.is_some() { saved } else { saved.saturating_add(1) };
             Ok(dst)
         }
         RExpr::Index { obj, idx, optional } => {
-            let dst = dst_or_alloc(c, hint)?;
             let saved = c.cur()?.next_reg;
-            let or = compile_expr(c, obj, None)?;
-            let ir = compile_expr(c, idx, None)?;
+            let (or, ir) = if usize::from(saved) >= CALL_SPILL_THRESHOLD {
+                let temp_mark = c.cur()?.temp_top;
+                let oslot = c.alloc_expr_temp_slot()?;
+                let or0 = compile_expr(c, obj, None)?;
+                c.store_local_slot(&oslot, or0)?;
+                c.cur()?.next_reg = saved;
+                let islot = c.alloc_expr_temp_slot()?;
+                let ir0 = compile_expr(c, idx, None)?;
+                c.store_local_slot(&islot, ir0)?;
+                c.cur()?.next_reg = saved;
+                let or = c.load_local_slot(&oslot, None)?;
+                let ir = c.load_local_slot(&islot, None)?;
+                c.cur()?.temp_top = temp_mark;
+                (or, ir)
+            } else {
+                let or = compile_expr(c, obj, None)?;
+                let ir = compile_expr(c, idx, None)?;
+                (or, ir)
+            };
+            let dst = hint.unwrap_or(saved);
             let rop = if *optional { RegOp::GetIndexOpt } else { RegOp::GetIndex };
             c.emit(Inst::abc(rop, dst, or, ir));
-            c.cur()?.next_reg = saved;
+            c.cur()?.next_reg = if hint.is_some() { saved } else { saved.saturating_add(1) };
             Ok(dst)
         }
         RExpr::Call { callee, args, optional } => compile_call(c, callee, args, *optional, hint),
         RExpr::New { callee, args } => {
-            let dst = dst_or_alloc(c, hint)?;
             let base = c.cur()?.next_reg;
-            let ctor_r = c.alloc_reg()?;
-            for _ in args {
-                let _ = c.alloc_reg()?;
+            if args.iter().any(|a| matches!(a, RExpr::Spread(_))) {
+                let ctor_r = compile_expr(c, callee, None)?;
+                let args_r = c.alloc_reg()?;
+                compile_array_items(c, args, args_r)?;
+                let dst = hint.unwrap_or(base);
+                c.emit(Inst::abc(RegOp::NewCallSpread, dst, ctor_r, args_r));
+                c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
+                return Ok(dst);
             }
-            compile_expr_into(c, callee, ctor_r)?;
-            for (i, a) in args.iter().enumerate() {
-                compile_expr_into(c, a, ctor_r.saturating_add((i + 1) as u8))?;
-            }
-            c.emit(Inst::abc(RegOp::NewCall, dst, ctor_r, args.len() as u8));
-            c.cur()?.next_reg = base;
+            let Ok(argc) = u8::try_from(args.len()) else {
+                return Err(JsTrap::RuntimeError("too many call args".to_string()));
+            };
+            let ctor_r = compile_call_slots(c, Some(callee), args)?;
+            let dst = hint.unwrap_or(ctor_r);
+            c.emit(Inst::abc(RegOp::NewCall, dst, ctor_r, argc));
+            c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
             Ok(dst)
         }
         RExpr::SuperCall(args) => {
-            let dst = dst_or_alloc(c, hint)?;
             let base = c.cur()?.next_reg;
-            for _ in args {
-                let _ = c.alloc_reg()?;
-            }
-            for (i, a) in args.iter().enumerate() {
-                compile_expr_into(c, a, base.saturating_add(i as u8))?;
-            }
-            c.emit(Inst::abc(RegOp::SuperCall, dst, base, args.len() as u8));
-            c.cur()?.next_reg = base;
+            let Ok(argc) = u8::try_from(args.len()) else {
+                return Err(JsTrap::RuntimeError("too many call args".to_string()));
+            };
+            let base_r = compile_call_slots(c, None, args)?;
+            let dst = hint.unwrap_or(base_r);
+            c.emit(Inst::abc(RegOp::SuperCall, dst, base_r, argc));
+            c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
             Ok(dst)
         }
         RExpr::SuperMethod { method, args } => {
-            let dst = dst_or_alloc(c, hint)?;
             let base = c.cur()?.next_reg;
-            for _ in args {
-                let _ = c.alloc_reg()?;
-            }
-            for (i, a) in args.iter().enumerate() {
-                compile_expr_into(c, a, base.saturating_add(i as u8))?;
-            }
-            let site = c.add_call_site(method, args.len() as u8, false)?;
-            c.emit_super_method(dst, base, site);
-            c.cur()?.next_reg = base;
+            let Ok(argc) = u8::try_from(args.len()) else {
+                return Err(JsTrap::RuntimeError("too many call args".to_string()));
+            };
+            let base_r = compile_call_slots(c, None, args)?;
+            let dst = hint.unwrap_or(base_r);
+            let site = c.add_call_site(method, argc, false)?;
+            c.emit_super_method(dst, base_r, site);
+            c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
             Ok(dst)
         }
     }
@@ -365,6 +390,36 @@ fn emit_spec(c: &mut Compiler<'_>, hint: Option<u8>, code: u8) -> Result<u8, JsT
     let dst = dst_or_alloc(c, hint)?;
     c.emit(Inst::abc(RegOp::LoadSpec, dst, code, 0));
     Ok(dst)
+}
+
+pub(crate) fn compile_array_items(c: &mut Compiler<'_>, items: &[RExpr], dst: u8) -> Result<(), JsTrap> {
+    let has_spread = items.iter().any(|it| matches!(it, RExpr::Spread(_)));
+    let cur_next = usize::from(c.cur()?.next_reg);
+    if !has_spread && items.len() <= 8 && cur_next.saturating_add(items.len()) < 216 {
+        let base = c.cur()?.next_reg;
+        for _ in items {
+            let _ = c.alloc_reg()?;
+        }
+        for (i, item) in items.iter().enumerate() {
+            compile_expr_into(c, item, base.saturating_add(i as u8))?;
+        }
+        c.emit(Inst::abc(RegOp::NewArr, dst, base, items.len() as u8));
+        c.cur()?.next_reg = base;
+    } else {
+        c.emit(Inst::abc(RegOp::NewArr, dst, 0, 0));
+        for item in items {
+            let saved = c.cur()?.next_reg;
+            if let RExpr::Spread(inner) = item {
+                let er = compile_expr(c, inner, None)?;
+                c.emit(Inst::abc(RegOp::ArraySpread, dst, er, 0));
+            } else {
+                let er = compile_expr(c, item, None)?;
+                c.emit(Inst::abc(RegOp::ArrayPush, dst, er, 0));
+            }
+            c.cur()?.next_reg = saved;
+        }
+    }
+    Ok(())
 }
 
 fn compile_template(

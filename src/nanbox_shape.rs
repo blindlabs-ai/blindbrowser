@@ -51,14 +51,25 @@ pub struct Shape {
     transitions: HashMap<SymId, ShapeId>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum ProtoTier {
+    PrimordialCore,
+    WebIdlIface,
+    #[default]
+    UserCtor,
+}
+
 #[derive(Clone, Debug)]
 pub struct ShapeObj {
     pub shape: ShapeId,
     pub slots: Vec<JsWord>,
     pub frozen: bool,
+    pub sealed: bool,
+    pub non_extensible: bool,
     pub class_id: Option<u32>,
     pub proto: Option<u32>,
     pub sealed_proto: bool,
+    pub proto_tier: ProtoTier,
     pub is_user_proto: bool,
 }
 

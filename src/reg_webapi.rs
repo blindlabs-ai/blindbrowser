@@ -3,6 +3,57 @@
 //! `XMLHttpRequest`, `Promise.finally` wrappers, `Date.now()`, `performance.now()`,
 //! and `requestAnimationFrame`/`cancelAnimationFrame`.
 
+#[path = "webidl_table.rs"]
+mod webidl_table;
+#[path = "webapi_dataview.rs"]
+mod webapi_dataview;
+#[path = "webapi_typed_arrays.rs"]
+mod webapi_typed_arrays;
+#[path = "webapi_media.rs"]
+mod webapi_media;
+#[path = "webapi_platform.rs"]
+mod webapi_platform;
+#[path = "webapi_geom.rs"]
+mod webapi_geom;
+#[path = "webapi_streams_intl.rs"]
+mod webapi_streams_intl;
+
+use webapi_dataview::{
+    cache_ab_for_u8a, call_array_buffer_method, call_data_view_method, init_array_buffer,
+    init_data_view, is_array_buffer_view, throw_range_error,
+};
+use webapi_media::{
+    call_animation_method, call_media_source_method, call_message_channel_method,
+    call_message_port_method, call_source_buffer_method, deliver_message_port_msg,
+    finish_animation_microtask, init_media_source_obj, init_message_channel, is_mse_type_supported,
+    make_animation_obj,
+};
+pub(crate) use webapi_media::take_media_chunks_vm;
+use webapi_typed_arrays::{
+    call_typed_array_method, format_typed_array_str, init_typed_array, ta_meta,
+};
+pub(crate) use webapi_typed_arrays::{
+    get_typed_array_index, set_typed_array_index, webapi_construct_u8a_view,
+    webapi_is_typed_array_kind, webapi_u8a_ctor_prop, webapi_u8a_prop, webapi_u8a_subarray,
+};
+pub(crate) use webapi_geom::make_document_range;
+use webapi_geom::{
+    call_dom_rect_method, call_range_method, init_dom_matrix_obj, init_dom_rect_obj,
+    init_range_obj, make_dom_matrix_from_arg, make_dom_rect_from_obj, make_dom_rect_obj,
+};
+use webapi_platform::{
+    call_blob_method, call_dom_parser_method, call_form_data_method,
+    call_xml_serializer_method, init_blob_obj, init_dom_exception_obj, init_form_data_obj,
+    init_tagged_obj, init_event_subclass,
+};
+use webapi_streams_intl::{
+    call_file_reader_method, call_font_face_method, call_intl_fmt_method,
+    call_offscreen_canvas_method, call_writable_stream_method, call_writable_writer_method,
+    css_escape_impl, css_supports_impl, init_file_reader_obj, init_font_face_obj,
+    init_intl_fmt_obj, init_offscreen_canvas_obj, init_writable_stream,
+    intl_canonical_locales, intl_supported_locales_of, make_intl_formatter,
+};
+
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_bytecode::{CallSite, ClassSpec, Inst, RegOp, RegProto, RegProtoCode, UpvalDesc};
@@ -76,6 +127,76 @@ pub(crate) const CLS_MEDIA_QUERY_LIST: &str = "\x01MediaQueryList";
 pub(crate) const CLS_TEXT_ENC_STREAM: &str = "\x01TextEncoderStream";
 pub(crate) const CLS_TEXT_DEC_STREAM: &str = "\x01TextDecoderStream";
 pub(crate) const CLS_WEBSOCKET: &str = "\x01WebSocket";
+pub(crate) const CLS_RESPONSE: &str = "\x01Response";
+pub(crate) const CLS_REQUEST: &str = "\x01Request";
+pub(crate) const CLS_HISTORY: &str = "\x01History";
+pub(crate) const CLS_TRUSTED_TYPES: &str = "\x01TrustedTypePolicyFactory";
+pub(crate) const CLS_TRUSTED_POLICY: &str = "\x01TrustedTypePolicy";
+pub(crate) const CLS_TRUSTED_HTML: &str = "\x01TrustedHTML";
+pub(crate) const CLS_TRUSTED_SCRIPT: &str = "\x01TrustedScript";
+pub(crate) const CLS_TRUSTED_SCRIPT_URL: &str = "\x01TrustedScriptURL";
+pub(crate) const CLS_MEDIA_SOURCE: &str = "\x01MediaSource";
+pub(crate) const CLS_SOURCE_BUFFER: &str = "\x01SourceBuffer";
+pub(crate) const CLS_SHADOW_ROOT: &str = "\x01ShadowRoot";
+pub(crate) const CLS_CSS_STYLE_SHEET: &str = "\x01CSSStyleSheet";
+pub(crate) const CLS_UI_EVENT: &str = "\x01UIEvent";
+pub(crate) const CLS_MOUSE_EVENT: &str = "\x01MouseEvent";
+pub(crate) const CLS_KEYBOARD_EVENT: &str = "\x01KeyboardEvent";
+pub(crate) const CLS_CDATA_SECTION: &str = "\x01CDATASection";
+pub(crate) const CLS_PROC_INSTR: &str = "\x01ProcessingInstruction";
+pub(crate) const CLS_HTML_SLOT_EL: &str = "\x01HTMLSlotElement";
+pub(crate) const CLS_HTML_TEMPLATE_EL: &str = "\x01HTMLTemplateElement";
+pub(crate) const CLS_ATTR: &str = "\x01Attr";
+pub(crate) const CLS_TREE_WALKER: &str = "\x01TreeWalker";
+pub(crate) const CLS_MESSAGE_CHANNEL: &str = "\x01MessageChannel";
+pub(crate) const CLS_MESSAGE_PORT: &str = "\x01MessagePort";
+pub(crate) const CLS_ANIMATION: &str = "\x01Animation";
+pub(crate) const CLS_DATA_VIEW: &str = "\x01DataView";
+pub(crate) const CLS_BI64_ARR: &str = "\x01BigInt64Array";
+pub(crate) const CLS_BU64_ARR: &str = "\x01BigUint64Array";
+pub(crate) const CLS_BLOB: &str = "\x01Blob";
+pub(crate) const CLS_FILE: &str = "\x01File";
+pub(crate) const CLS_FORM_DATA: &str = "\x01FormData";
+pub(crate) const CLS_DOM_PARSER: &str = "\x01DOMParser";
+pub(crate) const CLS_XML_SERIALIZER: &str = "\x01XMLSerializer";
+pub(crate) const CLS_DOM_EXCEPTION: &str = "\x01DOMException";
+pub(crate) const CLS_DOM_RECT_RO: &str = "\x01DOMRectReadOnly";
+pub(crate) const CLS_DOM_RECT: &str = "\x01DOMRect";
+pub(crate) const CLS_DOM_MATRIX_RO: &str = "\x01DOMMatrixReadOnly";
+pub(crate) const CLS_DOM_MATRIX: &str = "\x01DOMMatrix";
+pub(crate) const CLS_RANGE: &str = "\x01Range";
+pub(crate) const CLS_PERF_OBSERVER: &str = "\x01PerformanceObserver";
+pub(crate) const CLS_PERF_ENTRY: &str = "\x01PerformanceEntry";
+pub(crate) const CLS_WRITABLE_STREAM: &str = "\x01WritableStream";
+pub(crate) const CLS_TRANSFORM_STREAM: &str = "\x01TransformStream";
+pub(crate) const CLS_COMPRESSION_STREAM: &str = "\x01CompressionStream";
+pub(crate) const CLS_DECOMPRESSION_STREAM: &str = "\x01DecompressionStream";
+pub(crate) const CLS_FILE_READER: &str = "\x01FileReader";
+pub(crate) const CLS_OFFSCREEN_CANVAS: &str = "\x01OffscreenCanvas";
+pub(crate) const CLS_FONT_FACE: &str = "\x01FontFace";
+pub(crate) const CLS_CSS: &str = "\x01CSS";
+pub(crate) const CLS_INTL: &str = "\x01Intl";
+pub(crate) const CLS_INTL_DTF: &str = "\x01IntlDateTimeFormat";
+pub(crate) const CLS_INTL_NF: &str = "\x01IntlNumberFormat";
+pub(crate) const CLS_ERROR_EVENT: &str = "\x01ErrorEvent";
+pub(crate) const CLS_FOCUS_EVENT: &str = "\x01FocusEvent";
+pub(crate) const CLS_POINTER_EVENT: &str = "\x01PointerEvent";
+pub(crate) const CLS_INPUT_EVENT: &str = "\x01InputEvent";
+pub(crate) const CLS_WHEEL_EVENT: &str = "\x01WheelEvent";
+pub(crate) const CLS_TOUCH_EVENT: &str = "\x01TouchEvent";
+pub(crate) const CLS_TRANSITION_EVENT: &str = "\x01TransitionEvent";
+pub(crate) const CLS_ANIMATION_EVENT: &str = "\x01AnimationEvent";
+pub(crate) const CLS_HASHCHANGE_EVENT: &str = "\x01HashChangeEvent";
+pub(crate) const CLS_POPSTATE_EVENT: &str = "\x01PopStateEvent";
+pub(crate) const CLS_MESSAGE_EVENT: &str = "\x01MessageEvent";
+pub(crate) const CLS_PROM_REJ_EVENT: &str = "\x01PromiseRejectionEvent";
+pub(crate) const CLS_PROGRESS_EVENT: &str = "\x01ProgressEvent";
+pub(crate) const CLS_CLIPBOARD_EVENT: &str = "\x01ClipboardEvent";
+pub(crate) const CLS_CLOSE_EVENT: &str = "\x01CloseEvent";
+pub(crate) const CLS_STORAGE_EVENT: &str = "\x01StorageEvent";
+
+pub(crate) const KEY_ASYNC_FETCH_FLAG: &str = "\x01async_fetch";
+pub(crate) const KEY_COOP_LOOP_FLAG: &str = "\x01coop_event_loop";
 
 const KEY_KIND: &str = "\x01kind";
 const KEY_CL_ELEM: &str = "\x01cl_elem";
@@ -103,16 +224,66 @@ const KEY_RS_CLOSED: &str = "\x01rs_closed";
 const KEY_RS_ERRORED: &str = "\x01rs_errored";
 const KEY_RS_ERR_VAL: &str = "\x01rs_err_val";
 const KEY_RS_CTRL: &str = "\x01rs_ctrl";
-const KEY_RS_STREAM: &str = "\x01rs_stream";
+pub(super) const KEY_RS_STREAM: &str = "\x01rs_stream";
 const KEY_TA_ARR: &str = "\x01ta_arr";
 const KEY_TA_KIND: &str = "\x01ta_kind";
+const KEY_TA_OFFSET: &str = "\x01ta_offset";
+const KEY_TA_LEN: &str = "\x01ta_len";
+pub(super) const KEY_FD_ENTRIES: &str = "\x01fd_entries";
+const KEY_PO_INSTANCES: &str = "\x01po_instances";
+const KEY_CSS_SUPPORTS_FN: &str = "\x01fn_css_supports";
+const KEY_CSS_ESCAPE_FN: &str = "\x01fn_css_escape";
+const KEY_INTL_GCL_FN: &str = "\x01fn_intl_gcl";
+const KEY_INTL_SLO_FN: &str = "\x01fn_intl_slo";
+const KEY_INTL_DTF_CTOR: &str = "\x01intl_dtf_ctor";
+const KEY_INTL_NF_CTOR: &str = "\x01intl_nf_ctor";
+pub(super) const KEY_INTL_KIND: &str = "\x01intl_kind";
+const KEY_PO_TYPES_ARR: &str = "\x01po_types_arr";
 const KEY_ST_ELEM: &str = "\x01st_elem";
+const KEY_ST_INSTANCES: &str = "\x01st_instances";
+const KEY_ST_LAST_CSS: &str = "\x01st_last_css";
+const KEY_ST_SNAP: &str = "\x01st_snap";
 const KEY_DOC_FONTS: &str = "\x01doc_fonts";
 const KEY_DOC_CUR_SCRIPT: &str = "\x01doc_cur_script";
 const KEY_DOC_IMPL: &str = "\x01doc_impl";
 const KEY_WEAK_MAP_ID: &str = "\x01wm_id";
 const KEY_WEAK_REF_TARGET: &str = "\x01wr_target";
 const KEY_WEAK_SET_ID: &str = "\x01ws_id";
+const KEY_PENDING_FETCH_SEQ: &str = "\x01pending_fetch_seq";
+const KEY_PENDING_FETCH_Q: &str = "\x01pending_fetch_q";
+const KEY_FETCH_WAITERS: &str = "\x01fetch_waiters";
+const KEY_MEDIA_CHUNK_Q: &str = "\x01media_chunk_q";
+const KEY_TRUSTED_TYPES_SINGLETON: &str = "\x01trusted_types_obj";
+const KEY_HISTORY_SINGLETON: &str = "\x01history_obj";
+const KEY_HISTORY_ENTRIES: &str = "\x01history_entries";
+const KEY_HISTORY_INDEX: &str = "\x01history_index";
+const KEY_RESP_U8A: &str = "\x01resp_u8a";
+const KEY_RESP_USED: &str = "\x01resp_used";
+const KEY_TT_VAL: &str = "\x01tt_val";
+const KEY_TT_POLICY_RULES: &str = "\x01tt_rules";
+const KEY_XHR_RESP_HEADERS: &str = "\x01xhr_resp_headers";
+const KEY_OBJECT_URLS: &str = "\x01object_urls";
+const KEY_OBJECT_URL_SEQ: &str = "\x01object_url_seq";
+const KEY_MS_BUFFERS: &str = "\x01ms_buffers";
+const KEY_MS_OWNER: &str = "\x01ms_owner";
+const KEY_SB_MIME: &str = "\x01sb_mime";
+const KEY_SB_TS_OFFSET: &str = "\x01sb_ts_offset";
+const KEY_CSS_SHEET_TEXT: &str = "\x01css_sheet_text";
+const KEY_CSS_RULES: &str = "\x01css_rules";
+const KEY_URL_CREATE_OBJ_FN: &str = "\x01fn_url_create_obj";
+const KEY_URL_REVOKE_OBJ_FN: &str = "\x01fn_url_revoke_obj";
+const KEY_MS_IS_TYPE_FN: &str = "\x01fn_ms_is_type";
+const KEY_AB_IS_VIEW_FN: &str = "\x01fn_ab_is_view";
+const KEY_CE_WAITERS: &str = "\x01ce_waiters";
+const KEY_MO_INSTANCES: &str = "\x01mo_instances";
+const KEY_IO_INSTANCES: &str = "\x01io_instances";
+const KEY_RO_INSTANCES: &str = "\x01ro_instances";
+const KEY_MC_PEER: &str = "\x01mc_peer";
+const KEY_MC_CLOSED: &str = "\x01mc_closed";
+const KEY_MC_STARTED: &str = "\x01mc_started";
+const KEY_MC_DELIVER_FN: &str = "\x01fn_mc_deliver";
+const KEY_ANIM_FINISH_FIRED: &str = "\x01anim_finish_fired";
+const KEY_ANIM_FINISH_FN: &str = "\x01fn_anim_finish";
 
 type WebApiCtorInitFn = fn(&mut RegVm, JsWord, &[JsWord], Option<&mut Document>) -> Result<JsWord, JsTrap>;
 type WebApiMethodFn = fn(&mut RegVm, JsWord, u32, &str, &[JsWord], Option<&mut Document>) -> Result<JsWord, JsTrap>;
@@ -152,7 +323,7 @@ const METHODS_ELEMENT: &[&str] = &[
     "remove", "prepend", "append", "before", "after", "replaceWith",
     "insertAdjacentHTML", "insertAdjacentElement", "insertAdjacentText",
     "scrollIntoView", "scrollTo", "scroll", "getBoundingClientRect", "getClientRects",
-    "setText", "getText", "setValue", "getValue", "setStyle",
+    "setText", "getText", "setValue", "getValue", "setStyle", "animate",
 ];
 const METHODS_HTML_ELEMENT: &[&str] = &["focus", "blur", "click"];
 const METHODS_HTML_MEDIA: &[&str] = &["load", "pause", "play", "canPlayType"];
@@ -164,7 +335,8 @@ const METHODS_DOCUMENT: &[&str] = &[
     "getElementById", "querySelector", "querySelectorAll", "getElementsByTagName",
     "getElementsByClassName", "getElementsByName", "createElement", "createElementNS",
     "createTextNode", "createDocumentFragment", "createComment", "createTreeWalker",
-    "createEvent", "hasFocus", "getSelection", "write", "writeln", "importNode", "adoptNode",
+    "createRange", "createEvent", "hasFocus", "getSelection", "elementFromPoint", "getAnimations",
+    "write", "writeln", "importNode", "adoptNode",
 ];
 const METHODS_WINDOW: &[&str] = &["matchMedia", "getComputedStyle", "scrollTo", "scroll", "scrollBy", "focus", "blur"];
 const METHODS_HEADERS: &[&str] = &["get", "set", "has", "delete", "append", "forEach", "entries", "keys", "values", "getSetCookie"];
@@ -186,11 +358,71 @@ const METHODS_RS_CTRL: &[&str] = &["enqueue", "close", "error"];
 const METHODS_RS_READER: &[&str] = &["read", "releaseLock", "cancel"];
 const METHODS_FONT_FACE_SET: &[&str] = &["add", "delete", "clear", "has", "check", "load"];
 const METHODS_ARRAY_BUF: &[&str] = &["slice"];
-const METHODS_TYPED_ARR: &[&str] = &["slice", "subarray", "set", "forEach", "map", "filter", "reduce", "indexOf", "includes", "join", "fill"];
+const METHODS_TYPED_ARR: &[&str] = &[
+    "slice", "subarray", "set", "forEach", "map", "filter", "reduce",
+    "indexOf", "includes", "join", "fill", "at", "Symbol(Symbol.iterator)",
+];
+const METHODS_DATA_VIEW: &[&str] = &[
+    "getInt8", "getUint8", "getInt16", "getUint16", "getInt32", "getUint32",
+    "getFloat32", "getFloat64", "getBigInt64", "getBigUint64",
+    "setInt8", "setUint8", "setInt16", "setUint16", "setInt32", "setUint32",
+    "setFloat32", "setFloat64", "setBigInt64", "setBigUint64",
+];
+const METHODS_BLOB: &[&str] = &["text", "arrayBuffer", "bytes", "slice", "stream"];
+const METHODS_FORM_DATA: &[&str] = &[
+    "append", "set", "get", "getAll", "has", "delete",
+    "entries", "keys", "values", "forEach", "Symbol(Symbol.iterator)",
+];
+const METHODS_DOM_PARSER: &[&str] = &["parseFromString"];
+const METHODS_XML_SERIALIZER: &[&str] = &["serializeToString"];
+const METHODS_DOM_RECT: &[&str] = &["toJSON"];
+const METHODS_RANGE: &[&str] = &[
+    "setStart", "setEnd", "setStartBefore", "setStartAfter", "setEndBefore", "setEndAfter",
+    "collapse", "selectNode", "selectNodeContents", "cloneRange", "deleteContents",
+    "extractContents", "createContextualFragment", "getBoundingClientRect", "getClientRects",
+];
+const METHODS_INTL_FMT: &[&str] = &["format", "formatToParts", "resolvedOptions"];
+const METHODS_FONT_FACE: &[&str] = &["load"];
+const METHODS_FILE_READER: &[&str] = &[
+    "readAsText", "readAsArrayBuffer", "readAsDataURL", "abort",
+    "addEventListener", "removeEventListener", "dispatchEvent",
+];
+const METHODS_OFFSCREEN_CANVAS: &[&str] = &[
+    "getContext", "convertToBlob", "transferToImageBitmap",
+    "addEventListener", "removeEventListener", "dispatchEvent",
+];
+const METHODS_WRITABLE_STREAM: &[&str] = &["getWriter", "abort", "close"];
 const METHODS_WEAK_MAP: &[&str] = &["get", "set", "has", "delete"];
 const METHODS_WEAK_REF: &[&str] = &["deref"];
 const METHODS_WEAK_SET: &[&str] = &["add", "has", "delete"];
 const METHODS_WEBSOCKET: &[&str] = &["send", "close", "addEventListener", "removeEventListener", "dispatchEvent"];
+const METHODS_RESPONSE: &[&str] = &["text", "json", "arrayBuffer", "bytes", "blob", "clone"];
+const METHODS_HISTORY: &[&str] = &["pushState", "replaceState", "back", "forward", "go"];
+const METHODS_TRUSTED_TYPES: &[&str] = &["createPolicy", "isHTML", "isScript", "isScriptURL", "getAttributeType", "getPropertyType"];
+const METHODS_TRUSTED_POLICY: &[&str] = &["createHTML", "createScript", "createScriptURL"];
+const METHODS_TRUSTED_VALUE: &[&str] = &["toString", "valueOf", "toJSON"];
+const METHODS_SHADOW_ROOT: &[&str] = &["getElementById", "querySelector", "querySelectorAll"];
+const METHODS_HTML_SLOT: &[&str] = &["assignedNodes", "assignedElements"];
+const METHODS_REQUEST: &[&str] = &["text", "json", "arrayBuffer", "bytes", "blob", "clone"];
+const METHODS_MEDIA_SOURCE: &[&str] = &[
+    "addSourceBuffer", "removeSourceBuffer", "endOfStream",
+    "setLiveSeekableRange", "clearLiveSeekableRange",
+    "addEventListener", "removeEventListener", "dispatchEvent",
+];
+const METHODS_SOURCE_BUFFER: &[&str] = &[
+    "appendBuffer", "abort", "remove",
+    "addEventListener", "removeEventListener", "dispatchEvent",
+];
+const METHODS_CSS_STYLE_SHEET: &[&str] = &["replaceSync", "replace", "insertRule", "deleteRule"];
+const METHODS_MESSAGE_PORT: &[&str] = &[
+    "postMessage", "start", "close",
+    "addEventListener", "removeEventListener", "dispatchEvent",
+];
+const METHODS_ANIMATION: &[&str] = &[
+    "cancel", "finish", "pause", "play", "reverse",
+    "updatePlaybackRate", "persist", "commitStyles",
+    "addEventListener", "removeEventListener", "dispatchEvent",
+];
 
 const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "EventTarget", internal_tag: CLS_EVENT_TARGET, parent_global: None, hook_name: "\x01ctor_event_target", argc: 0, check_absent: false, subclass_only: false, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "EventTarget")), proto_methods: METHODS_EVENT_TARGET },
@@ -198,9 +430,16 @@ const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "Element", internal_tag: CLS_ELEMENT, parent_global: Some("Node"), hook_name: "\x01ctor_element", argc: 0, check_absent: false, subclass_only: true, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "Element")), proto_methods: METHODS_ELEMENT },
     WebApiCtorDesc { global_name: "HTMLElement", internal_tag: CLS_HTML_ELEMENT, parent_global: Some("Element"), hook_name: "\x01ctor_html_element", argc: 0, check_absent: false, subclass_only: true, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "HTMLElement")), proto_methods: METHODS_HTML_ELEMENT },
     WebApiCtorDesc { global_name: "DocumentFragment", internal_tag: CLS_DOCUMENT_FRAGMENT, parent_global: Some("Node"), hook_name: "\x01ctor_doc_frag", argc: 0, check_absent: false, subclass_only: false, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "DocumentFragment")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "ShadowRoot", internal_tag: CLS_SHADOW_ROOT, parent_global: Some("DocumentFragment"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_SHADOW_ROOT },
     WebApiCtorDesc { global_name: "CharacterData", internal_tag: CLS_CHARACTER_DATA, parent_global: Some("Node"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_CHARACTER_DATA },
     WebApiCtorDesc { global_name: "Text", internal_tag: CLS_TEXT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_text", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_text), proto_methods: &[] },
     WebApiCtorDesc { global_name: "Comment", internal_tag: CLS_COMMENT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_comment", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_comment), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "CDATASection", internal_tag: CLS_CDATA_SECTION, parent_global: Some("CharacterData"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
+    WebApiCtorDesc { global_name: "ProcessingInstruction", internal_tag: CLS_PROC_INSTR, parent_global: Some("CharacterData"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
+    WebApiCtorDesc { global_name: "Attr", internal_tag: CLS_ATTR, parent_global: Some("Node"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
+    WebApiCtorDesc { global_name: "TreeWalker", internal_tag: CLS_TREE_WALKER, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &["nextNode", "previousNode", "parentNode", "firstChild", "lastChild", "previousSibling", "nextSibling"] },
+    WebApiCtorDesc { global_name: "HTMLSlotElement", internal_tag: CLS_HTML_SLOT_EL, parent_global: Some("HTMLElement"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_HTML_SLOT },
+    WebApiCtorDesc { global_name: "HTMLTemplateElement", internal_tag: CLS_HTML_TEMPLATE_EL, parent_global: Some("HTMLElement"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "Document", internal_tag: CLS_DOCUMENT, parent_global: Some("Node"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_DOCUMENT },
     WebApiCtorDesc { global_name: "HTMLDocument", internal_tag: CLS_HTML_DOCUMENT, parent_global: Some("Document"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "Window", internal_tag: CLS_WINDOW, parent_global: Some("EventTarget"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_WINDOW },
@@ -227,13 +466,16 @@ const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "Date", internal_tag: CLS_DATE, parent_global: None, hook_name: "\x01ctor_date", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_date(vm, inst, args)), proto_methods: &[] },
     WebApiCtorDesc { global_name: "Event", internal_tag: CLS_EVENT, parent_global: None, hook_name: "\x01ctor_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_event_obj(vm, inst, args, false)), proto_methods: METHODS_EVENT },
     WebApiCtorDesc { global_name: "CustomEvent", internal_tag: CLS_CUSTOM_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_custom_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_event_obj(vm, inst, args, true)), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "UIEvent", internal_tag: CLS_UI_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_ui_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_ui_event_obj(vm, inst, args, "UIEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "MouseEvent", internal_tag: CLS_MOUSE_EVENT, parent_global: Some("UIEvent"), hook_name: "\x01ctor_mouse_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_ui_event_obj(vm, inst, args, "MouseEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "KeyboardEvent", internal_tag: CLS_KEYBOARD_EVENT, parent_global: Some("UIEvent"), hook_name: "\x01ctor_keyboard_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_ui_event_obj(vm, inst, args, "KeyboardEvent")), proto_methods: &[] },
     WebApiCtorDesc { global_name: "ReadableStream", internal_tag: CLS_READABLE_STREAM, parent_global: None, hook_name: "\x01ctor_readable_stream", argc: 2, check_absent: true, subclass_only: false, init: Some(init_readable_stream), proto_methods: METHODS_READABLE_STREAM },
     WebApiCtorDesc { global_name: "ReadableStreamDefaultController", internal_tag: CLS_RS_CONTROLLER, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_RS_CTRL },
     WebApiCtorDesc { global_name: "ReadableStreamDefaultReader", internal_tag: CLS_RS_READER, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_RS_READER },
     WebApiCtorDesc { global_name: "FontFaceSet", internal_tag: CLS_FONT_FACE_SET, parent_global: Some("EventTarget"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_FONT_FACE_SET },
-    WebApiCtorDesc { global_name: "ResizeObserver", internal_tag: CLS_RESIZE_OBSERVER, parent_global: None, hook_name: "\x01ctor_observer", argc: 2, check_absent: true, subclass_only: false, init: Some(init_observer_obj), proto_methods: METHODS_OBSERVER },
-    WebApiCtorDesc { global_name: "MutationObserver", internal_tag: CLS_MUTATION_OBSERVER, parent_global: None, hook_name: "\x01ctor_observer", argc: 2, check_absent: true, subclass_only: false, init: Some(init_observer_obj), proto_methods: METHODS_OBSERVER },
-    WebApiCtorDesc { global_name: "IntersectionObserver", internal_tag: CLS_INTERSECTION_OBSERVER, parent_global: None, hook_name: "\x01ctor_observer", argc: 2, check_absent: true, subclass_only: false, init: Some(init_observer_obj), proto_methods: METHODS_OBSERVER },
+    WebApiCtorDesc { global_name: "ResizeObserver", internal_tag: CLS_RESIZE_OBSERVER, parent_global: None, hook_name: "\x01ctor_resize_observer", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, i, a, d| init_observer_kind(vm, i, a, d, "ResizeObserver")), proto_methods: METHODS_OBSERVER },
+    WebApiCtorDesc { global_name: "MutationObserver", internal_tag: CLS_MUTATION_OBSERVER, parent_global: None, hook_name: "\x01ctor_mutation_observer", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, i, a, d| init_observer_kind(vm, i, a, d, "MutationObserver")), proto_methods: METHODS_OBSERVER },
+    WebApiCtorDesc { global_name: "IntersectionObserver", internal_tag: CLS_INTERSECTION_OBSERVER, parent_global: None, hook_name: "\x01ctor_intersection_observer", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, d| init_observer_kind(vm, i, a, d, "IntersectionObserver")), proto_methods: METHODS_OBSERVER },
     WebApiCtorDesc { global_name: "DOMStringMap", internal_tag: CLS_DOM_STRING_MAP, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "CSSStyleDeclaration", internal_tag: CLS_CSS_STYLE_DECL, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_CSS_STYLE },
     WebApiCtorDesc { global_name: "HTMLScriptElement", internal_tag: CLS_HTML_SCRIPT_EL, parent_global: Some("HTMLElement"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
@@ -250,6 +492,61 @@ const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "WeakRef", internal_tag: CLS_WEAK_REF, parent_global: None, hook_name: "\x01ctor_weak_ref", argc: 1, check_absent: true, subclass_only: false, init: Some(init_weak_ref), proto_methods: METHODS_WEAK_REF },
     WebApiCtorDesc { global_name: "WeakSet", internal_tag: CLS_WEAK_SET, parent_global: None, hook_name: "\x01ctor_weak_set", argc: 1, check_absent: true, subclass_only: false, init: Some(init_weak_set), proto_methods: METHODS_WEAK_SET },
     WebApiCtorDesc { global_name: "WebSocket", internal_tag: CLS_WEBSOCKET, parent_global: Some("EventTarget"), hook_name: "\x01ctor_websocket", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_websocket_obj(vm, inst, args)), proto_methods: METHODS_WEBSOCKET },
+    WebApiCtorDesc { global_name: "Response", internal_tag: CLS_RESPONSE, parent_global: None, hook_name: "\x01ctor_response", argc: 2, check_absent: true, subclass_only: false, init: Some(init_response_obj), proto_methods: METHODS_RESPONSE },
+    WebApiCtorDesc { global_name: "Request", internal_tag: CLS_REQUEST, parent_global: None, hook_name: "\x01ctor_request", argc: 2, check_absent: true, subclass_only: false, init: Some(init_request_obj), proto_methods: METHODS_REQUEST },
+    WebApiCtorDesc { global_name: "MediaSource", internal_tag: CLS_MEDIA_SOURCE, parent_global: Some("EventTarget"), hook_name: "\x01ctor_media_source", argc: 0, check_absent: true, subclass_only: false, init: Some(init_media_source_obj), proto_methods: METHODS_MEDIA_SOURCE },
+    WebApiCtorDesc { global_name: "SourceBuffer", internal_tag: CLS_SOURCE_BUFFER, parent_global: Some("EventTarget"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_SOURCE_BUFFER },
+    WebApiCtorDesc { global_name: "CSSStyleSheet", internal_tag: CLS_CSS_STYLE_SHEET, parent_global: None, hook_name: "\x01ctor_css_style_sheet", argc: 1, check_absent: true, subclass_only: false, init: Some(init_css_style_sheet_obj), proto_methods: METHODS_CSS_STYLE_SHEET },
+    WebApiCtorDesc { global_name: "History", internal_tag: CLS_HISTORY, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_HISTORY },
+    WebApiCtorDesc { global_name: "TrustedTypePolicyFactory", internal_tag: CLS_TRUSTED_TYPES, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_TRUSTED_TYPES },
+    WebApiCtorDesc { global_name: "TrustedTypePolicy", internal_tag: CLS_TRUSTED_POLICY, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_TRUSTED_POLICY },
+    WebApiCtorDesc { global_name: "TrustedHTML", internal_tag: CLS_TRUSTED_HTML, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_TRUSTED_VALUE },
+    WebApiCtorDesc { global_name: "TrustedScript", internal_tag: CLS_TRUSTED_SCRIPT, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_TRUSTED_VALUE },
+    WebApiCtorDesc { global_name: "TrustedScriptURL", internal_tag: CLS_TRUSTED_SCRIPT_URL, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_TRUSTED_VALUE },
+    WebApiCtorDesc { global_name: "MessageChannel", internal_tag: CLS_MESSAGE_CHANNEL, parent_global: None, hook_name: "\x01ctor_message_channel", argc: 0, check_absent: true, subclass_only: false, init: Some(|vm, inst, _, _| init_message_channel(vm, inst)), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "MessagePort", internal_tag: CLS_MESSAGE_PORT, parent_global: Some("EventTarget"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_MESSAGE_PORT },
+    WebApiCtorDesc { global_name: "Animation", internal_tag: CLS_ANIMATION, parent_global: Some("EventTarget"), hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_ANIMATION },
+    WebApiCtorDesc { global_name: "DataView", internal_tag: CLS_DATA_VIEW, parent_global: None, hook_name: "\x01ctor_data_view", argc: 3, check_absent: true, subclass_only: false, init: Some(init_data_view), proto_methods: METHODS_DATA_VIEW },
+    WebApiCtorDesc { global_name: "BigInt64Array", internal_tag: CLS_BI64_ARR, parent_global: None, hook_name: "\x01ctor_ta_bi64", argc: 3, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_typed_array(vm, i, a, "BigInt64Array", 8)), proto_methods: METHODS_TYPED_ARR },
+    WebApiCtorDesc { global_name: "BigUint64Array", internal_tag: CLS_BU64_ARR, parent_global: None, hook_name: "\x01ctor_ta_bu64", argc: 3, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_typed_array(vm, i, a, "BigUint64Array", 8)), proto_methods: METHODS_TYPED_ARR },
+    WebApiCtorDesc { global_name: "Blob", internal_tag: CLS_BLOB, parent_global: None, hook_name: "\x01ctor_blob", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_blob_obj(vm, i, a, false)), proto_methods: METHODS_BLOB },
+    WebApiCtorDesc { global_name: "File", internal_tag: CLS_FILE, parent_global: Some("Blob"), hook_name: "\x01ctor_file", argc: 3, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_blob_obj(vm, i, a, true)), proto_methods: METHODS_BLOB },
+    WebApiCtorDesc { global_name: "FormData", internal_tag: CLS_FORM_DATA, parent_global: None, hook_name: "\x01ctor_form_data", argc: 1, check_absent: true, subclass_only: false, init: Some(init_form_data_obj), proto_methods: METHODS_FORM_DATA },
+    WebApiCtorDesc { global_name: "DOMParser", internal_tag: CLS_DOM_PARSER, parent_global: None, hook_name: "\x01ctor_dom_parser", argc: 0, check_absent: true, subclass_only: false, init: Some(|vm, i, _, _| init_tagged_obj(vm, i, "DOMParser")), proto_methods: METHODS_DOM_PARSER },
+    WebApiCtorDesc { global_name: "XMLSerializer", internal_tag: CLS_XML_SERIALIZER, parent_global: None, hook_name: "\x01ctor_xml_serializer", argc: 0, check_absent: true, subclass_only: false, init: Some(|vm, i, _, _| init_tagged_obj(vm, i, "XMLSerializer")), proto_methods: METHODS_XML_SERIALIZER },
+    WebApiCtorDesc { global_name: "DOMException", internal_tag: CLS_DOM_EXCEPTION, parent_global: None, hook_name: "\x01ctor_dom_exception", argc: 2, check_absent: true, subclass_only: false, init: Some(init_dom_exception_obj), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "DOMRectReadOnly", internal_tag: CLS_DOM_RECT_RO, parent_global: None, hook_name: "\x01ctor_dom_rect_ro", argc: 4, check_absent: true, subclass_only: false, init: Some(init_dom_rect_obj), proto_methods: METHODS_DOM_RECT },
+    WebApiCtorDesc { global_name: "DOMRect", internal_tag: CLS_DOM_RECT, parent_global: Some("DOMRectReadOnly"), hook_name: "\x01ctor_dom_rect", argc: 4, check_absent: true, subclass_only: false, init: Some(init_dom_rect_obj), proto_methods: METHODS_DOM_RECT },
+    WebApiCtorDesc { global_name: "DOMMatrixReadOnly", internal_tag: CLS_DOM_MATRIX_RO, parent_global: None, hook_name: "\x01ctor_dom_matrix_ro", argc: 1, check_absent: true, subclass_only: false, init: Some(init_dom_matrix_obj), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "DOMMatrix", internal_tag: CLS_DOM_MATRIX, parent_global: Some("DOMMatrixReadOnly"), hook_name: "\x01ctor_dom_matrix", argc: 1, check_absent: true, subclass_only: false, init: Some(init_dom_matrix_obj), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "Range", internal_tag: CLS_RANGE, parent_global: None, hook_name: "\x01ctor_range", argc: 0, check_absent: true, subclass_only: false, init: Some(init_range_obj), proto_methods: METHODS_RANGE },
+    WebApiCtorDesc { global_name: "PerformanceObserver", internal_tag: CLS_PERF_OBSERVER, parent_global: None, hook_name: "\x01ctor_perf_observer", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, i, a, d| init_observer_kind(vm, i, a, d, "PerformanceObserver")), proto_methods: METHODS_OBSERVER },
+    WebApiCtorDesc { global_name: "PerformanceEntry", internal_tag: CLS_PERF_ENTRY, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
+    WebApiCtorDesc { global_name: "WritableStream", internal_tag: CLS_WRITABLE_STREAM, parent_global: None, hook_name: "\x01ctor_writable_stream", argc: 2, check_absent: true, subclass_only: false, init: Some(init_writable_stream), proto_methods: METHODS_WRITABLE_STREAM },
+    WebApiCtorDesc { global_name: "TransformStream", internal_tag: CLS_TRANSFORM_STREAM, parent_global: None, hook_name: "\x01ctor_transform_stream", argc: 3, check_absent: true, subclass_only: false, init: Some(init_transform_stream), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "CompressionStream", internal_tag: CLS_COMPRESSION_STREAM, parent_global: None, hook_name: "\x01ctor_compression_stream", argc: 1, check_absent: true, subclass_only: false, init: Some(init_transform_stream), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "DecompressionStream", internal_tag: CLS_DECOMPRESSION_STREAM, parent_global: None, hook_name: "\x01ctor_decompression_stream", argc: 1, check_absent: true, subclass_only: false, init: Some(init_transform_stream), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "FileReader", internal_tag: CLS_FILE_READER, parent_global: Some("EventTarget"), hook_name: "\x01ctor_file_reader", argc: 0, check_absent: true, subclass_only: false, init: Some(init_file_reader_obj), proto_methods: METHODS_FILE_READER },
+    WebApiCtorDesc { global_name: "OffscreenCanvas", internal_tag: CLS_OFFSCREEN_CANVAS, parent_global: Some("EventTarget"), hook_name: "\x01ctor_offscreen_canvas", argc: 2, check_absent: true, subclass_only: false, init: Some(init_offscreen_canvas_obj), proto_methods: METHODS_OFFSCREEN_CANVAS },
+    WebApiCtorDesc { global_name: "FontFace", internal_tag: CLS_FONT_FACE, parent_global: None, hook_name: "\x01ctor_font_face", argc: 3, check_absent: true, subclass_only: false, init: Some(init_font_face_obj), proto_methods: METHODS_FONT_FACE },
+    WebApiCtorDesc { global_name: "CSS", internal_tag: CLS_CSS, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
+    WebApiCtorDesc { global_name: "Intl", internal_tag: CLS_INTL, parent_global: None, hook_name: "\x01illegal_ctor", argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
+    WebApiCtorDesc { global_name: "ErrorEvent", internal_tag: CLS_ERROR_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_error_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "ErrorEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "FocusEvent", internal_tag: CLS_FOCUS_EVENT, parent_global: Some("UIEvent"), hook_name: "\x01ctor_focus_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_ui_event_obj(vm, i, a, "FocusEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "PointerEvent", internal_tag: CLS_POINTER_EVENT, parent_global: Some("MouseEvent"), hook_name: "\x01ctor_pointer_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_ui_event_obj(vm, i, a, "PointerEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "InputEvent", internal_tag: CLS_INPUT_EVENT, parent_global: Some("UIEvent"), hook_name: "\x01ctor_input_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_ui_event_obj(vm, i, a, "InputEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "WheelEvent", internal_tag: CLS_WHEEL_EVENT, parent_global: Some("MouseEvent"), hook_name: "\x01ctor_wheel_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_ui_event_obj(vm, i, a, "WheelEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "TouchEvent", internal_tag: CLS_TOUCH_EVENT, parent_global: Some("UIEvent"), hook_name: "\x01ctor_touch_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_ui_event_obj(vm, i, a, "TouchEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "TransitionEvent", internal_tag: CLS_TRANSITION_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_transition_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "TransitionEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "AnimationEvent", internal_tag: CLS_ANIMATION_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_animation_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "AnimationEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "HashChangeEvent", internal_tag: CLS_HASHCHANGE_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_hashchange_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "HashChangeEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "PopStateEvent", internal_tag: CLS_POPSTATE_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_popstate_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "PopStateEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "MessageEvent", internal_tag: CLS_MESSAGE_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_message_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "MessageEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "PromiseRejectionEvent", internal_tag: CLS_PROM_REJ_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_prom_rej_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "PromiseRejectionEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "ProgressEvent", internal_tag: CLS_PROGRESS_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_progress_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "ProgressEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "ClipboardEvent", internal_tag: CLS_CLIPBOARD_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_clipboard_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "ClipboardEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "CloseEvent", internal_tag: CLS_CLOSE_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_close_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "CloseEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "StorageEvent", internal_tag: CLS_STORAGE_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_storage_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "StorageEvent")), proto_methods: &[] },
 ];
 
 const GLOBAL_FN_DESCS: &[GlobalFnDesc] = &[
@@ -291,6 +588,7 @@ const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "Node", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "EventTarget", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "DocumentFragment", call: call_web_node_elem_method },
+    WebApiKindDesc { kind: "ShadowRoot", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "Text", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "Comment", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "DOMImplementation", call: call_dom_implementation_method },
@@ -302,6 +600,33 @@ const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "WeakRef", call: call_weak_ref_method },
     WebApiKindDesc { kind: "WeakSet", call: call_weak_set_method },
     WebApiKindDesc { kind: "WebSocket", call: call_websocket_method },
+    WebApiKindDesc { kind: "Response", call: call_response_method },
+    WebApiKindDesc { kind: "Request", call: call_request_method },
+    WebApiKindDesc { kind: "MediaSource", call: call_media_source_method },
+    WebApiKindDesc { kind: "SourceBuffer", call: call_source_buffer_method },
+    WebApiKindDesc { kind: "CSSStyleSheet", call: call_css_style_sheet_method },
+    WebApiKindDesc { kind: "History", call: call_history_method },
+    WebApiKindDesc { kind: "TrustedTypePolicyFactory", call: call_trusted_types_method },
+    WebApiKindDesc { kind: "TrustedTypePolicy", call: call_trusted_policy_method },
+    WebApiKindDesc { kind: "TrustedHTML", call: call_trusted_value_method },
+    WebApiKindDesc { kind: "TrustedScript", call: call_trusted_value_method },
+    WebApiKindDesc { kind: "TrustedScriptURL", call: call_trusted_value_method },
+    WebApiKindDesc { kind: "MessageChannel", call: call_message_channel_method },
+    WebApiKindDesc { kind: "MessagePort", call: call_message_port_method },
+    WebApiKindDesc { kind: "Animation", call: call_animation_method },
+    WebApiKindDesc { kind: "DataView", call: call_data_view_method },
+    WebApiKindDesc { kind: "Blob", call: call_blob_method },
+    WebApiKindDesc { kind: "FormData", call: call_form_data_method },
+    WebApiKindDesc { kind: "DOMParser", call: call_dom_parser_method },
+    WebApiKindDesc { kind: "XMLSerializer", call: call_xml_serializer_method },
+    WebApiKindDesc { kind: "DOMRect", call: call_dom_rect_method },
+    WebApiKindDesc { kind: "Range", call: call_range_method },
+    WebApiKindDesc { kind: "WritableStream", call: call_writable_stream_method },
+    WebApiKindDesc { kind: "WritableStreamDefaultWriter", call: call_writable_writer_method },
+    WebApiKindDesc { kind: "FileReader", call: call_file_reader_method },
+    WebApiKindDesc { kind: "OffscreenCanvas", call: call_offscreen_canvas_method },
+    WebApiKindDesc { kind: "FontFace", call: call_font_face_method },
+    WebApiKindDesc { kind: "IntlFormatter", call: call_intl_fmt_method },
 ];
 
 pub(crate) fn install_web_apis(vm: &mut RegVm) {
@@ -332,7 +657,16 @@ pub(crate) fn install_web_apis(vm: &mut RegVm) {
         } else {
             push_ctor_proto(vm, desc.hook_name, desc.argc)
         };
-        register_class_global(vm, desc.global_name, desc.internal_tag, desc.parent_global, Some(pid));
+        let parent = desc.parent_global.or_else(|| webidl_table::dag_parent(desc.global_name));
+        register_class_global(vm, desc.global_name, desc.internal_tag, parent, Some(pid));
+    }
+
+    for &(iface, parent) in webidl_table::WEBIDL_DAG {
+        if vm.syms.get(iface).is_some_and(|s| vm.globals.contains_key(&s)) {
+            continue;
+        }
+        let tag = format!("\x01{iface}");
+        register_class_global(vm, iface, &tag, parent, Some(illegal_pid));
     }
 
     for fdesc in GLOBAL_FN_DESCS {
@@ -426,34 +760,40 @@ pub(crate) fn is_singleton_class(vm: &RegVm, cid: u32) -> bool {
     };
     matches!(
         vm.syms.resolve(cls.name),
-        CLS_LOCAL_STORAGE | CLS_SESSION_STORAGE | CLS_PERFORMANCE | CLS_SYS_DISPATCH | CLS_NODE_FILTER | CLS_CUSTOM_ELEMENTS
+        CLS_LOCAL_STORAGE
+            | CLS_SESSION_STORAGE
+            | CLS_PERFORMANCE
+            | CLS_SYS_DISPATCH
+            | CLS_NODE_FILTER
+            | CLS_CUSTOM_ELEMENTS
+            | CLS_CSS
+            | CLS_INTL
     )
 }
 
 pub(crate) fn webapi_class_method_name(vm: &RegVm, cid: u32, name: &str) -> Option<&'static str> {
+    let norm = crate::reg_intrinsics::normalize_builtin_method_name(name);
     let tag = vm.classes.get(cid as usize).map(|c| vm.syms.resolve(c.name))?;
+    if matches!(tag, CLS_INTL_DTF | CLS_INTL_NF) {
+        return METHODS_INTL_FMT.iter().find(|&&m| m == norm).copied();
+    }
     let desc = WEBAPI_CTORS.iter().find(|d| d.internal_tag == tag)?;
-    desc.proto_methods.iter().find(|&&m| m == name).copied()
+    desc.proto_methods.iter().find(|&&m| m == norm).copied()
 }
 
 pub(crate) fn webapi_instanceof(vm: &RegVm, lhs: JsWord, target_cid: u32) -> bool {
     let Some(target_tag) = vm.classes.get(target_cid as usize).map(|c| vm.syms.resolve(c.name)) else {
         return false;
     };
+    let target_name = target_tag.strip_prefix('\x01').unwrap_or(target_tag);
     if lhs.as_elem_id().is_some() {
-        return matches!(
-            target_tag,
-            CLS_HTML_ELEMENT | CLS_ELEMENT | CLS_NODE | CLS_EVENT_TARGET
-        );
+        return webidl_table::dag_inherits("HTMLElement", target_name);
     }
     if lhs.as_host() == Some(HostBuiltin::Document) {
-        return matches!(
-            target_tag,
-            CLS_HTML_DOCUMENT | CLS_DOCUMENT | CLS_NODE | CLS_EVENT_TARGET
-        );
+        return webidl_table::dag_inherits("HTMLDocument", target_name);
     }
     if lhs.as_host() == Some(HostBuiltin::Window) {
-        return matches!(target_tag, CLS_WINDOW | CLS_EVENT_TARGET);
+        return webidl_table::dag_inherits("Window", target_name);
     }
     false
 }
@@ -537,8 +877,100 @@ pub(crate) fn get_class_singleton_prop(vm: &mut RegVm, cid: u32, name: &str) -> 
             "CLOSED" => Some(JsWord::from_int(3)),
             _ => None,
         },
+        CLS_URL => match name {
+            "createObjectURL" => Some(get_or_install_sys_fn(vm, KEY_URL_CREATE_OBJ_FN, "\x01url_create_object_url", 1)),
+            "revokeObjectURL" => Some(get_or_install_sys_fn(vm, KEY_URL_REVOKE_OBJ_FN, "\x01url_revoke_object_url", 1)),
+            _ => None,
+        },
+        CLS_MEDIA_SOURCE => match name {
+            "isTypeSupported" => Some(get_or_install_sys_fn(vm, KEY_MS_IS_TYPE_FN, "\x01ms_is_type_supported", 1)),
+            _ => None,
+        },
+        CLS_ARRAY_BUFFER => match name {
+            "isView" => Some(get_or_install_sys_fn(vm, KEY_AB_IS_VIEW_FN, "\x01ab_is_view", 1)),
+            _ => None,
+        },
+        CLS_F32_ARR | CLS_I32_ARR | CLS_U32_ARR => (name == "BYTES_PER_ELEMENT").then(|| JsWord::from_int(4)),
+        CLS_F64_ARR | CLS_BI64_ARR | CLS_BU64_ARR => (name == "BYTES_PER_ELEMENT").then(|| JsWord::from_int(8)),
+        CLS_I16_ARR | CLS_U16_ARR => (name == "BYTES_PER_ELEMENT").then(|| JsWord::from_int(2)),
+        CLS_I8_ARR | CLS_U8C_ARR => (name == "BYTES_PER_ELEMENT").then(|| JsWord::from_int(1)),
+        CLS_CSS => match name {
+            "supports" => Some(get_or_install_sys_fn(vm, KEY_CSS_SUPPORTS_FN, "\x01css_supports", 2)),
+            "escape" => Some(get_or_install_sys_fn(vm, KEY_CSS_ESCAPE_FN, "\x01css_escape", 1)),
+            _ => None,
+        },
+        CLS_INTL => match name {
+            "DateTimeFormat" => Some(get_or_install_intl_ctor(vm, KEY_INTL_DTF_CTOR, CLS_INTL_DTF, "\x01ctor_intl_dtf")),
+            "NumberFormat" | "Collator" | "PluralRules" | "RelativeTimeFormat"
+            | "Segmenter" | "ListFormat" | "DisplayNames" => {
+                Some(get_or_install_intl_ctor(vm, KEY_INTL_NF_CTOR, CLS_INTL_NF, "\x01ctor_intl_nf"))
+            }
+            "getCanonicalLocales" => Some(get_or_install_sys_fn(vm, KEY_INTL_GCL_FN, "\x01intl_gcl", 1)),
+            _ => None,
+        },
+        CLS_INTL_DTF | CLS_INTL_NF => match name {
+            "supportedLocalesOf" => Some(get_or_install_sys_fn(vm, KEY_INTL_SLO_FN, "\x01intl_slo", 1)),
+            _ => None,
+        },
+        CLS_PERF_OBSERVER => match name {
+            "supportedEntryTypes" => {
+                let sym = vm.syms.intern(KEY_PO_TYPES_ARR);
+                if let Some(&w) = vm.globals.get(&sym) {
+                    Some(w)
+                } else {
+                    let items: Vec<JsWord> = ["mark", "measure", "navigation", "resource"]
+                        .iter()
+                        .map(|s| vm.alloc_str((*s).to_string()))
+                        .collect();
+                    let arr = vm.alloc_arr(items).ok()?;
+                    vm.globals.insert(sym, arr);
+                    Some(arr)
+                }
+            }
+            _ => None,
+        },
         _ => None,
     }
+}
+
+fn get_or_install_intl_ctor(
+    vm: &mut RegVm,
+    cache_key: &str,
+    tag: &str,
+    hook_name: &str,
+) -> JsWord {
+    let sym = vm.syms.intern(cache_key);
+    if let Some(&w) = vm.globals.get(&sym) {
+        return w;
+    }
+    let pid = push_ctor_proto(vm, hook_name, 2);
+    let tag_sym = vm.syms.intern(tag);
+    let cid = vm.classes.len() as u32;
+    vm.classes.push(ClassSpec {
+        name: tag_sym,
+        parent_name: None,
+        ctor_proto: Some(pid),
+        methods: Vec::new(),
+        static_methods: Vec::new(),
+        static_fields_init: None,
+    });
+    let cw = JsWord::from_class_id(cid);
+    vm.globals.insert(sym, cw);
+    cw
+}
+
+fn get_or_install_sys_fn(vm: &mut RegVm, cache_key: &str, hook_name: &str, argc: u8) -> JsWord {
+    let sym = vm.syms.intern(cache_key);
+    if let Some(&w) = vm.globals.get(&sym) {
+        return w;
+    }
+    let sys_cid = ensure_sys_dispatch_class(vm);
+    let pid = push_global_fn_proto(vm, sys_cid, hook_name, argc);
+    let fid = vm.closures.len() as u32;
+    vm.closures.push(RegClosure { proto_id: pid, upvals: Vec::new(), props_obj: None });
+    let fw = JsWord::from_func_id(fid);
+    vm.globals.insert(sym, fw);
+    fw
 }
 
 pub(crate) fn format_webapi_obj(vm: &RegVm, oid: u32) -> Option<String> {
@@ -546,14 +978,14 @@ pub(crate) fn format_webapi_obj(vm: &RegVm, oid: u32) -> Option<String> {
     match kind.as_str() {
         "URL" => get_obj_str_prop(vm, oid, "href"),
         "URLSearchParams" => Some(serialize_usp_obj(vm, oid)),
-        "TypedArray" => {
-            let aid = vm.get_obj_prop_by_name(oid, KEY_TA_ARR)?.as_arr_id()?;
-            let parts: Vec<String> = vm
-                .arrays
-                .get(aid as usize)
-                .map(|a| a.iter().map(|&x| vm.format_word(x)).collect())
-                .unwrap_or_default();
-            Some(parts.join(","))
+        "TypedArray" => format_typed_array_str(vm, oid),
+        "DOMException" => {
+            let n = get_obj_str_prop(vm, oid, "name").unwrap_or_else(|| "Error".to_string());
+            let m = get_obj_str_prop(vm, oid, "message").unwrap_or_default();
+            Some(if m.is_empty() { n } else { format!("{n}: {m}") })
+        }
+        "TrustedHTML" | "TrustedScript" | "TrustedScriptURL" => {
+            get_obj_str_prop(vm, oid, KEY_TT_VAL)
         }
         _ => None,
     }
@@ -626,7 +1058,50 @@ fn try_call_webapi_class(
         } else {
             Err(JsTrap::TypeError(format!("unknown AbortSignal.{name}")))
         }),
-        CLS_CUSTOM_ELEMENTS => Some(call_custom_elements_method(vm, name, args)),
+        CLS_CUSTOM_ELEMENTS => Some(call_custom_elements_method(vm, name, args, doc.as_deref_mut())),
+        CLS_URL => match name {
+            "createObjectURL" => Some(url_create_object_url(vm, args)),
+            "revokeObjectURL" => Some(url_revoke_object_url(vm, args)),
+            _ => None,
+        },
+        CLS_MEDIA_SOURCE => match name {
+            "isTypeSupported" => Some(Ok(JsWord::from_bool(is_mse_type_supported(vm, args.first().copied())))),
+            _ => None,
+        },
+        CLS_ARRAY_BUFFER => match name {
+            "isView" => Some(Ok(JsWord::from_bool(is_array_buffer_view(vm, args.first().copied())))),
+            _ => None,
+        },
+        CLS_CSS => match name {
+            "supports" => Some(Ok(JsWord::from_bool(css_supports_impl(vm, args)))),
+            "escape" => Some(Ok(vm.alloc_str(css_escape_impl(
+                &args.first().map(|&w| vm.format_word(w)).unwrap_or_default(),
+            )))),
+            _ => None,
+        },
+        CLS_INTL => match name {
+            "getCanonicalLocales" => Some(intl_canonical_locales(vm, args.first().copied())),
+            "DateTimeFormat" | "NumberFormat" | "Collator" | "PluralRules"
+            | "RelativeTimeFormat" | "Segmenter" | "ListFormat" | "DisplayNames" => {
+                Some(make_intl_formatter(vm, args, name))
+            }
+            _ => None,
+        },
+        CLS_INTL_DTF | CLS_INTL_NF => match name {
+            "supportedLocalesOf" => Some(intl_supported_locales_of(vm, args.first().copied())),
+            _ => None,
+        },
+        CLS_DOM_RECT | CLS_DOM_RECT_RO => match name {
+            "fromRect" => Some(make_dom_rect_from_obj(vm, args.first().copied())),
+            _ => None,
+        },
+        CLS_DOM_MATRIX | CLS_DOM_MATRIX_RO => match name {
+            "fromMatrix" | "fromFloat32Array" | "fromFloat64Array" => {
+                Some(make_dom_matrix_from_arg(vm, args.first().copied()))
+            }
+            _ => None,
+        },
+        CLS_MESSAGE_CHANNEL | CLS_MESSAGE_PORT | CLS_ANIMATION => None,
         CLS_SYS_DISPATCH => Some(dispatch_sys_call(vm, name, args, doc.as_deref_mut())),
         _ => None,
     };
@@ -655,6 +1130,9 @@ pub(crate) fn try_call_webapi_method(
         }
         return Ok(None);
     }
+    if let Some(eid) = recv.as_elem_id() {
+        return try_call_elem_webapi_method(vm, recv, eid, name, args, doc);
+    }
     let Some(oid) = recv.as_obj_id() else {
         return Ok(None);
     };
@@ -671,6 +1149,229 @@ pub(crate) fn try_call_webapi_method(
     }
     if vm.get_obj_prop_by_name(oid, "__date_ms").is_some() {
         return unwrap_webapi_obj_proto(call_date_ms_method(vm, recv, oid, name, args, doc), name);
+    }
+    Ok(None)
+}
+
+fn collect_assigned_nodes_flat(
+    doc: &Document,
+    slot_id: usize,
+    flatten: bool,
+    out: &mut Vec<usize>,
+) {
+    let mut stack: Vec<(usize, usize)> = vec![(slot_id, 0)];
+    let mut steps: usize = 0;
+    while let Some((nid, depth)) = stack.pop() {
+        if steps >= 4096 {
+            break;
+        }
+        steps = steps.saturating_add(1);
+        let should_expand =
+            depth == 0 || (flatten && crate::html_dom::dom_shadow::is_slot_element(doc, nid));
+        if should_expand {
+            if depth < 32 {
+                for child in doc.slot_assigned_nodes(nid).into_iter().rev() {
+                    stack.push((child, depth.saturating_add(1)));
+                }
+            }
+        } else {
+            out.push(nid);
+        }
+    }
+}
+
+fn try_call_elem_webapi_method(
+    vm: &mut RegVm,
+    recv: JsWord,
+    eid: u32,
+    name: &str,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+) -> Result<Option<JsWord>, JsTrap> {
+    if matches!(
+        name,
+        "\x01ctor_html_element" | "\x01ctor_element" | "\x01ctor_node" | "\x01ctor_event_target"
+    ) {
+        return Ok(Some(recv));
+    }
+    if name == "getContext" {
+        return Ok(Some(JsWord::NULL));
+    }
+    if name == "animate" {
+        return Ok(Some(make_animation_obj(vm, args)?));
+    }
+    let Some(d) = doc.as_deref_mut() else {
+        return Ok(None);
+    };
+    let id = eid as usize;
+    match name {
+        "attachShadow" => {
+            let mode_str = args
+                .first()
+                .and_then(|w| w.as_obj_id())
+                .and_then(|o| get_obj_str_prop(vm, o, "mode"))
+                .unwrap_or_default();
+            let mode = match mode_str.as_str() {
+                "open" => crate::html_dom::dom_shadow::ShadowMode::Open,
+                "closed" => crate::html_dom::dom_shadow::ShadowMode::Closed,
+                _ => return Err(JsTrap::TypeError("attachShadow requires mode 'open' or 'closed'".to_string())),
+            };
+            let sr = d.attach_shadow(id, mode)?;
+            return Ok(Some(JsWord::from_elem_id(sr as u32)));
+        }
+        "assignedNodes" | "assignedElements" => {
+            let flatten = args
+                .first()
+                .and_then(|w| w.as_obj_id())
+                .and_then(|o| vm.get_obj_prop_by_name(o, "flatten"))
+                .is_some_and(|w| vm.is_truthy(w));
+            let mut nodes = Vec::new();
+            collect_assigned_nodes_flat(d, id, flatten, &mut nodes);
+            if name == "assignedElements" {
+                nodes.retain(|&nid| d.element(nid).is_some());
+            }
+            let words: Vec<JsWord> = nodes.into_iter().map(|nid| JsWord::from_elem_id(nid as u32)).collect();
+            return Ok(Some(vm.alloc_arr(words)?));
+        }
+        "getElementById" => {
+            let target_id = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            if target_id.is_empty() {
+                return Ok(Some(JsWord::NULL));
+            }
+            let mut stack = vec![id];
+            let mut visited: usize = 0;
+            while let Some(nid) = stack.pop() {
+                if visited >= 65_536 {
+                    break;
+                }
+                visited = visited.saturating_add(1);
+                if nid != id && d.element(nid).is_some_and(|e| e.id == target_id) {
+                    return Ok(Some(JsWord::from_elem_id(nid as u32)));
+                }
+                if let Some(node) = d.node(nid) {
+                    for &cid in node.children.iter().rev() {
+                        stack.push(cid);
+                    }
+                }
+            }
+            return Ok(Some(JsWord::NULL));
+        }
+        "cloneNode" => {
+            let deep = args.first().is_some_and(|&w| vm.is_truthy(w));
+            let cloned = d.clone_node(id, deep)?;
+            if !d.custom_elements.is_empty() {
+                crate::html_dom::dom_shadow::upgrade_subtree_custom_elements(d, cloned);
+                let _ = flush_ce_reactions(vm, d)?;
+            }
+            return Ok(Some(JsWord::from_elem_id(cloned as u32)));
+        }
+        _ => {}
+    }
+    if !d.custom_elements.is_empty() {
+        if !d.custom_elements.events().is_empty() {
+            let _ = flush_ce_reactions(vm, d)?;
+        }
+        let ce_res = match name {
+            "appendChild" => {
+                let cid = args
+                    .first()
+                    .and_then(|w| w.as_elem_id())
+                    .ok_or_else(|| JsTrap::TypeError("appendChild requires Element".to_string()))?
+                    as usize;
+                let mut cur = Some(id);
+                let mut hops: usize = 0;
+                while let Some(nid) = cur {
+                    if nid == cid {
+                        return Err(JsTrap::TypeError("appendChild cycle detected".to_string()));
+                    }
+                    hops = hops.saturating_add(1);
+                    if hops >= 512 {
+                        break;
+                    }
+                    cur = d.node(nid).and_then(|n| n.parent);
+                }
+                let _ = d.append_child(id, cid);
+                Some(JsWord::from_elem_id(cid as u32))
+            }
+            "insertBefore" => {
+                let new_id = args
+                    .first()
+                    .and_then(|w| w.as_elem_id())
+                    .ok_or_else(|| JsTrap::TypeError("insertBefore requires Element".to_string()))?
+                    as usize;
+                let ref_id = args.get(1).and_then(|w| w.as_elem_id()).map(|x| x as usize);
+                let _ = d.insert_before(id, new_id, ref_id)?;
+                Some(JsWord::from_elem_id(new_id as u32))
+            }
+            "removeChild" => {
+                let cid = args
+                    .first()
+                    .and_then(|w| w.as_elem_id())
+                    .ok_or_else(|| JsTrap::TypeError("removeChild requires Element".to_string()))?
+                    as usize;
+                let _ = d.remove_child(id, cid)?;
+                Some(JsWord::from_elem_id(cid as u32))
+            }
+            "replaceChild" => {
+                let new_id = args
+                    .first()
+                    .and_then(|w| w.as_elem_id())
+                    .ok_or_else(|| JsTrap::TypeError("replaceChild requires Element".to_string()))?
+                    as usize;
+                let old_id = args
+                    .get(1)
+                    .and_then(|w| w.as_elem_id())
+                    .ok_or_else(|| JsTrap::TypeError("replaceChild requires old Element".to_string()))?
+                    as usize;
+                let _ = d.replace_child(id, new_id, old_id)?;
+                Some(JsWord::from_elem_id(old_id as u32))
+            }
+            "setAttribute" => {
+                let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+                let a1 = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
+                Some(JsWord::from_bool(d.set_attr(id, &a0, &a1)))
+            }
+            "removeAttribute" => {
+                let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+                let _ = d.remove_attr(id, &a0);
+                Some(JsWord::UNDEFINED)
+            }
+            "toggleAttribute" => {
+                let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+                let exists = d.has_attr(id, &a0);
+                let force = args.get(1).copied().filter(|&w| w != JsWord::UNDEFINED).map(|w| vm.is_truthy(w));
+                let want = force.unwrap_or(!exists);
+                if want && !exists {
+                    let _ = d.set_attr(id, &a0, "");
+                } else if !want && exists {
+                    let _ = d.remove_attr(id, &a0);
+                }
+                Some(JsWord::from_bool(want))
+            }
+            "remove" => {
+                if let Some(pid) = d.node(id).and_then(|n| n.parent) {
+                    let _ = d.remove_child(pid, id);
+                }
+                Some(JsWord::UNDEFINED)
+            }
+            "setText" => {
+                let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+                Some(JsWord::from_bool(d.set_text_content(id, &a0)))
+            }
+            _ => None,
+        };
+        if let Some(res) = ce_res {
+            let _ = flush_ce_reactions(vm, d)?;
+            return Ok(Some(res));
+        }
+        if let Some(tag) = d.element(id).map(|e| e.tag.clone()) {
+            let ce_key = format!("{KEY_CE_PREFIX}{tag}");
+            if let Some(ctor) = vm.syms.get(&ce_key).and_then(|s| vm.globals.get(&s)).copied() {
+                if let Some(res) = try_invoke_ce_method(vm, ctor, recv, name, args, d)? {
+                    return Ok(Some(res));
+                }
+            }
+        }
     }
     Ok(None)
 }
@@ -940,6 +1641,18 @@ fn dispatch_sys_call(
             let eid = args.first().and_then(|w| w.as_elem_id()).unwrap_or(0);
             make_or_get_css_style(vm, eid, doc.as_deref())
         }
+        "\x01url_create_object_url" => url_create_object_url(vm, args),
+        "\x01url_revoke_object_url" => url_revoke_object_url(vm, args),
+        "\x01ms_is_type_supported" => Ok(JsWord::from_bool(is_mse_type_supported(vm, args.first().copied()))),
+        "\x01ab_is_view" => Ok(JsWord::from_bool(is_array_buffer_view(vm, args.first().copied()))),
+        "\x01css_supports" => Ok(JsWord::from_bool(css_supports_impl(vm, args))),
+        "\x01css_escape" => Ok(vm.alloc_str(css_escape_impl(
+            &args.first().map(|&w| vm.format_word(w)).unwrap_or_default(),
+        ))),
+        "\x01intl_gcl" => intl_canonical_locales(vm, args.first().copied()),
+        "\x01intl_slo" => intl_supported_locales_of(vm, args.first().copied()),
+        "\x01mc_deliver" => deliver_message_port_msg(vm, args, doc),
+        "\x01anim_finish_cb" => finish_animation_microtask(vm, args, doc),
         _ => Err(JsTrap::TypeError(format!("unknown sys dispatch {name}"))),
     }
 }
@@ -983,6 +1696,14 @@ fn dispatch_ctor_hook(
 ) -> Result<JsWord, JsTrap> {
     if name == "\x01illegal_ctor" {
         return Err(JsTrap::TypeError("Illegal constructor".to_string()));
+    }
+    if name == "\x01ctor_intl_dtf" {
+        ensure_inst_proto(vm, inst)?;
+        return init_intl_fmt_obj(vm, inst, args, "DateTimeFormat");
+    }
+    if name == "\x01ctor_intl_nf" {
+        ensure_inst_proto(vm, inst)?;
+        return init_intl_fmt_obj(vm, inst, args, "NumberFormat");
     }
     for desc in WEBAPI_CTORS {
         if desc.hook_name == name {
@@ -1464,6 +2185,56 @@ fn call_url_method(vm: &mut RegVm, oid: u32, name: &str) -> Result<JsWord, JsTra
     }
 }
 
+fn url_create_object_url(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, JsTrap> {
+    let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+    if target.is_nullish() {
+        return Err(JsTrap::TypeError("URL.createObjectURL requires an object".to_string()));
+    }
+    let seq_sym = vm.syms.intern(KEY_OBJECT_URL_SEQ);
+    let next_seq = vm
+        .globals
+        .get(&seq_sym)
+        .and_then(|w| w.as_int())
+        .unwrap_or(0)
+        .saturating_add(1);
+    vm.globals.insert(seq_sym, JsWord::from_int(next_seq));
+    let origin = url_origin(&vm.page_url).unwrap_or("https://blindlabs.invalid");
+    let blob_url = format!("blob:{origin}/{next_seq}");
+    let aid = ensure_global_arr_id(vm, KEY_OBJECT_URLS)?;
+    let uw = vm.alloc_str(blob_url);
+    let pair = vm.alloc_arr(vec![uw, target])?;
+    if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+        arr.push(pair);
+    }
+    Ok(uw)
+}
+
+fn url_revoke_object_url(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, JsTrap> {
+    let target_url = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+    if let Some(aid) = vm.syms.get(KEY_OBJECT_URLS).and_then(|s| vm.globals.get(&s)).and_then(|w| w.as_arr_id()) {
+        let kept: Vec<JsWord> = vm
+            .arrays
+            .get(aid as usize)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .copied()
+                    .filter(|&p| {
+                        p.as_arr_id()
+                            .and_then(|pid| vm.arrays.get(pid as usize))
+                            .and_then(|pair| pair.first())
+                            .is_none_or(|&k| vm.format_word(k) != target_url)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+            *arr = kept;
+        }
+    }
+    Ok(JsWord::UNDEFINED)
+}
+
 fn init_usp_obj(
     vm: &mut RegVm,
     inst: JsWord,
@@ -1848,12 +2619,17 @@ fn call_text_encoder_method(
         }
         "encodeInto" => {
             let text = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-            let Some(uid) = args.get(1).and_then(|w| w.as_u8a_id()) else {
+            let dst_arg = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+            let (uid, lo, hi) = if let Some(uid) = dst_arg.as_u8a_id() {
+                (uid, 0usize, vm.u8arrays.get(uid as usize).map_or(0, Vec::len))
+            } else if let Some(oid) = dst_arg.as_obj_id().filter(|&o| webapi_is_typed_array_kind(vm, JsWord::from_obj_id(o), "Uint8Array")) {
+                obj_view_span(vm, oid).ok_or_else(|| JsTrap::TypeError("encodeInto requires Uint8Array destination".to_string()))?
+            } else {
                 return Err(JsTrap::TypeError("encodeInto requires Uint8Array destination".to_string()));
             };
             let mut read: usize = 0;
             let mut written: usize = 0;
-            if let Some(dst) = vm.u8arrays.get_mut(uid as usize) {
+            if let Some(dst) = vm.u8arrays.get_mut(uid as usize).and_then(|v| v.get_mut(lo..hi)) {
                 for ch in text.chars() {
                     let mut buf = [0u8; 4];
                     let enc = ch.encode_utf8(&mut buf).as_bytes();
@@ -1921,13 +2697,15 @@ fn call_text_decoder_method(
     };
     let bytes: Vec<u8> = if let Some(uid) = input.as_u8a_id() {
         vm.u8arrays.get(uid as usize).cloned().unwrap_or_default()
+    } else if let Some((uid, lo, hi)) = input.as_obj_id().and_then(|o| obj_view_span(vm, o)) {
+        vm.u8arrays.get(uid as usize).and_then(|v| v.get(lo..hi)).unwrap_or(&[]).to_vec()
     } else if let Some(aid) = input.as_arr_id() {
         vm.arrays
             .get(aid as usize)
             .map(|a| a.iter().map(|&w| (vm.to_num(w) as i32 & 0xFF) as u8).collect())
             .unwrap_or_default()
     } else {
-        return Err(JsTrap::TypeError("TextDecoder.decode requires Uint8Array".to_string()));
+        return Err(JsTrap::TypeError("TextDecoder.decode requires ArrayBufferView".to_string()));
     };
 
     let encoding = get_obj_str_prop(vm, oid, "encoding").unwrap_or_else(|| "utf-8".to_string());
@@ -2057,9 +2835,24 @@ fn call_xhr_method(
             let is_same_origin_fixture = (vm.fixtures.contains_key(&clean) || vm.fixtures.contains_key(&raw))
                 && url_origin(&vm.page_url).is_some_and(|orig| url_origin(&clean) == Some(orig));
             if !vm.policy.net.allowed_hosts.is_empty()
-                || (vm.fetch_hook.is_none() && !is_same_origin_fixture)
+                || (vm.fetch_hook.is_none() && !is_async_fetch_mode(vm) && !is_same_origin_fixture)
             {
                 let _ = check_egress_url(&clean, &vm.policy.net)?;
+            }
+            let has_fix = vm.fixtures.contains_key(&clean) || vm.fixtures.contains_key(&raw);
+            if !has_fix && vm.fetch_hook.is_none() && is_async_fetch_mode(vm) {
+                let method = get_obj_str_prop(vm, oid, KEY_XHR_METHOD).unwrap_or_else(|| "GET".to_string());
+                let mut req_headers = Vec::new();
+                if let Some(mid) = vm.get_obj_prop_by_name(oid, KEY_XHR_HEADERS).and_then(|w| w.as_map_id()) {
+                    if let Some(entries) = vm.maps.get(mid as usize) {
+                        for &(kw, vw) in entries {
+                            req_headers.push((vm.format_word(kw), vm.format_word(vw)));
+                        }
+                    }
+                }
+                let body = args.first().copied().map(|w| word_to_body_bytes(vm, w)).unwrap_or_default();
+                let _id = enqueue_fetch_request(vm, &clean, &method, req_headers, body, None, Some(recv))?;
+                return Ok(JsWord::UNDEFINED);
             }
             let outcome: Result<String, String> =
                 if let Some(fix) = vm.fixtures.get(&clean).or_else(|| vm.fixtures.get(&raw)).cloned() {
@@ -2100,8 +2893,16 @@ fn call_xhr_method(
         "getResponseHeader" => {
             let h = args.first().map(|&w| vm.format_word(w).to_ascii_lowercase()).unwrap_or_default();
             let done = vm.get_obj_prop_by_name(oid, "readyState").and_then(|w| w.as_int()) == Some(4);
+            if !done {
+                return Ok(JsWord::NULL);
+            }
+            if let Some(h_oid) = vm.get_obj_prop_by_name(oid, KEY_XHR_RESP_HEADERS).and_then(|w| w.as_obj_id()) {
+                let entries = read_headers_entries(vm, h_oid);
+                let matched: Vec<String> = entries.into_iter().filter(|(k, _)| k == &h).map(|(_, v)| v).collect();
+                return Ok(if matched.is_empty() { JsWord::NULL } else { vm.alloc_str(matched.join(", ")) });
+            }
             let ok = vm.get_obj_prop_by_name(oid, "status").and_then(|w| w.as_int()) == Some(200);
-            if done && ok && h == "content-type" {
+            if ok && h == "content-type" {
                 Ok(vm.alloc_str("text/plain; charset=utf-8".to_string()))
             } else {
                 Ok(JsWord::NULL)
@@ -2109,8 +2910,22 @@ fn call_xhr_method(
         }
         "getAllResponseHeaders" => {
             let done = vm.get_obj_prop_by_name(oid, "readyState").and_then(|w| w.as_int()) == Some(4);
+            if !done {
+                return Ok(vm.alloc_str(String::new()));
+            }
+            if let Some(h_oid) = vm.get_obj_prop_by_name(oid, KEY_XHR_RESP_HEADERS).and_then(|w| w.as_obj_id()) {
+                let entries = read_headers_entries(vm, h_oid);
+                let mut out = String::new();
+                for (k, v) in entries {
+                    out.push_str(&k);
+                    out.push_str(": ");
+                    out.push_str(&v);
+                    out.push_str("\r\n");
+                }
+                return Ok(vm.alloc_str(out));
+            }
             let ok = vm.get_obj_prop_by_name(oid, "status").and_then(|w| w.as_int()) == Some(200);
-            let out = if done && ok { "content-type: text/plain; charset=utf-8\r\n" } else { "" };
+            let out = if ok { "content-type: text/plain; charset=utf-8\r\n" } else { "" };
             Ok(vm.alloc_str(out.to_string()))
         }
         "addEventListener" => mutate_xhr_listener(vm, recv, oid, args, true),
@@ -2517,7 +3332,7 @@ fn alloc_web_obj(vm: &mut RegVm, global_name: &str, kind: &str) -> Result<JsWord
     Ok(obj)
 }
 
-fn init_event_obj(
+pub(super) fn init_event_obj(
     vm: &mut RegVm,
     inst: JsWord,
     args: &[JsWord],
@@ -2569,6 +3384,103 @@ fn init_event_obj(
     Ok(inst)
 }
 
+fn init_ui_event_obj(
+    vm: &mut RegVm,
+    inst: JsWord,
+    args: &[JsWord],
+    kind_name: &str,
+) -> Result<JsWord, JsTrap> {
+    let _ = init_event_obj(vm, inst, args, false)?;
+    let init_oid = args.get(1).and_then(|w| w.as_obj_id());
+    let num_opt = |vm: &RegVm, k: &str, def: i32| -> JsWord {
+        init_oid
+            .and_then(|o| vm.get_obj_prop_by_name(o, k))
+            .filter(|&w| !w.is_nullish())
+            .map_or(JsWord::from_int(def), |w| JsWord::from_num(vm.to_num(w)))
+    };
+    let bool_opt = |vm: &RegVm, k: &str| -> JsWord {
+        JsWord::from_bool(
+            init_oid
+                .and_then(|o| vm.get_obj_prop_by_name(o, k))
+                .is_some_and(|w| vm.is_truthy(w)),
+        )
+    };
+    vm.set_obj_prop_name(inst, "detail", num_opt(vm, "detail", 0))?;
+    vm.set_obj_prop_name(inst, "view", JsWord::NULL)?;
+    if matches!(kind_name, "MouseEvent" | "PointerEvent" | "WheelEvent") {
+        for k in ["clientX", "clientY", "screenX", "screenY", "pageX", "pageY", "button", "buttons"] {
+            vm.set_obj_prop_name(inst, k, num_opt(vm, k, 0))?;
+        }
+        for k in ["ctrlKey", "shiftKey", "altKey", "metaKey"] {
+            vm.set_obj_prop_name(inst, k, bool_opt(vm, k))?;
+        }
+        if kind_name == "PointerEvent" {
+            vm.set_obj_prop_name(inst, "pointerId", num_opt(vm, "pointerId", 1))?;
+            vm.set_obj_prop_name(inst, "width", num_opt(vm, "width", 1))?;
+            vm.set_obj_prop_name(inst, "height", num_opt(vm, "height", 1))?;
+            vm.set_obj_prop_name(inst, "pressure", num_opt(vm, "pressure", 0))?;
+            let pt = init_oid
+                .and_then(|o| vm.get_obj_prop_by_name(o, "pointerType"))
+                .filter(|&w| !w.is_nullish())
+                .map(|w| vm.format_word(w))
+                .unwrap_or_default();
+            let ptw = vm.alloc_str(pt);
+            vm.set_obj_prop_name(inst, "pointerType", ptw)?;
+            vm.set_obj_prop_name(inst, "isPrimary", bool_opt(vm, "isPrimary"))?;
+        } else if kind_name == "WheelEvent" {
+            for k in ["deltaX", "deltaY", "deltaZ", "deltaMode"] {
+                vm.set_obj_prop_name(inst, k, num_opt(vm, k, 0))?;
+            }
+        }
+    } else if kind_name == "KeyboardEvent" {
+        let key_s = init_oid
+            .and_then(|o| vm.get_obj_prop_by_name(o, "key"))
+            .filter(|&w| !w.is_nullish())
+            .map(|w| vm.format_word(w))
+            .unwrap_or_default();
+        let code_s = init_oid
+            .and_then(|o| vm.get_obj_prop_by_name(o, "code"))
+            .filter(|&w| !w.is_nullish())
+            .map(|w| vm.format_word(w))
+            .unwrap_or_default();
+        let kw = vm.alloc_str(key_s);
+        let cw = vm.alloc_str(code_s);
+        vm.set_obj_prop_name(inst, "key", kw)?;
+        vm.set_obj_prop_name(inst, "code", cw)?;
+        vm.set_obj_prop_name(inst, "keyCode", num_opt(vm, "keyCode", 0))?;
+        vm.set_obj_prop_name(inst, "which", num_opt(vm, "which", 0))?;
+        for k in ["ctrlKey", "shiftKey", "altKey", "metaKey", "repeat"] {
+            vm.set_obj_prop_name(inst, k, bool_opt(vm, k))?;
+        }
+    } else if kind_name == "FocusEvent" {
+        let rt = init_oid.and_then(|o| vm.get_obj_prop_by_name(o, "relatedTarget")).unwrap_or(JsWord::NULL);
+        vm.set_obj_prop_name(inst, "relatedTarget", rt)?;
+    } else if kind_name == "InputEvent" {
+        let data = init_oid.and_then(|o| vm.get_obj_prop_by_name(o, "data")).unwrap_or(JsWord::NULL);
+        let it = init_oid
+            .and_then(|o| vm.get_obj_prop_by_name(o, "inputType"))
+            .filter(|&w| !w.is_nullish())
+            .map(|w| vm.format_word(w))
+            .unwrap_or_default();
+        let itw = vm.alloc_str(it);
+        vm.set_obj_prop_name(inst, "data", data)?;
+        vm.set_obj_prop_name(inst, "inputType", itw)?;
+        vm.set_obj_prop_name(inst, "isComposing", bool_opt(vm, "isComposing"))?;
+    } else if kind_name == "TouchEvent" {
+        for k in ["touches", "targetTouches", "changedTouches"] {
+            let v = match init_oid.and_then(|o| vm.get_obj_prop_by_name(o, k)) {
+                Some(w) if w != JsWord::UNDEFINED => w,
+                _ => vm.alloc_arr(Vec::new())?,
+            };
+            vm.set_obj_prop_name(inst, k, v)?;
+        }
+        for k in ["ctrlKey", "shiftKey", "altKey", "metaKey"] {
+            vm.set_obj_prop_name(inst, k, bool_opt(vm, k))?;
+        }
+    }
+    Ok(inst)
+}
+
 fn call_event_method(
     vm: &mut RegVm,
     recv: JsWord,
@@ -2614,7 +3526,7 @@ fn call_event_method(
     }
 }
 
-fn init_rs_state(vm: &mut RegVm, inst: JsWord, items: Vec<JsWord>) -> Result<JsWord, JsTrap> {
+pub(super) fn init_rs_state(vm: &mut RegVm, inst: JsWord, items: Vec<JsWord>) -> Result<JsWord, JsTrap> {
     let kw = vm.alloc_str("ReadableStream".to_string());
     let q = vm.alloc_arr(items)?;
     let ctrl = alloc_web_obj(vm, "ReadableStreamDefaultController", "ReadableStreamDefaultController")?;
@@ -2843,28 +3755,246 @@ fn call_font_face_set_method(
     }
 }
 
-fn init_observer_obj(
+fn init_observer_kind(
     vm: &mut RegVm,
     inst: JsWord,
-    _args: &[JsWord],
-    _doc: Option<&mut Document>,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+    obs_kind: &str,
 ) -> Result<JsWord, JsTrap> {
+    let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+    if !is_callable_word(cb) {
+        return Err(JsTrap::TypeError(format!("{obs_kind} callback must be a function")));
+    }
     let kw = vm.alloc_str("Observer".to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
+    let okw = vm.alloc_str(obs_kind.to_string());
+    let queue = vm.alloc_arr(Vec::new())?;
+    let targets = vm.alloc_arr(Vec::new())?;
+    for (k, v) in [
+        (KEY_KIND, kw),
+        ("\x01obs_kind", okw),
+        ("\x01obs_cb", cb),
+        ("\x01obs_queue", queue),
+        ("\x01obs_targets", targets),
+    ] {
+        vm.set_obj_prop_name(inst, k, v)?;
+    }
+    let list_key = match obs_kind {
+        "MutationObserver" => {
+            if let Some(d) = doc.as_deref_mut() {
+                let obs_id = d.create_mutation_observer();
+                vm.set_obj_prop_name(inst, "\x01obs_doc_id", JsWord::from_int(obs_id as i32))?;
+            }
+            KEY_MO_INSTANCES
+        }
+        "IntersectionObserver" => {
+            let init_oid = args.get(1).and_then(|w| w.as_obj_id());
+            let root = init_oid
+                .and_then(|o| vm.get_obj_prop_by_name(o, "root"))
+                .unwrap_or(JsWord::NULL);
+            let rm_s = init_oid
+                .and_then(|o| vm.get_obj_prop_by_name(o, "rootMargin"))
+                .filter(|&w| !w.is_nullish())
+                .map_or_else(|| "0px".to_string(), |w| vm.format_word(w));
+            let rm = vm.alloc_str(rm_s);
+            vm.set_obj_prop_name(inst, "root", root)?;
+            vm.set_obj_prop_name(inst, "rootMargin", rm)?;
+            KEY_IO_INSTANCES
+        }
+        "PerformanceObserver" => KEY_PO_INSTANCES,
+        _ => KEY_RO_INSTANCES,
+    };
+    let aid = ensure_global_arr_id(vm, list_key)?;
+    if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+        arr.push(inst);
+    }
     Ok(inst)
+}
+
+fn parse_mo_init(vm: &RegVm, init_word: Option<JsWord>) -> Result<crate::html_dom::dom_shadow::MutationObserverInit, JsTrap> {
+    let Some(oid) = init_word.and_then(|w| w.as_obj_id()) else {
+        return Err(JsTrap::TypeError("MutationObserver.observe requires options object".to_string()));
+    };
+    let bprop = |k: &str| -> Option<bool> {
+        vm.get_obj_prop_by_name(oid, k)
+            .filter(|&w| w != JsWord::UNDEFINED)
+            .map(|w| vm.is_truthy(w))
+    };
+    let mut init = crate::html_dom::dom_shadow::MutationObserverInit {
+        child_list: bprop("childList").unwrap_or(false),
+        attributes: bprop("attributes").unwrap_or(false),
+        character_data: bprop("characterData").unwrap_or(false),
+        subtree: bprop("subtree").unwrap_or(false),
+        attribute_old_value: bprop("attributeOldValue").unwrap_or(false),
+        character_data_old_value: bprop("characterDataOldValue").unwrap_or(false),
+        attribute_filter: Vec::new(),
+    };
+    if let Some(faid) = vm.get_obj_prop_by_name(oid, "attributeFilter").and_then(|w| w.as_arr_id()) {
+        if let Some(items) = vm.arrays.get(faid as usize) {
+            for &w in items {
+                init.attribute_filter.push(vm.format_word(w).trim().to_ascii_lowercase());
+            }
+        }
+        if bprop("attributes").is_none() {
+            init.attributes = true;
+        }
+    }
+    if init.attribute_old_value && bprop("attributes").is_none() {
+        init.attributes = true;
+    }
+    if init.character_data_old_value && bprop("characterData").is_none() {
+        init.character_data = true;
+    }
+    Ok(init)
+}
+
+fn mutation_record_to_js(vm: &mut RegVm, rec: &crate::html_dom::dom_shadow::MutationRecord) -> Result<JsWord, JsTrap> {
+    let obj = vm.alloc_obj(None)?;
+    let ty_w = vm.alloc_str(rec.record_type.clone());
+    let added: Vec<JsWord> = rec.added_nodes.iter().map(|&n| JsWord::from_elem_id(n as u32)).collect();
+    let removed: Vec<JsWord> = rec.removed_nodes.iter().map(|&n| JsWord::from_elem_id(n as u32)).collect();
+    let added_w = vm.alloc_arr(added)?;
+    let removed_w = vm.alloc_arr(removed)?;
+    let attr_w = rec.attribute_name.as_ref().map_or(JsWord::NULL, |s| vm.alloc_str(s.clone()));
+    let old_w = rec.old_value.as_ref().map_or(JsWord::NULL, |s| vm.alloc_str(s.clone()));
+    for (k, v) in [
+        ("type", ty_w),
+        ("target", JsWord::from_elem_id(rec.target as u32)),
+        ("addedNodes", added_w),
+        ("removedNodes", removed_w),
+        ("previousSibling", JsWord::NULL),
+        ("nextSibling", JsWord::NULL),
+        ("attributeName", attr_w),
+        ("attributeNamespace", JsWord::NULL),
+        ("oldValue", old_w),
+    ] {
+        vm.set_obj_prop_name(obj, k, v)?;
+    }
+    Ok(obj)
 }
 
 fn call_observer_method(
     vm: &mut RegVm,
-    _recv: JsWord,
-    _oid: u32,
+    recv: JsWord,
+    oid: u32,
     name: &str,
-    _args: &[JsWord],
-    _doc: Option<&mut Document>,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
+    let obs_kind = get_obj_str_prop(vm, oid, "\x01obs_kind").unwrap_or_default();
     match name {
-        "observe" | "unobserve" | "disconnect" => Ok(JsWord::UNDEFINED),
-        "takeRecords" => vm.alloc_arr(Vec::new()),
+        "observe" => {
+            let target_w = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            if obs_kind == "MutationObserver" {
+                let init = parse_mo_init(vm, args.get(1).copied())?;
+                if let Some(d) = doc.as_deref_mut() {
+                    let nid = if let Some(eid) = target_w.as_elem_id() {
+                        eid as usize
+                    } else if target_w.as_host() == Some(HostBuiltin::Document) {
+                        d.root
+                    } else {
+                        return Ok(JsWord::UNDEFINED);
+                    };
+                    let obs_id = match vm.get_obj_prop_by_name(oid, "\x01obs_doc_id").and_then(|w| w.as_int()) {
+                        Some(id) if id >= 0 => id as usize,
+                        _ => {
+                            let id = d.create_mutation_observer();
+                            vm.set_obj_prop_name(recv, "\x01obs_doc_id", JsWord::from_int(id as i32))?;
+                            id
+                        }
+                    };
+                    d.observe_mutations(obs_id, nid, init)?;
+                }
+            } else if target_w.as_elem_id().is_some() {
+                if let Some(t_aid) = vm.get_obj_prop_by_name(oid, "\x01obs_targets").and_then(|w| w.as_arr_id()) {
+                    let already = vm.arrays.get(t_aid as usize).is_some_and(|arr| {
+                        arr.iter().any(|w| {
+                            w.as_obj_id()
+                                .and_then(|to| vm.get_obj_prop_by_name(to, "elem"))
+                                == Some(target_w)
+                        })
+                    });
+                    if !already {
+                        let entry = vm.alloc_obj(None)?;
+                        vm.set_obj_prop_name(entry, "elem", target_w)?;
+                        vm.set_obj_prop_name(entry, "last_isect", JsWord::NULL)?;
+                        vm.set_obj_prop_name(entry, "last_ratio", JsWord::from_f64(-1.0))?;
+                        vm.set_obj_prop_name(entry, "last_w", JsWord::from_f64(-1.0))?;
+                        vm.set_obj_prop_name(entry, "last_h", JsWord::from_f64(-1.0))?;
+                        if let Some(arr) = vm.arrays.get_mut(t_aid as usize) {
+                            arr.push(entry);
+                        }
+                    }
+                }
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        "unobserve" => {
+            let target_w = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            if let Some(t_aid) = vm.get_obj_prop_by_name(oid, "\x01obs_targets").and_then(|w| w.as_arr_id()) {
+                let kept: Vec<JsWord> = vm
+                    .arrays
+                    .get(t_aid as usize)
+                    .map(|arr| {
+                        arr.iter()
+                            .copied()
+                            .filter(|w| {
+                                w.as_obj_id()
+                                    .and_then(|to| vm.get_obj_prop_by_name(to, "elem"))
+                                    != Some(target_w)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(arr) = vm.arrays.get_mut(t_aid as usize) {
+                    *arr = kept;
+                }
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        "disconnect" => {
+            if obs_kind == "MutationObserver" {
+                if let (Some(d), Some(id)) = (
+                    doc.as_deref_mut(),
+                    vm.get_obj_prop_by_name(oid, "\x01obs_doc_id").and_then(|w| w.as_int()),
+                ) {
+                    if id >= 0 {
+                        d.disconnect_mutation_observer(id as usize);
+                    }
+                }
+            }
+            if let Some(t_aid) = vm.get_obj_prop_by_name(oid, "\x01obs_targets").and_then(|w| w.as_arr_id()) {
+                if let Some(arr) = vm.arrays.get_mut(t_aid as usize) {
+                    arr.clear();
+                }
+            }
+            if let Some(q_aid) = vm.get_obj_prop_by_name(oid, "\x01obs_queue").and_then(|w| w.as_arr_id()) {
+                if let Some(arr) = vm.arrays.get_mut(q_aid as usize) {
+                    arr.clear();
+                }
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        "takeRecords" => {
+            let mut out = vm
+                .get_obj_prop_by_name(oid, "\x01obs_queue")
+                .and_then(|w| w.as_arr_id())
+                .and_then(|q_aid| vm.arrays.get_mut(q_aid as usize).map(std::mem::take))
+                .unwrap_or_default();
+            if obs_kind == "MutationObserver" {
+                if let (Some(d), Some(id)) = (
+                    doc.as_deref_mut(),
+                    vm.get_obj_prop_by_name(oid, "\x01obs_doc_id").and_then(|w| w.as_int()),
+                ) {
+                    if id >= 0 {
+                        for rec in d.take_mutation_records(id as usize) {
+                            out.push(mutation_record_to_js(vm, &rec)?);
+                        }
+                    }
+                }
+            }
+            vm.alloc_arr(out)
+        }
         _ => Err(JsTrap::TypeError(format!("unknown Observer.{name}"))),
     }
 }
@@ -2945,6 +4075,56 @@ fn kebab_to_camel(s: &str) -> String {
     out
 }
 
+fn camel_to_kebab(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_add(4));
+    for ch in s.trim().chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn collect_css_style_snap(vm: &RegVm, oid: u32) -> String {
+    let Some(o) = vm.objects.get(oid as usize) else {
+        return String::new();
+    };
+    let syms = vm.shapes.prop_syms(o.shape);
+    let mut parts = Vec::new();
+    for (idx, &sym) in syms.iter().enumerate() {
+        let key = vm.syms.resolve(sym);
+        if key.starts_with('\x01') || key == "cssText" || key == "length" {
+            continue;
+        }
+        let Some(&val_w) = o.slots.get(idx) else { continue };
+        if val_w == JsWord::UNDEFINED || val_w == JsWord::NULL {
+            continue;
+        }
+        let val = vm.format_word(val_w);
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            parts.push(format!("{}: {};", camel_to_kebab(key), trimmed));
+        }
+    }
+    parts.join(" ")
+}
+
+fn apply_css_text_props(vm: &mut RegVm, obj: JsWord, raw: &str) -> Result<(), JsTrap> {
+    for decl in raw.split(';') {
+        if let Some((k, v)) = decl.split_once(':') {
+            let camel = kebab_to_camel(k);
+            if !camel.is_empty() && !camel.starts_with('\x01') {
+                let vw = vm.alloc_str(v.trim().to_string());
+                vm.set_obj_prop_name(obj, &camel, vw)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn make_or_get_css_style(
     vm: &mut RegVm,
     eid: u32,
@@ -2957,23 +4137,63 @@ pub(crate) fn make_or_get_css_style(
     }
     let obj = alloc_web_obj(vm, "CSSStyleDeclaration", "CSSStyleDeclaration")?;
     vm.set_obj_prop_name(obj, KEY_ST_ELEM, JsWord::from_elem_id(eid))?;
-    if let Some(d) = doc {
-        if let Some(raw) = d.get_attr(eid as usize, "style") {
-            let raw_w = vm.alloc_str(raw.to_string());
-            vm.set_obj_prop_name(obj, "cssText", raw_w)?;
-            for decl in raw.split(';') {
-                if let Some((k, v)) = decl.split_once(':') {
-                    let camel = kebab_to_camel(k);
-                    if !camel.is_empty() && !camel.starts_with('\x01') {
-                        let vw = vm.alloc_str(v.trim().to_string());
-                        vm.set_obj_prop_name(obj, &camel, vw)?;
-                    }
-                }
-            }
-        }
+    let raw_css = doc
+        .and_then(|d| d.get_attr(eid as usize, "style"))
+        .unwrap_or("")
+        .to_string();
+    let raw_w = vm.alloc_str(raw_css.clone());
+    vm.set_obj_prop_name(obj, "cssText", raw_w)?;
+    if !raw_css.is_empty() {
+        apply_css_text_props(vm, obj, &raw_css)?;
+    }
+    let snap = obj.as_obj_id().map_or_else(String::new, |oid| collect_css_style_snap(vm, oid));
+    let snap_w = vm.alloc_str(snap);
+    vm.set_obj_prop_name(obj, KEY_ST_LAST_CSS, raw_w)?;
+    vm.set_obj_prop_name(obj, KEY_ST_SNAP, snap_w)?;
+    let arr_id = ensure_global_arr_id(vm, KEY_ST_INSTANCES)?;
+    if let Some(arr) = vm.arrays.get_mut(arr_id as usize) {
+        arr.push(obj);
     }
     vm.globals.insert(sym, obj);
     Ok(obj)
+}
+
+pub(crate) fn sync_dirty_css_styles(vm: &mut RegVm, doc: &mut Document) -> Result<(), JsTrap> {
+    let items = vm
+        .syms
+        .get(KEY_ST_INSTANCES)
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(|w| w.as_arr_id())
+        .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+        .unwrap_or_default();
+    for st_w in items {
+        let Some(oid) = st_w.as_obj_id() else { continue };
+        let Some(eid) = vm.get_obj_prop_by_name(oid, KEY_ST_ELEM).and_then(|w| w.as_elem_id()) else {
+            continue;
+        };
+        let last_css = get_obj_str_prop(vm, oid, KEY_ST_LAST_CSS).unwrap_or_default();
+        let last_snap = get_obj_str_prop(vm, oid, KEY_ST_SNAP).unwrap_or_default();
+        let cur_css = get_obj_str_prop(vm, oid, "cssText").unwrap_or_default();
+        if cur_css != last_css {
+            let _ = doc.set_attr(eid as usize, "style", &cur_css);
+            apply_css_text_props(vm, st_w, &cur_css)?;
+            let next_snap = collect_css_style_snap(vm, oid);
+            let css_w = vm.alloc_str(cur_css);
+            let snap_w = vm.alloc_str(next_snap);
+            vm.set_obj_prop_name(st_w, KEY_ST_LAST_CSS, css_w)?;
+            vm.set_obj_prop_name(st_w, KEY_ST_SNAP, snap_w)?;
+        } else {
+            let cur_snap = collect_css_style_snap(vm, oid);
+            if cur_snap != last_snap {
+                let _ = doc.set_attr(eid as usize, "style", &cur_snap);
+                let css_w = vm.alloc_str(cur_snap);
+                vm.set_obj_prop_name(st_w, "cssText", css_w)?;
+                vm.set_obj_prop_name(st_w, KEY_ST_LAST_CSS, css_w)?;
+                vm.set_obj_prop_name(st_w, KEY_ST_SNAP, css_w)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn call_css_style_method(
@@ -3225,6 +4445,9 @@ fn call_html_document_method(
         let ev_ty = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
         return make_created_event(vm, &ev_ty);
     }
+    if name == "createRange" {
+        return make_document_range(vm, doc);
+    }
     if name == "createElementNS" {
         let qname = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
         let Some(d) = doc else {
@@ -3263,9 +4486,9 @@ fn call_html_document_method(
                 init_char_data_comment(vm, inst, args, None)
             }
             "hasFocus" => Ok(JsWord::FALSE),
-            "getSelection" | "querySelector" | "getElementById" => Ok(JsWord::NULL),
+            "getSelection" | "querySelector" | "getElementById" | "elementFromPoint" => Ok(JsWord::NULL),
             "querySelectorAll" | "getElementsByTagName" | "getElementsByClassName"
-            | "getElementsByName" => vm.alloc_arr(Vec::new()),
+            | "getElementsByName" | "getAnimations" => vm.alloc_arr(Vec::new()),
             "importNode" | "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
             "write" | "writeln" | "addEventListener" | "removeEventListener" => Ok(JsWord::UNDEFINED),
             "dispatchEvent" => Ok(JsWord::TRUE),
@@ -3310,7 +4533,8 @@ fn call_html_document_method(
             .map_or(JsWord::NULL, |id| JsWord::from_elem_id(id as u32))),
         "importNode" | "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
         "hasFocus" => Ok(JsWord::FALSE),
-        "getSelection" => Ok(JsWord::NULL),
+        "getSelection" | "elementFromPoint" => Ok(JsWord::NULL),
+        "getAnimations" => vm.alloc_arr(Vec::new()),
         "addEventListener" | "removeEventListener" | "write" | "writeln" => Ok(JsWord::UNDEFINED),
         "dispatchEvent" => {
             let _ = recv;
@@ -3695,271 +4919,6 @@ fn call_tree_walker_method(
     }
 }
 
-fn init_array_buffer(
-    vm: &mut RegVm,
-    inst: JsWord,
-    args: &[JsWord],
-    _doc: Option<&mut Document>,
-) -> Result<JsWord, JsTrap> {
-    let raw_len = args.first().map_or(0.0, |&w| vm.to_num(w));
-    let byte_len = if raw_len.is_finite() && raw_len > 0.0 {
-        raw_len as usize
-    } else {
-        0
-    };
-    if byte_len > 4_194_304 {
-        return Err(JsTrap::HeapLimitExceeded);
-    }
-    let kw = vm.alloc_str("ArrayBuffer".to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
-    vm.set_obj_prop_name(inst, "byteLength", JsWord::from_int(byte_len as i32))?;
-    Ok(inst)
-}
-
-fn call_array_buffer_method(
-    vm: &mut RegVm,
-    _recv: JsWord,
-    oid: u32,
-    name: &str,
-    args: &[JsWord],
-    _doc: Option<&mut Document>,
-) -> Result<JsWord, JsTrap> {
-    match name {
-        "slice" => {
-            let bl = vm
-                .get_obj_prop_by_name(oid, "byteLength")
-                .map_or(0, |w| vm.to_num(w) as i32);
-            let s = args.first().map_or(0, |&w| vm.to_num(w) as i32);
-            let e = args.get(1).map_or(bl, |&w| vm.to_num(w) as i32);
-            let s_idx = if s < 0 { (bl + s).max(0) } else { s.min(bl) };
-            let e_idx = if e < 0 { (bl + e).max(0) } else { e.min(bl) };
-            let new_len = (e_idx - s_idx).max(0);
-            let out = alloc_web_obj(vm, "ArrayBuffer", "ArrayBuffer")?;
-            vm.set_obj_prop_name(out, "byteLength", JsWord::from_int(new_len))?;
-            Ok(out)
-        }
-        "isView" => Ok(JsWord::FALSE),
-        _ => Err(JsTrap::TypeError(format!("unknown ArrayBuffer.{name}"))),
-    }
-}
-
-fn coerce_ta_word(vm: &RegVm, w: JsWord, kind: &str) -> JsWord {
-    let n = vm.to_num(w);
-    match kind {
-        "Float32Array" => JsWord::from_num(f64::from(n as f32)),
-        "Float64Array" => JsWord::from_num(n),
-        "Int32Array" => JsWord::from_int(if n.is_finite() { (n.trunc() as i64) as i32 } else { 0 }),
-        "Uint32Array" => JsWord::from_num(f64::from(if n.is_finite() { (n.trunc() as i64) as u32 } else { 0 })),
-        "Int16Array" => JsWord::from_int(i32::from(if n.is_finite() { (n.trunc() as i64) as i16 } else { 0 })),
-        "Uint16Array" => JsWord::from_int(i32::from(if n.is_finite() { (n.trunc() as i64) as u16 } else { 0 })),
-        "Int8Array" => JsWord::from_int(i32::from(if n.is_finite() { (n.trunc() as i64) as i8 } else { 0 })),
-        "Uint8ClampedArray" => {
-            let v = if !n.is_finite() || n <= 0.0 {
-                0
-            } else if n >= 255.0 {
-                255
-            } else {
-                n.round() as i32
-            };
-            JsWord::from_int(v)
-        }
-        _ => JsWord::from_num(n),
-    }
-}
-
-fn init_typed_array(
-    vm: &mut RegVm,
-    inst: JsWord,
-    args: &[JsWord],
-    kind_str: &str,
-    bpe: usize,
-) -> Result<JsWord, JsTrap> {
-    let elems: Vec<JsWord> = if let Some(aid) = args.first().and_then(|w| w.as_arr_id()) {
-        let src = vm.arrays.get(aid as usize).cloned().unwrap_or_default();
-        src.into_iter().map(|w| coerce_ta_word(vm, w, kind_str)).collect()
-    } else if let Some(src_oid) = args.first().and_then(|w| w.as_obj_id()) {
-        if let Some(src_aid) = vm.get_obj_prop_by_name(src_oid, KEY_TA_ARR).and_then(|w| w.as_arr_id()) {
-            let src = vm.arrays.get(src_aid as usize).cloned().unwrap_or_default();
-            src.into_iter().map(|w| coerce_ta_word(vm, w, kind_str)).collect()
-        } else if get_obj_str_prop(vm, src_oid, KEY_KIND).as_deref() == Some("ArrayBuffer") {
-            let bl = vm.get_obj_prop_by_name(src_oid, "byteLength").map_or(0, |w| vm.to_num(w).max(0.0) as usize);
-            let off = args.get(1).map_or(0, |&w| vm.to_num(w).max(0.0) as usize);
-            let max_len = bl.saturating_sub(off) / bpe.max(1);
-            let len = args
-                .get(2)
-                .copied()
-                .filter(|&w| w != JsWord::UNDEFINED)
-                .map_or(max_len, |w| (vm.to_num(w).max(0.0) as usize).min(max_len));
-            if len > 1_048_576 {
-                return Err(JsTrap::HeapLimitExceeded);
-            }
-            vec![JsWord::from_int(0); len]
-        } else {
-            Vec::new()
-        }
-    } else {
-        let raw_len = args.first().map_or(0.0, |&w| vm.to_num(w));
-        let len = if raw_len.is_finite() && raw_len > 0.0 {
-            raw_len as usize
-        } else {
-            0
-        };
-        if len > 1_048_576 {
-            return Err(JsTrap::HeapLimitExceeded);
-        }
-        vec![JsWord::from_int(0); len]
-    };
-    let len = elems.len();
-    let arr_w = vm.alloc_arr(elems)?;
-    let kw = vm.alloc_str("TypedArray".to_string());
-    let tk = vm.alloc_str(kind_str.to_string());
-    for (k, v) in [
-        (KEY_KIND, kw),
-        (KEY_TA_ARR, arr_w),
-        (KEY_TA_KIND, tk),
-        ("length", JsWord::from_int(len as i32)),
-        ("byteLength", JsWord::from_int(len.saturating_mul(bpe) as i32)),
-        ("BYTES_PER_ELEMENT", JsWord::from_int(bpe as i32)),
-        ("byteOffset", JsWord::from_int(0)),
-    ] {
-        vm.set_obj_prop_name(inst, k, v)?;
-    }
-    Ok(inst)
-}
-
-pub(crate) fn get_typed_array_index(vm: &RegVm, oid: u32, idx: usize) -> Option<JsWord> {
-    let aid = vm.get_obj_prop_by_name(oid, KEY_TA_ARR)?.as_arr_id()?;
-    Some(
-        vm.arrays
-            .get(aid as usize)
-            .and_then(|a| a.get(idx))
-            .copied()
-            .unwrap_or(JsWord::UNDEFINED),
-    )
-}
-
-pub(crate) fn set_typed_array_index(
-    vm: &mut RegVm,
-    oid: u32,
-    idx: usize,
-    val: JsWord,
-) -> Result<bool, JsTrap> {
-    let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_TA_ARR).and_then(|w| w.as_arr_id()) else {
-        return Ok(false);
-    };
-    let kind = get_obj_str_prop(vm, oid, KEY_TA_KIND).unwrap_or_default();
-    let coerced = coerce_ta_word(vm, val, &kind);
-    if let Some(slot) = vm.arrays.get_mut(aid as usize).and_then(|a| a.get_mut(idx)) {
-        *slot = coerced;
-    }
-    Ok(true)
-}
-
-fn call_typed_array_method(
-    vm: &mut RegVm,
-    recv: JsWord,
-    oid: u32,
-    name: &str,
-    args: &[JsWord],
-    mut doc: Option<&mut Document>,
-) -> Result<JsWord, JsTrap> {
-    let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_TA_ARR).and_then(|w| w.as_arr_id()) else {
-        return Ok(JsWord::UNDEFINED);
-    };
-    let kind = get_obj_str_prop(vm, oid, KEY_TA_KIND).unwrap_or_else(|| "Float32Array".to_string());
-    let bpe = vm
-        .get_obj_prop_by_name(oid, "BYTES_PER_ELEMENT")
-        .map_or(4usize, |w| vm.to_num(w).max(1.0) as usize);
-    let items = vm.arrays.get(aid as usize).cloned().unwrap_or_default();
-    let len = items.len() as i32;
-    let norm = |i: i32| -> usize {
-        let v = if i < 0 { len.saturating_add(i) } else { i };
-        if v < 0 { 0 } else if v > len { len as usize } else { v as usize }
-    };
-    match name {
-        "fill" => {
-            let v = coerce_ta_word(vm, args.first().copied().unwrap_or(JsWord::from_int(0)), &kind);
-            let s = norm(args.get(1).map_or(0, |&w| vm.to_num(w) as i32));
-            let e = norm(args.get(2).map_or(len, |&w| vm.to_num(w) as i32));
-            if let Some(arr) = vm.arrays.get_mut(aid as usize) {
-                for slot in arr.get_mut(s..e).unwrap_or(&mut []) {
-                    *slot = v;
-                }
-            }
-            Ok(recv)
-        }
-        "set" => {
-            let off = args.get(1).map_or(0, |&w| vm.to_num(w).max(0.0) as usize);
-            let src_elems: Vec<JsWord> = if let Some(said) = args.first().and_then(|w| w.as_arr_id()) {
-                vm.arrays.get(said as usize).cloned().unwrap_or_default()
-            } else if let Some(soid) = args.first().and_then(|w| w.as_obj_id()) {
-                vm.get_obj_prop_by_name(soid, KEY_TA_ARR)
-                    .and_then(|w| w.as_arr_id())
-                    .and_then(|said| vm.arrays.get(said as usize).cloned())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let coerced: Vec<JsWord> = src_elems
-                .into_iter()
-                .map(|w| coerce_ta_word(vm, w, &kind))
-                .collect();
-            if let Some(arr) = vm.arrays.get_mut(aid as usize) {
-                for (i, w) in coerced.into_iter().enumerate() {
-                    if let Some(slot) = arr.get_mut(off.saturating_add(i)) {
-                        *slot = w;
-                    }
-                }
-            }
-            Ok(JsWord::UNDEFINED)
-        }
-        "subarray" | "slice" => {
-            let s = norm(args.first().map_or(0, |&w| vm.to_num(w) as i32));
-            let e = norm(args.get(1).map_or(len, |&w| vm.to_num(w) as i32));
-            let sub = if s <= e { items.get(s..e).unwrap_or(&[]).to_vec() } else { Vec::new() };
-            let sub_arr = vm.alloc_arr(sub)?;
-            let out = vm.alloc_obj(class_id_by_name(vm, &kind))?;
-            init_typed_array(vm, out, &[sub_arr], &kind, bpe)
-        }
-        "map" => {
-            let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-            let mut mapped = Vec::with_capacity(items.len());
-            for (i, &v) in items.iter().enumerate() {
-                let r = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32), recv], doc.as_deref_mut())?;
-                mapped.push(coerce_ta_word(vm, r, &kind));
-            }
-            let sub_arr = vm.alloc_arr(mapped)?;
-            let out = vm.alloc_obj(class_id_by_name(vm, &kind))?;
-            init_typed_array(vm, out, &[sub_arr], &kind, bpe)
-        }
-        "forEach" => {
-            let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-            for (i, &v) in items.iter().enumerate() {
-                let _ = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32), recv], doc.as_deref_mut())?;
-            }
-            Ok(JsWord::UNDEFINED)
-        }
-        "indexOf" => {
-            let needle = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-            Ok(JsWord::from_int(items.iter().position(|&v| vm.strict_eq(v, needle)).map_or(-1, |i| i as i32)))
-        }
-        "includes" => {
-            let needle = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-            Ok(JsWord::from_bool(items.iter().any(|&v| vm.strict_eq(v, needle))))
-        }
-        "join" => {
-            let sep = args.first().map_or_else(|| ",".to_string(), |&w| vm.format_word(w));
-            let joined: Vec<String> = items.iter().map(|&w| vm.format_word(w)).collect();
-            Ok(vm.alloc_str(joined.join(&sep)))
-        }
-        "toString" => {
-            let joined: Vec<String> = items.iter().map(|&w| vm.format_word(w)).collect();
-            Ok(vm.alloc_str(joined.join(",")))
-        }
-        _ => Err(JsTrap::TypeError(format!("unknown {kind}.{name}"))),
-    }
-}
-
 fn is_weak_key(vm: &RegVm, w: JsWord) -> bool {
     if w.is_nullish() {
         return false;
@@ -4150,7 +5109,7 @@ fn call_weak_set_method(
     }
 }
 
-fn init_web_kind(vm: &mut RegVm, inst: JsWord, kind: &str) -> Result<JsWord, JsTrap> {
+pub(super) fn init_web_kind(vm: &mut RegVm, inst: JsWord, kind: &str) -> Result<JsWord, JsTrap> {
     let kw = vm.alloc_str(kind.to_string());
     vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
     if matches!(kind, "EventTarget") {
@@ -4233,7 +5192,7 @@ fn init_char_data_common(
     Ok(inst)
 }
 
-fn init_char_data_text(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
+pub(super) fn init_char_data_text(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
     init_char_data_common(vm, inst, "Text", "#text", 3, args)
 }
 
@@ -4241,17 +5200,108 @@ fn init_char_data_comment(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc: O
     init_char_data_common(vm, inst, "Comment", "#comment", 8, args)
 }
 
-fn is_callable_word(w: JsWord) -> bool {
+pub(super) fn is_callable_word(w: JsWord) -> bool {
     w.as_func_id().is_some() || w.as_nat_id().is_some() || w.as_class_id().is_some()
 }
 
-fn call_custom_elements_method(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsWord, JsTrap> {
+fn try_invoke_ce_method(
+    vm: &mut RegVm,
+    ctor: JsWord,
+    recv: JsWord,
+    name: &str,
+    args: &[JsWord],
+    doc: &mut Document,
+) -> Result<Option<JsWord>, JsTrap> {
+    if let Some(cid) = ctor.as_class_id() {
+        let sym = vm.syms.intern(name);
+        if let Some(pid) = vm.lookup_class_method(cid, sym) {
+            return Ok(Some(vm.exec_class_frame(pid, recv, args, Some(doc))?));
+        }
+    }
+    let mut cur = vm.resolve_proto_prop_mut(ctor)?.and_then(|w| w.as_obj_id());
+    for _ in 0..8 {
+        let Some(oid) = cur else { break };
+        let Some(o) = vm.objects.get(oid as usize) else { break };
+        if o.sealed_proto {
+            break;
+        }
+        let next_proto = o.proto;
+        if let Some(m) = vm.get_obj_prop_by_name(oid, name) {
+            if m.as_func_id().is_some() {
+                return Ok(Some(vm.call_word(m, recv, args, Some(doc))?));
+            }
+        }
+        cur = next_proto;
+    }
+    Ok(None)
+}
+
+fn flush_ce_reactions(vm: &mut RegVm, doc: &mut Document) -> Result<usize, JsTrap> {
+    let mut total: usize = 0;
+    for _ in 0..32 {
+        let events = doc.custom_elements.take_events();
+        if events.is_empty() {
+            break;
+        }
+        for ev in events {
+            let key = format!("{KEY_CE_PREFIX}{}", ev.tag);
+            let Some(ctor) = vm.syms.get(&key).and_then(|s| vm.globals.get(&s)).copied() else {
+                continue;
+            };
+            let elem_w = JsWord::from_elem_id(ev.node_id as u32);
+            match ev.kind {
+                crate::html_dom::dom_shadow::CustomElementEventKind::Upgraded => {
+                    total = total.saturating_add(1);
+                    if let Some(cid) = ctor.as_class_id() {
+                        if let Some(ctor_pid) = vm.classes.get(cid as usize).and_then(|c| c.ctor_proto) {
+                            let _ = vm.exec_class_frame(ctor_pid, elem_w, &[], Some(doc))?;
+                        }
+                    } else if is_callable_word(ctor) {
+                        let _ = vm.call_word(ctor, elem_w, &[], Some(doc))?;
+                    }
+                    if let Some(obs_attrs) = doc.custom_elements.get(&ev.tag).map(|d| d.observed_attrs.clone()) {
+                        for attr_name in obs_attrs {
+                            if let Some(cur_val) = doc.get_attr(ev.node_id, &attr_name).map(str::to_string) {
+                                let aw = vm.alloc_str(attr_name);
+                                let vw = vm.alloc_str(cur_val);
+                                let _ = try_invoke_ce_method(vm, ctor, elem_w, "attributeChangedCallback", &[aw, JsWord::NULL, vw], doc)?;
+                            }
+                        }
+                    }
+                }
+                crate::html_dom::dom_shadow::CustomElementEventKind::Connected => {
+                    total = total.saturating_add(1);
+                    let _ = try_invoke_ce_method(vm, ctor, elem_w, "connectedCallback", &[], doc)?;
+                }
+                crate::html_dom::dom_shadow::CustomElementEventKind::Disconnected => {
+                    total = total.saturating_add(1);
+                    let _ = try_invoke_ce_method(vm, ctor, elem_w, "disconnectedCallback", &[], doc)?;
+                }
+                crate::html_dom::dom_shadow::CustomElementEventKind::AttributeChanged { name, old_value, new_value } => {
+                    total = total.saturating_add(1);
+                    let nw = vm.alloc_str(name);
+                    let ow = old_value.map_or(JsWord::NULL, |s| vm.alloc_str(s));
+                    let vw = new_value.map_or(JsWord::NULL, |s| vm.alloc_str(s));
+                    let _ = try_invoke_ce_method(vm, ctor, elem_w, "attributeChangedCallback", &[nw, ow, vw], doc)?;
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn call_custom_elements_method(
+    vm: &mut RegVm,
+    name: &str,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
     let raw_tag = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
     let tag = raw_tag.trim().to_ascii_lowercase();
     let key = format!("{KEY_CE_PREFIX}{tag}");
     match name {
         "define" => {
-            if !tag.contains('-') || tag == "script" || tag == "iframe" {
+            if !crate::html_dom::dom_shadow::CustomElementRegistry::is_valid_name(&tag) {
                 return Err(JsTrap::TypeError(format!("invalid custom element name: {tag}")));
             }
             let ctor = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
@@ -4259,8 +5309,48 @@ fn call_custom_elements_method(vm: &mut RegVm, name: &str, args: &[JsWord]) -> R
                 return Err(JsTrap::TypeError("customElements.define ctor must be callable".to_string()));
             }
             let sym = vm.syms.intern(&key);
-            if !vm.globals.contains_key(&sym) {
-                vm.globals.insert(sym, ctor);
+            if vm.globals.contains_key(&sym) {
+                return Err(JsTrap::TypeError(format!("custom element already defined: {tag}")));
+            }
+            let mut observed_attrs = Vec::new();
+            if let Ok(oa_w) = vm.get_prop_by_name_val(ctor, "observedAttributes", doc.as_deref_mut()) {
+                if let Some(aid) = oa_w.as_arr_id() {
+                    if let Some(items) = vm.arrays.get(aid as usize) {
+                        for &w in items {
+                            observed_attrs.push(vm.format_word(w).trim().to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            vm.globals.insert(sym, ctor);
+            if let Some(w_aid) = vm.syms.get(KEY_CE_WAITERS).and_then(|s| vm.globals.get(&s)).and_then(|w| w.as_arr_id()) {
+                let snap = vm.arrays.get(w_aid as usize).cloned().unwrap_or_default();
+                let mut remaining = Vec::with_capacity(snap.len());
+                for w in snap {
+                    let hit = w.as_obj_id().is_some_and(|oid| {
+                        get_obj_str_prop(vm, oid, "tag").as_deref() == Some(tag.as_str())
+                    });
+                    if hit {
+                        if let Some(pid) = w.as_obj_id().and_then(|oid| vm.get_obj_prop_by_name(oid, "pid")).and_then(|v| v.as_int()) {
+                            vm.settle_promise(pid as u32, false, ctor)?;
+                        }
+                    } else {
+                        remaining.push(w);
+                    }
+                }
+                if let Some(arr) = vm.arrays.get_mut(w_aid as usize) {
+                    *arr = remaining;
+                }
+            }
+            if let Some(d) = doc {
+                let _ = d.define_custom_element(crate::html_dom::dom_shadow::CustomElementDef {
+                    name: tag.clone(),
+                    ctor_tag: tag,
+                    observed_attrs,
+                    shadow_template_html: None,
+                    shadow_mode: None,
+                })?;
+                let _ = flush_ce_reactions(vm, d)?;
             }
             Ok(JsWord::UNDEFINED)
         }
@@ -4269,10 +5359,33 @@ fn call_custom_elements_method(vm: &mut RegVm, name: &str, args: &[JsWord]) -> R
             Ok(val.unwrap_or(JsWord::UNDEFINED))
         }
         "whenDefined" => {
-            let val = vm.syms.get(&key).and_then(|s| vm.globals.get(&s)).copied();
-            vm.make_resolved_promise(val.unwrap_or(JsWord::UNDEFINED))
+            if !crate::html_dom::dom_shadow::CustomElementRegistry::is_valid_name(&tag) {
+                return Err(JsTrap::TypeError(format!("invalid custom element name: {tag}")));
+            }
+            if let Some(val) = vm.syms.get(&key).and_then(|s| vm.globals.get(&s)).copied() {
+                return vm.make_resolved_promise(val);
+            }
+            if let Some(d) = doc {
+                let _ = d.when_custom_element_defined(&tag)?;
+            }
+            let pid = vm.make_pending_promise()?;
+            let w_aid = ensure_global_arr_id(vm, KEY_CE_WAITERS)?;
+            let entry = vm.alloc_obj(None)?;
+            let tw = vm.alloc_str(tag);
+            vm.set_obj_prop_name(entry, "tag", tw)?;
+            vm.set_obj_prop_name(entry, "pid", JsWord::from_int(pid as i32))?;
+            if let Some(arr) = vm.arrays.get_mut(w_aid as usize) {
+                arr.push(entry);
+            }
+            Ok(JsWord::from_prom_id(pid))
         }
-        "upgrade" => Ok(JsWord::UNDEFINED),
+        "upgrade" => {
+            if let (Some(d), Some(eid)) = (doc, args.first().and_then(|w| w.as_elem_id())) {
+                crate::html_dom::dom_shadow::upgrade_subtree_custom_elements(d, eid as usize);
+                let _ = flush_ce_reactions(vm, d)?;
+            }
+            Ok(JsWord::UNDEFINED)
+        }
         _ => Err(JsTrap::TypeError(format!("unknown CustomElementRegistry.{name}"))),
     }
 }
@@ -4946,6 +6059,32 @@ pub(crate) fn make_random_uuid() -> String {
     s
 }
 
+fn obj_view_span(vm: &RegVm, oid: u32) -> Option<(u32, usize, usize)> {
+    let kind = get_obj_str_prop(vm, oid, KEY_KIND)?;
+    if !matches!(kind.as_str(), "TypedArray" | "DataView" | "ArrayBuffer" | "Blob") {
+        return None;
+    }
+    let uid = vm.get_obj_prop_by_name(oid, KEY_TA_ARR)?.as_u8a_id()?;
+    let total = vm.u8arrays.get(uid as usize).map_or(0, Vec::len);
+    let off = if matches!(kind.as_str(), "TypedArray" | "DataView") {
+        vm.get_obj_prop_by_name(oid, KEY_TA_OFFSET)
+            .map_or(0, |w| vm.to_num(w).max(0.0) as usize)
+            .min(total)
+    } else {
+        0
+    };
+    let byte_len = match kind.as_str() {
+        "TypedArray" => vm
+            .get_obj_prop_by_name(oid, "byteLength")
+            .map_or_else(|| total.saturating_sub(off), |w| vm.to_num(w).max(0.0) as usize),
+        "DataView" => vm
+            .get_obj_prop_by_name(oid, KEY_TA_LEN)
+            .map_or_else(|| total.saturating_sub(off), |w| vm.to_num(w).max(0.0) as usize),
+        _ => total,
+    };
+    Some((uid, off, off.saturating_add(byte_len).min(total)))
+}
+
 pub(crate) fn fill_crypto_random_values(vm: &mut RegVm, target: JsWord) -> Result<JsWord, JsTrap> {
     if let Some(uid) = target.as_u8a_id() {
         if let Some(buf) = vm.u8arrays.get_mut(uid as usize) {
@@ -4956,33 +6095,15 @@ pub(crate) fn fill_crypto_random_values(vm: &mut RegVm, target: JsWord) -> Resul
     let Some(oid) = target.as_obj_id() else {
         return Err(JsTrap::TypeError("crypto.getRandomValues expects integer TypedArray".to_string()));
     };
-    let kind = get_obj_str_prop(vm, oid, KEY_TA_KIND).unwrap_or_default();
-    let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_TA_ARR).and_then(|w| w.as_arr_id()) else {
+    let Some((uid, off, len, kind, bpe)) = ta_meta(vm, oid) else {
         return Err(JsTrap::TypeError("crypto.getRandomValues expects integer TypedArray".to_string()));
     };
-    if matches!(kind.as_str(), "Float32Array" | "Float64Array") || kind.is_empty() {
+    if matches!(kind.as_str(), "Float32Array" | "Float64Array") {
         return Err(JsTrap::TypeError("crypto.getRandomValues invalid TypedArray kind".to_string()));
     }
-    let len = vm.arrays.get(aid as usize).map_or(0, Vec::len);
-    let mut raw = vec![0u8; len.saturating_mul(4)];
-    fill_random_bytes(&mut raw);
-    if let Some(arr) = vm.arrays.get_mut(aid as usize) {
-        for (i, slot) in arr.iter_mut().enumerate() {
-            let off = i.saturating_mul(4);
-            let b0 = raw.get(off).copied().unwrap_or(0);
-            let b1 = raw.get(off + 1).copied().unwrap_or(0);
-            let b2 = raw.get(off + 2).copied().unwrap_or(0);
-            let b3 = raw.get(off + 3).copied().unwrap_or(0);
-            let u = u32::from_le_bytes([b0, b1, b2, b3]);
-            *slot = match kind.as_str() {
-                "Int8Array" => JsWord::from_int(i32::from(b0 as i8)),
-                "Uint8ClampedArray" => JsWord::from_int(i32::from(b0)),
-                "Int16Array" => JsWord::from_int(i32::from(u16::from_le_bytes([b0, b1]) as i16)),
-                "Uint16Array" => JsWord::from_int(i32::from(u16::from_le_bytes([b0, b1]))),
-                "Int32Array" => JsWord::from_int(u as i32),
-                _ => JsWord::from_f64(f64::from(u)),
-            };
-        }
+    let end = off.saturating_add(len.saturating_mul(bpe));
+    if let Some(dst) = vm.u8arrays.get_mut(uid as usize).and_then(|v| v.get_mut(off..end)) {
+        fill_random_bytes(dst);
     }
     Ok(target)
 }
@@ -5000,6 +6121,1069 @@ fn init_transform_stream(
     vm.set_obj_prop_name(inst, "readable", readable)?;
     vm.set_obj_prop_name(inst, "writable", writable)?;
     Ok(inst)
+}
+
+// =========================================================================
+// Async Fetch Airlock, Response, History, TrustedTypes, Observers & EventLoop Hooks
+// =========================================================================
+
+pub(crate) fn is_async_fetch_mode(vm: &RegVm) -> bool {
+    vm.syms
+        .get(KEY_ASYNC_FETCH_FLAG)
+        .and_then(|s| vm.globals.get(&s))
+        .copied()
+        == Some(JsWord::TRUE)
+}
+
+fn alloc_u8a_word(vm: &mut RegVm, bytes: Vec<u8>) -> Result<JsWord, JsTrap> {
+    vm.check_heap()?;
+    let uid = vm.u8arrays.len() as u32;
+    vm.u8arrays.push(bytes);
+    Ok(JsWord::from_u8a_id(uid))
+}
+
+fn word_to_body_bytes(vm: &RegVm, w: JsWord) -> Vec<u8> {
+    if w.is_nullish() {
+        return Vec::new();
+    }
+    if let Some(uid) = w.as_u8a_id() {
+        return vm.u8arrays.get(uid as usize).cloned().unwrap_or_default();
+    }
+    if let Some(oid) = w.as_obj_id() {
+        if let Some((uid, lo, hi)) = obj_view_span(vm, oid) {
+            return vm.u8arrays.get(uid as usize).and_then(|v| v.get(lo..hi)).unwrap_or(&[]).to_vec();
+        }
+        if let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_TA_ARR).and_then(|v| v.as_arr_id()) {
+            if let Some(arr) = vm.arrays.get(aid as usize) {
+                return arr.iter().map(|&x| (vm.to_num(x) as i64 & 0xFF) as u8).collect();
+            }
+        }
+    }
+    vm.format_word(w).into_bytes()
+}
+
+fn ensure_global_arr_id(vm: &mut RegVm, key: &str) -> Result<u32, JsTrap> {
+    let sym = vm.syms.intern(key);
+    if let Some(aid) = vm.globals.get(&sym).and_then(|w| w.as_arr_id()) {
+        return Ok(aid);
+    }
+    let arr_w = vm.alloc_arr(Vec::new())?;
+    vm.globals.insert(sym, arr_w);
+    arr_w.as_arr_id().ok_or_else(|| JsTrap::RuntimeError("global array alloc".to_string()))
+}
+
+fn enqueue_fetch_request(
+    vm: &mut RegVm,
+    url: &str,
+    method: &str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    prom_id: Option<u32>,
+    xhr_recv: Option<JsWord>,
+) -> Result<u64, JsTrap> {
+    let seq_sym = vm.syms.intern(KEY_PENDING_FETCH_SEQ);
+    let next_id = vm
+        .globals
+        .get(&seq_sym)
+        .and_then(|w| w.as_f64())
+        .map_or(1u64, |v| (v as u64).saturating_add(1));
+    vm.globals.insert(seq_sym, JsWord::from_f64(next_id as f64));
+
+    let req_obj = vm.alloc_obj(None)?;
+    let url_w = vm.alloc_str(url.to_string());
+    let meth_w = vm.alloc_str(method.to_string());
+    let mut flat_hdrs = Vec::with_capacity(headers.len().saturating_mul(2));
+    for (k, v) in headers {
+        flat_hdrs.push(vm.alloc_str(k));
+        flat_hdrs.push(vm.alloc_str(v));
+    }
+    let hdr_arr = vm.alloc_arr(flat_hdrs)?;
+    let body_u8a = alloc_u8a_word(vm, body)?;
+    vm.set_obj_prop_name(req_obj, "id", JsWord::from_f64(next_id as f64))?;
+    vm.set_obj_prop_name(req_obj, "url", url_w)?;
+    vm.set_obj_prop_name(req_obj, "method", meth_w)?;
+    vm.set_obj_prop_name(req_obj, "headers", hdr_arr)?;
+    vm.set_obj_prop_name(req_obj, "body", body_u8a)?;
+
+    let q_aid = ensure_global_arr_id(vm, KEY_PENDING_FETCH_Q)?;
+    if let Some(q) = vm.arrays.get_mut(q_aid as usize) {
+        q.push(req_obj);
+    }
+
+    let waiter = vm.alloc_obj(None)?;
+    vm.set_obj_prop_name(waiter, "id", JsWord::from_f64(next_id as f64))?;
+    vm.set_obj_prop_name(waiter, "url", url_w)?;
+    if let Some(pid) = prom_id {
+        vm.set_obj_prop_name(waiter, "prom", JsWord::from_prom_id(pid))?;
+    }
+    if let Some(xhr) = xhr_recv {
+        vm.set_obj_prop_name(waiter, "xhr", xhr)?;
+    }
+    let w_aid = ensure_global_arr_id(vm, KEY_FETCH_WAITERS)?;
+    if let Some(wlist) = vm.arrays.get_mut(w_aid as usize) {
+        wlist.push(waiter);
+    }
+    Ok(next_id)
+}
+
+pub(crate) fn queue_async_fetch_promise(
+    vm: &mut RegVm,
+    url: &str,
+    init: Option<JsWord>,
+) -> Result<JsWord, JsTrap> {
+    let mut method = "GET".to_string();
+    let mut headers = Vec::new();
+    let mut body = Vec::new();
+    if let Some(init_oid) = init.and_then(|w| w.as_obj_id()) {
+        if let Some(mw) = vm.get_obj_prop_by_name(init_oid, "method").filter(|&w| !w.is_nullish()) {
+            method = vm.format_word(mw).trim().to_ascii_uppercase();
+        }
+        if let Some(hw) = vm.get_obj_prop_by_name(init_oid, "headers").filter(|&w| !w.is_nullish()) {
+            headers = read_headers_init(vm, hw);
+        }
+        if let Some(bw) = vm.get_obj_prop_by_name(init_oid, "body").filter(|&w| !w.is_nullish()) {
+            body = word_to_body_bytes(vm, bw);
+        }
+    }
+    let pid = vm.make_pending_promise()?;
+    let _id = enqueue_fetch_request(vm, url, &method, headers, body, Some(pid), None)?;
+    Ok(JsWord::from_prom_id(pid))
+}
+
+pub(crate) fn take_pending_fetches_vm(vm: &mut RegVm) -> Vec<crate::agent_types::PendingFetchReq> {
+    let Some(q_aid) = vm.syms.get(KEY_PENDING_FETCH_Q).and_then(|s| vm.globals.get(&s)).and_then(|w| w.as_arr_id()) else {
+        return Vec::new();
+    };
+    let queued = vm.arrays.get_mut(q_aid as usize).map(std::mem::take).unwrap_or_default();
+    let mut out = Vec::with_capacity(queued.len());
+    for item in queued {
+        let Some(oid) = item.as_obj_id() else { continue };
+        let id = vm.get_obj_prop_by_name(oid, "id").and_then(|w| w.as_f64()).unwrap_or(0.0) as u64;
+        let url = get_obj_str_prop(vm, oid, "url").unwrap_or_default();
+        let method = get_obj_str_prop(vm, oid, "method").unwrap_or_else(|| "GET".to_string());
+        let mut headers = Vec::new();
+        if let Some(h_aid) = vm.get_obj_prop_by_name(oid, "headers").and_then(|w| w.as_arr_id()) {
+            if let Some(h_items) = vm.arrays.get(h_aid as usize) {
+                let mut i = 0usize;
+                while i.saturating_add(1) < h_items.len() {
+                    let k = h_items.get(i).map(|&w| vm.format_word(w)).unwrap_or_default();
+                    let v = h_items.get(i.saturating_add(1)).map(|&w| vm.format_word(w)).unwrap_or_default();
+                    headers.push((k, v));
+                    i = i.saturating_add(2);
+                }
+            }
+        }
+        let body = vm
+            .get_obj_prop_by_name(oid, "body")
+            .and_then(|w| w.as_u8a_id())
+            .and_then(|uid| vm.u8arrays.get(uid as usize))
+            .cloned()
+            .unwrap_or_default();
+        out.push(crate::agent_types::PendingFetchReq { id, url, method, headers, body });
+    }
+    out
+}
+
+pub(crate) fn make_response_obj(
+    vm: &mut RegVm,
+    url: &str,
+    status: u16,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> Result<JsWord, JsTrap> {
+    let resp = alloc_web_obj(vm, "Response", "Response")?;
+    let mut hdr_entries = Vec::with_capacity(headers.len());
+    for (k, v) in headers {
+        push_header_entry(&mut hdr_entries, k, v);
+    }
+    if hdr_entries.is_empty() {
+        let txt_preview = String::from_utf8_lossy(&body[..body.len().min(64)]);
+        let trimmed = txt_preview.trim_start();
+        let ct = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            "application/json"
+        } else {
+            "text/plain;charset=UTF-8"
+        };
+        push_header_entry(&mut hdr_entries, "content-type", ct);
+    }
+    let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
+    if let Some(h_oid) = headers_w.as_obj_id() {
+        write_headers_entries(vm, h_oid, &hdr_entries)?;
+    }
+    let u8a_w = alloc_u8a_word(vm, body)?;
+    let url_w = vm.alloc_str(url.to_string());
+    let status_text = vm.alloc_str(if status == 200 { "OK".to_string() } else { format!("HTTP {status}") });
+    vm.set_obj_prop_name(resp, "ok", JsWord::from_bool((200..300).contains(&status)))?;
+    vm.set_obj_prop_name(resp, "status", JsWord::from_int(i32::from(status)))?;
+    vm.set_obj_prop_name(resp, "statusText", status_text)?;
+    vm.set_obj_prop_name(resp, "url", url_w)?;
+    vm.set_obj_prop_name(resp, "headers", headers_w)?;
+    vm.set_obj_prop_name(resp, "bodyUsed", JsWord::FALSE)?;
+    vm.set_obj_prop_name(resp, KEY_RESP_U8A, u8a_w)?;
+    vm.set_obj_prop_name(resp, KEY_RESP_USED, JsWord::FALSE)?;
+    Ok(resp)
+}
+
+fn init_response_obj(
+    vm: &mut RegVm,
+    inst: JsWord,
+    args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let body = args.first().copied().map(|w| word_to_body_bytes(vm, w)).unwrap_or_default();
+    let init_oid = args.get(1).and_then(|w| w.as_obj_id());
+    let status = init_oid
+        .and_then(|o| vm.get_obj_prop_by_name(o, "status"))
+        .map_or(200u16, |w| (vm.to_num(w) as i64).clamp_u16_status());
+    let status_text = init_oid
+        .and_then(|o| vm.get_obj_prop_by_name(o, "statusText"))
+        .filter(|&w| !w.is_nullish())
+        .map_or_else(|| if status == 200 { "OK".to_string() } else { String::new() }, |w| vm.format_word(w));
+    let headers = init_oid
+        .and_then(|o| vm.get_obj_prop_by_name(o, "headers"))
+        .filter(|&w| !w.is_nullish())
+        .map_or_else(Vec::new, |w| read_headers_init(vm, w));
+    let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
+    if let Some(h_oid) = headers_w.as_obj_id() {
+        write_headers_entries(vm, h_oid, &headers)?;
+    }
+    let u8a_w = alloc_u8a_word(vm, body)?;
+    let kw = vm.alloc_str("Response".to_string());
+    let st_w = vm.alloc_str(status_text);
+    let empty_url = vm.alloc_str(String::new());
+    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
+    vm.set_obj_prop_name(inst, "ok", JsWord::from_bool((200..300).contains(&status)))?;
+    vm.set_obj_prop_name(inst, "status", JsWord::from_int(i32::from(status)))?;
+    vm.set_obj_prop_name(inst, "statusText", st_w)?;
+    vm.set_obj_prop_name(inst, "url", empty_url)?;
+    vm.set_obj_prop_name(inst, "headers", headers_w)?;
+    vm.set_obj_prop_name(inst, "bodyUsed", JsWord::FALSE)?;
+    vm.set_obj_prop_name(inst, KEY_RESP_U8A, u8a_w)?;
+    vm.set_obj_prop_name(inst, KEY_RESP_USED, JsWord::FALSE)?;
+    Ok(inst)
+}
+
+trait StatusClampExt {
+    fn clamp_u16_status(self) -> u16;
+}
+impl StatusClampExt for i64 {
+    fn clamp_u16_status(self) -> u16 {
+        if self < 100 { 200 } else if self > 599 { 599 } else { self as u16 }
+    }
+}
+
+pub(super) fn consume_body_method(vm: &mut RegVm, recv: JsWord, bytes: Vec<u8>, name: &str) -> Result<JsWord, JsTrap> {
+    vm.set_obj_prop_name(recv, "bodyUsed", JsWord::TRUE)?;
+    vm.set_obj_prop_name(recv, KEY_RESP_USED, JsWord::TRUE)?;
+    match name {
+        "text" => {
+            let s = String::from_utf8_lossy(&bytes).into_owned();
+            let sw = vm.alloc_str(s);
+            vm.make_resolved_promise(sw)
+        }
+        "json" => {
+            let s = String::from_utf8_lossy(&bytes).into_owned();
+            match crate::reg_json::json_parse(vm, &s) {
+                Ok(val) => vm.make_resolved_promise(val),
+                Err(e) => {
+                    let ew = vm.trap_err_word(&e);
+                    vm.make_rejected_promise(ew)
+                }
+            }
+        }
+        "bytes" => {
+            let u8w = alloc_u8a_word(vm, bytes)?;
+            vm.make_resolved_promise(u8w)
+        }
+        "arrayBuffer" | "blob" => {
+            let ab = alloc_web_obj(vm, "ArrayBuffer", "ArrayBuffer")?;
+            let bl = bytes.len() as i32;
+            let u8w = alloc_u8a_word(vm, bytes)?;
+            vm.set_obj_prop_name(ab, "byteLength", JsWord::from_int(bl))?;
+            vm.set_obj_prop_name(ab, KEY_TA_ARR, u8w)?;
+            vm.make_resolved_promise(ab)
+        }
+        _ => Err(JsTrap::TypeError(format!("unknown body method {name}"))),
+    }
+}
+
+fn call_response_method(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    name: &str,
+    _args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let bytes = vm
+        .get_obj_prop_by_name(oid, KEY_RESP_U8A)
+        .and_then(|w| w.as_u8a_id())
+        .and_then(|uid| vm.u8arrays.get(uid as usize))
+        .cloned()
+        .unwrap_or_default();
+    match name {
+        "clone" => {
+            let status = vm.get_obj_prop_by_name(oid, "status").map_or(200, |w| vm.to_num(w) as u16);
+            let url = get_obj_str_prop(vm, oid, "url").unwrap_or_default();
+            let headers = vm
+                .get_obj_prop_by_name(oid, "headers")
+                .and_then(|w| w.as_obj_id())
+                .map_or_else(Vec::new, |h| read_headers_entries(vm, h));
+            make_response_obj(vm, &url, status, &headers, bytes)
+        }
+        "text" | "json" | "arrayBuffer" | "bytes" | "blob" => consume_body_method(vm, recv, bytes, name),
+        _ => Err(JsTrap::TypeError(format!("unknown Response.{name}"))),
+    }
+}
+
+fn init_request_obj(
+    vm: &mut RegVm,
+    inst: JsWord,
+    args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let input = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+    let init_oid = args.get(1).and_then(|w| w.as_obj_id());
+    let (raw_url, base_method, base_headers, base_body) = if let Some(in_oid) = input.as_obj_id() {
+        let u = get_obj_str_prop(vm, in_oid, "url").unwrap_or_else(|| vm.format_word(input));
+        let m = get_obj_str_prop(vm, in_oid, "method").unwrap_or_else(|| "GET".to_string());
+        let h = vm
+            .get_obj_prop_by_name(in_oid, "headers")
+            .and_then(|w| w.as_obj_id())
+            .map_or_else(Vec::new, |ho| read_headers_entries(vm, ho));
+        let b = vm
+            .get_obj_prop_by_name(in_oid, KEY_RESP_U8A)
+            .and_then(|w| w.as_u8a_id())
+            .and_then(|uid| vm.u8arrays.get(uid as usize))
+            .cloned()
+            .unwrap_or_default();
+        (u, m, h, b)
+    } else {
+        (vm.format_word(input), "GET".to_string(), Vec::new(), Vec::new())
+    };
+    let resolved = resolve_page_url(&vm.page_url, &raw_url);
+    let method = init_oid
+        .and_then(|o| vm.get_obj_prop_by_name(o, "method"))
+        .filter(|&w| !w.is_nullish())
+        .map_or(base_method, |w| vm.format_word(w).to_ascii_uppercase());
+    let headers = init_oid
+        .and_then(|o| vm.get_obj_prop_by_name(o, "headers"))
+        .filter(|&w| !w.is_nullish())
+        .map_or(base_headers, |w| read_headers_init(vm, w));
+    let body = init_oid
+        .and_then(|o| vm.get_obj_prop_by_name(o, "body"))
+        .filter(|&w| !w.is_nullish())
+        .map_or(base_body, |w| word_to_body_bytes(vm, w));
+    let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
+    if let Some(h_oid) = headers_w.as_obj_id() {
+        write_headers_entries(vm, h_oid, &headers)?;
+    }
+    let kw = vm.alloc_str("Request".to_string());
+    let uw = vm.alloc_str(resolved);
+    let mw = vm.alloc_str(method);
+    let u8w = alloc_u8a_word(vm, body)?;
+    for (k, v) in [
+        (KEY_KIND, kw),
+        ("url", uw),
+        ("method", mw),
+        ("headers", headers_w),
+        ("bodyUsed", JsWord::FALSE),
+        (KEY_RESP_U8A, u8w),
+        (KEY_RESP_USED, JsWord::FALSE),
+    ] {
+        vm.set_obj_prop_name(inst, k, v)?;
+    }
+    Ok(inst)
+}
+
+fn call_request_method(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    name: &str,
+    _args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let bytes = vm
+        .get_obj_prop_by_name(oid, KEY_RESP_U8A)
+        .and_then(|w| w.as_u8a_id())
+        .and_then(|uid| vm.u8arrays.get(uid as usize))
+        .cloned()
+        .unwrap_or_default();
+    match name {
+        "clone" => {
+            let cloned = alloc_web_obj(vm, "Request", "Request")?;
+            let url = get_obj_str_prop(vm, oid, "url").unwrap_or_default();
+            let method = get_obj_str_prop(vm, oid, "method").unwrap_or_else(|| "GET".to_string());
+            let headers = vm
+                .get_obj_prop_by_name(oid, "headers")
+                .and_then(|w| w.as_obj_id())
+                .map_or_else(Vec::new, |h| read_headers_entries(vm, h));
+            let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
+            if let Some(h_oid) = headers_w.as_obj_id() {
+                write_headers_entries(vm, h_oid, &headers)?;
+            }
+            let uw = vm.alloc_str(url);
+            let mw = vm.alloc_str(method);
+            let u8w = alloc_u8a_word(vm, bytes)?;
+            vm.set_obj_prop_name(cloned, "url", uw)?;
+            vm.set_obj_prop_name(cloned, "method", mw)?;
+            vm.set_obj_prop_name(cloned, "headers", headers_w)?;
+            vm.set_obj_prop_name(cloned, "bodyUsed", JsWord::FALSE)?;
+            vm.set_obj_prop_name(cloned, KEY_RESP_U8A, u8w)?;
+            vm.set_obj_prop_name(cloned, KEY_RESP_USED, JsWord::FALSE)?;
+            Ok(cloned)
+        }
+        "text" | "json" | "arrayBuffer" | "bytes" | "blob" => consume_body_method(vm, recv, bytes, name),
+        _ => Err(JsTrap::TypeError(format!("unknown Request.{name}"))),
+    }
+}
+
+fn init_css_style_sheet_obj(
+    vm: &mut RegVm,
+    inst: JsWord,
+    _args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let kw = vm.alloc_str("CSSStyleSheet".to_string());
+    let empty_s = vm.alloc_str(String::new());
+    let rules = vm.alloc_arr(Vec::new())?;
+    for (k, v) in [
+        (KEY_KIND, kw),
+        (KEY_CSS_SHEET_TEXT, empty_s),
+        ("cssRules", rules),
+        (KEY_CSS_RULES, rules),
+    ] {
+        vm.set_obj_prop_name(inst, k, v)?;
+    }
+    Ok(inst)
+}
+
+fn call_css_style_sheet_method(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    name: &str,
+    args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    match name {
+        "replaceSync" => {
+            let text = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            let tw = vm.alloc_str(text);
+            vm.set_obj_prop_name(recv, KEY_CSS_SHEET_TEXT, tw)?;
+            Ok(JsWord::UNDEFINED)
+        }
+        "replace" => {
+            let text = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            let tw = vm.alloc_str(text);
+            vm.set_obj_prop_name(recv, KEY_CSS_SHEET_TEXT, tw)?;
+            vm.make_resolved_promise(recv)
+        }
+        "insertRule" => {
+            let rule_str = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            let rw = vm.alloc_str(rule_str);
+            let rule_obj = vm.alloc_obj(None)?;
+            vm.set_obj_prop_name(rule_obj, "cssText", rw)?;
+            let aid = vm.get_obj_prop_by_name(oid, KEY_CSS_RULES).and_then(|w| w.as_arr_id());
+            let idx = args.get(1).map_or(0usize, |&w| vm.to_num(w).max(0.0) as usize);
+            let inserted = if let Some(aid) = aid {
+                if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+                    let pos = idx.min(arr.len());
+                    arr.insert(pos, rule_obj);
+                    pos as i32
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            Ok(JsWord::from_int(inserted))
+        }
+        "deleteRule" => {
+            let idx = args.first().map_or(0usize, |&w| vm.to_num(w).max(0.0) as usize);
+            if let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_CSS_RULES).and_then(|w| w.as_arr_id()) {
+                if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+                    if idx < arr.len() {
+                        arr.remove(idx);
+                    }
+                }
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        _ => Err(JsTrap::TypeError(format!("unknown CSSStyleSheet.{name}"))),
+    }
+}
+
+pub(crate) fn resolve_fetch_vm(
+    vm: &mut RegVm,
+    id: u64,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    mut doc: Option<&mut Document>,
+) -> Result<(), JsTrap> {
+    let Some(w_aid) = vm.syms.get(KEY_FETCH_WAITERS).and_then(|s| vm.globals.get(&s)).and_then(|w| w.as_arr_id()) else {
+        return Ok(());
+    };
+    let waiters_snap = vm.arrays.get(w_aid as usize).cloned().unwrap_or_default();
+    let mut found: Option<(usize, String, Option<u32>, Option<JsWord>)> = None;
+    for (i, w) in waiters_snap.into_iter().enumerate() {
+        if let Some(oid) = w.as_obj_id() {
+            let wid = vm.get_obj_prop_by_name(oid, "id").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            if wid == id {
+                let url = get_obj_str_prop(vm, oid, "url").unwrap_or_default();
+                let prom = vm.get_obj_prop_by_name(oid, "prom").and_then(|v| v.as_prom_id());
+                let xhr = vm.get_obj_prop_by_name(oid, "xhr").filter(|&v| v != JsWord::UNDEFINED);
+                found = Some((i, url, prom, xhr));
+                break;
+            }
+        }
+    }
+    let Some((idx, url, prom_opt, xhr_opt)) = found else {
+        return Ok(());
+    };
+    if let Some(wlist) = vm.arrays.get_mut(w_aid as usize) {
+        if idx < wlist.len() {
+            wlist.remove(idx);
+        }
+    }
+    if let Some(pid) = prom_opt {
+        if status == 0 {
+            let ew = vm.alloc_str(format!("TypeError: network error fetching {url}"));
+            vm.settle_promise(pid, true, ew)?;
+        } else {
+            let resp = make_response_obj(vm, &url, status, &headers, body.clone())?;
+            vm.settle_promise(pid, false, resp)?;
+        }
+    }
+    if let Some(xhr) = xhr_opt {
+        if let Some(oid) = xhr.as_obj_id() {
+            let hdr_w = alloc_web_obj(vm, "Headers", "Headers")?;
+            if let Some(h_oid) = hdr_w.as_obj_id() {
+                let mut norm = Vec::with_capacity(headers.len());
+                for (k, v) in &headers {
+                    push_header_entry(&mut norm, k, v);
+                }
+                write_headers_entries(vm, h_oid, &norm)?;
+            }
+            vm.set_obj_prop_name(xhr, KEY_XHR_RESP_HEADERS, hdr_w)?;
+            if status == 0 {
+                let empty = vm.alloc_str(String::new());
+                let ew = vm.alloc_str("NetworkError".to_string());
+                vm.set_obj_prop_name(xhr, "status", JsWord::from_int(0))?;
+                vm.set_obj_prop_name(xhr, "statusText", ew)?;
+                vm.set_obj_prop_name(xhr, "responseText", empty)?;
+                vm.set_obj_prop_name(xhr, "response", empty)?;
+                vm.set_obj_prop_name(xhr, "readyState", JsWord::from_int(4))?;
+                fire_xhr_handler(vm, xhr, oid, "onreadystatechange", "readystatechange", doc.as_deref_mut())?;
+                fire_xhr_handler(vm, xhr, oid, "onerror", "error", doc)?;
+            } else {
+                let text = String::from_utf8_lossy(&body).into_owned();
+                let tw = vm.alloc_str(text);
+                let resp_ty = get_obj_str_prop(vm, oid, "responseType").unwrap_or_default();
+                let resp_val = if resp_ty == "arraybuffer" {
+                    let ab = alloc_web_obj(vm, "ArrayBuffer", "ArrayBuffer")?;
+                    let bl = body.len() as i32;
+                    let u8w = alloc_u8a_word(vm, body)?;
+                    vm.set_obj_prop_name(ab, "byteLength", JsWord::from_int(bl))?;
+                    vm.set_obj_prop_name(ab, KEY_TA_ARR, u8w)?;
+                    ab
+                } else {
+                    tw
+                };
+                let st_txt = vm.alloc_str(if status == 200 { "OK".to_string() } else { format!("HTTP {status}") });
+                let url_w = vm.alloc_str(url);
+                vm.set_obj_prop_name(xhr, "status", JsWord::from_int(i32::from(status)))?;
+                vm.set_obj_prop_name(xhr, "statusText", st_txt)?;
+                vm.set_obj_prop_name(xhr, "responseText", tw)?;
+                vm.set_obj_prop_name(xhr, "response", resp_val)?;
+                vm.set_obj_prop_name(xhr, "responseURL", url_w)?;
+                vm.set_obj_prop_name(xhr, "readyState", JsWord::from_int(4))?;
+                fire_xhr_handler(vm, xhr, oid, "onreadystatechange", "readystatechange", doc.as_deref_mut())?;
+                fire_xhr_handler(vm, xhr, oid, "onload", "load", doc)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn make_or_get_history(vm: &mut RegVm) -> Result<JsWord, JsTrap> {
+    let sym = vm.syms.intern(KEY_HISTORY_SINGLETON);
+    if let Some(&h) = vm.globals.get(&sym) {
+        return Ok(h);
+    }
+    let h = alloc_web_obj(vm, "History", "History")?;
+    let init_url = vm.alloc_str(vm.page_url.clone());
+    let entry = vm.alloc_obj(None)?;
+    vm.set_obj_prop_name(entry, "url", init_url)?;
+    vm.set_obj_prop_name(entry, "state", JsWord::NULL)?;
+    let entries = vm.alloc_arr(vec![entry])?;
+    let scroll_rest = vm.alloc_str("auto".to_string());
+    vm.set_obj_prop_name(h, KEY_HISTORY_ENTRIES, entries)?;
+    vm.set_obj_prop_name(h, KEY_HISTORY_INDEX, JsWord::from_int(0))?;
+    vm.set_obj_prop_name(h, "length", JsWord::from_int(1))?;
+    vm.set_obj_prop_name(h, "state", JsWord::NULL)?;
+    vm.set_obj_prop_name(h, "scrollRestoration", scroll_rest)?;
+    vm.globals.insert(sym, h);
+    Ok(h)
+}
+
+fn call_history_method(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    name: &str,
+    args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_HISTORY_ENTRIES).and_then(|w| w.as_arr_id()) else {
+        return Ok(JsWord::UNDEFINED);
+    };
+    let cur_idx = vm.get_obj_prop_by_name(oid, KEY_HISTORY_INDEX).and_then(|w| w.as_int()).unwrap_or(0).max(0) as usize;
+    match name {
+        "pushState" | "replaceState" => {
+            let state = args.first().copied().unwrap_or(JsWord::NULL);
+            let raw_url = args.get(2).copied().filter(|&w| !w.is_nullish()).map(|w| vm.format_word(w));
+            let next_url = if let Some(raw) = raw_url {
+                if url_has_path_smuggling(&raw) {
+                    return Err(JsTrap::EgressBlocked(format!("path_smuggling:{raw}")));
+                }
+                let resolved = resolve_page_url(&vm.page_url, &raw);
+                let clean = check_url_hygiene(&resolved)?;
+                if let (Some(o1), Some(o2)) = (url_origin(&vm.page_url), url_origin(&clean)) {
+                    if o1 != o2 {
+                        return Err(JsTrap::TypeError(format!("history.{name} cross-origin URL blocked")));
+                    }
+                }
+                vm.page_url = clean.clone();
+                clean
+            } else {
+                vm.page_url.clone()
+            };
+            let url_w = vm.alloc_str(next_url);
+            let entry = vm.alloc_obj(None)?;
+            vm.set_obj_prop_name(entry, "url", url_w)?;
+            vm.set_obj_prop_name(entry, "state", state)?;
+            let new_idx = if name == "pushState" {
+                if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+                    arr.truncate(cur_idx.saturating_add(1));
+                    arr.push(entry);
+                    arr.len().saturating_sub(1)
+                } else {
+                    0
+                }
+            } else {
+                if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+                    if let Some(slot) = arr.get_mut(cur_idx) {
+                        *slot = entry;
+                    } else {
+                        arr.push(entry);
+                    }
+                }
+                cur_idx
+            };
+            let len = vm.arrays.get(aid as usize).map_or(1, Vec::len);
+            vm.set_obj_prop_name(recv, KEY_HISTORY_INDEX, JsWord::from_int(new_idx as i32))?;
+            vm.set_obj_prop_name(recv, "length", JsWord::from_int(len as i32))?;
+            vm.set_obj_prop_name(recv, "state", state)?;
+            Ok(JsWord::UNDEFINED)
+        }
+        "back" | "forward" | "go" => {
+            let delta = match name {
+                "back" => -1isize,
+                "forward" => 1isize,
+                _ => args.first().map_or(0isize, |&w| vm.to_num(w) as isize),
+            };
+            let len = vm.arrays.get(aid as usize).map_or(1, Vec::len);
+            let target = (cur_idx as isize).saturating_add(delta);
+            if target >= 0 && (target as usize) < len {
+                let tidx = target as usize;
+                let entry_oid = vm.arrays.get(aid as usize).and_then(|a| a.get(tidx)).and_then(|w| w.as_obj_id());
+                if let Some(eoid) = entry_oid {
+                    if let Some(u) = get_obj_str_prop(vm, eoid, "url") {
+                        vm.page_url = u;
+                    }
+                    let st = vm.get_obj_prop_by_name(eoid, "state").unwrap_or(JsWord::NULL);
+                    vm.set_obj_prop_name(recv, "state", st)?;
+                }
+                vm.set_obj_prop_name(recv, KEY_HISTORY_INDEX, JsWord::from_int(tidx as i32))?;
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        _ => Err(JsTrap::TypeError(format!("unknown History.{name}"))),
+    }
+}
+
+pub(crate) fn make_or_get_trusted_types(vm: &mut RegVm) -> Result<JsWord, JsTrap> {
+    let sym = vm.syms.intern(KEY_TRUSTED_TYPES_SINGLETON);
+    if let Some(&tt) = vm.globals.get(&sym) {
+        return Ok(tt);
+    }
+    let tt = alloc_web_obj(vm, "TrustedTypePolicyFactory", "TrustedTypePolicyFactory")?;
+    let empty_html = make_trusted_value(vm, "TrustedHTML", String::new())?;
+    let empty_script = make_trusted_value(vm, "TrustedScript", String::new())?;
+    vm.set_obj_prop_name(tt, "emptyHTML", empty_html)?;
+    vm.set_obj_prop_name(tt, "emptyScript", empty_script)?;
+    vm.globals.insert(sym, tt);
+    Ok(tt)
+}
+
+fn make_trusted_value(vm: &mut RegVm, kind: &str, val: String) -> Result<JsWord, JsTrap> {
+    let obj = alloc_web_obj(vm, kind, kind)?;
+    let vw = vm.alloc_str(val);
+    vm.set_obj_prop_name(obj, KEY_TT_VAL, vw)?;
+    Ok(obj)
+}
+
+fn call_trusted_types_method(
+    vm: &mut RegVm,
+    _recv: JsWord,
+    _oid: u32,
+    name: &str,
+    args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    match name {
+        "createPolicy" => {
+            let pname = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            let rules = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+            let pol = alloc_web_obj(vm, "TrustedTypePolicy", "TrustedTypePolicy")?;
+            let pw = vm.alloc_str(pname);
+            vm.set_obj_prop_name(pol, "name", pw)?;
+            vm.set_obj_prop_name(pol, KEY_TT_POLICY_RULES, rules)?;
+            Ok(pol)
+        }
+        "isHTML" | "isScript" | "isScriptURL" => {
+            let expected = match name {
+                "isHTML" => "TrustedHTML",
+                "isScript" => "TrustedScript",
+                _ => "TrustedScriptURL",
+            };
+            let hit = args
+                .first()
+                .and_then(|w| w.as_obj_id())
+                .and_then(|o| get_obj_str_prop(vm, o, KEY_KIND))
+                .is_some_and(|k| k == expected);
+            Ok(JsWord::from_bool(hit))
+        }
+        "getAttributeType" | "getPropertyType" => Ok(JsWord::NULL),
+        _ => Err(JsTrap::TypeError(format!("unknown TrustedTypePolicyFactory.{name}"))),
+    }
+}
+
+fn call_trusted_policy_method(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    name: &str,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let kind = match name {
+        "createHTML" => "TrustedHTML",
+        "createScript" => "TrustedScript",
+        "createScriptURL" => "TrustedScriptURL",
+        _ => return Err(JsTrap::TypeError(format!("unknown TrustedTypePolicy.{name}"))),
+    };
+    let raw = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+    let cb = vm
+        .get_obj_prop_by_name(oid, KEY_TT_POLICY_RULES)
+        .and_then(|w| w.as_obj_id())
+        .and_then(|r| vm.get_obj_prop_by_name(r, name))
+        .filter(|&w| is_callable_word(w));
+    let out_str = if let Some(fn_w) = cb {
+        let res = vm.call_word(fn_w, recv, args, doc.as_deref_mut())?;
+        vm.format_word(res)
+    } else {
+        vm.format_word(raw)
+    };
+    make_trusted_value(vm, kind, out_str)
+}
+
+fn call_trusted_value_method(
+    vm: &mut RegVm,
+    _recv: JsWord,
+    oid: u32,
+    name: &str,
+    _args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    match name {
+        "toString" | "valueOf" | "toJSON" => {
+            let s = get_obj_str_prop(vm, oid, KEY_TT_VAL).unwrap_or_default();
+            Ok(vm.alloc_str(s))
+        }
+        _ => Err(JsTrap::TypeError(format!("unknown TrustedValue.{name}"))),
+    }
+}
+
+fn has_web_event_handlers(vm: &RegVm, target_oid: u32, prop: &str, ev_ty: &str) -> bool {
+    let has_on = vm.get_obj_prop_by_name(target_oid, prop).is_some_and(is_callable_word);
+    has_on || !collect_web_cbs(vm, target_oid, &ev_ty.to_ascii_lowercase()).is_empty()
+}
+
+fn fire_web_event_with_prop(
+    vm: &mut RegVm,
+    target: JsWord,
+    target_oid: u32,
+    prop: &str,
+    ev: JsWord,
+    ev_ty: &str,
+    mut doc: Option<&mut Document>,
+) -> Result<(), JsTrap> {
+    if let Some(h) = vm.get_obj_prop_by_name(target_oid, prop).filter(|&w| is_callable_word(w)) {
+        let _ = vm.call_word(h, target, &[ev], doc.as_deref_mut())?;
+    }
+    let cbs = collect_web_cbs(vm, target_oid, &ev_ty.to_ascii_lowercase());
+    for cb in cbs {
+        let _ = vm.call_word(cb, target, &[ev], doc.as_deref_mut())?;
+    }
+    Ok(())
+}
+
+fn dispatch_web_event_with_prop(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    ev: JsWord,
+    doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let ev_ty = if let Some(eoid) = ev.as_obj_id() {
+        let _ = vm.set_obj_prop_name(ev, "target", recv);
+        let _ = vm.set_obj_prop_name(ev, "currentTarget", recv);
+        get_obj_str_prop(vm, eoid, "type").unwrap_or_default()
+    } else {
+        vm.format_word(ev)
+    };
+    let prop = format!("on{}", ev_ty.to_ascii_lowercase());
+    fire_web_event_with_prop(vm, recv, oid, &prop, ev, &ev_ty, doc)?;
+    Ok(JsWord::TRUE)
+}
+
+pub(crate) fn is_raf_timer(vm: &RegVm, cb: JsWord) -> bool {
+    let Some(fid) = cb.as_func_id() else { return false };
+    let Some(cl) = vm.closures.get(fid as usize) else { return false };
+    let Some(raf_pid) = vm
+        .syms
+        .get(KEY_RAF_TRAMP_PROTO)
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(|w| w.as_int())
+    else {
+        return false;
+    };
+    cl.proto_id == raf_pid as u32
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ObserverFlushStats {
+    pub mutations: usize,
+    pub ce_reactions: usize,
+}
+
+pub(crate) fn flush_microtask_observers(vm: &mut RegVm, doc: Option<&mut Document>) -> Result<(), JsTrap> {
+    let _ = flush_microtask_observers_counted(vm, doc)?;
+    Ok(())
+}
+
+pub(crate) fn flush_microtask_observers_counted(
+    vm: &mut RegVm,
+    mut doc: Option<&mut Document>,
+) -> Result<ObserverFlushStats, JsTrap> {
+    let mut stats = ObserverFlushStats::default();
+    let Some(d) = doc.as_deref_mut() else {
+        return Ok(stats);
+    };
+    sync_dirty_css_styles(vm, d)?;
+    for _ in 0..16 {
+        let mut did_work = false;
+        if !d.custom_elements.events().is_empty() {
+            let ce_n = flush_ce_reactions(vm, d)?;
+            stats.ce_reactions = stats.ce_reactions.saturating_add(ce_n);
+            if ce_n > 0 {
+                did_work = true;
+            }
+        }
+        if d.mutation_observers.has_pending_records() {
+            let mos = vm
+                .syms
+                .get(KEY_MO_INSTANCES)
+                .and_then(|s| vm.globals.get(&s))
+                .and_then(|w| w.as_arr_id())
+                .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+                .unwrap_or_default();
+            for mo in mos {
+                let Some(oid) = mo.as_obj_id() else { continue };
+                let Some(obs_id) = vm.get_obj_prop_by_name(oid, "\x01obs_doc_id").and_then(|w| w.as_int()) else {
+                    continue;
+                };
+                if obs_id < 0 {
+                    continue;
+                }
+                let recs = d.take_mutation_records(obs_id as usize);
+                if recs.is_empty() {
+                    continue;
+                }
+                did_work = true;
+                stats.mutations = stats.mutations.saturating_add(recs.len());
+                let mut js_recs = Vec::with_capacity(recs.len());
+                for rec in &recs {
+                    js_recs.push(mutation_record_to_js(vm, rec)?);
+                }
+                let arr_w = vm.alloc_arr(js_recs)?;
+                if let Some(cb) = vm.get_obj_prop_by_name(oid, "\x01obs_cb").filter(|&w| is_callable_word(w)) {
+                    let _ = vm.call_word(cb, mo, &[arr_w, mo], Some(d))?;
+                }
+            }
+        }
+        if !did_work {
+            break;
+        }
+    }
+    Ok(stats)
+}
+
+pub(crate) fn evaluate_viewport_observers(
+    vm: &mut RegVm,
+    doc: &mut Document,
+    layout: &crate::css_layout::LayoutScene,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Result<(usize, usize), JsTrap> {
+    let mut int_total: usize = 0;
+    let mut res_total: usize = 0;
+    let ios = vm
+        .syms
+        .get(KEY_IO_INSTANCES)
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(|w| w.as_arr_id())
+        .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+        .unwrap_or_default();
+    let now_ms = performance_now_ms(vm);
+    for io in ios {
+        let Some(oid) = io.as_obj_id() else { continue };
+        let Some(cb) = vm.get_obj_prop_by_name(oid, "\x01obs_cb").filter(|&w| is_callable_word(w)) else {
+            continue;
+        };
+        let (rx0, ry0, rx1, ry1) = if let Some(reid) = vm.get_obj_prop_by_name(oid, "root").and_then(|w| w.as_elem_id()) {
+            let (rx, ry, rw, rh) = layout.bounds_of(reid as usize).unwrap_or((0, 0, 0, 0));
+            (f64::from(rx), f64::from(ry), f64::from(rx) + f64::from(rw), f64::from(ry) + f64::from(rh))
+        } else {
+            (0.0, 0.0, f64::from(viewport_w), f64::from(viewport_h))
+        };
+        let targets = vm
+            .get_obj_prop_by_name(oid, "\x01obs_targets")
+            .and_then(|w| w.as_arr_id())
+            .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        for t_word in targets {
+            let Some(toid) = t_word.as_obj_id() else { continue };
+            let Some(elem) = vm.get_obj_prop_by_name(toid, "elem") else { continue };
+            let Some(eid) = elem.as_elem_id() else { continue };
+            let bounds = layout.bounds_of(eid as usize);
+            let (tx, ty, tw, th) = bounds.unwrap_or((0, 0, 0, 0));
+            let (tx0, ty0, tw_f, th_f) = (f64::from(tx), f64::from(ty), f64::from(tw), f64::from(th));
+            let (tx1, ty1) = (tx0 + tw_f, ty0 + th_f);
+            let ix0 = tx0.max(rx0);
+            let iy0 = ty0.max(ry0);
+            let ix1 = tx1.min(rx1);
+            let iy1 = ty1.min(ry1);
+            let iw = (ix1 - ix0).max(0.0);
+            let ih = (iy1 - iy0).max(0.0);
+            let inter_area = iw * ih;
+            let target_area = tw_f * th_f;
+            let is_isect = bounds.is_some() && ix1 >= ix0 && iy1 >= iy0 && (iw > 0.0 || ih > 0.0 || (tx0 >= rx0 && tx0 <= rx1 && ty0 >= ry0 && ty0 <= ry1));
+            let ratio = if !is_isect {
+                0.0
+            } else if target_area > 0.0 {
+                (inter_area / target_area).min(1.0).max(0.0)
+            } else {
+                1.0
+            };
+            let prev_isect = vm.get_obj_prop_by_name(toid, "last_isect").unwrap_or(JsWord::NULL);
+            let prev_ratio = vm.get_obj_prop_by_name(toid, "last_ratio").and_then(|w| w.as_f64()).unwrap_or(-1.0);
+            let next_isect = JsWord::from_bool(is_isect);
+            if prev_isect == JsWord::NULL || prev_isect != next_isect || (prev_ratio - ratio).abs() > 1e-6 {
+                vm.set_obj_prop_name(t_word, "last_isect", next_isect)?;
+                vm.set_obj_prop_name(t_word, "last_ratio", JsWord::from_f64(ratio))?;
+                let entry = vm.alloc_obj(None)?;
+                let bcr = make_dom_rect_obj(vm, tx0, ty0, tw_f, th_f)?;
+                let ir = make_dom_rect_obj(vm, ix0, iy0, iw, ih)?;
+                let rb = make_dom_rect_obj(vm, rx0, ry0, (rx1 - rx0).max(0.0), (ry1 - ry0).max(0.0))?;
+                for (k, v) in [
+                    ("target", elem),
+                    ("isIntersecting", next_isect),
+                    ("intersectionRatio", JsWord::from_f64(ratio)),
+                    ("boundingClientRect", bcr),
+                    ("intersectionRect", ir),
+                    ("rootBounds", rb),
+                    ("time", JsWord::from_f64(now_ms)),
+                ] {
+                    vm.set_obj_prop_name(entry, k, v)?;
+                }
+                entries.push(entry);
+            }
+        }
+        if !entries.is_empty() {
+            int_total = int_total.saturating_add(entries.len());
+            let arr_w = vm.alloc_arr(entries)?;
+            let _ = vm.call_word(cb, io, &[arr_w, io], Some(doc))?;
+        }
+    }
+    let ros = vm
+        .syms
+        .get(KEY_RO_INSTANCES)
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(|w| w.as_arr_id())
+        .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+        .unwrap_or_default();
+    for ro in ros {
+        let Some(oid) = ro.as_obj_id() else { continue };
+        let Some(cb) = vm.get_obj_prop_by_name(oid, "\x01obs_cb").filter(|&w| is_callable_word(w)) else {
+            continue;
+        };
+        let targets = vm
+            .get_obj_prop_by_name(oid, "\x01obs_targets")
+            .and_then(|w| w.as_arr_id())
+            .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        for t_word in targets {
+            let Some(toid) = t_word.as_obj_id() else { continue };
+            let Some(elem) = vm.get_obj_prop_by_name(toid, "elem") else { continue };
+            let Some(eid) = elem.as_elem_id() else { continue };
+            let (_, _, w, h) = layout.bounds_of(eid as usize).unwrap_or((0, 0, 0, 0));
+            let (wf, hf) = (f64::from(w), f64::from(h));
+            let prev_w = vm.get_obj_prop_by_name(toid, "last_w").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            let prev_h = vm.get_obj_prop_by_name(toid, "last_h").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            if (wf - prev_w).abs() > 1e-6 || (hf - prev_h).abs() > 1e-6 {
+                vm.set_obj_prop_name(t_word, "last_w", JsWord::from_f64(wf))?;
+                vm.set_obj_prop_name(t_word, "last_h", JsWord::from_f64(hf))?;
+                let entry = vm.alloc_obj(None)?;
+                let crect = make_dom_rect_obj(vm, 0.0, 0.0, wf, hf)?;
+                let sz_obj = vm.alloc_obj(None)?;
+                vm.set_obj_prop_name(sz_obj, "inlineSize", JsWord::from_f64(wf))?;
+                vm.set_obj_prop_name(sz_obj, "blockSize", JsWord::from_f64(hf))?;
+                let sz_arr = vm.alloc_arr(vec![sz_obj])?;
+                for (k, v) in [
+                    ("target", elem),
+                    ("contentRect", crect),
+                    ("borderBoxSize", sz_arr),
+                    ("contentBoxSize", sz_arr),
+                ] {
+                    vm.set_obj_prop_name(entry, k, v)?;
+                }
+                entries.push(entry);
+            }
+        }
+        if !entries.is_empty() {
+            res_total = res_total.saturating_add(entries.len());
+            let arr_w = vm.alloc_arr(entries)?;
+            let _ = vm.call_word(cb, ro, &[arr_w, ro], Some(doc))?;
+        }
+    }
+    Ok((int_total, res_total))
 }
 
 #[cfg(test)]
@@ -6030,7 +8214,9 @@ const metaContent = document.head.querySelector('meta[name="gtm-dataLayer"]')?.c
 const parsed = JSON.parse(metaContent);
 parsed.event = "AP Configuration";
 const emptyMetaContent = document.querySelector('meta[name="empty-meta"]')?.content;
-const refreshEquiv = document.querySelector('meta[http-equiv="refresh"]')?.httpEquiv;
+const refreshMeta = document.querySelector('meta[http-equiv="refresh"]');
+const refreshEquiv = refreshMeta?.httpEquiv;
+const refreshContent = refreshMeta?.content;
 const tplContent = document.getElementById("B:0").content;
 const lnk = document.getElementById("preload_js");
 const sc = document.querySelector("script[nomodule]");
@@ -6039,8 +8225,8 @@ const siteTheme = document.querySelector("#site_theme").dataset.siteTheme;
 const styleTag = document.querySelector(".theme-flash-mitigation");
 [
   parsed.event === "AP Configuration" && parsed.page_type === "Homepage",
-  emptyMetaContent === "" && refreshEquiv === "refresh",
-  typeof tplContent !== "string" && tplContent === undefined,
+  emptyMetaContent === "" && refreshEquiv === "refresh" && refreshContent === "5",
+  typeof tplContent !== "string" && tplContent !== undefined && tplContent.nodeType === 11,
   lnk.as === "script" && lnk.crossOrigin === "anonymous" && lnk.media === "screen",
   sc.noModule === true && sc.nonce === "n-1" && sc.crossOrigin === null,
   document.documentElement.lang === "en" && mql.matches === false && siteTheme === "device",
@@ -6050,9 +8236,9 @@ const styleTag = document.querySelector(".theme-flash-mitigation");
         let out = vm.eval_ts_with_doc(src, Some(&mut doc)).expect("wave2b reflected IDL");
         assert_eq!(vm.word_to_jsval(out), JsVal::Str("true|true|true|true|true|true|true".to_string()));
 
-        // Counterfactual: <meta>.content is a non-empty JSON string while <template>.content is undefined
+        // Counterfactual: <meta>.content is a string ("5") while <template>.content is a DocumentFragment (nodeType 11)
         let meta_ty = vm
-            .eval_ts_with_doc("typeof document.head.querySelector('meta[name=\"gtm-dataLayer\"]').content", Some(&mut doc))
+            .eval_ts_with_doc("typeof document.head.querySelector('meta[http-equiv=\"refresh\"]').content", Some(&mut doc))
             .expect("meta content type");
         let tpl_ty = vm
             .eval_ts_with_doc("typeof document.getElementById('B:0').content", Some(&mut doc))
@@ -6085,6 +8271,28 @@ const styleTag = document.querySelector(".theme-flash-mitigation");
                 .and_then(|w| w.as_obj_id())
                 .expect("proto oid");
             assert!(vm.objects[poid as usize].sealed_proto, "{ctor_name}.prototype must stay sealed_proto");
+        }
+    }
+
+    #[test]
+    fn webidl_dag_acyclic_and_inheritance_laws() {
+        assert!(webidl_table::dag_is_acyclic(), "WEBIDL_DAG must be strictly acyclic");
+        assert!(webidl_table::dag_inherits("HTMLVideoElement", "HTMLMediaElement"));
+        assert!(webidl_table::dag_inherits("HTMLVideoElement", "HTMLElement"));
+        assert!(webidl_table::dag_inherits("HTMLVideoElement", "Element"));
+        assert!(webidl_table::dag_inherits("HTMLVideoElement", "Node"));
+        assert!(webidl_table::dag_inherits("HTMLVideoElement", "EventTarget"));
+        assert!(webidl_table::dag_inherits("PointerEvent", "MouseEvent"));
+        assert!(webidl_table::dag_inherits("PointerEvent", "UIEvent"));
+        assert!(webidl_table::dag_inherits("PointerEvent", "Event"));
+        assert!(webidl_table::dag_inherits("File", "Blob"));
+        // Counterfactual: Event does not inherit from Node, and feature-probe traps are absent
+        assert!(!webidl_table::dag_inherits("Event", "Node"));
+        for trap in ["ActiveXObject", "Polymer", "ManagedMediaSource", "WebAssembly", "Worker"] {
+            assert!(
+                !webidl_table::WEBIDL_DAG.iter().any(|&(k, _)| k == trap),
+                "feature-probe trap {trap} must stay out of WEBIDL_DAG"
+            );
         }
     }
 }

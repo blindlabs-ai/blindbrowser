@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Sovereign Fugue Mechanical Pre-Handoff Gate (TVCL Tier-1)
+# Mechanical Pre-Handoff Quality Gate
 # Usage: ./scripts/track_gate.sh <max_net_loc> <file1> [file2 ...]
 
 if [ "$#" -lt 2 ] || ! printf '%s' "$1" | grep -Eq '^[0-9]+$'; then

@@ -267,7 +267,7 @@ fn parse_bin(p: &mut RParser, min_prec: u8) -> Result<RExpr, JsTrap> {
 fn is_yield_arg_start(tok: &RegTok) -> bool {
     matches!(
         tok,
-        RegTok::Ident(_) | RegTok::PrivateIdent(_) | RegTok::Num(_) | RegTok::Str(_)
+        RegTok::Ident(_) | RegTok::PrivateIdent(_) | RegTok::Num(_) | RegTok::BigInt(_) | RegTok::Str(_)
             | RegTok::Template(_) | RegTok::Regex(_, _) | RegTok::True | RegTok::False
             | RegTok::Null | RegTok::Undefined | RegTok::This | RegTok::Super
             | RegTok::LParen | RegTok::LBracket | RegTok::LBrace | RegTok::Function
@@ -307,7 +307,10 @@ fn parse_unary(p: &mut RParser) -> Result<RExpr, JsTrap> {
 
 fn parse_new_expr(p: &mut RParser) -> Result<RExpr, JsTrap> {
     if p.eat(&RegTok::Dot) {
-        let _ = p.expect_prop_name()?;
+        let prop = p.expect_prop_name()?;
+        if prop == "target" {
+            return Ok(RExpr::NewTarget);
+        }
         return Ok(RExpr::Object(Vec::new()));
     }
     let mut callee = if p.eat(&RegTok::New) {

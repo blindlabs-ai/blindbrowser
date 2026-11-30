@@ -1,0 +1,399 @@
+//! Unified ECMA-262 Meta-Object Protocol (MOP): ProtoTier security guards,
+//! own-property & descriptor queries, Custom-Element prototype dispatch,
+//! and non-object property lookup.
+use crate::html_dom::Document;
+use crate::nanbox::{HostBuiltin, JsWord, ProtoTier, SymId};
+use crate::reg_vm::RegVm;
+use crate::reg_vm_call::ClassStaticLookup;
+use crate::zero_js_ast::JsTrap;
+
+pub(crate) enum PropDescKind {
+    Data(JsWord, bool),
+    Accessor(JsWord, JsWord),
+}
+
+impl RegVm {
+    pub(crate) fn check_prop_read_guard(&self, obj: JsWord, name: &str) -> Result<(), JsTrap> {
+        if name == "__proto__" && !self.is_allowed_dunder_proto_read(obj) {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        if name == "constructor"
+            && (obj.as_host() == Some(HostBuiltin::Window)
+                || obj.as_obj_id().is_some_and(|oid| self.is_plain_unprototyped_obj(oid)))
+        {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_proto_write_policy(&self, oid: u32, name: &str, val: Option<JsWord>) -> Result<(), JsTrap> {
+        let Some(o) = self.objects.get(oid as usize) else { return Ok(()); };
+        match o.proto_tier {
+            ProtoTier::UserCtor => Ok(()),
+            ProtoTier::PrimordialCore => Err(JsTrap::PrototypePollutionBlocked),
+            ProtoTier::WebIdlIface => {
+                if name == "__proto__" || name == "constructor" {
+                    return Err(JsTrap::PrototypePollutionBlocked);
+                }
+                if let Some(v) = val {
+                    let derived = v
+                        .as_obj_id()
+                        .is_some_and(|vid| self.objects.get(vid as usize).is_some_and(|vo| vo.proto == Some(oid)));
+                    if !self.is_callable_word(v) && !derived {
+                        return Err(JsTrap::PrototypePollutionBlocked);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn check_prop_write_guard(&self, obj: JsWord, name: &str) -> Result<(), JsTrap> {
+        if name == "__proto__" {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        self.check_write_guard_common(obj, name, None)
+    }
+
+    pub(crate) fn check_prop_write_guard_val(&self, obj: JsWord, name: &str, val: JsWord) -> Result<(), JsTrap> {
+        if name == "__proto__" {
+            return if self.can_write_user_proto(obj, val) { Ok(()) } else { Err(JsTrap::PrototypePollutionBlocked) };
+        }
+        self.check_write_guard_common(obj, name, Some(val))
+    }
+
+    fn check_write_guard_common(&self, obj: JsWord, name: &str, val: Option<JsWord>) -> Result<(), JsTrap> {
+        if let Some(oid) = obj.as_obj_id() {
+            self.check_proto_write_policy(oid, name, val)?;
+        }
+        if name == "prototype" && self.user_ctor_key(obj).is_none() && obj.as_obj_id().is_none() {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        if name == "constructor" && obj.as_obj_id().is_none() {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        Ok(())
+    }
+
+    fn indexable_own_prop(&mut self, target: JsWord, prop: &str) -> Option<(JsWord, bool, bool)> {
+        if let Some(aid) = target.as_arr_id() {
+            let arr = self.arrays.get(aid as usize)?;
+            if prop == "length" {
+                return Some((JsWord::from_int(arr.len() as i32), true, false));
+            }
+            let val = prop.parse::<usize>().ok().and_then(|i| arr.get(i).copied())?;
+            return Some((val, true, true));
+        }
+        if let Some(sid) = target.as_str_id() {
+            let s = self.strings.get(sid as usize)?;
+            if prop == "length" {
+                return Some((JsWord::from_int(s.chars().count() as i32), false, false));
+            }
+            let ch = prop.parse::<usize>().ok().and_then(|i| s.chars().nth(i))?;
+            return Some((self.alloc_str(ch.to_string()), false, false));
+        }
+        None
+    }
+
+    pub(crate) fn has_own_prop_name(&self, this_val: JsWord, prop: &str) -> Result<bool, JsTrap> {
+        if prop == "__proto__" {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        if prop.starts_with('\x01') {
+            return Ok(false);
+        }
+        if let Some(oid) = this_val.as_obj_id() {
+            if self.obj_has_own_sym(oid, prop) { return Ok(true); }
+            return Ok(self.syms.get(prop).is_some_and(|s| self.user_proto_method_pid(oid, s).is_some()));
+        }
+        if let Some(aid) = this_val.as_arr_id() {
+            let has = prop == "length"
+                || prop.parse::<usize>().is_ok_and(|i| self.arrays.get(aid as usize).is_some_and(|a| i < a.len()));
+            return Ok(has || self.get_callable_props_oid(this_val).is_some_and(|o| self.obj_has_own_sym(o, prop)));
+        }
+        if let Some(sid) = this_val.as_str_id() {
+            return Ok(prop == "length"
+                || prop.parse::<usize>().is_ok_and(|i| self.strings.get(sid as usize).is_some_and(|s| i < s.chars().count())));
+        }
+        if let Some(uid) = this_val.as_u8a_id() {
+            let has = prop == "length"
+                || prop.parse::<usize>().is_ok_and(|i| self.u8arrays.get(uid as usize).is_some_and(|u| i < u.len()));
+            return Ok(has || self.get_callable_props_oid(this_val).is_some_and(|o| self.obj_has_own_sym(o, prop)));
+        }
+        if this_val.as_host() == Some(HostBuiltin::Window) {
+            return Ok(self.syms.get(prop).is_some_and(|sym| self.globals.contains_key(&sym)));
+        }
+        if let Some(oid) = self.get_callable_props_oid(this_val) {
+            return Ok(self.obj_has_own_sym(oid, prop));
+        }
+        if let Some(eid) = this_val.as_elem_id() {
+            return Ok(self.syms.get(prop).is_some_and(|sym| self.get_elem_expando(eid, sym).is_some()));
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn build_prop_desc_word(
+        &mut self,
+        kind: PropDescKind,
+        enumerable: bool,
+        configurable: bool,
+    ) -> Result<JsWord, JsTrap> {
+        let desc = self.alloc_obj(None)?;
+        let (k0, v0, k1, v1) = match kind {
+            PropDescKind::Data(val, writable) => ("value", val, "writable", JsWord::from_bool(writable)),
+            PropDescKind::Accessor(get_w, set_w) => ("get", get_w, "set", set_w),
+        };
+        self.set_obj_prop_name(desc, k0, v0)?;
+        self.set_obj_prop_name(desc, k1, v1)?;
+        self.set_obj_prop_name(desc, "enumerable", JsWord::from_bool(enumerable))?;
+        self.set_obj_prop_name(desc, "configurable", JsWord::from_bool(configurable))?;
+        Ok(desc)
+    }
+
+    pub(crate) fn target_prop_oid(&self, target: JsWord) -> Option<u32> {
+        target
+            .as_obj_id()
+            .or_else(|| self.get_callable_props_oid(target))
+            .or_else(|| target.as_elem_id().and_then(|eid| self.elem_expandos.get(&eid).copied()))
+    }
+
+    pub(crate) fn get_own_prop_desc_word(&mut self, target: JsWord, prop: &str) -> Result<JsWord, JsTrap> {
+        if prop.starts_with('\x01') {
+            return Ok(JsWord::UNDEFINED);
+        }
+        if let Some((val, writable, enum_config)) = self.indexable_own_prop(target, prop) {
+            return self.build_prop_desc_word(PropDescKind::Data(val, writable), enum_config, enum_config);
+        }
+        if let Some(oid) = self.target_prop_oid(target) {
+            let (frozen, sealed, sealed_proto) = self
+                .objects
+                .get(oid as usize)
+                .map_or((false, false, false), |o| (o.frozen, o.sealed, o.sealed_proto));
+            let config = !frozen && !sealed;
+            if let Some(sym) = self.syms.get(prop) {
+                let flags = self.get_prop_flags(oid, sym);
+                let enum_f = (flags & 2) == 0;
+                let conf_f = config && (flags & 4) == 0;
+                if let Some((g, s)) = self.get_accessor(oid, sym) {
+                    return self.build_prop_desc_word(PropDescKind::Accessor(g, s), enum_f, conf_f);
+                }
+                if let Some(val) = self
+                    .objects
+                    .get(oid as usize)
+                    .and_then(|o| self.shapes.lookup(o.shape, sym).and_then(|sl| o.slots.get(usize::from(sl)).copied()))
+                {
+                    let writ_f = !frozen && (flags & 1) == 0;
+                    return self.build_prop_desc_word(PropDescKind::Data(val, writ_f), enum_f, conf_f);
+                }
+                if let Some(pid) = self.user_proto_method_pid(oid, sym) {
+                    let mw = self.alloc_method_closure(pid)?;
+                    return self.build_prop_desc_word(PropDescKind::Data(mw, !frozen), false, config);
+                }
+            }
+            if sealed_proto {
+                if let Some(mw) = self.get_builtin_proto_method_mut(oid, prop)? {
+                    return self.build_prop_desc_word(PropDescKind::Data(mw, !frozen), false, config);
+                }
+            }
+        }
+        Ok(JsWord::UNDEFINED)
+    }
+
+    pub(crate) fn ce_ctor_for_elem(&self, eid: u32, doc: Option<&Document>) -> Option<JsWord> {
+        let tag = doc?.element(eid as usize)?.tag.to_ascii_lowercase();
+        self.syms.get(&format!("\x01ce_reg:{tag}")).and_then(|s| self.globals.get(&s)).copied()
+    }
+
+    fn lookup_user_class_method(&self, start_cid: u32, sym: SymId) -> Option<u32> {
+        let mut cur = Some(start_cid);
+        for _ in 0..8 {
+            let cid = cur?;
+            self.is_user_class(JsWord::from_class_id(cid))?;
+            if let Some(pid) = self.lookup_own_class_method_sym(cid, sym) {
+                return Some(pid);
+            }
+            cur = self.resolve_parent_class(cid);
+        }
+        None
+    }
+
+    fn resolve_ce_proto_member(
+        &mut self,
+        eid: u32,
+        sym: SymId,
+        acc_sym: Option<SymId>,
+        include_data: bool,
+        doc: Option<&Document>,
+    ) -> Result<Option<(Option<(JsWord, JsWord)>, Option<JsWord>, Option<u32>, Option<u32>)>, JsTrap> {
+        let Some(ctor) = self.ce_ctor_for_elem(eid, doc) else { return Ok(None); };
+        let ctor_sym = self.syms.get("constructor");
+        let mut cur = self.resolve_proto_prop_mut(ctor)?.and_then(|w| w.as_obj_id());
+        for _ in 0..8 {
+            let Some(oid) = cur else { break; };
+            let Some(o) = self.objects.get(oid as usize) else { break; };
+            if o.sealed_proto { break; }
+            if !self.accessors.is_empty() {
+                if let Some(acc) = self.get_accessor(oid, sym) {
+                    return Ok(Some((Some(acc), None, None, None)));
+                }
+            }
+            if include_data {
+                if let Some(v) = self.shapes.lookup(o.shape, sym).and_then(|sl| o.slots.get(usize::from(sl)).copied()) {
+                    return Ok(Some((None, Some(v), None, None)));
+                }
+            }
+            let hop_cid = o.class_id.or_else(|| {
+                ctor_sym
+                    .and_then(|cs| self.shapes.lookup(o.shape, cs))
+                    .and_then(|sl| o.slots.get(usize::from(sl)).copied())
+                    .and_then(|cw| self.is_user_class(cw))
+            });
+            if let Some(cid) = hop_cid {
+                if let Some(pid) = acc_sym.and_then(|s| self.lookup_own_class_method_sym(cid, s)) {
+                    return Ok(Some((None, None, Some(pid), None)));
+                }
+                if include_data {
+                    if let Some(pid) = self.lookup_own_class_method_sym(cid, sym) {
+                        return Ok(Some((None, None, None, Some(pid))));
+                    }
+                }
+            }
+            cur = o.proto;
+        }
+        if let Some(cid) = self.is_user_class(ctor) {
+            if let Some(pid) = acc_sym.and_then(|s| self.lookup_user_class_method(cid, s)) {
+                return Ok(Some((None, None, Some(pid), None)));
+            }
+            if include_data {
+                if let Some(pid) = self.lookup_user_class_method(cid, sym) {
+                    return Ok(Some((None, None, None, Some(pid))));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn invoke_ce_accessor(
+        &mut self,
+        fn_word: JsWord,
+        recv: JsWord,
+        args: &[JsWord],
+        label: &str,
+        doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        if fn_word == JsWord::UNDEFINED {
+            return Ok(JsWord::UNDEFINED);
+        }
+        if !self.is_callable_word(fn_word) {
+            return Err(JsTrap::TypeError(format!("{label} is not callable")));
+        }
+        self.call_word(fn_word, recv, args, doc)
+    }
+
+    pub(crate) fn try_get_ce_elem_prop(
+        &mut self,
+        recv: JsWord,
+        eid: u32,
+        sym: SymId,
+        prop_name: &str,
+        doc: Option<&mut Document>,
+    ) -> Result<Option<JsWord>, JsTrap> {
+        let gsym = self.syms.get(&format!("\x01get:{prop_name}"));
+        let Some((acc, slot_v, class_get_pid, class_method_pid)) =
+            self.resolve_ce_proto_member(eid, sym, gsym, true, doc.as_deref())?
+        else { return Ok(None); };
+        if let Some((getter, _)) = acc {
+            return self.invoke_ce_accessor(getter, recv, &[], "getter", doc).map(Some);
+        }
+        if let Some(v) = slot_v { return Ok(Some(v)); }
+        if let Some(pid) = class_get_pid { return self.exec_class_frame(pid, recv, &[], doc).map(Some); }
+        if let Some(pid) = class_method_pid { return self.alloc_method_closure(pid).map(Some); }
+        Ok(None)
+    }
+
+    pub(crate) fn try_set_ce_elem_prop(
+        &mut self,
+        recv: JsWord,
+        eid: u32,
+        sym: SymId,
+        prop_name: &str,
+        val: JsWord,
+        doc: Option<&mut Document>,
+    ) -> Result<bool, JsTrap> {
+        let ssym = self.syms.get(&format!("\x01set:{prop_name}"));
+        let Some((acc, _, class_set_pid, _)) =
+            self.resolve_ce_proto_member(eid, sym, ssym, false, doc.as_deref())?
+        else { return Ok(false); };
+        if let Some((_, setter)) = acc {
+            let _ = self.invoke_ce_accessor(setter, recv, &[val], "setter", doc)?;
+            return Ok(true);
+        }
+        if let Some(pid) = class_set_pid {
+            let _ = self.exec_class_frame(pid, recv, &[val], doc)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn get_non_obj_prop_unified(
+        &mut self,
+        obj: JsWord,
+        sym: SymId,
+        prop_name: &str,
+        mut doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        if let Some(eid) = obj.as_elem_id() {
+            if !self.accessors.is_empty() {
+                if let Some(exp_oid) = self.elem_expandos.get(&eid).copied() {
+                    if let Some(v) = self.try_get_accessor_prop(obj, exp_oid, sym, doc.as_deref_mut())? {
+                        return Ok(v);
+                    }
+                }
+            }
+            if let Some(v) = self.get_elem_expando(eid, sym) { return Ok(v); }
+            let res = self.get_prop_non_obj(obj, sym, doc.as_deref())?;
+            if res != JsWord::UNDEFINED { return Ok(res); }
+            if let Some(v) = self.try_get_ce_elem_prop(obj, eid, sym, prop_name, doc)? { return Ok(v); }
+            if let Some(tear) = self.get_proto_tearoff_for_non_obj(obj, prop_name)? { return Ok(tear); }
+            return Ok(JsWord::UNDEFINED);
+        }
+        if prop_name != "prototype" {
+            if let Some(cid) = obj.as_class_id() {
+                match self.lookup_class_static_prop(cid, sym) {
+                    Some(ClassStaticLookup::Prop(val)) => return Ok(val),
+                    Some(ClassStaticLookup::Method(pid)) => return self.alloc_method_closure(pid),
+                    None => {
+                        if let Some(gsym) = self.syms.get(&format!("\x01get:{prop_name}")) {
+                            if let Some(ClassStaticLookup::Method(pid)) = self.lookup_class_static_prop(cid, gsym) {
+                                return self.exec_class_frame(pid, obj, &[], doc);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(oid) = self.get_callable_props_oid(obj) {
+                if !self.accessors.is_empty() {
+                    if let Some(v) = self.try_get_accessor_prop(obj, oid, sym, doc.as_deref_mut())? {
+                        return Ok(v);
+                    }
+                }
+                if let Some(o) = self.objects.get(oid as usize) {
+                    if let Some(slot) = self.shapes.lookup(o.shape, sym) {
+                        return Ok(o.slots.get(usize::from(slot)).copied().unwrap_or(JsWord::UNDEFINED));
+                    }
+                }
+            }
+        }
+        if let Some(nid) = obj.as_nat_id() {
+            if let Some(sw) = self.get_builtin_nat_static_prop(nid, prop_name)? { return Ok(sw); }
+        }
+        if let Some(sid) = obj.as_str_id() {
+            if prop_name == "description" {
+                if let Some(desc_opt) = self.sym_descs.get(&sid).cloned() {
+                    return Ok(match desc_opt { Some(d) => self.alloc_str(d), None => JsWord::UNDEFINED });
+                }
+            }
+        }
+        self.get_prop_non_obj(obj, sym, doc.as_deref())
+    }
+}

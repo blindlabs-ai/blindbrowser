@@ -7,13 +7,13 @@ use crate::reg_intrinsics::reg_webapi::{
     format_webapi_obj, get_class_singleton_prop, get_typed_array_index, is_singleton_class,
     make_dom_token_list, make_or_get_css_style, make_or_get_current_script_stub,
     make_or_get_dom_implementation, make_or_get_dom_string_map, make_or_get_font_face_set,
-    node_type_const, set_typed_array_index,
+    node_type_const, set_typed_array_index, webapi_u8a_ctor_prop, webapi_u8a_prop,
 };
 use crate::reg_intrinsics::set_non_obj_prop;
 use crate::reg_intrinsics_std::resolve_page_url;
 use crate::reg_vm::{BuiltInProtoKind, NativeFn, RegVm};
 use crate::reg_vm_call::ClassStaticLookup;
-use crate::zero_js_ast::{is_forbidden_global, JsTrap};
+use crate::zero_js_ast::JsTrap;
 
 impl RegVm {
     pub(crate) fn get_prop_non_obj(
@@ -75,7 +75,7 @@ impl RegVm {
                     return Ok(self.alloc_str("zerorun-v2".to_string()));
                 }
                 HostBuiltin::Window => {
-                    if is_forbidden_global(&name) {
+                    if name == "eval" {
                         return Err(JsTrap::DynamicCodeForbidden);
                     }
                     if name.starts_with('\x01') {
@@ -91,7 +91,10 @@ impl RegVm {
                         "scrollX" | "scrollY" | "pageXOffset" | "pageYOffset" | "screenX"
                         | "screenY" | "screenLeft" | "screenTop" | "length" => JsWord::from_int(0),
                         "closed" => JsWord::FALSE,
-                        "history" | "screen" | "visualViewport" => {
+                        "origin" => return Ok(self.get_location_prop("origin")),
+                        "history" => return crate::reg_intrinsics::reg_webapi::make_or_get_history(self),
+                        "trustedTypes" => return crate::reg_intrinsics::reg_webapi::make_or_get_trusted_types(self),
+                        "screen" | "visualViewport" => {
                             return self.alloc_window_sub_obj(&name);
                         }
                         "self" | "window" | "top" | "parent" | "frames" => {
@@ -102,6 +105,9 @@ impl RegVm {
                         "location" => JsWord::from_host(HostBuiltin::Location),
                         "crypto" => JsWord::from_host(HostBuiltin::Crypto),
                         _ => {
+                            if let Some(pw) = self.lookup_window_proto_prop(sym, None)? {
+                                return Ok(pw);
+                            }
                             if let Some(m) = Self::static_host_method_name(HostBuiltin::Window, &name) {
                                 return self.alloc_bound_tearoff(BuiltInProtoKind::Object, m, obj);
                             }
@@ -142,9 +148,10 @@ impl RegVm {
                         "location" => return Ok(JsWord::from_host(HostBuiltin::Location)),
                         "readyState" => return Ok(self.alloc_str("complete".to_string())),
                         "visibilityState" => return Ok(self.alloc_str("visible".to_string())),
-                        "hidden" => return Ok(JsWord::FALSE),
+                        "hidden" | "prerendering" => return Ok(JsWord::FALSE),
+                        "fullscreenElement" => return Ok(JsWord::NULL),
                         "referrer" => return Ok(self.alloc_str(String::new())),
-                        "URL" | "documentURI" => return Ok(self.alloc_str(self.page_url.clone())),
+                        "URL" | "documentURI" | "baseURI" => return Ok(self.alloc_str(self.page_url.clone())),
                         "domain" => {
                             let (_, host, _, _, _) = parse_location_parts(self.page_url.trim());
                             return Ok(self.alloc_str(host));
@@ -220,7 +227,17 @@ impl RegVm {
                         return Ok(c);
                     }
                 }
+                HostBuiltin::Uint8ArrayCtor => {
+                    if let Some(v) = webapi_u8a_ctor_prop(&name) {
+                        return Ok(v);
+                    }
+                }
                 _ => {}
+            }
+        }
+        if let Some(uid) = obj.as_u8a_id() {
+            if let Some(v) = webapi_u8a_prop(self, uid, &name)? {
+                return Ok(v);
             }
         }
         if let Some(cid) = obj.as_class_id() {
@@ -370,6 +387,9 @@ impl RegVm {
                         Some(self.alloc_arr(kids))
                     }
                     "shadowRoot" => Some(Ok(d.shadow_root_of(id).map_or(JsWord::NULL, |s| JsWord::from_elem_id(s as u32)))),
+                    "content" if d.element(id).is_some_and(|e| e.tag == "template") => {
+                        Some(Ok(d.template_content(id).map_or(JsWord::NULL, |frag| JsWord::from_elem_id(frag as u32))))
+                    }
                     "scrollLeft" | "scrollTop" | "scrollWidth" | "scrollHeight"
                     | "clientWidth" | "clientHeight" | "offsetWidth" | "offsetHeight"
                     | "tabIndex" => Some(Ok(JsWord::from_int(0))),
@@ -446,8 +466,10 @@ impl RegVm {
                 }
             }
         }
-        if let Some(tear) = self.get_proto_tearoff_for_non_obj(obj, &name)? {
-            return Ok(tear);
+        if obj.as_elem_id().is_none() {
+            if let Some(tear) = self.get_proto_tearoff_for_non_obj(obj, &name)? {
+                return Ok(tear);
+            }
         }
         Ok(JsWord::UNDEFINED)
     }
@@ -469,13 +491,15 @@ impl RegVm {
     fn static_host_method_name(host: HostBuiltin, name: &str) -> Option<&'static str> {
         let table: &[&str] = match host {
             HostBuiltin::Object => &[
-                "keys", "values", "entries", "assign", "freeze", "isFrozen",
-                "getOwnPropertyNames", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors",
+                "keys", "values", "entries", "assign",
+                "freeze", "isFrozen", "seal", "isSealed", "preventExtensions", "isExtensible",
+                "getOwnPropertyNames", "getOwnPropertySymbols",
+                "getOwnPropertyDescriptor", "getOwnPropertyDescriptors",
                 "defineProperty", "defineProperties", "getPrototypeOf", "setPrototypeOf",
                 "hasOwn", "create", "fromEntries", "is",
             ],
             HostBuiltin::Array => &["isArray", "from", "of"],
-            HostBuiltin::Promise => &["resolve", "reject", "all", "race"],
+            HostBuiltin::Promise => &["resolve", "reject", "all", "allSettled", "any", "race", "withResolvers"],
             HostBuiltin::Json => &["parse", "stringify"],
             HostBuiltin::Console => &[
                 "log", "warn", "error", "info", "debug", "trace", "dir", "table",
@@ -494,6 +518,7 @@ impl RegVm {
                 "getElementById", "querySelector", "querySelectorAll",
                 "getElementsByTagName", "getElementsByClassName", "getElementsByName",
                 "createElement", "createElementNS", "createTreeWalker", "createEvent",
+                "createRange", "elementFromPoint", "getAnimations",
                 "createTextNode", "createDocumentFragment", "createComment",
                 "importNode", "adoptNode",
                 "addEventListener", "removeEventListener", "dispatchEvent",
@@ -530,7 +555,7 @@ impl RegVm {
         ["call", "apply", "bind", "toString"].iter().find(|&&m| m == name).copied()
     }
 
-    fn find_nat_ctor_word<F>(&self, global_name: &str, pred: F) -> Option<JsWord>
+    pub(crate) fn find_nat_ctor_word<F>(&self, global_name: &str, pred: F) -> Option<JsWord>
     where
         F: Fn(&NativeFn) -> bool,
     {
@@ -549,7 +574,7 @@ impl RegVm {
             .map(|i| JsWord::from_nat_id(i as u32))
     }
 
-    fn get_proto_tearoff_for_non_obj(
+    pub(crate) fn get_proto_tearoff_for_non_obj(
         &mut self,
         obj: JsWord,
         name: &str,
@@ -623,6 +648,8 @@ impl RegVm {
             self.find_nat_ctor_word("Number", |f| matches!(f, NativeFn::NumberCtor))
         } else if obj == JsWord::TRUE || obj == JsWord::FALSE {
             self.find_nat_ctor_word("Boolean", |f| matches!(f, NativeFn::BooleanCtor))
+        } else if obj.is_bigint() {
+            self.find_nat_ctor_word("BigInt", |f| matches!(f, NativeFn::BigIntCtor))
         } else {
             None
         };
@@ -662,6 +689,11 @@ impl RegVm {
             || obj.as_class_id().is_some_and(|cid| !is_singleton_class(self, cid)))
             && name != "prototype"
         {
+            if name == "constructor" {
+                if let Some(fw) = self.find_nat_ctor_word("Function", |f| matches!(f, NativeFn::FunctionCtor)) {
+                    return Ok(Some(fw));
+                }
+            }
             if let Some(&m) = ["call", "apply", "bind", "toString"]
                 .iter()
                 .find(|&&m| m == name)
@@ -738,7 +770,7 @@ impl RegVm {
         obj: JsWord,
         idx: JsWord,
         opt: bool,
-        doc: Option<&Document>,
+        mut doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
         if opt && obj.is_nullish() {
             return Ok(JsWord::UNDEFINED);
@@ -771,6 +803,9 @@ impl RegVm {
             }
         }
         let key = self.format_word(idx);
+        if key == "__proto__" {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
         self.check_prop_read_guard(obj, &key)?;
         if key.starts_with('\x01') {
             return Ok(JsWord::UNDEFINED);
@@ -789,11 +824,17 @@ impl RegVm {
                     break;
                 }
                 hops = hops.saturating_add(1);
-                let (slot_val, is_sealed, next_proto) = match self.objects.get(id as usize) {
+                if !self.accessors.is_empty() {
+                    if let Some(v) = self.try_get_accessor_prop(obj, id, sym, doc.as_deref_mut())? {
+                        return Ok(v);
+                    }
+                }
+                let (slot_val, class_pid, is_sealed, next_proto) = match self.objects.get(id as usize) {
                     Some(o) => (
                         self.shapes
                             .lookup(o.shape, sym)
                             .and_then(|slot| o.slots.get(usize::from(slot)).copied()),
+                        o.class_id.and_then(|cid| self.lookup_class_method(cid, sym)),
                         o.sealed_proto,
                         o.proto,
                     ),
@@ -801,6 +842,9 @@ impl RegVm {
                 };
                 if let Some(v) = slot_val {
                     return Ok(v);
+                }
+                if let Some(pid) = class_pid {
+                    return self.alloc_method_closure(pid);
                 }
                 if is_sealed {
                     if let Some(mw) = self.get_builtin_proto_method_mut(id, &key)? {
@@ -829,7 +873,7 @@ impl RegVm {
             }
             return Ok(JsWord::UNDEFINED);
         }
-        self.get_prop_non_obj(obj, sym, doc)
+        self.get_non_obj_prop_unified(obj, sym, &key, doc)
     }
 
     pub(crate) fn set_index_word(
@@ -875,7 +919,10 @@ impl RegVm {
             }
         }
         let key = self.format_word(idx);
-        self.check_prop_write_guard(obj, &key)?;
+        if key == "__proto__" {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        self.check_prop_write_guard_val(obj, &key, val)?;
         if key.starts_with('\x01') {
             return Ok(());
         }
@@ -900,6 +947,7 @@ impl RegVm {
         if w == JsWord::TRUE { return "true".to_string(); }
         if w == JsWord::FALSE { return "false".to_string(); }
         if let Some(i) = w.as_int() { return format!("{i}"); }
+        if let Some(bid) = w.as_bigint_id() { return self.bigint_val(bid).to_string(); }
         if let Some(n) = w.as_f64() {
             if n.is_nan() { return "NaN".to_string(); }
             if n.is_infinite() {
@@ -947,12 +995,18 @@ impl RegVm {
         if let Some(sid) = w.as_str_id() {
             return self.strings.get(sid as usize).is_some_and(|s| !s.is_empty());
         }
+        if let Some(bid) = w.as_bigint_id() {
+            return self.bigint_val(bid) != 0;
+        }
         w.is_truthy_non_str()
     }
 
     pub(crate) fn strict_eq(&self, a: JsWord, b: JsWord) -> bool {
         if a == b {
             return !a.as_f64().is_some_and(f64::is_nan);
+        }
+        if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+            return self.bigint_val(ba) == self.bigint_val(bb);
         }
         if a.is_number() && b.is_number() {
             return a.to_num_lossy() == b.to_num_lossy();
@@ -970,8 +1024,41 @@ impl RegVm {
         if a.is_nullish() && b.is_nullish() {
             return true;
         }
+        if let Some(bid) = a.as_bigint_id() {
+            return self.loose_eq_bigint(self.bigint_val(bid), b);
+        }
+        if let Some(bid) = b.as_bigint_id() {
+            return self.loose_eq_bigint(self.bigint_val(bid), a);
+        }
         if (a.is_number() && b.as_str_id().is_some()) || (a.as_str_id().is_some() && b.is_number()) {
             return self.to_num(a) == self.to_num(b);
+        }
+        false
+    }
+
+    fn loose_eq_bigint(&self, bi: i128, other: JsWord) -> bool {
+        if let Some(i) = other.as_int() {
+            return bi == i128::from(i);
+        }
+        if let Some(n) = other.as_f64() {
+            return n.is_finite()
+                && n.fract() == 0.0
+                && n >= -170_141_183_460_469_231_731_687_303_715_884_105_728.0
+                && n < 170_141_183_460_469_231_731_687_303_715_884_105_728.0
+                && (n as i128) == bi;
+        }
+        if other == JsWord::TRUE {
+            return bi == 1;
+        }
+        if other == JsWord::FALSE {
+            return bi == 0;
+        }
+        if let Some(sid) = other.as_str_id() {
+            return self
+                .strings
+                .get(sid as usize)
+                .and_then(|s| crate::reg_vm::parse_bigint(s).ok())
+                .is_some_and(|v| v == bi);
         }
         false
     }
@@ -985,6 +1072,8 @@ impl RegVm {
             "boolean"
         } else if w.is_number() {
             "number"
+        } else if w.is_bigint() {
+            "bigint"
         } else if w.as_str_id().is_some() {
             "string"
         } else if w.as_func_id().is_some()
@@ -1027,10 +1116,6 @@ impl RegVm {
                 ] {
                     self.set_obj_prop_name(obj, k, JsWord::from_int(v))?;
                 }
-            }
-            "history" => {
-                self.set_obj_prop_name(obj, "length", JsWord::from_int(1))?;
-                self.set_obj_prop_name(obj, "state", JsWord::NULL)?;
             }
             _ => {
                 for (k, v) in [

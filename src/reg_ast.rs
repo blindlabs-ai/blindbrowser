@@ -66,11 +66,15 @@ pub enum RExpr {
     Null,
     Bool(bool),
     Num(f64),
+    BigInt(String),
     Str(String),
     Regex { pattern: String, flags: String },
     Template(Vec<TplAst>),
+    TaggedStrings { cooked: Vec<String>, raw: Vec<String> },
     Ident(String),
     This,
+    NewTarget,
+    Spread(Box<RExpr>),
     Array(Vec<RExpr>),
     Object(Vec<(String, RExpr)>),
     Func { name: Option<String>, params: Vec<String>, body: Vec<RStmt>, is_async: bool, is_arrow: bool },
@@ -103,13 +107,22 @@ pub struct ClassField {
     pub is_static: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassMethodKind {
+    Normal,
+    Getter,
+    Setter,
+}
+
 #[derive(Clone, Debug)]
 pub struct ClassMethod {
     pub name: String,
+    pub computed_key: Option<RExpr>,
     pub params: Vec<String>,
     pub body: Vec<RStmt>,
     pub is_async: bool,
     pub is_static: bool,
+    pub kind: ClassMethodKind,
 }
 
 #[derive(Clone, Debug)]
@@ -132,8 +145,9 @@ pub enum RStmt {
     ForIn { var: String, is_decl: bool, is_const: bool, obj: RExpr, body: Vec<RStmt> },
     Try { try_b: Vec<RStmt>, catch_var: Option<String>, catch_b: Vec<RStmt>, finally_b: Vec<RStmt> },
     Throw(RExpr),
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
+    Labeled { label: String, stmt: Box<RStmt> },
     Block(Vec<RStmt>),
     Seq(Vec<RStmt>),
     Expr(RExpr),
@@ -315,6 +329,20 @@ impl RParser {
         Ok((params, prologue))
     }
 
+    pub(crate) fn parse_class_prop_key(&mut self) -> Result<(String, Option<RExpr>), JsTrap> {
+        if self.eat(&RegTok::LBracket) {
+            let expr = self.with_in(|p| crate::reg_parse_expr::parse_assign_expr(p))?;
+            self.req_tok(&RegTok::RBracket)?;
+            return Ok(match expr {
+                RExpr::Str(s) => (s, None),
+                RExpr::Num(n) => (format!("{n}"), None),
+                RExpr::BigInt(s) => (s, None),
+                other => ("__computed__".to_string(), Some(other)),
+            });
+        }
+        Ok((self.parse_static_prop_key()?, None))
+    }
+
     pub(crate) fn parse_static_prop_key(&mut self) -> Result<String, JsTrap> {
         if self.eat(&RegTok::LBracket) {
             let expr = self.with_in(|p| crate::reg_parse_expr::parse_assign_expr(p))?;
@@ -322,12 +350,14 @@ impl RParser {
             return Ok(match expr {
                 RExpr::Str(s) => s,
                 RExpr::Num(n) => format!("{n}"),
+                RExpr::BigInt(s) => s,
                 _ => "__computed__".to_string(),
             });
         }
         match self.peek().clone() {
             RegTok::Str(s) => { let _ = self.bump(); Ok(s) }
             RegTok::Num(n) => { let _ = self.bump(); Ok(format!("{n}")) }
+            RegTok::BigInt(s) => { let _ = self.bump(); Ok(s) }
             _ => self.expect_prop_name(),
         }
     }

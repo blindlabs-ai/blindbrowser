@@ -7,7 +7,8 @@ pub use crate::html5_forms::{extract_forms, FormField, FormModel};
 use crate::html5_entities::{advance_past, find_tag_end};
 use crate::html5_forms::sync_form_controls;
 use crate::html_dom::{
-    assign_slots, shadow_root_ancestor, Document, DomNodeRole, NodeId, ScriptTag, ShadowMode,
+    assign_slots, shadow_root_ancestor, Document, DomNodeRole, NodeId, ScriptExecMode, ScriptTag,
+    ShadowMode,
 };
 use crate::html_sanitize::{
     is_allowed_script_attrs, is_blocked_tag, parse_attrs, parse_html_comment,
@@ -126,6 +127,21 @@ fn parse_html5_inner(html: &str, collect_scripts: bool) -> Document {
                     continue;
                 }
             }
+            apply_implicit_close(&doc, &mut stack, &tag);
+            let parent = stack.last().copied().unwrap_or(doc.root);
+            let eid = doc.create_element(&tag);
+            for (k, v) in parsed_attrs {
+                let _ = doc.set_attr(eid, &k, &decode_html_entities(&v));
+            }
+            let _ = doc.append_child(parent, eid);
+            if !self_close {
+                if let Some(frag_id) = doc.ensure_template_content(eid) {
+                    stack.push(frag_id);
+                } else {
+                    stack.push(eid);
+                }
+            }
+            continue;
         }
         apply_implicit_close(&doc, &mut stack, &tag);
         let parent = stack.last().copied().unwrap_or(doc.root);
@@ -162,6 +178,10 @@ fn handle_close_tag(
                 if let Some(DomNodeRole::ShadowRoot { host, .. }) = doc.node(nid).map(|n| n.node_role) {
                     stack.truncate(pos);
                     assign_slots(doc, host);
+                    break;
+                }
+                if doc.is_template_fragment(nid) {
+                    stack.truncate(pos);
                     break;
                 }
             }
@@ -204,7 +224,7 @@ fn pop_in_scope(doc: &Document, stack: &mut Vec<NodeId>, targets: &[&str], barri
         let Some(nid) = stack.get(pos).copied() else {
             continue;
         };
-        if doc.is_shadow_root(nid) {
+        if doc.is_shadow_root(nid) || doc.is_template_fragment(nid) {
             return;
         }
         let Some(el) = doc.element(nid) else {
@@ -229,6 +249,7 @@ fn handle_raw_block(
     collect_scripts: bool,
 ) {
     let attrs = parse_attrs(attr_str);
+    let in_template = doc.is_in_inert_template(active_parent);
     if tag == "script" {
         if !collect_scripts {
             doc.stats.stripped_tags = doc.stats.stripped_tags.saturating_add(1);
@@ -242,24 +263,40 @@ fn handle_raw_block(
         }
         let _ = doc.append_child(active_parent, sid);
         let ok = is_allowed_script_attrs(&attrs);
-        if !ok {
+        if !ok || in_template {
             if !raw_body.is_empty() {
                 let tid = doc.create_text(&raw_body);
                 let _ = doc.append_child(sid, tid);
             }
             return;
         }
-        if attrs.iter().any(|(k, _)| k == "src") {
+        let has_src = attrs.iter().any(|(k, _)| k == "src");
+        let exec_mode = if has_src && attrs.iter().any(|(k, _)| k == "async") {
+            ScriptExecMode::Async
+        } else if has_src && attrs.iter().any(|(k, _)| k == "defer") {
+            ScriptExecMode::Defer
+        } else {
+            ScriptExecMode::Classic
+        };
+        if has_src {
             if let Some(clean_src) = doc.get_attr(sid, "src").map(str::trim).filter(|s| !s.is_empty()) {
                 doc.script_tags.push(ScriptTag::External(clean_src.to_string()));
+                doc.script_exec_modes.push(exec_mode);
             }
         } else if !raw_body.trim().is_empty() {
             doc.scripts.push(raw_body.clone());
             doc.script_tags.push(ScriptTag::Inline(raw_body));
+            doc.script_exec_modes.push(exec_mode);
             doc.stats.script_blocks = doc.stats.script_blocks.saturating_add(1);
         }
     } else if !raw_body.trim().is_empty() {
-        if let Some(sr_id) = shadow_root_ancestor(doc, active_parent) {
+        if in_template {
+            let st_id = doc.create_element("style");
+            if let Some(el) = doc.element_mut(st_id) {
+                el.value = raw_body;
+            }
+            let _ = doc.append_child(active_parent, st_id);
+        } else if let Some(sr_id) = shadow_root_ancestor(doc, active_parent) {
             doc.shadow_styles.push((sr_id, raw_body));
         } else {
             doc.styles.push(raw_body);

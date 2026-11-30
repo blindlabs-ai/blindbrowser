@@ -85,10 +85,21 @@ pub enum RegOp {
     DeleteIndex = 75,
     Instanceof = 76,
     ArrayPush = 77,
+    IterInit = 78,
+    IterStep = 79,
+    IterVal = 80,
+    NewTarget = 81,
+    ObjectSpread = 82,
+    ArraySpread = 83,
+    CallSpread = 84,
+    CallMethodSpread = 85,
+    NewCallSpread = 86,
+    DefineClassMethod = 87,
+    CloseUpval = 88,
 }
 
 impl RegOp {
-    const LUT: [Self; 78] = [
+    const LUT: [Self; 89] = [
         Self::LoadConst, Self::LoadInt, Self::LoadSpec, Self::Move,
         Self::LoadGlobal, Self::StoreGlobal, Self::LoadUpval, Self::StoreUpval,
         Self::Add, Self::AddInt, Self::AddNum, Self::Sub,
@@ -108,7 +119,10 @@ impl RegOp {
         Self::StoreGlobalConst, Self::AddGlobal, Self::GetPropICWide, Self::SetPropICWide,
         Self::GetPropOptWide, Self::CallMethodWide, Self::SuperMethodWide, Self::LoadArgs,
         Self::NewRegex, Self::ObjKeys, Self::DeleteProp, Self::DeleteIndex,
-        Self::Instanceof, Self::ArrayPush,
+        Self::Instanceof, Self::ArrayPush, Self::IterInit, Self::IterStep,
+        Self::IterVal, Self::NewTarget, Self::ObjectSpread, Self::ArraySpread,
+        Self::CallSpread, Self::CallMethodSpread, Self::NewCallSpread, Self::DefineClassMethod,
+        Self::CloseUpval,
     ];
 
     #[inline]

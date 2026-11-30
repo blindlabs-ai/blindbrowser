@@ -2,7 +2,7 @@
 
 use crate::css_layout::{measure_node, measure_text, HitRegion, LayoutScene, PaintCmd, RectU32};
 use crate::css_parse::{Align, ComputedStyle, CssRule, Display, FlexDir, Justify};
-use crate::html_dom::{Document, NodeId, NodeKind};
+use crate::html_dom::{composed_children, Document, NodeId, NodeKind};
 
 pub struct LayoutCtx<'a> {
     pub doc: &'a Document,
@@ -20,11 +20,11 @@ pub fn layout_children_block(
     if depth > 48 {
         return 0;
     }
-    let Some(parent) = ctx.doc.node(parent_id) else {
+    if ctx.doc.node(parent_id).is_none() {
         return 0;
-    };
+    }
     let mut cursor_y = area.y;
-    for &cid in &parent.children {
+    for cid in composed_children(ctx.doc, parent_id) {
         let slot = RectU32 { x: area.x, y: cursor_y, w: area.w, h: area.h };
         let h = layout_node(ctx, cid, parent_style, slot, None, depth.saturating_add(1));
         cursor_y = cursor_y.saturating_add(h);
@@ -126,11 +126,11 @@ fn layout_flex(
     inner: RectU32,
     depth: usize,
 ) {
-    let Some(parent) = ctx.doc.node(parent_id) else {
+    if ctx.doc.node(parent_id).is_none() {
         return;
-    };
+    }
     let mut items: Vec<(NodeId, u32, u32, ComputedStyle)> = Vec::new();
-    for &cid in &parent.children {
+    for cid in composed_children(ctx.doc, parent_id) {
         let (cw, ch, cst) = measure_node(ctx.doc, cid, st, ctx.rules, inner.w, depth.saturating_add(1));
         if cst.display != Display::None && (cw > 0 || ch > 0) {
             items.push((cid, cw, ch, cst));

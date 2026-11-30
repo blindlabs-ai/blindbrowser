@@ -157,13 +157,63 @@ fn loose_eq(a: &JsVal, b: &JsVal) -> bool {
     }
 }
 
+fn consume_dot(seg: &[u8], pos: usize) -> Option<usize> {
+    match seg.get(pos) {
+        Some(&b'.') => Some(pos.saturating_add(1)),
+        Some(&b'%') => match seg.get(pos.saturating_add(1)..pos.saturating_add(3)) {
+            Some([b'2', b'e' | b'E']) => Some(pos.saturating_add(3)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_dot_dot_segment(seg: &[u8]) -> bool {
+    let Some(p1) = consume_dot(seg, 0) else {
+        return false;
+    };
+    let Some(p2) = consume_dot(seg, p1) else {
+        return false;
+    };
+    let rest = &seg[p2..];
+    rest.is_empty()
+        || rest.starts_with(b";")
+        || matches!(rest.get(..3), Some([b'%', b'3', b'b' | b'B']))
+}
+
 pub fn url_has_path_smuggling(url: &str) -> bool {
-    let path_part = url.trim().split(['?', '#']).next().unwrap_or("");
-    if path_part.contains("..") {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || trimmed.as_bytes().windows(3).any(|w| w == b"%00")
+    {
         return true;
     }
-    let lower = path_part.to_ascii_lowercase();
-    lower.contains("%2e%2e") || lower.contains("%2e.") || lower.contains(".%2e")
+    let path_part = trimmed.split(['?', '#']).next().unwrap_or("");
+    let bytes = path_part.as_bytes();
+    let mut seg_start: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let sep_len = if bytes[i] == b'/' || bytes[i] == b'\\' {
+            1
+        } else if matches!(
+            bytes.get(i..i.saturating_add(3)),
+            Some([b'%', b'2', b'f' | b'F'] | [b'%', b'5', b'c' | b'C'])
+        ) {
+            3
+        } else {
+            0
+        };
+        if sep_len > 0 {
+            if is_dot_dot_segment(&bytes[seg_start..i]) {
+                return true;
+            }
+            i = i.saturating_add(sep_len);
+            seg_start = i;
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    is_dot_dot_segment(&bytes[seg_start..])
 }
 
 pub fn check_egress_url(url: &str, net: &NetCapability) -> Result<String, JsTrap> {

@@ -150,6 +150,15 @@ pub fn compute_style(el: &ElementData, parent: &ComputedStyle, rules: &[CssRule]
             apply_decl(&mut st, &k, &v);
         }
     }
+    if el.attrs.iter().any(|a| a.name == "hidden")
+        || (el.tag == "template"
+            && !el
+                .attrs
+                .iter()
+                .any(|a| a.name == "shadowrootmode" || a.name == "shadowroot"))
+    {
+        st.display = Display::None;
+    }
     st
 }
 
@@ -161,7 +170,9 @@ fn default_tag_style(tag: &str, parent: &ComputedStyle) -> ComputedStyle {
         ..ComputedStyle::default()
     };
     match tag {
-        "head" | "title" | "script" | "style" | "meta" | "link" => st.display = Display::None,
+        "head" | "title" | "script" | "style" | "meta" | "link" | "noscript" => {
+            st.display = Display::None
+        }
         "h1" => {
             st.font_size = 24;
             st.font_bold = true;

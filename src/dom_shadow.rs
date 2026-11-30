@@ -338,6 +338,10 @@ impl CustomElementRegistry {
         )
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+    }
+
     pub fn get(&self, name: &str) -> Option<&CustomElementDef> {
         self.defs.iter().find(|d| d.name == name)
     }

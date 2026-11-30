@@ -101,6 +101,34 @@ pub(crate) fn new_builtin_ctor(
     new_std_ctor(vm, host, args, doc)
 }
 
+pub(crate) fn normalize_builtin_method_name(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("@@sym:") {
+        if let Some((_, desc)) = rest.split_once(':') {
+            if desc == "Symbol.iterator" {
+                return "Symbol(Symbol.iterator)";
+            }
+        }
+    }
+    name
+}
+
+pub(crate) fn alloc_builtin_iter(vm: &mut RegVm, items: Vec<JsWord>) -> Result<JsWord, JsTrap> {
+    let arr = vm.alloc_arr(items)?;
+    let iter = vm.alloc_obj(None)?;
+    vm.set_obj_prop_name(iter, "\x01iter_items", arr)?;
+    vm.set_obj_prop_name(iter, "\x01iter_idx", JsWord::from_int(0))?;
+    vm.set_obj_prop_name(iter, "\x01iter_done", JsWord::FALSE)?;
+    let next_fn = vm.alloc_native(NativeFn::IterNext)?;
+    vm.set_obj_prop_name(iter, "next", next_fn)?;
+    let self_fn = vm.alloc_native(NativeFn::ReturnThis)?;
+    vm.set_obj_prop_name(iter, "Symbol(Symbol.iterator)", self_fn)?;
+    if let Some(sym_w) = vm.get_symbol_static_prop("iterator")? {
+        let key = vm.format_word(sym_w);
+        vm.set_obj_prop_name(iter, &key, self_fn)?;
+    }
+    Ok(iter)
+}
+
 pub(crate) fn call_method_builtin(
     vm: &mut RegVm,
     recv: JsWord,
@@ -108,6 +136,7 @@ pub(crate) fn call_method_builtin(
     args: &[JsWord],
     mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
+    let name = normalize_builtin_method_name(name);
     if let Some(aid) = recv.as_arr_id() { return call_array_method(vm, aid, name, args, doc); }
     if let Some(sid) = recv.as_str_id() { return call_string_method(vm, sid, name, args, doc); }
     if let Some(host) = recv.as_host() {
@@ -171,6 +200,69 @@ pub(crate) fn call_method_builtin(
     call_std_obj_method(vm, recv, name, args, doc)
 }
 
+fn array_splice_params(vm: &RegVm, len: usize, args: &[JsWord]) -> (usize, usize, Vec<JsWord>) {
+    let start = norm_idx(args.first().map_or(0, |&w| vm.to_num(w) as i32), len as i32);
+    let del_count = match args.get(1) {
+        Some(&w) if w != JsWord::UNDEFINED => {
+            let c = vm.to_num(w) as i32;
+            if c < 0 { 0 } else { (c as usize).min(len.saturating_sub(start)) }
+        }
+        _ => len.saturating_sub(start),
+    };
+    let ins = args.get(2..).unwrap_or(&[]).to_vec();
+    (start, del_count, ins)
+}
+
+fn sort_array_items(
+    vm: &mut RegVm,
+    sorted: &mut [JsWord],
+    cmp: JsWord,
+    mut doc: Option<&mut Document>,
+) -> Result<(), JsTrap> {
+    let has_cmp = cmp.as_func_id().is_some() || cmp.as_nat_id().is_some();
+    if has_cmp {
+        let mut err: Option<JsTrap> = None;
+        sorted.sort_by(|&a, &b| {
+            if err.is_some() {
+                return std::cmp::Ordering::Equal;
+            }
+            match vm.call_word(cmp, JsWord::UNDEFINED, &[a, b], doc.as_deref_mut()) {
+                Ok(r) => {
+                    let n = vm.to_num(r);
+                    if n < 0.0 { std::cmp::Ordering::Less }
+                    else if n > 0.0 { std::cmp::Ordering::Greater }
+                    else { std::cmp::Ordering::Equal }
+                }
+                Err(e) => {
+                    err = Some(e);
+                    std::cmp::Ordering::Equal
+                }
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+    } else {
+        sorted.sort_by(|&a, &b| vm.format_word(a).cmp(&vm.format_word(b)));
+    }
+    Ok(())
+}
+
+fn find_last_idx(
+    vm: &mut RegVm,
+    items: &[JsWord],
+    cb: JsWord,
+    mut doc: Option<&mut Document>,
+) -> Result<Option<usize>, JsTrap> {
+    for (i, &v) in items.iter().enumerate().rev() {
+        let ok = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+        if vm.is_truthy(ok) {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
 fn call_array_method(
     vm: &mut RegVm,
     aid: u32,
@@ -226,6 +318,23 @@ fn call_array_method(
             }
             Ok(acc)
         }
+        "reduceRight" => {
+            let len = items.len();
+            let (mut acc, start_rev) = if let Some(&init) = args.get(1) {
+                (init, len)
+            } else {
+                if len == 0 {
+                    return Err(JsTrap::TypeError("Reduce of empty array with no initial value".to_string()));
+                }
+                (items.last().copied().unwrap_or(JsWord::UNDEFINED), len - 1)
+            };
+            for i in (0..start_rev).rev() {
+                if let Some(&v) = items.get(i) {
+                    acc = vm.call_word(cb, JsWord::UNDEFINED, &[acc, v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                }
+            }
+            Ok(acc)
+        }
         "forEach" => {
             for (i, &v) in items.iter().enumerate() {
                 let _ = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
@@ -271,22 +380,19 @@ fn call_array_method(
             Ok(JsWord::from_int(0))
         }
         "splice" => {
-            let len = items.len() as i32;
-            let start = norm_idx(args.first().map_or(0, |&w| vm.to_num(w) as i32), len);
-            let del_count = match args.get(1) {
-                Some(&w) if w != JsWord::UNDEFINED => {
-                    let c = vm.to_num(w) as i32;
-                    if c < 0 { 0 } else { (c as usize).min(items.len().saturating_sub(start)) }
-                }
-                _ => items.len().saturating_sub(start),
-            };
-            let insert_items = args.get(2..).unwrap_or(&[]);
+            let (start, del_count, ins) = array_splice_params(vm, items.len(), args);
             let removed = if let Some(arr) = vm.arrays.get_mut(aid as usize) {
-                arr.splice(start..start.saturating_add(del_count), insert_items.iter().copied()).collect()
+                arr.splice(start..start.saturating_add(del_count), ins).collect()
             } else {
                 Vec::new()
             };
             vm.alloc_arr(removed)
+        }
+        "toSpliced" => {
+            let mut out = items;
+            let (start, del_count, ins) = array_splice_params(vm, out.len(), args);
+            let _ = out.splice(start..start.saturating_add(del_count), ins);
+            vm.alloc_arr(out)
         }
         "concat" => {
             let mut out = items;
@@ -307,37 +413,39 @@ fn call_array_method(
             }
             Ok(JsWord::from_arr_id(aid))
         }
+        "toReversed" => {
+            let mut out = items;
+            out.reverse();
+            vm.alloc_arr(out)
+        }
         "sort" => {
-            let has_cmp = cb.as_func_id().is_some() || cb.as_nat_id().is_some();
             let mut sorted = items;
-            if has_cmp {
-                let mut err: Option<JsTrap> = None;
-                sorted.sort_by(|&a, &b| {
-                    if err.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    match vm.call_word(cb, JsWord::UNDEFINED, &[a, b], doc.as_deref_mut()) {
-                        Ok(r) => {
-                            let n = vm.to_num(r);
-                            if n < 0.0 { std::cmp::Ordering::Less }
-                            else if n > 0.0 { std::cmp::Ordering::Greater }
-                            else { std::cmp::Ordering::Equal }
-                        }
-                        Err(e) => {
-                            err = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = err { return Err(e); }
-            } else {
-                sorted.sort_by(|&a, &b| vm.format_word(a).cmp(&vm.format_word(b)));
-            }
+            sort_array_items(vm, &mut sorted, cb, doc)?;
             if let Some(arr) = vm.arrays.get_mut(aid as usize) {
                 *arr = sorted;
             }
             Ok(JsWord::from_arr_id(aid))
         }
+        "toSorted" => {
+            let mut sorted = items;
+            sort_array_items(vm, &mut sorted, cb, doc)?;
+            vm.alloc_arr(sorted)
+        }
+        "with" => {
+            let len = items.len() as i32;
+            let raw = args.first().map_or(0, |&w| vm.to_num(w) as i32);
+            let idx = if raw < 0 { len.saturating_add(raw) } else { raw };
+            if idx < 0 || idx >= len {
+                return Err(JsTrap::TypeError("RangeError: Array.prototype.with index out of range".to_string()));
+            }
+            let mut out = items;
+            if let Some(slot) = out.get_mut(idx as usize) {
+                *slot = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+            }
+            vm.alloc_arr(out)
+        }
+        "findLast" => Ok(find_last_idx(vm, &items, cb, doc)?.and_then(|i| items.get(i).copied()).unwrap_or(JsWord::UNDEFINED)),
+        "findLastIndex" => Ok(JsWord::from_int(find_last_idx(vm, &items, cb, doc)?.map_or(-1, |i| i as i32))),
         "findIndex" => {
             for (i, &v) in items.iter().enumerate() {
                 let ok = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
@@ -388,6 +496,21 @@ fn call_array_method(
             flatten_into(vm, &items, depth, &mut out);
             vm.alloc_arr(out)
         }
+        "flatMap" => {
+            let this_arg = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+            let mut out = Vec::new();
+            for (i, &v) in items.iter().enumerate() {
+                let mapped = vm.call_word(cb, this_arg, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                if let Some(oaid) = mapped.as_arr_id() {
+                    if let Some(sub) = vm.arrays.get(oaid as usize) {
+                        out.extend_from_slice(sub);
+                        continue;
+                    }
+                }
+                out.push(mapped);
+            }
+            vm.alloc_arr(out)
+        }
         "at" => {
             let len = items.len() as i32;
             let i = args.first().map_or(0, |&w| vm.to_num(w) as i32);
@@ -401,6 +524,31 @@ fn call_array_method(
         "toString" => {
             let joined: Vec<String> = items.iter().map(|&w| vm.format_word(w)).collect();
             Ok(vm.alloc_str(joined.join(",")))
+        }
+        "copyWithin" => {
+            let len = items.len() as i32;
+            let to = norm_idx(args.first().map_or(0, |&w| vm.to_num(w) as i32), len);
+            let from = norm_idx(args.get(1).map_or(0, |&w| vm.to_num(w) as i32), len);
+            let end = norm_idx(args.get(2).copied().filter(|&w| w != JsWord::UNDEFINED).map_or(len, |w| vm.to_num(w) as i32), len);
+            let count = end.saturating_sub(from).min(items.len().saturating_sub(to));
+            if count > 0 {
+                if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+                    arr.copy_within(from..from.saturating_add(count), to);
+                }
+            }
+            Ok(JsWord::from_arr_id(aid))
+        }
+        "keys" => {
+            let ks: Vec<JsWord> = (0..items.len()).map(|i| JsWord::from_int(i as i32)).collect();
+            alloc_builtin_iter(vm, ks)
+        }
+        "values" | "Symbol(Symbol.iterator)" => alloc_builtin_iter(vm, items),
+        "entries" => {
+            let mut pairs = Vec::with_capacity(items.len());
+            for (i, &v) in items.iter().enumerate() {
+                pairs.push(vm.alloc_arr(vec![JsWord::from_int(i as i32), v])?);
+            }
+            alloc_builtin_iter(vm, pairs)
         }
         "return" => {
             let res = vm.alloc_obj(None)?;
@@ -420,24 +568,17 @@ fn extract_regexp(vm: &RegVm, w: JsWord) -> Option<(String, String)> {
     Some((vm.format_word(vm.get_obj_prop_by_name(oid, "source")?), vm.format_word(vm.get_obj_prop_by_name(oid, "flags")?)))
 }
 
-fn regex_collect(pat: &str, flg: &str, text: &str, all: bool) -> Vec<(usize, usize, Vec<Option<String>>)> {
+fn regex_collect(pat: &str, flg: &str, text: &str, all: bool) -> Vec<crate::reg_vm_ic::ReDetailedMatch> {
     let clen = text.chars().count();
     let (mut out, mut pos, mut guard) = (Vec::new(), 0usize, 0usize);
     while pos <= clen && guard < 50_000 {
         guard = guard.saturating_add(1);
-        let Some((st, en, groups)) = crate::reg_vm_ic::regex_find(pat, flg, text, pos) else { break; };
-        out.push((st, en, groups));
+        let Some((st, en, groups, gnames)) = crate::reg_vm_ic::regex_find_detailed(pat, flg, text, pos) else { break; };
+        out.push((st, en, groups, gnames));
         if !all { break; }
         pos = if en == st { en.saturating_add(1) } else { en };
     }
     out
-}
-
-fn build_match_arr(vm: &mut RegVm, chars: &[char], st: usize, en: usize, groups: Vec<Option<String>>) -> Result<JsWord, JsTrap> {
-    let mut items = Vec::with_capacity(groups.len().saturating_add(1));
-    items.push(vm.alloc_str(chars.get(st..en).unwrap_or(&[]).iter().collect()));
-    for g in groups { items.push(g.map_or(JsWord::UNDEFINED, |t| vm.alloc_str(t))); }
-    vm.alloc_arr(items)
 }
 
 fn expand_rep_tpl(tpl: &str, full: &str, groups: &[Option<String>]) -> String {
@@ -466,7 +607,7 @@ fn call_string_replace(
         if replace_all && !flg.contains('g') { return Err(JsTrap::TypeError("replaceAll requires global RegExp".to_string())); }
         let (chars, tpl) = (s.chars().collect::<Vec<_>>(), if rep_is_fn { String::new() } else { vm.format_word(rep_w) });
         let (mut out, mut last) = (String::new(), 0usize);
-        for (st, en, gs) in regex_collect(&pat, &flg, s, replace_all || flg.contains('g')) {
+        for (st, en, gs, _) in regex_collect(&pat, &flg, s, replace_all || flg.contains('g')) {
             if let Some(seg) = chars.get(last..st) { out.extend(seg); }
             let full: String = chars.get(st..en).unwrap_or(&[]).iter().collect();
             if rep_is_fn {
@@ -538,23 +679,79 @@ fn call_string_method(
             let ms = regex_collect(&pat, &flg, &s, is_all || flg.contains('g'));
             if is_all {
                 let mut out = Vec::with_capacity(ms.len());
-                for (st, en, gs) in ms { out.push(build_match_arr(vm, &chars, st, en, gs)?); }
+                for (st, en, gs, gnames) in ms {
+                    out.push(vm.build_regex_match_array(&s, &chars, st, en, &gs, &gnames)?);
+                }
                 vm.alloc_arr(out)
             } else if flg.contains('g') {
                 if ms.is_empty() { return Ok(JsWord::NULL); }
-                let arr: Vec<JsWord> = ms.into_iter().map(|(st, en, _)| vm.alloc_str(chars.get(st..en).unwrap_or(&[]).iter().collect())).collect();
+                let arr: Vec<JsWord> = ms.into_iter().map(|(st, en, _, _)| vm.alloc_str(chars.get(st..en).unwrap_or(&[]).iter().collect())).collect();
                 vm.alloc_arr(arr)
-            } else if let Some((st, en, gs)) = ms.into_iter().next() {
-                build_match_arr(vm, &chars, st, en, gs)
+            } else if let Some((st, en, gs, gnames)) = ms.into_iter().next() {
+                vm.build_regex_match_array(&s, &chars, st, en, &gs, &gnames)
             } else { Ok(JsWord::NULL) }
         }
         "split" => {
-            let parts: Vec<JsWord> = if a0.is_empty() {
+            let limit = args
+                .get(1)
+                .copied()
+                .filter(|&w| w != JsWord::UNDEFINED)
+                .map(|w| vm.to_num(w).max(0.0) as usize);
+            if limit == Some(0) {
+                return vm.alloc_arr(Vec::new());
+            }
+            if let Some((pat, flg)) = args.first().and_then(|&w| extract_regexp(vm, w)) {
+                let chars: Vec<char> = s.chars().collect();
+                let ms = regex_collect(&pat, &flg, &s, true);
+                if s.is_empty() {
+                    let out = if ms.is_empty() { vec![vm.alloc_str(String::new())] } else { Vec::new() };
+                    return vm.alloc_arr(out);
+                }
+                let mut out = Vec::new();
+                let mut last = 0usize;
+                for (st, en, gs, _) in ms {
+                    if (st == en && (st == 0 || st == chars.len())) || st < last {
+                        continue;
+                    }
+                    let seg: String = chars.get(last..st).unwrap_or(&[]).iter().collect();
+                    out.push(vm.alloc_str(seg));
+                    if limit.is_some_and(|l| out.len() >= l) { break; }
+                    for g in gs {
+                        out.push(g.map_or(JsWord::UNDEFINED, |t| vm.alloc_str(t)));
+                        if limit.is_some_and(|l| out.len() >= l) { break; }
+                    }
+                    if limit.is_some_and(|l| out.len() >= l) { break; }
+                    last = en;
+                }
+                if limit.is_none_or(|l| out.len() < l) {
+                    let tail: String = chars.get(last..).unwrap_or(&[]).iter().collect();
+                    out.push(vm.alloc_str(tail));
+                }
+                return vm.alloc_arr(out);
+            }
+            let parts: Vec<JsWord> = if args.first().is_none_or(|&w| w == JsWord::UNDEFINED) {
+                vec![vm.alloc_str(s)]
+            } else if a0.is_empty() {
                 s.chars().map(|c| vm.alloc_str(c.to_string())).collect()
             } else {
                 s.split(&a0).map(|p| vm.alloc_str(p.to_string())).collect()
             };
-            vm.alloc_arr(parts)
+            let limited = match limit {
+                Some(l) => parts.into_iter().take(l).collect(),
+                None => parts,
+            };
+            vm.alloc_arr(limited)
+        }
+        "at" => {
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i32;
+            let i = args.first().map_or(0, |&w| vm.to_num(w) as i32);
+            let idx = if i < 0 { len.saturating_add(i) } else { i };
+            if idx >= 0 && idx < len {
+                Ok(chars.get(idx as usize).map_or(JsWord::UNDEFINED, |c| vm.alloc_str(c.to_string())))
+            } else {
+                Ok(JsWord::UNDEFINED)
+            }
         }
         "slice" => {
             let chars: Vec<char> = s.chars().collect();
@@ -630,6 +827,10 @@ fn call_string_method(
         "trimStart" | "trimLeft" => Ok(vm.alloc_str(s.trim_start().to_string())),
         "trimEnd" | "trimRight" => Ok(vm.alloc_str(s.trim_end().to_string())),
         "toString" | "valueOf" => Ok(JsWord::from_str_id(sid)),
+        "Symbol(Symbol.iterator)" => {
+            let chars: Vec<JsWord> = s.chars().map(|c| vm.alloc_str(c.to_string())).collect();
+            alloc_builtin_iter(vm, chars)
+        }
         "concat" => {
             let mut out = s;
             for &w in args {
@@ -656,27 +857,13 @@ fn call_string_method(
     }
 }
 
-enum PropDescKind {
-    Data(JsWord, bool),
-    Accessor(JsWord, JsWord),
-}
-
-fn build_prop_desc(
-    vm: &mut RegVm,
-    kind: PropDescKind,
-    enumerable: bool,
-    configurable: bool,
-) -> Result<JsWord, JsTrap> {
-    let desc = vm.alloc_obj(None)?;
-    let (k0, v0, k1, v1) = match kind {
-        PropDescKind::Data(val, writable) => ("value", val, "writable", JsWord::from_bool(writable)),
-        PropDescKind::Accessor(get_w, set_w) => ("get", get_w, "set", set_w),
-    };
-    vm.set_obj_prop_name(desc, k0, v0)?;
-    vm.set_obj_prop_name(desc, k1, v1)?;
-    vm.set_obj_prop_name(desc, "enumerable", JsWord::from_bool(enumerable))?;
-    vm.set_obj_prop_name(desc, "configurable", JsWord::from_bool(configurable))?;
-    Ok(desc)
+fn desc_bool_flag(vm: &RegVm, desc_w: JsWord, key: &str) -> Option<bool> {
+    let doid = desc_w.as_obj_id()?;
+    let o = vm.objects.get(doid as usize)?;
+    let sym = vm.syms.get(key)?;
+    let sl = vm.shapes.lookup(o.shape, sym)?;
+    let v = o.slots.get(usize::from(sl)).copied()?;
+    Some(vm.is_truthy(v))
 }
 
 fn apply_prop_descriptor(
@@ -695,6 +882,22 @@ fn apply_prop_descriptor(
     if target.is_nullish() {
         return Err(JsTrap::TypeError("Object.defineProperty called on non-object".to_string()));
     }
+    if !vm.proxy_targets.is_empty() {
+        if let Some(oid) = target.as_obj_id() {
+            if let Some(&(ptarget, handler)) = vm.proxy_targets.get(&oid) {
+                if ptarget == JsWord::UNDEFINED {
+                    return Err(JsTrap::TypeError("Cannot perform 'defineProperty' on a proxy that has been revoked".to_string()));
+                }
+                let trap = vm.get_prop_by_name_val(handler, "defineProperty", None)?;
+                if vm.is_callable_word(trap) {
+                    let prop_w = vm.alloc_str(prop.to_string());
+                    let _ = vm.call_word(trap, handler, &[ptarget, prop_w, desc_w], None)?;
+                    return Ok(());
+                }
+                return apply_prop_descriptor(vm, ptarget, prop, desc_w);
+            }
+        }
+    }
     let val_sym = vm.syms.intern("value");
     let get_sym = vm.syms.intern("get");
     let set_sym = vm.syms.intern("set");
@@ -708,6 +911,17 @@ fn apply_prop_descriptor(
             (v.is_some(), v.unwrap_or(JsWord::UNDEFINED), g.is_some(), g.unwrap_or(JsWord::UNDEFINED), s.is_some(), s.unwrap_or(JsWord::UNDEFINED))
         })
         .unwrap_or((false, JsWord::UNDEFINED, false, JsWord::UNDEFINED, false, JsWord::UNDEFINED));
+    let wr_opt = desc_bool_flag(vm, desc_w, "writable");
+    let en_opt = desc_bool_flag(vm, desc_w, "enumerable");
+    let cf_opt = desc_bool_flag(vm, desc_w, "configurable");
+    let compute_flags = |vm: &RegVm, toid: u32, sym: SymId| -> u8 {
+        let exists = vm.objects.get(toid as usize).is_some_and(|o| vm.shapes.lookup(o.shape, sym).is_some());
+        let prev = if exists { vm.get_prop_flags(toid, sym) } else { 7 };
+        let w = wr_opt.unwrap_or((prev & 1) == 0);
+        let e = en_opt.unwrap_or((prev & 2) == 0);
+        let c = cf_opt.unwrap_or((prev & 4) == 0);
+        (if w { 0 } else { 1 }) | (if e { 0 } else { 2 }) | (if c { 0 } else { 4 })
+    };
 
     if has_get || has_set {
         if has_val {
@@ -721,17 +935,29 @@ fn apply_prop_descriptor(
         }
         let target_oid = if let Some(oid) = target.as_obj_id() {
             Some(oid)
+        } else if let Some(eid) = target.as_elem_id() {
+            Some(vm.ensure_elem_expando_oid(eid)?)
         } else {
             vm.ensure_callable_props_oid(target)?
         };
         if let Some(toid) = target_oid {
-            if vm.objects.get(toid as usize).is_some_and(|o| o.sealed_proto) {
+            if vm
+                .objects
+                .get(toid as usize)
+                .is_some_and(|o| o.proto_tier == crate::nanbox::ProtoTier::PrimordialCore)
+            {
                 return Err(JsTrap::PrototypePollutionBlocked);
             }
-            if vm.objects.get(toid as usize).is_some_and(|o| o.frozen) {
-                return Ok(());
-            }
             let sym = vm.syms.intern(prop);
+            if let Some(o) = vm.objects.get(toid as usize) {
+                if o.frozen {
+                    return Ok(());
+                }
+                if (o.sealed || o.non_extensible) && vm.shapes.lookup(o.shape, sym).is_none() {
+                    return Ok(());
+                }
+            }
+            let next_flags = compute_flags(vm, toid, sym);
             let shape = vm.objects.get(toid as usize).map_or(vm.shapes.empty_shape(), |o| o.shape);
             if vm.shapes.lookup(shape, sym).is_none() {
                 let (next_shape, slot_idx) = vm.shapes.transition(shape, sym, &vm.syms)?;
@@ -749,28 +975,83 @@ fn apply_prop_descriptor(
                     *s = JsWord::UNDEFINED;
                 }
             }
-            vm.set_accessor(toid, sym, get_w, set_w);
+            let (prev_get, prev_set) = vm.get_accessor(toid, sym).unwrap_or((JsWord::UNDEFINED, JsWord::UNDEFINED));
+            let next_get = if has_get { get_w } else { prev_get };
+            let next_set = if has_set { set_w } else { prev_set };
+            vm.set_accessor(toid, sym, next_get, next_set);
+            vm.set_prop_flags(toid, sym, next_flags);
         }
         return Ok(());
     }
 
     let sym = vm.syms.intern(prop);
+    let existing_oid = target
+        .as_obj_id()
+        .or_else(|| vm.get_callable_props_oid(target))
+        .or_else(|| target.as_elem_id().and_then(|eid| vm.elem_expandos.get(&eid).copied()));
     if !vm.accessors.is_empty() {
-        if let Some(toid) = target.as_obj_id().or_else(|| vm.get_callable_props_oid(target)) {
+        if let Some(toid) = existing_oid {
             vm.clear_accessor(toid, sym);
         }
     }
+    let next_flags = existing_oid.map(|toid| compute_flags(vm, toid, sym));
     if !has_val {
-        if let Some(toid) = target.as_obj_id().or_else(|| vm.get_callable_props_oid(target)) {
+        if let Some(toid) = existing_oid {
             if vm.objects.get(toid as usize).is_some_and(|o| vm.shapes.lookup(o.shape, sym).is_some()) {
+                if let Some(f) = next_flags { vm.set_prop_flags(toid, sym, f); }
                 return Ok(());
             }
         }
     }
-    vm.set_obj_prop_name(target, prop, val_w)
+    if let Some(toid) = existing_oid {
+        vm.set_prop_flags(toid, sym, 0);
+    }
+    if let Some(toid) = target.as_obj_id() {
+        let tier = vm.objects.get(toid as usize).map(|o| o.proto_tier);
+        if tier == Some(crate::nanbox::ProtoTier::WebIdlIface) {
+            if prop == "__proto__" || prop == "constructor" {
+                return Err(JsTrap::PrototypePollutionBlocked);
+            }
+            vm.set_obj_slot_sym(toid, sym, val_w)?;
+            if let Some(f) = next_flags { vm.set_prop_flags(toid, sym, f); }
+            return Ok(());
+        }
+    }
+    vm.set_obj_prop_name(target, prop, val_w)?;
+    let final_oid = target
+        .as_obj_id()
+        .or_else(|| vm.get_callable_props_oid(target))
+        .or_else(|| target.as_elem_id().and_then(|eid| vm.elem_expandos.get(&eid).copied()));
+    if let Some(toid) = final_oid {
+        let f = next_flags.unwrap_or_else(|| {
+            let w = wr_opt.unwrap_or(false);
+            let e = en_opt.unwrap_or(false);
+            let c = cf_opt.unwrap_or(false);
+            (if w { 0 } else { 1 }) | (if e { 0 } else { 2 }) | (if c { 0 } else { 4 })
+        });
+        vm.set_prop_flags(toid, sym, f);
+    }
+    Ok(())
 }
 
-fn read_obj_enumerable_pairs(
+pub(crate) fn copy_own_enumerable(vm: &mut RegVm, dst: JsWord, src: JsWord) -> Result<(), JsTrap> {
+    if let Some(aid) = src.as_arr_id() {
+        let len = vm.arrays.get(aid as usize).map_or(0, Vec::len);
+        for i in 0..len {
+            let v = vm.arrays.get(aid as usize).and_then(|a| a.get(i).copied()).unwrap_or(JsWord::UNDEFINED);
+            vm.set_obj_prop_name(dst, &i.to_string(), v)?;
+        }
+        return Ok(());
+    }
+    if let Some(sid) = src.as_obj_id().or_else(|| vm.get_callable_props_oid(src)) {
+        for (k, v) in read_obj_enumerable_pairs(vm, src, sid)? {
+            vm.set_obj_prop_name(dst, &k, v)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_obj_enumerable_pairs(
     vm: &mut RegVm,
     target: JsWord,
     oid: u32,
@@ -783,7 +1064,11 @@ fn read_obj_enumerable_pairs(
     let mut out = Vec::with_capacity(syms.len());
     for (s, v) in syms.into_iter().zip(slots) {
         let k = vm.syms.resolve(s).to_string();
-        if !k.starts_with('\x01') {
+        if !k.starts_with('\x01')
+            && !k.starts_with("@@sym:")
+            && !k.starts_with("@@sym_for:")
+            && vm.is_prop_enumerable(oid, s)
+        {
             let val = if !vm.accessors.is_empty() && vm.get_accessor(oid, s).is_some() {
                 vm.get_prop_by_name_val(target, &k, None)?
             } else {
@@ -796,19 +1081,84 @@ fn read_obj_enumerable_pairs(
 }
 
 fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsWord, JsTrap> {
+    let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
     let first_oid = args.first().and_then(|&w| w.as_obj_id().or_else(|| vm.get_callable_props_oid(w)));
     match name {
         "keys" | "getOwnPropertyNames" => {
-            let Some(oid) = first_oid else { return vm.alloc_arr(Vec::new()); };
-            let syms = vm.objects.get(oid as usize).map(|o| vm.shapes.prop_syms(o.shape).to_vec()).unwrap_or_default();
+            if !vm.proxy_targets.is_empty() {
+                if let Some(oid) = target.as_obj_id() {
+                    if let Some(&(ptarget, handler)) = vm.proxy_targets.get(&oid) {
+                        if ptarget == JsWord::UNDEFINED {
+                            return Err(JsTrap::TypeError("Proxy revoked".to_string()));
+                        }
+                        let trap = vm.get_prop_by_name_val(handler, "ownKeys", None)?;
+                        if vm.is_callable_word(trap) {
+                            let arr_w = vm.call_word(trap, handler, &[ptarget], None)?;
+                            if let Some(aid) = arr_w.as_arr_id() {
+                                let raw = vm.arrays.get(aid as usize).cloned().unwrap_or_default();
+                                let filtered: Vec<JsWord> = raw.into_iter().filter(|&kw| {
+                                    let s = kw.as_str_id().and_then(|id| vm.strings.get(id as usize)).map_or("", String::as_str);
+                                    !s.starts_with('\x01') && !s.starts_with("@@sym:") && !s.starts_with("@@sym_for:")
+                                }).collect();
+                                return vm.alloc_arr(filtered);
+                            }
+                        }
+                        return call_object_static(vm, name, &[ptarget]);
+                    }
+                }
+            }
             let mut keys = Vec::new();
+            if let Some(aid) = target.as_arr_id() {
+                let len = vm.arrays.get(aid as usize).map_or(0, Vec::len);
+                for i in 0..len {
+                    keys.push(vm.alloc_str(i.to_string()));
+                }
+                if name == "getOwnPropertyNames" {
+                    keys.push(vm.alloc_str("length".to_string()));
+                }
+            }
+            let Some(oid) = first_oid else { return vm.alloc_arr(keys); };
+            let syms = vm.objects.get(oid as usize).map(|o| vm.shapes.prop_syms(o.shape).to_vec()).unwrap_or_default();
             for s in syms {
+                if name == "keys" && !vm.is_prop_enumerable(oid, s) {
+                    continue;
+                }
                 let n = vm.syms.resolve(s).to_string();
-                if !n.starts_with('\x01') {
+                if !n.starts_with('\x01') && !n.starts_with("@@sym:") && !n.starts_with("@@sym_for:") {
                     keys.push(vm.alloc_str(n));
                 }
             }
+            if name == "getOwnPropertyNames" {
+                if let Some(&key) = vm.user_proto_owner.get(&oid) {
+                    if (key & 0x8000_0000) != 0 {
+                        let cid = key & 0x7FFF_FFFF;
+                        let msyms: Vec<_> = vm.classes.get(cid as usize)
+                            .map(|cs| cs.methods.iter().map(|(s, _)| *s).collect())
+                            .unwrap_or_default();
+                        for ms in msyms {
+                            let n = vm.syms.resolve(ms).to_string();
+                            if !n.starts_with('\x01') && !n.starts_with("@@sym:") && !n.starts_with("@@sym_for:") {
+                                keys.push(vm.alloc_str(n));
+                            }
+                        }
+                    }
+                }
+            }
             vm.alloc_arr(keys)
+        }
+        "getOwnPropertySymbols" => {
+            let Some(oid) = first_oid else { return vm.alloc_arr(Vec::new()); };
+            let syms = vm.objects.get(oid as usize).map(|o| vm.shapes.prop_syms(o.shape).to_vec()).unwrap_or_default();
+            let mut out = Vec::new();
+            for s in syms {
+                let n = vm.syms.resolve(s).to_string();
+                if n.starts_with("@@sym:") || n.starts_with("@@sym_for:") {
+                    if let Some(&sw) = vm.sym_by_tag.get(&n) {
+                        out.push(sw);
+                    }
+                }
+            }
+            vm.alloc_arr(out)
         }
         "values" => {
             let Some(oid) = first_oid else { return vm.alloc_arr(Vec::new()); };
@@ -831,28 +1181,81 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
         "assign" => {
             let dst = args.first().copied().unwrap_or(JsWord::UNDEFINED);
             for &src in args.iter().skip(1) {
-                if let Some(sid) = src.as_obj_id().or_else(|| vm.get_callable_props_oid(src)) {
-                    for (k, v) in read_obj_enumerable_pairs(vm, src, sid)? {
-                        vm.set_obj_prop_name(dst, &k, v)?;
-                    }
-                }
+                copy_own_enumerable(vm, dst, src)?;
             }
             Ok(dst)
         }
         "freeze" => {
             let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-            if let Some(oid) = first_oid {
-                if let Some(o) = vm.objects.get_mut(oid as usize) { o.frozen = true; }
+            let oid = target.as_obj_id().or(vm.ensure_callable_props_oid(target)?);
+            if let Some(oid) = oid {
+                if let Some(o) = vm.objects.get_mut(oid as usize) {
+                    o.frozen = true;
+                    o.sealed = true;
+                    o.non_extensible = true;
+                }
             }
             Ok(target)
         }
         "isFrozen" => {
-            let frozen = first_oid.is_some_and(|oid| vm.objects.get(oid as usize).is_some_and(|o| o.frozen));
+            let frozen = if let Some(oid) = first_oid {
+                vm.objects.get(oid as usize).is_some_and(|o| o.frozen)
+            } else {
+                !vm.is_extensible_word(target)
+            };
             Ok(JsWord::from_bool(frozen))
         }
-        "getPrototypeOf" => {
+        "seal" => {
             let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-            if let Some(oid) = target.as_obj_id().or_else(|| vm.get_callable_props_oid(target)) {
+            let oid = target.as_obj_id().or(vm.ensure_callable_props_oid(target)?);
+            if let Some(oid) = oid {
+                if let Some(o) = vm.objects.get_mut(oid as usize) {
+                    o.sealed = true;
+                    o.non_extensible = true;
+                }
+            }
+            Ok(target)
+        }
+        "isSealed" => {
+            let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            let sealed = if let Some(oid) = first_oid {
+                vm.objects.get(oid as usize).is_some_and(|o| o.sealed || o.frozen || o.sealed_proto)
+            } else {
+                !vm.is_extensible_word(target)
+            };
+            Ok(JsWord::from_bool(sealed))
+        }
+        "preventExtensions" => {
+            let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            let oid = target.as_obj_id().or(vm.ensure_callable_props_oid(target)?);
+            if let Some(oid) = oid {
+                if let Some(o) = vm.objects.get_mut(oid as usize) {
+                    o.non_extensible = true;
+                }
+            }
+            Ok(target)
+        }
+        "isExtensible" => {
+            let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            Ok(JsWord::from_bool(vm.is_extensible_word(target)))
+        }
+        "getPrototypeOf" => {
+            let mut cur_target = target;
+            if !vm.proxy_targets.is_empty() {
+                if let Some(oid) = cur_target.as_obj_id() {
+                    if let Some(&(ptarget, handler)) = vm.proxy_targets.get(&oid) {
+                        if ptarget == JsWord::UNDEFINED {
+                            return Err(JsTrap::TypeError("Cannot perform 'getPrototypeOf' on a proxy that has been revoked".to_string()));
+                        }
+                        let trap = vm.get_prop_by_name_val(handler, "getPrototypeOf", None)?;
+                        if vm.is_callable_word(trap) {
+                            return vm.call_word(trap, handler, &[ptarget], None);
+                        }
+                        cur_target = ptarget;
+                    }
+                }
+            }
+            if let Some(oid) = cur_target.as_obj_id().or_else(|| vm.get_callable_props_oid(cur_target)) {
                 if let Some(sym) = vm.syms.get("\x01proto") {
                     if let Some(pw) = vm.objects.get(oid as usize).and_then(|o| {
                         vm.shapes.lookup(o.shape, sym).and_then(|sl| o.slots.get(usize::from(sl)).copied())
@@ -863,12 +1266,23 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
                 if let Some(poid) = vm.objects.get(oid as usize).and_then(|o| o.proto) {
                     return Ok(JsWord::from_obj_id(poid));
                 }
-                if target.as_obj_id().is_some() {
+                if cur_target.as_obj_id().is_some() {
                     return Ok(JsWord::NULL);
                 }
             }
-            if let Some(pw) = reg_webapi::webapi_proto_for_non_obj(vm, target)? {
+            if cur_target.as_arr_id().is_some() {
+                return Ok(vm.resolve_proto_prop_mut(JsWord::from_host(HostBuiltin::Array))?.unwrap_or(JsWord::NULL));
+            }
+            if let Some(pw) = reg_webapi::webapi_proto_for_non_obj(vm, cur_target)? {
                 return Ok(pw);
+            }
+            if cur_target.as_func_id().is_some()
+                || cur_target.as_class_id().is_some()
+                || cur_target.as_nat_id().is_some()
+            {
+                if let Some(fw) = vm.find_nat_ctor_word("Function", |f| matches!(f, NativeFn::FunctionCtor)) {
+                    return Ok(vm.resolve_proto_prop_mut(fw)?.unwrap_or(JsWord::NULL));
+                }
             }
             Ok(JsWord::NULL)
         }
@@ -915,42 +1329,21 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
             Ok(out)
         }
         "hasOwn" => {
-            let Some(oid) = first_oid else { return Ok(JsWord::FALSE); };
+            let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            if target.is_nullish() {
+                return Err(JsTrap::TypeError("Cannot convert undefined or null to object".to_string()));
+            }
             let prop = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
-            if prop.starts_with('\x01') { return Ok(JsWord::FALSE); }
-            let Some(sym) = vm.syms.get(&prop) else { return Ok(JsWord::FALSE); };
-            let has = vm.objects.get(oid as usize).is_some_and(|o| vm.shapes.lookup(o.shape, sym).is_some());
+            let has = vm.has_own_prop_name(target, &prop)?;
             Ok(JsWord::from_bool(has))
         }
         "getOwnPropertyDescriptor" => {
             let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            if target.is_nullish() {
+                return Err(JsTrap::TypeError("Cannot convert undefined or null to object".to_string()));
+            }
             let prop = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
-            if prop.starts_with('\x01') { return Ok(JsWord::UNDEFINED); }
-            let src_oid = first_oid.or_else(|| target.as_elem_id().and_then(|eid| vm.elem_expandos.get(&eid).copied()));
-            if let Some(oid) = src_oid {
-                let Some(sym) = vm.syms.get(&prop) else { return Ok(JsWord::UNDEFINED); };
-                let frozen = vm.objects.get(oid as usize).is_some_and(|o| o.frozen);
-                if let Some((get_w, set_w)) = vm.get_accessor(oid, sym) {
-                    return build_prop_desc(vm, PropDescKind::Accessor(get_w, set_w), true, !frozen);
-                }
-                let found = vm.objects.get(oid as usize).and_then(|o| {
-                    vm.shapes.lookup(o.shape, sym).and_then(|sl| o.slots.get(usize::from(sl)).copied())
-                });
-                let Some(val) = found else { return Ok(JsWord::UNDEFINED); };
-                return build_prop_desc(vm, PropDescKind::Data(val, !frozen), true, !frozen);
-            }
-            if let Some(aid) = target.as_arr_id() {
-                if prop == "length" {
-                    let len = vm.arrays.get(aid as usize).map_or(0, Vec::len) as i32;
-                    return build_prop_desc(vm, PropDescKind::Data(JsWord::from_int(len), true), false, false);
-                }
-                if let Ok(idx) = prop.parse::<usize>() {
-                    if let Some(&val) = vm.arrays.get(aid as usize).and_then(|a| a.get(idx)) {
-                        return build_prop_desc(vm, PropDescKind::Data(val, true), true, true);
-                    }
-                }
-            }
-            Ok(JsWord::UNDEFINED)
+            vm.get_own_prop_desc_word(target, &prop)
         }
         "getOwnPropertyDescriptors" => {
             let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
@@ -958,32 +1351,14 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
                 return Err(JsTrap::TypeError("Cannot convert undefined or null to object".to_string()));
             }
             let out = vm.alloc_obj(None)?;
-            let src_oid = first_oid.or_else(|| target.as_elem_id().and_then(|eid| vm.elem_expandos.get(&eid).copied()));
-            if let Some(oid) = src_oid {
-                let (syms, slots, frozen) = vm.objects.get(oid as usize)
-                    .map(|o| (vm.shapes.prop_syms(o.shape).to_vec(), o.slots.clone(), o.frozen))
-                    .unwrap_or_default();
-                for (s, v) in syms.into_iter().zip(slots) {
-                    let k = vm.syms.resolve(s).to_string();
-                    if !k.starts_with('\x01') && k != "__proto__" {
-                        let kind = if let Some((get_w, set_w)) = vm.get_accessor(oid, s) {
-                            PropDescKind::Accessor(get_w, set_w)
-                        } else {
-                            PropDescKind::Data(v, !frozen)
-                        };
-                        let desc = build_prop_desc(vm, kind, true, !frozen)?;
-                        vm.set_obj_prop_name(out, &k, desc)?;
-                    }
-                }
-            } else if let Some(aid) = target.as_arr_id() {
+            if let Some(aid) = target.as_arr_id() {
                 let items = vm.arrays.get(aid as usize).cloned().unwrap_or_default();
                 for (idx, val) in items.iter().enumerate() {
-                    let desc = build_prop_desc(vm, PropDescKind::Data(*val, true), true, true)?;
+                    let desc = vm.build_prop_desc_word(crate::reg_mop::PropDescKind::Data(*val, true), true, true)?;
                     vm.set_obj_prop_name(out, &idx.to_string(), desc)?;
                 }
-                let len_desc = build_prop_desc(
-                    vm,
-                    PropDescKind::Data(JsWord::from_int(items.len() as i32), true),
+                let len_desc = vm.build_prop_desc_word(
+                    crate::reg_mop::PropDescKind::Data(JsWord::from_int(items.len() as i32), true),
                     false,
                     false,
                 )?;
@@ -993,33 +1368,71 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
                 let chars: Vec<char> = s.chars().collect();
                 for (idx, ch) in chars.iter().enumerate() {
                     let cw = vm.alloc_str(ch.to_string());
-                    let desc = build_prop_desc(vm, PropDescKind::Data(cw, false), true, false)?;
+                    let desc = vm.build_prop_desc_word(crate::reg_mop::PropDescKind::Data(cw, false), true, false)?;
                     vm.set_obj_prop_name(out, &idx.to_string(), desc)?;
                 }
-                let len_desc = build_prop_desc(
-                    vm,
-                    PropDescKind::Data(JsWord::from_int(chars.len() as i32), false),
+                let len_desc = vm.build_prop_desc_word(
+                    crate::reg_mop::PropDescKind::Data(JsWord::from_int(chars.len() as i32), false),
                     false,
                     false,
                 )?;
                 vm.set_obj_prop_name(out, "length", len_desc)?;
             }
+            let src_oid = first_oid.or_else(|| target.as_elem_id().and_then(|eid| vm.elem_expandos.get(&eid).copied()));
+            if let Some(oid) = src_oid {
+                let (syms, slots, frozen, sealed) = vm.objects.get(oid as usize)
+                    .map(|o| (vm.shapes.prop_syms(o.shape).to_vec(), o.slots.clone(), o.frozen, o.sealed))
+                    .unwrap_or_default();
+                let config = !frozen && !sealed;
+                for (s, v) in syms.into_iter().zip(slots) {
+                    let k = vm.syms.resolve(s).to_string();
+                    if !k.starts_with('\x01') && k != "__proto__" {
+                        let flags = vm.get_prop_flags(oid, s);
+                        let enum_f = (flags & 2) == 0;
+                        let conf_f = config && (flags & 4) == 0;
+                        let kind = if let Some((get_w, set_w)) = vm.get_accessor(oid, s) {
+                            crate::reg_mop::PropDescKind::Accessor(get_w, set_w)
+                        } else {
+                            crate::reg_mop::PropDescKind::Data(v, !frozen && (flags & 1) == 0)
+                        };
+                        let desc = vm.build_prop_desc_word(kind, enum_f, conf_f)?;
+                        vm.set_obj_prop_name(out, &k, desc)?;
+                    }
+                }
+            }
             Ok(out)
         }
         "fromEntries" => {
             let out = vm.alloc_obj(None)?;
-            if let Some(aid) = args.first().and_then(|w| w.as_arr_id()) {
-                let rows = vm.arrays.get(aid as usize).cloned().unwrap_or_default();
-                for row in rows {
+            let src = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            let rows = if let Some(mid) = src.as_map_id() {
+                crate::reg_intrinsics_std::coll_live_pairs(vm, true, mid)
+                    .into_iter()
+                    .map(|(k, v)| (vm.format_word(k), v))
+                    .collect()
+            } else {
+                let words = vm.collect_iterable_words(src, None)?;
+                let mut pairs = Vec::with_capacity(words.len());
+                for row in words {
                     if let Some(raid) = row.as_arr_id() {
                         let pair = vm.arrays.get(raid as usize).cloned().unwrap_or_default();
                         let k = pair.first().map(|&w| vm.format_word(w)).unwrap_or_default();
                         let v = pair.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                        if !k.starts_with('\x01') {
-                            vm.check_prop_write_guard(out, &k)?;
-                            vm.set_obj_prop_name(out, &k, v)?;
-                        }
+                        pairs.push((k, v));
+                    } else if row.as_obj_id().is_some() {
+                        let kw = vm.get_prop_by_name_val(row, "0", None)?;
+                        let vw = vm.get_prop_by_name_val(row, "1", None)?;
+                        pairs.push((vm.format_word(kw), vw));
+                    } else {
+                        return Err(JsTrap::TypeError("Iterator value is not an entry object".to_string()));
                     }
+                }
+                pairs
+            };
+            for (k, v) in rows {
+                if !k.starts_with('\x01') {
+                    vm.check_prop_write_guard(out, &k)?;
+                    vm.set_obj_prop_name(out, &k, v)?;
                 }
             }
             Ok(out)
@@ -1109,7 +1522,10 @@ fn call_object_set_prototype_of(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWor
         (Some(poid), proto)
     } else if vm.user_ctor_key(proto).is_some() {
         (vm.ensure_callable_props_oid(proto)?, proto)
-    } else if proto.as_nat_id().is_some() || proto.as_host().is_some_and(is_builtin_proto_host) {
+    } else if proto.as_nat_id().is_some()
+        || proto.as_host().is_some_and(is_builtin_proto_host)
+        || vm.is_allowed_super_ctor_proto(proto)
+    {
         (vm.get_callable_props_oid(proto), proto)
     } else {
         return Err(JsTrap::TypeError("Object prototype may only be an Object or null".to_string()));

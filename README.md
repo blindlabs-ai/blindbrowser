@@ -1,4 +1,6 @@
-# BlindBrowser + ZeroRun V2
+# BlindBrowser + ZeroRun V2 (`v0.0.4` Alpha)
+
+**Release `0.0.4` (Alpha):** Active pre-`v0.1.0` alpha milestone building toward native `v0.1.0` Top-100 web SPA support (with `MessageChannel`/`MessagePort`, `Element.animate`/`Animation`, ES2020+ `RegVm`, Shadow DOM, and Custom Elements v1).
 
 Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
 

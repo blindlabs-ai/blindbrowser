@@ -132,19 +132,20 @@ pub fn compute_style_v2_in_scope(
     env: &MediaEnv,
     scope_root: Option<NodeId>,
 ) -> StyleV2 {
-    compute_style_v2_scoped_with_host(doc, id, parent, (rules, &[]), parent_sz, env, scope_root)
+    compute_style_v2_full(doc, id, parent, rules, &[], None, parent_sz, env, scope_root)
 }
 
-pub(crate) fn compute_style_v2_scoped_with_host(
+pub(crate) fn compute_style_v2_full(
     doc: &Document,
     id: NodeId,
     parent: &StyleV2,
-    rule_sets: (&[CssRuleV2], &[CssRuleV2]),
+    rules: &[CssRuleV2],
+    host_rules: &[CssRuleV2],
+    slotted: Option<(&[CssRuleV2], NodeId)>,
     parent_sz: (u32, u32),
     env: &MediaEnv,
     scope_root: Option<NodeId>,
 ) -> StyleV2 {
-    let (rules, host_rules) = rule_sets;
     let (pw, ph) = parent_sz;
     let tag = doc.element(id).map(|e| e.tag.as_str()).unwrap_or("");
     let mut st = default_style_v2(doc, id, tag, parent);
@@ -154,6 +155,16 @@ pub(crate) fn compute_style_v2_scoped_with_host(
             for d in &r.decls {
                 if d.important { imp.push((1u8, r.specificity, ord, d)); }
                 else { norm.push((0u8, r.specificity, ord, d)); }
+            }
+        }
+    }
+    if let Some((slotted_rules, sr_id)) = slotted {
+        for (ord, r) in slotted_rules.iter().enumerate() {
+            if selector_matches_in_scope(doc, id, &r.selector, env, Some(sr_id)) {
+                for d in &r.decls {
+                    if d.important { imp.push((1u8, r.specificity, ord, d)); }
+                    else { norm.push((0u8, r.specificity, ord, d)); }
+                }
             }
         }
     }
@@ -200,6 +211,7 @@ pub(crate) fn compute_style_v2_scoped_with_host(
         }
     }
     if doc.get_attr(id, "hidden").is_some()
+        || doc.is_in_inert_template(id)
         || (st.width == Some(1) && st.height == Some(1))
     {
         st.display = DisplayV2::None;
@@ -215,7 +227,7 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
         custom_vars: p.custom_vars.clone(),
         ..StyleV2::default()
     };
-    if doc.get_attr(id, "hidden").is_some() {
+    if doc.get_attr(id, "hidden").is_some() || doc.is_in_inert_template(id) {
         st.display = DisplayV2::None;
         return st;
     }

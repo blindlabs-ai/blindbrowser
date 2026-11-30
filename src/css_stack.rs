@@ -3,7 +3,10 @@
 use crate::css_cascade::{parse_stylesheet_v2, CssRuleV2, MediaEnv, PositionV2, StyleV2};
 use crate::css_layout::{rect_intersect, HitRegion, PaintCmd, RectU32};
 use crate::css_text::{clip_text_to_width, text_width_px, truncate_text_ellipsis};
-use crate::html_dom::{Document, DomNodeRole, NodeId, NodeKind};
+use crate::html_dom::{
+    dom_shadow::is_connected_to_document, shadow_root_ancestor, Document, DomNodeRole, NodeId,
+    NodeKind, MAX_DOM_DEPTH,
+};
 
 pub(crate) type StackPath = Vec<(i32, usize)>;
 
@@ -49,6 +52,39 @@ pub(crate) fn is_shadow_boundary(doc: &Document, id: NodeId) -> bool {
         || doc.get_attr(id, "data-shadow-root").is_some()
 }
 
+fn style_node_css(doc: &Document, style_id: NodeId) -> String {
+    if let Some(node) = doc.node(style_id) {
+        if let NodeKind::Element(el) = &node.kind {
+            if node.children.is_empty() && !el.value.is_empty() {
+                return el.value.clone();
+            }
+        }
+    }
+    doc.text_content(style_id)
+}
+
+fn custom_element_ancestor(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let mut cur = doc.node(id).and_then(|n| n.parent);
+    let mut hops: usize = 0;
+    while let Some(nid) = cur {
+        if hops >= MAX_DOM_DEPTH {
+            return None;
+        }
+        let Some(node) = doc.node(nid) else { break };
+        if matches!(node.node_role, DomNodeRole::ShadowRoot { .. }) {
+            return None;
+        }
+        if let NodeKind::Element(el) = &node.kind {
+            if el.tag.contains('-') {
+                return Some(nid);
+            }
+        }
+        cur = node.parent;
+        hops = hops.saturating_add(1);
+    }
+    None
+}
+
 pub(crate) fn collect_doc_style_nodes(doc: &Document) -> String {
     let mut out = String::new();
     for node in &doc.nodes {
@@ -56,20 +92,49 @@ pub(crate) fn collect_doc_style_nodes(doc: &Document) -> String {
         if el.tag != "style" || doc.get_attr(node.id, "scoped").is_some() {
             continue;
         }
-        let parent_is_doc = match node.parent.and_then(|p| doc.node(p)) {
-            None => true,
-            Some(pn) => match &pn.kind {
-                NodeKind::Document => true,
-                NodeKind::Element(pe) => matches!(pe.tag.as_str(), "html" | "head" | "body"),
-                NodeKind::Text(_) | NodeKind::Comment(_) => false,
-            },
-        };
-        if parent_is_doc {
-            out.push_str(&doc.text_content(node.id));
-            out.push('\n');
+        if doc.is_in_inert_template(node.id)
+            || shadow_root_ancestor(doc, node.id).is_some()
+            || !is_connected_to_document(doc, node.id)
+            || custom_element_ancestor(doc, node.id).is_some()
+        {
+            continue;
         }
+        out.push_str(&style_node_css(doc, node.id));
+        out.push('\n');
     }
     out
+}
+
+fn collect_scoped_style_walk(
+    doc: &Document,
+    nid: NodeId,
+    allow_unscoped: bool,
+    depth: usize,
+    css: &mut String,
+) {
+    if depth >= MAX_DOM_DEPTH {
+        return;
+    }
+    let Some(node) = doc.node(nid) else { return };
+    for &cid in &node.children {
+        if is_shadow_boundary(doc, cid) || doc.is_template_fragment(cid) {
+            continue;
+        }
+        if let Some(el) = doc.element(cid) {
+            if el.tag == "template" {
+                continue;
+            }
+            if el.tag == "style" && (allow_unscoped || doc.get_attr(cid, "scoped").is_some()) {
+                css.push_str(&style_node_css(doc, cid));
+                css.push('\n');
+                continue;
+            }
+            if el.tag.contains('-') {
+                continue;
+            }
+        }
+        collect_scoped_style_walk(doc, cid, allow_unscoped, depth.saturating_add(1), css);
+    }
 }
 
 pub(crate) fn collect_scoped_rules(
@@ -77,7 +142,9 @@ pub(crate) fn collect_scoped_rules(
     scope_id: NodeId,
     env: &MediaEnv,
 ) -> Vec<CssRuleV2> {
-    let Some(node) = doc.node(scope_id) else { return Vec::new() };
+    if doc.node(scope_id).is_none() {
+        return Vec::new();
+    }
     let is_shadow = is_shadow_boundary(doc, scope_id);
     let is_custom = doc.element(scope_id).is_some_and(|e| e.tag.contains('-'));
     let mut css = String::new();
@@ -87,15 +154,7 @@ pub(crate) fn collect_scoped_rules(
             css.push('\n');
         }
     }
-    for &cid in &node.children {
-        let Some(el) = doc.element(cid) else { continue };
-        if el.tag == "style"
-            && (is_shadow || is_custom || doc.get_attr(cid, "scoped").is_some())
-        {
-            css.push_str(&doc.text_content(cid));
-            css.push('\n');
-        }
-    }
+    collect_scoped_style_walk(doc, scope_id, is_shadow || is_custom, 0, &mut css);
     if css.trim().is_empty() {
         Vec::new()
     } else {
@@ -103,10 +162,37 @@ pub(crate) fn collect_scoped_rules(
     }
 }
 
+fn is_single_compound_selector(sel: &str) -> bool {
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    for b in sel.trim().bytes() {
+        match b {
+            b'(' => paren = paren.saturating_add(1),
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket = bracket.saturating_add(1),
+            b']' => bracket = bracket.saturating_sub(1),
+            b'>' | b'+' | b'~' if paren == 0 && bracket == 0 => return false,
+            _ if paren == 0 && bracket == 0 && b.is_ascii_whitespace() => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 pub(crate) fn collect_host_rules(sr_rules: &[CssRuleV2]) -> Vec<CssRuleV2> {
     sr_rules
         .iter()
-        .filter(|r| r.selector.trim_start().starts_with(":host"))
+        .filter(|r| {
+            r.selector.trim_start().starts_with(":host") && is_single_compound_selector(&r.selector)
+        })
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn collect_slotted_rules(sr_rules: &[CssRuleV2]) -> Vec<CssRuleV2> {
+    sr_rules
+        .iter()
+        .filter(|r| r.selector.contains("::slotted("))
         .cloned()
         .collect()
 }

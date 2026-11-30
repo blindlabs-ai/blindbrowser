@@ -11,8 +11,9 @@ pub(crate) fn parse_args(p: &mut RParser) -> Result<Vec<RExpr>, JsTrap> {
     p.with_in(|p| {
         let mut args = Vec::new();
         while !matches!(p.peek(), RegTok::RParen | RegTok::Eof) {
-            let _ = p.eat(&RegTok::Spread);
-            args.push(parse_assign_expr(p)?);
+            let is_spread = p.eat(&RegTok::Spread);
+            let expr = parse_assign_expr(p)?;
+            args.push(if is_spread { RExpr::Spread(Box::new(expr)) } else { expr });
             if !p.eat(&RegTok::Comma) {
                 break;
             }
@@ -29,6 +30,7 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
         RegTok::True => Ok(RExpr::Bool(true)),
         RegTok::False => Ok(RExpr::Bool(false)),
         RegTok::Num(n) => Ok(RExpr::Num(n)),
+        RegTok::BigInt(s) => Ok(RExpr::BigInt(s)),
         RegTok::Str(s) => Ok(RExpr::Str(s)),
         RegTok::Regex(pattern, flags) => Ok(RExpr::Regex { pattern, flags }),
         RegTok::Template(pieces) => parse_tpl_pieces(pieces),
@@ -62,8 +64,9 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
                         items.push(RExpr::Undefined);
                         continue;
                     }
-                    let _ = p.eat(&RegTok::Spread);
-                    items.push(parse_assign_expr(p)?);
+                    let is_spread = p.eat(&RegTok::Spread);
+                    let expr = parse_assign_expr(p)?;
+                    items.push(if is_spread { RExpr::Spread(Box::new(expr)) } else { expr });
                     if !p.eat(&RegTok::Comma) {
                         break;
                     }
@@ -167,21 +170,28 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
 }
 
 pub(crate) fn split_tagged_template(pieces: Vec<TplPiece>) -> Result<Vec<RExpr>, JsTrap> {
-    let mut raws = Vec::new();
+    let mut cooked = Vec::new();
+    let mut raw = Vec::new();
     let mut vals = Vec::new();
-    let mut cur = String::new();
+    let mut cur_cooked = String::new();
+    let mut cur_raw = String::new();
     for piece in pieces {
         match piece {
-            TplPiece::Lit(s) => cur.push_str(&s),
+            TplPiece::Lit { cooked: c, raw: r } => {
+                cur_cooked.push_str(&c);
+                cur_raw.push_str(&r);
+            }
             TplPiece::Expr(code) => {
-                raws.push(RExpr::Str(std::mem::take(&mut cur)));
+                cooked.push(std::mem::take(&mut cur_cooked));
+                raw.push(std::mem::take(&mut cur_raw));
                 vals.push(parse_reg_expr_str(&code)?);
             }
         }
     }
-    raws.push(RExpr::Str(cur));
+    cooked.push(cur_cooked);
+    raw.push(cur_raw);
     let mut args = Vec::with_capacity(vals.len().saturating_add(1));
-    args.push(RExpr::Array(raws));
+    args.push(RExpr::TaggedStrings { cooked, raw });
     args.extend(vals);
     Ok(args)
 }
@@ -190,7 +200,11 @@ fn parse_tpl_pieces(pieces: Vec<TplPiece>) -> Result<RExpr, JsTrap> {
     let mut out = Vec::with_capacity(pieces.len());
     for piece in pieces {
         match piece {
-            TplPiece::Lit(s) => out.push(TplAst::Lit(s)),
+            TplPiece::Lit { cooked, .. } => {
+                if !cooked.is_empty() {
+                    out.push(TplAst::Lit(cooked));
+                }
+            }
             TplPiece::Expr(code) => {
                 out.push(TplAst::Expr(parse_reg_expr_str(&code)?));
             }
@@ -236,11 +250,17 @@ fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
         if is_async {
             let _ = p.bump();
         }
-        let is_accessor = matches!(p.peek(), RegTok::Ident(s) if s == "get" || s == "set")
-            && !matches!(p.peek_n(1), RegTok::Colon | RegTok::Comma | RegTok::RBrace | RegTok::LParen);
-        if is_accessor {
-            let _ = p.bump();
-        }
+        let accessor_kind = match p.peek() {
+            RegTok::Ident(s)
+                if (s == "get" || s == "set")
+                    && !matches!(p.peek_n(1), RegTok::Colon | RegTok::Comma | RegTok::RBrace | RegTok::LParen) =>
+            {
+                let k = s.clone();
+                let _ = p.bump();
+                Some(k)
+            }
+            _ => None,
+        };
         let _ = p.eat(&RegTok::Star);
         let dyn_key = if p.eat(&RegTok::LBracket) {
             let k_expr = parse_assign_expr(p)?;
@@ -252,21 +272,45 @@ fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
         let static_key = match &dyn_key {
             Some(RExpr::Str(s)) if s != "__proto__" => Some(s.clone()),
             Some(RExpr::Num(n)) => Some(format!("{n}")),
+            Some(RExpr::BigInt(s)) => Some(s.clone()),
             Some(_) => None,
             None => Some(p.parse_static_prop_key()?),
         };
         let val = if p.eat(&RegTok::Colon) {
+            if accessor_kind.is_some() {
+                return Err(JsTrap::ParseError("expected '(' for object accessor".to_string()));
+            }
             parse_assign_expr(p)?
         } else if matches!(p.peek(), RegTok::LParen) {
             let (params, prologue) = p.parse_params()?;
             let body = prepend_stmts(prologue, p.parse_block()?);
             RExpr::Func { name: None, params, body, is_async, is_arrow: false }
         } else if let Some(ref k) = static_key {
+            if accessor_kind.is_some() {
+                return Err(JsTrap::ParseError("expected '(' for object accessor".to_string()));
+            }
             RExpr::Ident(k.clone())
         } else {
             return Err(JsTrap::ParseError("expected ':' or '(' after computed key".to_string()));
         };
-        if let Some(k_expr) = dyn_key.filter(|_| static_key.is_none() || !dyn_stmts.is_empty()) {
+        if let Some(acc_kind) = accessor_kind {
+            let key_expr = dyn_key.unwrap_or_else(|| RExpr::Str(static_key.unwrap_or_default()));
+            let desc = RExpr::Object(vec![
+                (acc_kind, val),
+                ("enumerable".to_string(), RExpr::Bool(true)),
+                ("configurable".to_string(), RExpr::Bool(true)),
+            ]);
+            let def_fn = RExpr::Prop {
+                obj: Box::new(RExpr::Ident("Object".to_string())),
+                prop: "defineProperty".to_string(),
+                optional: false,
+            };
+            dyn_stmts.push(RStmt::Expr(RExpr::Call {
+                callee: Box::new(def_fn),
+                args: vec![RExpr::Ident("__co".to_string()), key_expr, desc],
+                optional: false,
+            }));
+        } else if let Some(k_expr) = dyn_key.filter(|_| static_key.is_none() || !dyn_stmts.is_empty()) {
             dyn_stmts.push(dyn_set_stmt(k_expr, val));
         } else if let Some(k) = static_key {
             if dyn_stmts.is_empty() {

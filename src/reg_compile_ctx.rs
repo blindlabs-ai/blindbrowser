@@ -7,6 +7,7 @@ use crate::reg_bytecode::{
 };
 use crate::reg_compiler::compile_body_hoisted;
 use crate::zero_js_ast::JsTrap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) const SPILL_REG_FLOOR: u8 = 128;
@@ -34,6 +35,8 @@ pub(crate) enum UpvalAccess {
 
 #[derive(Default)]
 pub(crate) struct LoopCtx {
+    pub labels: Vec<String>,
+    pub is_block: bool,
     pub breaks: Vec<usize>,
     pub continues: Vec<usize>,
 }
@@ -43,6 +46,7 @@ pub(crate) struct FuncBuilder {
     pub consts: Vec<JsWord>,
     pub syms: Vec<SymId>,
     pub prop_sites: Vec<PropSite>,
+    pub prop_site_map: HashMap<SymId, u16>,
     pub call_sites: Vec<CallSite>,
     pub upvals: Vec<UpvalDesc>,
     pub locals: Vec<LocalVar>,
@@ -51,7 +55,9 @@ pub(crate) struct FuncBuilder {
     pub next_reg: u8,
     pub env_reg: Option<u8>,
     pub spill_seq: u32,
+    pub temp_top: u32,
     pub loops: Vec<LoopCtx>,
+    pub pending_labels: Vec<String>,
     pub param_count: u8,
     pub is_async: bool,
     pub is_arrow: bool,
@@ -62,6 +68,7 @@ pub(crate) struct FuncBuilder {
 pub(crate) struct Compiler<'a> {
     pub syms: &'a mut SymbolTable,
     pub strings: &'a mut Vec<String>,
+    pub bigints: &'a mut Vec<i128>,
     pub proto_base: u32,
     pub class_base: u32,
     pub protos: Vec<RegProto>,
@@ -92,9 +99,10 @@ impl Compiler<'_> {
     pub fn push_func(&mut self, param_count: u8, is_async: bool, reserve_this: bool) {
         let mut fb = FuncBuilder {
             ops: Vec::new(), consts: Vec::new(), syms: Vec::new(), prop_sites: Vec::new(),
+            prop_site_map: HashMap::new(),
             call_sites: Vec::new(), upvals: Vec::new(), locals: Vec::new(), scope_depth: 0,
-            reg_floor: 0, next_reg: 0, env_reg: None, spill_seq: 0,
-            loops: Vec::new(), param_count, is_async, is_arrow: false, owner_class: None,
+            reg_floor: 0, next_reg: 0, env_reg: None, spill_seq: 0, temp_top: 0,
+            loops: Vec::new(), pending_labels: Vec::new(), param_count, is_async, is_arrow: false, owner_class: None,
             wide_jumps: Vec::new(),
         };
         if reserve_this {
@@ -137,9 +145,13 @@ impl Compiler<'_> {
     }
 
     pub fn alloc_reg(&mut self) -> Result<u8, JsTrap> {
+        let depth = self.stack.len();
         let fb = self.cur()?;
         if fb.next_reg >= ENV_SPILL_REG {
-            return Err(JsTrap::RuntimeError("register file overflow".to_string()));
+            return Err(JsTrap::RuntimeError(format!(
+                "register file overflow (alloc_reg next={} floor={} depth={} ops={})",
+                fb.next_reg, fb.reg_floor, depth, fb.ops.len()
+            )));
         }
         let r = fb.next_reg;
         fb.next_reg = fb.next_reg.saturating_add(1);
@@ -147,9 +159,13 @@ impl Compiler<'_> {
     }
 
     pub fn alloc_pinned_reg(&mut self) -> Result<u8, JsTrap> {
+        let depth = self.stack.len();
         let fb = self.cur()?;
         if fb.reg_floor >= 248 {
-            return Err(JsTrap::RuntimeError("register file overflow".to_string()));
+            return Err(JsTrap::RuntimeError(format!(
+                "register file overflow (alloc_pinned_reg floor={} next={} depth={} ops={})",
+                fb.reg_floor, fb.next_reg, depth, fb.ops.len()
+            )));
         }
         let r = fb.reg_floor;
         fb.reg_floor = r.saturating_add(1);
@@ -158,13 +174,18 @@ impl Compiler<'_> {
     }
 
     pub fn pin_reg(&mut self, r: u8) -> Result<u8, JsTrap> {
+        let depth = self.stack.len();
         let floor = self.cur()?.reg_floor;
         if r < floor {
             self.cur()?.next_reg = floor;
             return Ok(r);
         }
         if floor >= 248 {
-            return Err(JsTrap::RuntimeError("register file overflow".to_string()));
+            let next = self.cur()?.next_reg;
+            let ops_len = self.cur()?.ops.len();
+            return Err(JsTrap::RuntimeError(format!(
+                "register file overflow (pin_reg floor={floor} next={next} depth={depth} ops={ops_len})"
+            )));
         }
         if r != floor {
             self.emit(Inst::abc(RegOp::Move, floor, r, 0));
@@ -178,6 +199,40 @@ impl Compiler<'_> {
     pub fn rewind_scratch(&mut self) {
         if let Ok(fb) = self.cur() {
             fb.next_reg = fb.reg_floor;
+        }
+    }
+
+    pub fn alloc_env_temp_slot(&mut self) -> Result<LocalSlot, JsTrap> {
+        let _ = self.ensure_env_reg()?;
+        let fb = self.cur()?;
+        let seq = fb.spill_seq;
+        fb.spill_seq = seq.saturating_add(1);
+        Ok(LocalSlot::Env(format!("\x01t{seq}")))
+    }
+
+    pub fn alloc_expr_temp_slot(&mut self) -> Result<LocalSlot, JsTrap> {
+        let _ = self.ensure_env_reg()?;
+        let fb = self.cur()?;
+        let seq = fb.temp_top;
+        fb.temp_top = seq.saturating_add(1);
+        Ok(LocalSlot::Env(format!("\x01e{seq}")))
+    }
+
+    pub fn pin_temp(&mut self, val_r: u8) -> Result<LocalSlot, JsTrap> {
+        if self.cur()?.reg_floor < SPILL_REG_FLOOR {
+            Ok(LocalSlot::Reg(self.pin_reg(val_r)?))
+        } else {
+            let slot = self.alloc_env_temp_slot()?;
+            self.store_local_slot(&slot, val_r)?;
+            Ok(slot)
+        }
+    }
+
+    pub fn alloc_pinned_temp(&mut self) -> Result<LocalSlot, JsTrap> {
+        if self.cur()?.reg_floor < SPILL_REG_FLOOR {
+            Ok(LocalSlot::Reg(self.alloc_pinned_reg()?))
+        } else {
+            self.alloc_env_temp_slot()
         }
     }
 
@@ -379,6 +434,12 @@ impl Compiler<'_> {
         self.add_const(JsWord::from_str_id(sid))
     }
 
+    pub fn add_bigint_const(&mut self, v: i128) -> Result<u16, JsTrap> {
+        let bid = self.bigints.len() as u32;
+        self.bigints.push(v);
+        self.add_const(JsWord::from_bigint_id(bid))
+    }
+
     pub fn add_sym(&mut self, name: &str) -> Result<u16, JsTrap> {
         let sym = self.syms.intern(name);
         let fb = self.cur()?;
@@ -395,13 +456,23 @@ impl Compiler<'_> {
         let sym = self.syms.intern(&resolved);
         let fb = self.cur()?;
         if fb.prop_sites.len() >= 128 {
-            if let Some(pos) = fb.prop_sites.iter().position(|s| s.sym == sym) {
-                return Ok(pos as u16);
+            if let Some(&pos) = fb.prop_site_map.get(&sym) {
+                return Ok(pos);
             }
         }
         let idx = fb.prop_sites.len();
+        let pos = u16::try_from(idx).map_err(|_| JsTrap::RuntimeError("prop site overflow".to_string()))?;
         fb.prop_sites.push(PropSite { sym, ic: PropIc::default() });
-        u16::try_from(idx).map_err(|_| JsTrap::RuntimeError("prop site overflow".to_string()))
+        if fb.prop_sites.len() >= 128 {
+            if fb.prop_site_map.is_empty() {
+                for (i, s) in fb.prop_sites.iter().enumerate() {
+                    fb.prop_site_map.entry(s.sym).or_insert(i as u16);
+                }
+            } else {
+                fb.prop_site_map.insert(sym, pos);
+            }
+        }
+        Ok(pos)
     }
 
     pub fn add_call_site(&mut self, name: &str, argc: u8, optional: bool) -> Result<u16, JsTrap> {
@@ -568,7 +639,18 @@ fn is_wide_op(op: RegOp) -> bool {
             | RegOp::GetPropOptWide
             | RegOp::CallMethodWide
             | RegOp::SuperMethodWide
+            | RegOp::CallMethodSpread
+            | RegOp::DefineClassMethod
     )
+}
+
+impl Compiler<'_> {
+    pub(crate) fn push_loop_ctx(&mut self) -> Result<(), JsTrap> {
+        let fb = self.cur()?;
+        let labels = std::mem::take(&mut fb.pending_labels);
+        fb.loops.push(LoopCtx { labels, is_block: false, breaks: Vec::new(), continues: Vec::new() });
+        Ok(())
+    }
 }
 
 fn is_rel_jump_op(op: RegOp) -> bool {

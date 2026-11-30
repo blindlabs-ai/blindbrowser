@@ -1325,7 +1325,7 @@ fn counterfactual_trap_bucketing_and_monotonic_wave_contraction() {
     let mut wave_n_specs = clean_specs.clone();
     wave_n_specs[0].offline_html = r#"<!doctype html><html><body>
       <div id="grid">YT</div>
-      <script>const bad_lex = \u0041;</script>
+      <script>const bad_lex = \uZZZZ;</script>
       <script>function F() {} const x = new F();</script>
       <script>document.unknownDomOp("x");</script>
       <script>const o = {}; o["__proto__"] = 1;</script>

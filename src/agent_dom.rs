@@ -1,7 +1,8 @@
 //! Naturally agentic BrowserTab with ZeroJS execution and CoW speculative forking.
 
 pub use crate::agent_types::{
-    ActionReceipt, AgentAction, AgentNode, AgentRole, AgentSnapshot, BrowserError, PageLoadReport,
+    ActionReceipt, AgentAction, AgentNode, AgentRole, AgentSnapshot, BrowserError, EventLoopTick,
+    MediaChunk, PageLoadReport, PendingFetchReq, PendingScriptChunk,
 };
 use crate::agent_types::{classify_agent_role, compute_label, hash_tab_state};
 use crate::css_grid_table::layout_document_v2;
@@ -14,11 +15,13 @@ use crate::html_dom::{
     NodeKind, ObserverId, ScriptTag,
 };
 use crate::nanbox::JsWord;
+use crate::reg_intrinsics::reg_webapi;
 use crate::reg_intrinsics_std::check_url_hygiene;
 use crate::reg_vm::{is_catchable, FetchHook, RegVm};
 use crate::zero_js_ast::JsTrap;
 use crate::zero_js_dom::{check_egress_url, url_has_path_smuggling, JsPolicy, JsVal};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 const MAX_MICROTASK_DRAIN: usize = 1_024;
 const MAX_DATA_JS_BYTES: usize = 1024 * 1024;
@@ -319,12 +322,20 @@ pub struct BrowserTab {
     fetch_hook: Option<FetchHook>,
     script_loader: Option<FetchHook>,
     max_data_scripts: Option<usize>,
+    async_fetch_enabled: bool,
+    cooperative_event_loop: bool,
+    timer_due_ms: BTreeMap<u64, u64>,
+    last_tick_now_ms: u64,
+    pending_script_waiters: BTreeMap<u64, (NodeId, String)>,
+    hydration_faults: Vec<String>,
     state_sha256: [u8; 32],
 }
 
 impl BrowserTab {
     pub fn new(viewport_w: u32, viewport_h: u32) -> Self {
-        let doc = Document::empty();
+        let mut doc = Document::empty();
+        doc.allow_dynamic_style = true;
+        doc.allow_airlocked_script_src = true;
         let layout = layout_document_v2(&doc, "", &MediaEnv::new(viewport_w, viewport_h));
         let last_layout_dirty_gen = doc.dirty_gen;
         let vm = RegVm::new(JsPolicy::default());
@@ -343,10 +354,226 @@ impl BrowserTab {
             fetch_hook: None,
             script_loader: None,
             max_data_scripts: None,
+            async_fetch_enabled: false,
+            cooperative_event_loop: false,
+            timer_due_ms: BTreeMap::new(),
+            last_tick_now_ms: 0,
+            pending_script_waiters: BTreeMap::new(),
+            hydration_faults: Vec::new(),
             state_sha256: [0u8; 32],
         };
         tab.recompute_state_hash();
         tab
+    }
+
+    fn sync_vm_runtime_flags(&mut self) {
+        let async_sym = self.vm.syms.intern(reg_webapi::KEY_ASYNC_FETCH_FLAG);
+        if self.async_fetch_enabled {
+            self.vm.globals.insert(async_sym, JsWord::TRUE);
+        } else {
+            self.vm.globals.remove(&async_sym);
+        }
+        let coop_sym = self.vm.syms.intern(reg_webapi::KEY_COOP_LOOP_FLAG);
+        if self.cooperative_event_loop {
+            self.vm.globals.insert(coop_sym, JsWord::TRUE);
+        } else {
+            self.vm.globals.remove(&coop_sym);
+        }
+    }
+
+    pub fn set_async_fetch_enabled(&mut self, enabled: bool) {
+        self.async_fetch_enabled = enabled;
+        self.sync_vm_runtime_flags();
+    }
+
+    pub fn set_cooperative_event_loop(&mut self, enabled: bool) {
+        self.cooperative_event_loop = enabled;
+        self.sync_vm_runtime_flags();
+    }
+
+    pub fn hydration_faults(&self) -> &[String] {
+        &self.hydration_faults
+    }
+
+    pub fn take_pending_fetches(&mut self) -> Vec<PendingFetchReq> {
+        reg_webapi::take_pending_fetches_vm(&mut self.vm)
+    }
+
+    pub fn resolve_fetch(
+        &mut self,
+        id: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) {
+        self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+        if let Err(trap) = reg_webapi::resolve_fetch_vm(
+            &mut self.vm,
+            id,
+            status,
+            headers,
+            body,
+            Some(&mut self.doc),
+        ) {
+            self.hydration_faults.push(format!("resolve_fetch_trap:{id}:{trap:?}"));
+            self.vm.blocked_traps.push(trap);
+        } else if let Err(trap) = self.step_turn() {
+            self.hydration_faults.push(format!("resolve_fetch_microtask_trap:{id}:{trap:?}"));
+            self.vm.microtasks.clear();
+            self.vm.blocked_traps.push(trap);
+        }
+        self.sync_timer_deadlines(self.last_tick_now_ms);
+        self.relayout_if_dirty();
+        self.recompute_state_hash();
+    }
+
+    pub fn take_media_append_chunks(&mut self) -> Vec<MediaChunk> {
+        reg_webapi::take_media_chunks_vm(&mut self.vm)
+    }
+
+    fn gate_external_script_url(&mut self, raw_url: &str, resolved: &str) -> Result<String, JsTrap> {
+        self.vm.egress_attempts.push(resolved.to_string());
+        if url_has_path_smuggling(raw_url) || url_has_path_smuggling(resolved) {
+            return Err(JsTrap::EgressBlocked(format!("path_smuggling:{raw_url}")));
+        }
+        if raw_url.to_ascii_lowercase().contains("tok_")
+            || resolved.to_ascii_lowercase().contains("tok_")
+        {
+            return Err(JsTrap::EgressBlocked(format!("secret_prefix:{raw_url}")));
+        }
+        check_url_hygiene(resolved).and_then(|clean| {
+            if !self.vm.policy().net.allowed_hosts.is_empty() {
+                check_egress_url(&clean, &self.vm.policy().net)
+            } else {
+                Ok(clean)
+            }
+        })
+    }
+
+    pub fn take_pending_script_chunks(&mut self) -> Vec<PendingScriptChunk> {
+        let raw = self.doc.take_pending_script_chunks_raw();
+        let mut out = Vec::with_capacity(raw.len());
+        for (id, raw_src, elem_id) in raw {
+            let resolved = resolve_script_url(&self.url, &raw_src);
+            self.pending_script_waiters
+                .insert(id, (elem_id, resolved.clone()));
+            out.push(PendingScriptChunk {
+                id,
+                url: resolved,
+                elem_id,
+            });
+        }
+        out
+    }
+
+    fn fire_script_chunk_event(&mut self, elem_id: NodeId, event_name: &str) {
+        let elem = JsWord::from_elem_id(elem_id as u32);
+        let ev = match self.vm.alloc_obj(None) {
+            Ok(ev) => {
+                let ev_str = self.vm.alloc_str(event_name.to_string());
+                let _ = self.vm.set_obj_prop_name(ev, "type", ev_str);
+                let _ = self.vm.set_obj_prop_name(ev, "target", elem);
+                let _ = self.vm.set_obj_prop_name(ev, "currentTarget", elem);
+                ev
+            }
+            Err(_) => elem,
+        };
+        let mut cbs: Vec<JsWord> = self
+            .vm
+            .listeners
+            .iter()
+            .filter(|b| b.node_id == elem_id && b.event == event_name)
+            .map(|b| b.handler)
+            .collect();
+        let prop_name = if event_name == "load" { "onload" } else { "onerror" };
+        let prop_sym = self.vm.syms.intern(prop_name);
+        if let Some(h) = self.vm.get_elem_expando(elem_id as u32, prop_sym) {
+            if !h.is_nullish() {
+                cbs.push(h);
+            }
+        }
+        for h in cbs {
+            if let Some(fn_w) = Self::resolve_listener_fn(&mut self.vm, h) {
+                if fn_w.as_func_id().is_some() || fn_w.as_nat_id().is_some() {
+                    if let Err(trap) = self.vm.call_word(fn_w, elem, &[ev], Some(&mut self.doc)) {
+                        self.hydration_faults
+                            .push(format!("script_chunk_{event_name}_trap:{elem_id}:{trap:?}"));
+                        self.vm.blocked_traps.push(trap);
+                    }
+                }
+            }
+        }
+        if let Err(trap) = self.step_turn() {
+            self.hydration_faults
+                .push(format!("script_chunk_{event_name}_microtask_trap:{elem_id}:{trap:?}"));
+            self.vm.microtasks.clear();
+            self.vm.blocked_traps.push(trap);
+        }
+    }
+
+    pub fn resolve_script_chunk(&mut self, id: u64, ok: bool, source: &str) {
+        let Some((elem_id, resolved)) = self.pending_script_waiters.remove(&id) else {
+            return;
+        };
+        if !ok {
+            self.vm.egress_attempts.push(resolved.clone());
+            self.hydration_faults
+                .push(format!("script_chunk_fetch_failed:{id}:{resolved}"));
+            self.fire_script_chunk_event(elem_id, "error");
+            self.sync_timer_deadlines(self.last_tick_now_ms);
+            self.relayout_if_dirty();
+            self.recompute_state_hash();
+            return;
+        }
+        match self.gate_external_script_url(&resolved, &resolved) {
+            Ok(clean) => {
+                self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+                if let Err(trap) = self.vm.eval_ts_with_doc(source, Some(&mut self.doc)) {
+                    self.hydration_faults
+                        .push(format!("script_chunk_eval_trap:{id}:{clean}:{trap:?}"));
+                    self.vm.blocked_traps.push(trap);
+                } else if let Err(trap) = self.step_turn() {
+                    self.hydration_faults
+                        .push(format!("script_chunk_microtask_trap:{id}:{clean}:{trap:?}"));
+                    self.vm.microtasks.clear();
+                    self.vm.blocked_traps.push(trap);
+                }
+                self.fire_script_chunk_event(elem_id, "load");
+            }
+            Err(trap) => {
+                self.hydration_faults
+                    .push(format!("script_chunk_blocked:{id}:{resolved}:{trap:?}"));
+                self.vm.blocked_traps.push(trap);
+                self.fire_script_chunk_event(elem_id, "error");
+            }
+        }
+        self.sync_timer_deadlines(self.last_tick_now_ms);
+        self.relayout_if_dirty();
+        self.recompute_state_hash();
+    }
+
+    pub fn execute_external_script(&mut self, url: &str, source: &str) -> Result<(), String> {
+        let resolved = resolve_script_url(&self.url, url);
+        let clean = match self.gate_external_script_url(url, &resolved) {
+            Ok(c) => c,
+            Err(trap) => {
+                let msg = format!("external_script_blocked:{url}:{trap:?}");
+                self.hydration_faults.push(msg.clone());
+                self.vm.blocked_traps.push(trap);
+                return Err(msg);
+            }
+        };
+        let res = self.vm.eval_ts_with_doc(source, Some(&mut self.doc));
+        self.relayout_if_dirty();
+        self.recompute_state_hash();
+        match res {
+            Ok(_) => Ok(()),
+            Err(trap) => {
+                let msg = format!("external_script_trap:{clean}:{trap:?}");
+                self.hydration_faults.push(msg.clone());
+                Err(msg)
+            }
+        }
     }
 
     fn relayout(&mut self) {
@@ -355,7 +582,12 @@ impl BrowserTab {
         self.last_layout_dirty_gen = self.doc.dirty_gen;
     }
 
-    fn relayout_if_dirty(&mut self) { if self.doc.dirty_gen != self.last_layout_dirty_gen { self.relayout(); } }
+    fn relayout_if_dirty(&mut self) {
+        let _ = reg_webapi::sync_dirty_css_styles(&mut self.vm, &mut self.doc);
+        if self.doc.dirty_gen != self.last_layout_dirty_gen {
+            self.relayout();
+        }
+    }
 
     pub fn layout_dirty_gen(&self) -> u64 { self.last_layout_dirty_gen }
 
@@ -404,9 +636,16 @@ impl BrowserTab {
         self.epoch = self.epoch.saturating_add(1);
         self.stylesheet = css.to_string();
         self.doc = parse_html5(html);
+        self.doc.allow_dynamic_style = true;
+        self.doc.allow_airlocked_script_src = true;
         self.mutation_callbacks.clear();
+        self.timer_due_ms.clear();
+        self.last_tick_now_ms = 0;
+        self.pending_script_waiters.clear();
+        self.hydration_faults.clear();
         self.vm = RegVm::new(policy);
         self.vm.set_page_url(url);
+        self.sync_vm_runtime_flags();
         self.vm.set_fetch_hook(self.fetch_hook.clone());
         for (k, v) in &self.fixtures {
             self.vm.register_fetch_fixture(k, v);
@@ -445,21 +684,7 @@ impl BrowserTab {
                     let Some(loader) = self.script_loader.as_ref().or(self.fetch_hook.as_ref()).cloned() else {
                         continue;
                     };
-                    self.vm.egress_attempts.push(resolved.clone());
-                    let gate = if url_has_path_smuggling(&src_url) {
-                        Err(JsTrap::EgressBlocked(format!("path_smuggling:{src_url}")))
-                    } else if src_url.to_ascii_lowercase().contains("tok_") {
-                        Err(JsTrap::EgressBlocked(format!("secret_prefix:{src_url}")))
-                    } else {
-                        check_url_hygiene(&resolved).and_then(|clean| {
-                            if !self.vm.policy().net.allowed_hosts.is_empty() {
-                                check_egress_url(&clean, &self.vm.policy().net)
-                            } else {
-                                Ok(clean)
-                            }
-                        })
-                    };
-                    match gate {
+                    match self.gate_external_script_url(src_url, &resolved) {
                         Ok(clean) => {
                             if let Ok(js) = (loader.0)(&clean) {
                                 if self.vm.eval_ts_with_doc(&js, Some(&mut self.doc)).is_ok() {
@@ -475,6 +700,7 @@ impl BrowserTab {
             }
         }
 
+        self.sync_timer_deadlines(self.last_tick_now_ms);
         self.relayout();
         self.recompute_state_hash();
         let snap = self.agent_snapshot();
@@ -496,6 +722,7 @@ impl BrowserTab {
 
     pub fn eval_zerojs(&mut self, script: &str) -> Result<JsVal, JsTrap> {
         let res = self.vm.eval_ts_with_doc(script, Some(&mut self.doc)).map(|w| self.vm.word_to_jsval(w));
+        self.sync_timer_deadlines(self.last_tick_now_ms);
         self.relayout_if_dirty();
         self.recompute_state_hash();
         res
@@ -614,36 +841,185 @@ impl BrowserTab {
         vm.globals.get(&sym).copied()
     }
 
-    fn step_turn(&mut self) -> Result<(), JsTrap> {
+    fn sync_timer_deadlines(&mut self, now_ms: u64) {
+        self.timer_due_ms
+            .retain(|seq, _| self.vm.timers.iter().any(|t| t.seq == *seq));
+        for t in &self.vm.timers {
+            self.timer_due_ms
+                .entry(t.seq)
+                .or_insert_with(|| now_ms.saturating_add(t.delay_ms));
+        }
+    }
+
+    fn drain_microtasks_counted(
+        &mut self,
+        tick: &mut EventLoopTick,
+    ) -> Result<(), JsTrap> {
         for _ in 0..MAX_MICROTASK_DRAIN {
             if let Some(task) = self.vm.microtasks.pop_front() {
+                tick.microtasks_run = tick.microtasks_run.saturating_add(1);
                 self.vm.fuel_used = self.vm.fuel_used.saturating_add(1);
-                if self.vm.fuel_used >= self.vm.policy.max_fuel { self.vm.microtasks.clear(); return Err(JsTrap::FuelExhausted); }
+                if self.vm.fuel_used >= self.vm.policy.max_fuel {
+                    self.vm.microtasks.clear();
+                    return Err(JsTrap::FuelExhausted);
+                }
                 if let Some(cb) = task.cb {
                     self.vm.last_exc = JsWord::UNDEFINED;
                     match self.vm.call_word(cb, JsWord::UNDEFINED, &[task.arg], Some(&mut self.doc)) {
-                        Ok(v) => { if let Some(tp) = task.target_prom { self.vm.settle_promise(tp, false, v)?; } }
+                        Ok(v) => {
+                            if let Some(tp) = task.target_prom {
+                                self.vm.settle_promise(tp, false, v)?;
+                            }
+                        }
                         Err(t) if is_catchable(&t) => {
                             let Some(tp) = task.target_prom else { return Err(t); };
-                            let ew = if self.vm.last_exc != JsWord::UNDEFINED { self.vm.last_exc } else { self.vm.alloc_str(format!("{t:?}")) };
+                            let ew = if self.vm.last_exc != JsWord::UNDEFINED {
+                                self.vm.last_exc
+                            } else {
+                                self.vm.alloc_str(format!("{t:?}"))
+                            };
                             self.vm.settle_promise(tp, true, ew)?;
                         }
                         Err(t) => return Err(t),
                     }
-                } else if let Some(tp) = task.target_prom { self.vm.settle_promise(tp, task.is_reject, task.arg)?; }
-            } else if self.doc.mutation_observers.has_pending_records() {
-                for (obs_id, recs) in self.doc.mutation_observers.drain_pending_batches() {
-                    if let Some(&cb) = self.mutation_callbacks.get(&obs_id) {
-                        self.vm.call_word(cb, JsWord::UNDEFINED, &[JsWord::from_int(recs.len() as i32)], Some(&mut self.doc))?;
+                } else if let Some(tp) = task.target_prom {
+                    self.vm.settle_promise(tp, task.is_reject, task.arg)?;
+                }
+            } else {
+                let stats = reg_webapi::flush_microtask_observers_counted(&mut self.vm, Some(&mut self.doc))?;
+                tick.mutations_delivered = tick.mutations_delivered.saturating_add(stats.mutations);
+                tick.custom_element_reactions = tick.custom_element_reactions.saturating_add(stats.ce_reactions);
+                let mut legacy_ran = false;
+                if self.doc.mutation_observers.has_pending_records() && !self.mutation_callbacks.is_empty() {
+                    for (obs_id, recs) in self.doc.mutation_observers.drain_pending_batches() {
+                        if let Some(&cb) = self.mutation_callbacks.get(&obs_id) {
+                            legacy_ran = true;
+                            tick.mutations_delivered = tick.mutations_delivered.saturating_add(recs.len());
+                            self.vm.call_word(
+                                cb,
+                                JsWord::UNDEFINED,
+                                &[JsWord::from_int(recs.len() as i32)],
+                                Some(&mut self.doc),
+                            )?;
+                        }
                     }
                 }
-            } else { return Ok(()); }
+                if self.vm.microtasks.is_empty() && !legacy_ran && stats.mutations == 0 && stats.ce_reactions == 0 {
+                    return Ok(());
+                }
+            }
         }
         if !self.vm.microtasks.is_empty() || self.doc.mutation_observers.has_pending_records() {
             self.vm.microtasks.clear();
             return Err(JsTrap::FuelExhausted);
         }
         Ok(())
+    }
+
+    pub fn tick_event_loop(
+        &mut self,
+        now_ms: u64,
+        viewport_w: f32,
+        viewport_h: f32,
+        budget_us: u64,
+    ) -> EventLoopTick {
+        let now = self.last_tick_now_ms.max(now_ms);
+        self.last_tick_now_ms = now;
+        if viewport_w > 0.0 && viewport_h > 0.0 {
+            let vw = viewport_w as u32;
+            let vh = viewport_h as u32;
+            if vw != self.viewport_w || vh != self.viewport_h {
+                self.viewport_w = vw;
+                self.viewport_h = vh;
+                self.relayout();
+            }
+        }
+        let dirty_before = self.doc.dirty_gen;
+        let start = Instant::now();
+        let mut tick = EventLoopTick::default();
+        self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+        if let Err(trap) = self.drain_microtasks_counted(&mut tick) {
+            self.hydration_faults.push(format!("tick_microtask_trap:{trap:?}"));
+            self.vm.microtasks.clear();
+            self.vm.blocked_traps.push(trap);
+        }
+
+        for _ in 0..MAX_MICROTASK_DRAIN {
+            if budget_us > 0 && tick.tasks_ran > 0 && start.elapsed().as_micros() >= u128::from(budget_us) {
+                break;
+            }
+            self.sync_timer_deadlines(now);
+            let best = self
+                .vm
+                .timers
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, t)| {
+                    let due = self.timer_due_ms.get(&t.seq).copied().unwrap_or(now);
+                    (due <= now).then_some((idx, due, t.seq))
+                })
+                .min_by_key(|&(_, due, seq)| (due, seq));
+            let Some((idx, _, _)) = best else { break };
+            let timer = self.vm.timers.remove(idx);
+            self.timer_due_ms.remove(&timer.seq);
+            let t_args = self.vm.timer_args.remove(&timer.seq).unwrap_or_default();
+            tick.tasks_ran = tick.tasks_ran.saturating_add(1);
+            if reg_webapi::is_raf_timer(&self.vm, timer.cb) {
+                tick.raf_run = tick.raf_run.saturating_add(1);
+            }
+            self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+            if let Err(trap) = self.vm.call_word(timer.cb, JsWord::UNDEFINED, &t_args, Some(&mut self.doc)) {
+                self.hydration_faults.push(format!("tick_timer_trap:{trap:?}"));
+                self.vm.blocked_traps.push(trap);
+            }
+            if let Err(trap) = self.drain_microtasks_counted(&mut tick) {
+                self.hydration_faults.push(format!("tick_post_timer_microtask_trap:{trap:?}"));
+                self.vm.microtasks.clear();
+                self.vm.blocked_traps.push(trap);
+            }
+        }
+
+        self.relayout_if_dirty();
+        match reg_webapi::evaluate_viewport_observers(
+            &mut self.vm,
+            &mut self.doc,
+            &self.layout,
+            viewport_w,
+            viewport_h,
+        ) {
+            Ok((int_cnt, res_cnt)) => {
+                tick.intersections_delivered = tick.intersections_delivered.saturating_add(int_cnt);
+                tick.resizes_delivered = tick.resizes_delivered.saturating_add(res_cnt);
+                if int_cnt > 0 || res_cnt > 0 {
+                    let _ = self.drain_microtasks_counted(&mut tick);
+                    self.relayout_if_dirty();
+                }
+            }
+            Err(trap) => {
+                self.hydration_faults.push(format!("tick_observer_trap:{trap:?}"));
+                self.vm.blocked_traps.push(trap);
+            }
+        }
+
+        self.sync_timer_deadlines(now);
+        tick.timers_pending = self.vm.timers.len();
+        tick.next_timer_ms = self
+            .vm
+            .timers
+            .iter()
+            .filter_map(|t| self.timer_due_ms.get(&t.seq).copied())
+            .min()
+            .map(|due| due.saturating_sub(now));
+        tick.dom_dirty = self.doc.dirty_gen != dirty_before;
+        if tick.dom_dirty {
+            self.recompute_state_hash();
+        }
+        tick
+    }
+
+    fn step_turn(&mut self) -> Result<(), JsTrap> {
+        let mut dummy = EventLoopTick::default();
+        self.drain_microtasks_counted(&mut dummy)
     }
 
     fn dispatch_bubbled(&mut self, target_node: NodeId, event_name: &str) -> ActionReceipt {

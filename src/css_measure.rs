@@ -4,13 +4,15 @@ pub use crate::css_text::{
     char_advance_v2, text_width_px, wrap_text_lines, wrap_text_lines_pre, wrap_text_lines_styled,
 };
 
+use std::collections::BTreeMap;
+
 use crate::css_cascade::{
-    compute_style_v2_in_scope, compute_style_v2_scoped_with_host, parse_stylesheet_v2, AlignV2,
-    CssRuleV2, DisplayV2, FlexDirV2, GridTrack, MediaEnv, PositionV2, StyleV2,
+    compute_style_v2_full, parse_stylesheet_v2, AlignV2, CssRuleV2, DisplayV2, FlexDirV2,
+    GridTrack, MediaEnv, PositionV2, StyleV2,
 };
 use crate::css_grid_table::css_stack::{
     apply_aspect_ratio, collect_doc_style_nodes, collect_host_rules, collect_scoped_rules,
-    is_shadow_boundary,
+    collect_slotted_rules, is_shadow_boundary,
 };
 use crate::css_grid_table::Ctx;
 use crate::html_dom::{composed_children, Document, NodeId, NodeKind};
@@ -67,6 +69,7 @@ struct StyleWalk<'a> {
     doc: &'a Document,
     env: &'a MediaEnv,
     out: &'a mut [StyleV2],
+    slot_parents: BTreeMap<NodeId, (StyleV2, (u32, u32))>,
 }
 
 fn inherit_non_element(parent_st: &StyleV2) -> StyleV2 {
@@ -104,12 +107,13 @@ pub fn compute_box_styles(doc: &Document, stylesheet: &str, env: &MediaEnv) -> V
     let rules = parse_stylesheet_v2(&all, env);
     let mut styles = vec![StyleV2::default(); doc.nodes.len()];
     let root_parent = StyleV2::default();
-    let mut walk = StyleWalk { doc, env, out: &mut styles };
+    let mut walk = StyleWalk { doc, env, out: &mut styles, slot_parents: BTreeMap::new() };
     fill_styles(
         &mut walk,
         doc.root,
         &root_parent,
         &rules,
+        None,
         None,
         ((env.viewport_w, env.viewport_h), 0),
     );
@@ -122,6 +126,7 @@ fn fill_styles(
     parent_st: &StyleV2,
     rules: &[CssRuleV2],
     scope_root: Option<NodeId>,
+    slotted: Option<(&[CssRuleV2], NodeId)>,
     sz_d: ((u32, u32), usize),
 ) {
     let (sz, d) = sz_d;
@@ -130,7 +135,7 @@ fn fill_styles(
     if is_shadow_boundary(w.doc, id) {
         let sr_rules = collect_scoped_rules(w.doc, id, w.env);
         let st = if w.doc.element(id).is_some() {
-            compute_style_v2_in_scope(w.doc, id, parent_st, &sr_rules, sz, w.env, Some(id))
+            compute_style_v2_full(w.doc, id, parent_st, &sr_rules, &[], slotted, sz, w.env, Some(id))
         } else {
             inherit_non_element(parent_st)
         };
@@ -138,7 +143,7 @@ fn fill_styles(
         if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
         if let Some(node) = w.doc.node(id) {
             for &cid in &node.children {
-                fill_styles(w, cid, &st, &sr_rules, Some(id), (next_sz, nd));
+                fill_styles(w, cid, &st, &sr_rules, Some(id), None, (next_sz, nd));
             }
         }
         return;
@@ -149,27 +154,44 @@ fn fill_styles(
     }) {
         let sr_rules = collect_scoped_rules(w.doc, sr_id, w.env);
         let host_rules = collect_host_rules(&sr_rules);
+        let slotted_rules = collect_slotted_rules(&sr_rules);
         let st = if w.doc.element(id).is_some() {
-            compute_style_v2_scoped_with_host(
-                w.doc, id, parent_st, (rules, &host_rules), sz, w.env, scope_root,
+            compute_style_v2_full(
+                w.doc, id, parent_st, rules, &host_rules, slotted, sz, w.env, scope_root,
             )
         } else {
             inherit_non_element(parent_st)
         };
         let next_sz = next_inner_size(&st, sz);
         if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
-        if let Some(node) = w.doc.node(id) {
-            for &cid in &node.children {
-                if cid != sr_id {
-                    fill_styles(w, cid, &st, rules, scope_root, (next_sz, nd));
-                }
-            }
-        }
         let sr_st = inherit_non_element(&st);
         if let Some(slot) = w.out.get_mut(sr_id) { *slot = sr_st.clone(); }
         if let Some(sr_node) = w.doc.node(sr_id) {
             for &cid in &sr_node.children {
-                fill_styles(w, cid, &sr_st, &sr_rules, Some(sr_id), (next_sz, nd));
+                fill_styles(w, cid, &sr_st, &sr_rules, Some(sr_id), None, (next_sz, nd));
+            }
+        }
+        if let Some(node) = w.doc.node(id) {
+            for &cid in &node.children {
+                if cid == sr_id { continue; }
+                let (c_parent_st, c_sz, c_slotted) = match w.doc.node(cid).and_then(|n| n.assigned_slot) {
+                    Some(slot_id) => {
+                        let (s_st, s_sz) = w
+                            .slot_parents
+                            .get(&slot_id)
+                            .map(|(a, b)| (a.clone(), *b))
+                            .unwrap_or_else(|| (st.clone(), next_sz));
+                        let sl = if slotted_rules.is_empty() {
+                            None
+                        } else {
+                            Some((slotted_rules.as_slice(), sr_id))
+                        };
+                        (Some(s_st), s_sz, sl)
+                    }
+                    None => (None, next_sz, None),
+                };
+                let p_ref = c_parent_st.as_ref().unwrap_or(&st);
+                fill_styles(w, cid, p_ref, rules, scope_root, c_slotted, (c_sz, nd));
             }
         }
         return;
@@ -185,15 +207,18 @@ fn fill_styles(
         &merged
     };
     let st = if w.doc.element(id).is_some() {
-        compute_style_v2_in_scope(w.doc, id, parent_st, active_rules, sz, w.env, scope_root)
+        compute_style_v2_full(w.doc, id, parent_st, active_rules, &[], slotted, sz, w.env, scope_root)
     } else {
         inherit_non_element(parent_st)
     };
     let next_sz = next_inner_size(&st, sz);
+    if w.doc.element(id).is_some_and(|e| e.tag == "slot") {
+        w.slot_parents.insert(id, (st.clone(), next_sz));
+    }
     if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
     if let Some(node) = w.doc.node(id) {
         for &cid in &node.children {
-            fill_styles(w, cid, &st, active_rules, scope_root, (next_sz, nd));
+            fill_styles(w, cid, &st, active_rules, scope_root, None, (next_sz, nd));
         }
     }
 }

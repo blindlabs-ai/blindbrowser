@@ -31,9 +31,21 @@ pub(crate) fn json_stringify(vm: &RegVm, w: JsWord, depth: usize) -> Result<Stri
         let mut out = String::from("{");
         if let Some(o) = vm.objects.get(oid as usize) {
             let syms = vm.shapes.prop_syms(o.shape);
-            for (i, (&sym, &val)) in syms.iter().zip(o.slots.iter()).enumerate() {
-                if i > 0 { out.push(','); }
-                out.push_str(&escape_json_str(vm.syms.resolve(sym)));
+            let mut first = true;
+            for (&sym, &val) in syms.iter().zip(o.slots.iter()) {
+                let name = vm.syms.resolve(sym);
+                if name.starts_with('\x01')
+                    || name.starts_with("@@sym:")
+                    || name.starts_with("@@sym_for:")
+                    || !vm.is_prop_enumerable(oid, sym)
+                    || val == JsWord::UNDEFINED
+                    || vm.is_callable_word(val)
+                {
+                    continue;
+                }
+                if !first { out.push(','); }
+                first = false;
+                out.push_str(&escape_json_str(name));
                 out.push(':');
                 out.push_str(&json_stringify(vm, val, depth.saturating_add(1))?);
             }

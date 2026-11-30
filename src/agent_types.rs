@@ -111,6 +111,46 @@ pub struct ActionReceipt {
     pub state_sha256: [u8; 32],
 }
 
+#[repr(C, align(64))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventLoopTick {
+    pub dom_dirty: bool,
+    pub tasks_ran: usize,
+    pub timers_pending: usize,
+    pub next_timer_ms: Option<u64>,
+    pub microtasks_run: usize,
+    pub raf_run: usize,
+    pub mutations_delivered: usize,
+    pub intersections_delivered: usize,
+    pub resizes_delivered: usize,
+    pub custom_element_reactions: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingFetchReq {
+    pub id: u64,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingScriptChunk {
+    pub id: u64,
+    pub url: String,
+    pub elem_id: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaChunk {
+    pub track_id: u32,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub timestamp_offset_ms: i64,
+    pub end_of_stream: bool,
+}
+
 pub(crate) fn classify_agent_role(doc: &Document, id: NodeId, el: &ElementData) -> Option<AgentRole> {
     match el.tag.as_str() {
         "button" => Some(AgentRole::Button),

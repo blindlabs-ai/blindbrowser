@@ -14,6 +14,7 @@ pub use crate::html_dom::dom_shadow::{
 };
 pub use crate::html_parse::parse_html_sanitized;
 use crate::html_query::{matches_ancestors, matches_simple_selector, split_selector_groups};
+use crate::html_sanitize::{is_zerojs_script_language, is_zerojs_script_type};
 use crate::zero_js_ast::JsTrap;
 
 pub type NodeId = usize;
@@ -61,6 +62,13 @@ pub struct SanitizeStats {
     pub script_blocks: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptExecMode {
+    Classic,
+    Defer,
+    Async,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptTag {
     Inline(String),
@@ -83,15 +91,23 @@ pub struct Document {
     pub root: NodeId,
     pub scripts: Vec<String>,
     pub script_tags: Vec<ScriptTag>,
+    pub script_exec_modes: Vec<ScriptExecMode>,
     pub styles: Vec<String>,
     pub stats: SanitizeStats,
     pub shadow_styles: Vec<(NodeId, String)>,
+    pub template_contents: Vec<(NodeId, NodeId)>,
     pub custom_elements: CustomElementRegistry,
     pub mutation_observers: MutationObserverHub,
     pub event_listeners: Vec<DomEventListener>,
     pub dirty_mask: DirtyMask,
     pub dom_epoch: u64,
     pub dirty_gen: u64,
+    pub allow_dynamic_style: bool,
+    pub allow_airlocked_script_src: bool,
+    js_created_scripts: Vec<NodeId>,
+    queued_script_chunks: Vec<NodeId>,
+    pending_script_chunks: Vec<(u64, String, NodeId)>,
+    next_script_chunk_id: u64,
     next_listener_id: u64,
 }
 
@@ -110,15 +126,23 @@ impl Document {
             root: 0,
             scripts: Vec::new(),
             script_tags: Vec::new(),
+            script_exec_modes: Vec::new(),
             styles: Vec::new(),
             stats: SanitizeStats::default(),
             shadow_styles: Vec::new(),
+            template_contents: Vec::new(),
             custom_elements: CustomElementRegistry::default(),
             mutation_observers: MutationObserverHub::default(),
             event_listeners: Vec::new(),
             dirty_mask: DirtyMask::NONE,
             dom_epoch: 0,
             dirty_gen: 0,
+            allow_dynamic_style: false,
+            allow_airlocked_script_src: false,
+            js_created_scripts: Vec::new(),
+            queued_script_chunks: Vec::new(),
+            pending_script_chunks: Vec::new(),
+            next_script_chunk_id: 1,
             next_listener_id: 1,
         }
     }
@@ -151,12 +175,16 @@ impl Document {
 
     pub fn create_element(&mut self, tag: &str) -> NodeId {
         let id = self.nodes.len();
+        let low = tag.to_ascii_lowercase();
+        if self.allow_airlocked_script_src && low == "script" {
+            self.js_created_scripts.push(id);
+        }
         self.nodes.push(DomNode {
             id,
             parent: None,
             children: Vec::new(),
             kind: NodeKind::Element(ElementData {
-                tag: tag.to_ascii_lowercase(),
+                tag: low,
                 id: String::new(),
                 classes: Vec::new(),
                 attrs: Vec::new(),
@@ -255,6 +283,73 @@ impl Document {
         )
     }
 
+    pub fn template_content(&self, template_id: NodeId) -> Option<NodeId> {
+        self.template_contents
+            .iter()
+            .find(|(tid, _)| *tid == template_id)
+            .map(|(_, frag)| *frag)
+    }
+
+    pub fn ensure_template_content(&mut self, template_id: NodeId) -> Option<NodeId> {
+        if !self.element(template_id).is_some_and(|e| e.tag == "template") {
+            return None;
+        }
+        if let Some(frag) = self.template_content(template_id) {
+            return Some(frag);
+        }
+        if self.nodes.len() >= MAX_DOM_NODES {
+            return None;
+        }
+        let frag = self.create_document_fragment();
+        self.template_contents.push((template_id, frag));
+        Some(frag)
+    }
+
+    pub fn is_template_fragment(&self, id: NodeId) -> bool {
+        self.template_contents.iter().any(|(_, frag)| *frag == id)
+    }
+
+    pub fn is_in_inert_template(&self, id: NodeId) -> bool {
+        if self.template_contents.is_empty() {
+            return false;
+        }
+        let mut cur = Some(id);
+        let mut hops: usize = 0;
+        while let Some(nid) = cur {
+            if hops >= MAX_DOM_DEPTH {
+                return false;
+            }
+            if self.is_template_fragment(nid) {
+                return true;
+            }
+            cur = self.node(nid).and_then(|n| n.parent);
+            hops = hops.saturating_add(1);
+        }
+        false
+    }
+
+    pub fn clone_subtree(&mut self, src_root: NodeId) -> Result<NodeId, JsTrap> {
+        self.clone_node(src_root, true)
+    }
+
+    pub fn slot_assigned_nodes(&self, slot_id: NodeId) -> Vec<NodeId> {
+        self.assigned_nodes(slot_id)
+    }
+
+    pub fn ordered_script_indices(&self) -> Vec<usize> {
+        let mut immediate = Vec::with_capacity(self.script_tags.len());
+        let mut deferred = Vec::new();
+        for idx in 0..self.script_tags.len() {
+            if self.script_exec_modes.get(idx).copied() == Some(ScriptExecMode::Defer) {
+                deferred.push(idx);
+            } else {
+                immediate.push(idx);
+            }
+        }
+        immediate.extend(deferred);
+        immediate
+    }
+
     pub fn attach_shadow(&mut self, host: NodeId, mode: ShadowMode) -> Result<NodeId, JsTrap> {
         if self.nodes.len() >= MAX_DOM_NODES {
             return Err(JsTrap::HeapLimitExceeded);
@@ -342,11 +437,145 @@ impl Document {
         }
     }
 
+    pub fn mark_js_created_script(&mut self, id: NodeId) {
+        if self.allow_airlocked_script_src
+            && self.element(id).is_some_and(|e| e.tag == "script")
+            && !self.js_created_scripts.contains(&id)
+        {
+            self.js_created_scripts.push(id);
+        }
+    }
+
+    pub fn is_js_created_script(&self, id: NodeId) -> bool {
+        self.js_created_scripts.contains(&id)
+    }
+
+    pub fn take_pending_script_chunks_raw(&mut self) -> Vec<(u64, String, NodeId)> {
+        std::mem::take(&mut self.pending_script_chunks)
+    }
+
+    fn is_style_node_or_parent(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(|e| e.tag == "style")
+            || self
+                .node(id)
+                .and_then(|n| n.parent)
+                .is_some_and(|p| self.element(p).is_some_and(|e| e.tag == "style"))
+    }
+
+    fn subtree_has_style(&self, root: NodeId) -> bool {
+        let mut stack = vec![root];
+        let mut visited: usize = 0;
+        while let Some(nid) = stack.pop() {
+            if visited >= MAX_DOM_NODES {
+                break;
+            }
+            visited = visited.saturating_add(1);
+            if self.element(nid).is_some_and(|e| e.tag == "style") {
+                return true;
+            }
+            if let Some(node) = self.node(nid) {
+                for &cid in node.children.iter().rev() {
+                    stack.push(cid);
+                }
+            }
+        }
+        false
+    }
+
+    fn script_attrs_executable(&self, id: NodeId) -> bool {
+        if let Some(raw_ty) = self.get_attr(id, "type") {
+            if !raw_ty.trim().is_empty() {
+                return is_zerojs_script_type(raw_ty);
+            }
+        }
+        if let Some(raw_lang) = self.get_attr(id, "language") {
+            return is_zerojs_script_language(raw_lang);
+        }
+        true
+    }
+
+    fn maybe_enqueue_script_chunk(&mut self, id: NodeId) {
+        const MAX_DYNAMIC_SCRIPT_CHUNKS: usize = 64;
+        if !self.allow_airlocked_script_src
+            || !self.js_created_scripts.contains(&id)
+            || self.queued_script_chunks.contains(&id)
+            || self.queued_script_chunks.len() >= MAX_DYNAMIC_SCRIPT_CHUNKS
+        {
+            return;
+        }
+        if !self.element(id).is_some_and(|e| e.tag == "script") {
+            return;
+        }
+        if self.is_in_inert_template(id) || !dom_shadow::is_connected_to_document(self, id) {
+            return;
+        }
+        if !self.script_attrs_executable(id) {
+            return;
+        }
+        let Some(raw_src) = self
+            .get_attr(id, "src")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let chunk_id = self.next_script_chunk_id;
+        self.next_script_chunk_id = self.next_script_chunk_id.saturating_add(1);
+        self.queued_script_chunks.push(id);
+        self.pending_script_chunks.push((chunk_id, raw_src, id));
+    }
+
+    fn enqueue_scripts_in_subtree(&mut self, root: NodeId) {
+        if !self.allow_airlocked_script_src || self.js_created_scripts.is_empty() {
+            return;
+        }
+        let mut stack = vec![root];
+        let mut candidates = Vec::new();
+        let mut visited: usize = 0;
+        while let Some(nid) = stack.pop() {
+            if visited >= MAX_DOM_NODES {
+                break;
+            }
+            visited = visited.saturating_add(1);
+            if self.js_created_scripts.contains(&nid) {
+                candidates.push(nid);
+            }
+            if let Some(node) = self.node(nid) {
+                for &cid in node.children.iter().rev() {
+                    stack.push(cid);
+                }
+            }
+        }
+        for nid in candidates {
+            self.maybe_enqueue_script_chunk(nid);
+        }
+    }
+
+    fn collect_inserted_roots(&self, child: NodeId) -> Vec<NodeId> {
+        if self.is_document_fragment(child) {
+            self.node(child).map(|n| n.children.clone()).unwrap_or_default()
+        } else {
+            vec![child]
+        }
+    }
+
+    fn finish_dom_insert(&mut self, parent: NodeId, inserted_roots: &[NodeId], had_style: bool) {
+        if had_style || self.is_style_node_or_parent(parent) {
+            self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
+        }
+        for &rid in inserted_roots {
+            self.enqueue_scripts_in_subtree(rid);
+        }
+    }
+
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
         if parent == child || parent >= self.nodes.len() || child >= self.nodes.len() {
             return false;
         }
-        mutate_dom(
+        let had_style = self.is_style_node_or_parent(parent) || self.subtree_has_style(child);
+        let roots = self.collect_inserted_roots(child);
+        let ok = mutate_dom(
             self,
             DomOp::Insert {
                 parent,
@@ -354,7 +583,11 @@ impl Document {
                 before: None,
             },
         )
-        .is_ok()
+        .is_ok();
+        if ok {
+            self.finish_dom_insert(parent, &roots, had_style);
+        }
+        ok
     }
 
     pub fn insert_before(
@@ -363,6 +596,8 @@ impl Document {
         new_child: NodeId,
         ref_child: Option<NodeId>,
     ) -> Result<NodeId, JsTrap> {
+        let had_style = self.is_style_node_or_parent(parent) || self.subtree_has_style(new_child);
+        let roots = self.collect_inserted_roots(new_child);
         let _ = mutate_dom(
             self,
             DomOp::Insert {
@@ -371,11 +606,16 @@ impl Document {
                 before: ref_child,
             },
         )?;
+        self.finish_dom_insert(parent, &roots, had_style);
         Ok(new_child)
     }
 
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Result<NodeId, JsTrap> {
+        let had_style = self.is_style_node_or_parent(parent) || self.subtree_has_style(child);
         let _ = mutate_dom(self, DomOp::Remove { parent, child })?;
+        if had_style {
+            self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
+        }
         Ok(child)
     }
 
@@ -385,6 +625,10 @@ impl Document {
         new_child: NodeId,
         old_child: NodeId,
     ) -> Result<NodeId, JsTrap> {
+        let had_style = self.is_style_node_or_parent(parent)
+            || self.subtree_has_style(new_child)
+            || self.subtree_has_style(old_child);
+        let roots = self.collect_inserted_roots(new_child);
         let _ = mutate_dom(
             self,
             DomOp::Insert {
@@ -400,6 +644,7 @@ impl Document {
                 child: old_child,
             },
         )?;
+        self.finish_dom_insert(parent, &roots, had_style);
         Ok(old_child)
     }
 
@@ -427,6 +672,7 @@ impl Document {
             DomNodeRole::Normal | DomNodeRole::ShadowRoot { .. } => DomNodeRole::Normal,
         };
         let new_id = self.nodes.len();
+        let is_script = matches!(&orig.kind, NodeKind::Element(e) if e.tag == "script");
         self.nodes.push(DomNode {
             id: new_id,
             parent: None,
@@ -436,10 +682,17 @@ impl Document {
             assigned_slot: None,
             node_role: role,
         });
+        if self.allow_airlocked_script_src && is_script {
+            self.js_created_scripts.push(new_id);
+        }
         if deep {
             for cid in orig.children {
                 let c_clone = self.clone_node_depth(cid, true, depth.saturating_add(1))?;
                 let _ = self.append_child(new_id, c_clone);
+            }
+            if let Some(src_frag) = self.template_content(target) {
+                let cloned_frag = self.clone_node_depth(src_frag, true, depth.saturating_add(1))?;
+                self.template_contents.push((new_id, cloned_frag));
             }
         }
         Ok(new_id)
@@ -450,7 +703,9 @@ impl Document {
             return None;
         }
         self.nodes.iter().find_map(|n| match &n.kind {
-            NodeKind::Element(el) if el.id == target_id => Some(n.id),
+            NodeKind::Element(el) if el.id == target_id && !self.is_in_inert_template(n.id) => {
+                Some(n.id)
+            }
             _ => None,
         })
     }
@@ -491,14 +746,18 @@ impl Document {
         if id >= self.nodes.len() {
             return false;
         }
-        mutate_dom(
+        let ok = mutate_dom(
             self,
             DomOp::SetText {
                 target: id,
                 text: text.to_string(),
             },
         )
-        .is_ok()
+        .is_ok();
+        if ok && self.is_style_node_or_parent(id) {
+            self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
+        }
+        ok
     }
 
     pub fn get_attr(&self, id: NodeId, name: &str) -> Option<&str> {
@@ -526,7 +785,7 @@ impl Document {
     }
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) -> bool {
-        mutate_dom(
+        let changed = mutate_dom(
             self,
             DomOp::SetAttr {
                 target: id,
@@ -534,11 +793,21 @@ impl Document {
                 value: Some(value.to_string()),
             },
         )
-        .is_ok_and(|m| !m.is_empty())
+        .is_ok_and(|m| !m.is_empty());
+        if changed && self.element(id).is_some_and(|e| e.tag == "style") {
+            self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
+        }
+        if name.trim().eq_ignore_ascii_case("src")
+            || name.trim().eq_ignore_ascii_case("type")
+            || name.trim().eq_ignore_ascii_case("language")
+        {
+            self.maybe_enqueue_script_chunk(id);
+        }
+        changed
     }
 
     pub fn remove_attr(&mut self, id: NodeId, name: &str) -> bool {
-        mutate_dom(
+        let changed = mutate_dom(
             self,
             DomOp::SetAttr {
                 target: id,
@@ -546,7 +815,11 @@ impl Document {
                 value: None,
             },
         )
-        .is_ok_and(|m| !m.is_empty())
+        .is_ok_and(|m| !m.is_empty());
+        if changed && self.element(id).is_some_and(|e| e.tag == "style") {
+            self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
+        }
+        changed
     }
 
     pub fn get_value(&self, id: NodeId) -> Option<&str> {
@@ -636,6 +909,12 @@ impl Document {
         if id >= self.nodes.len() {
             return Err(JsTrap::TypeError("innerHTML target out of bounds".to_string()));
         }
+        let target_id = if self.element(id).is_some_and(|e| e.tag == "template") {
+            self.ensure_template_content(id).unwrap_or(id)
+        } else {
+            id
+        };
+        let in_template = self.is_in_inert_template(target_id);
         let parsed = crate::html5_tree::parse_html5_fragment(html);
         self.stats.stripped_tags = self
             .stats
@@ -649,23 +928,34 @@ impl Document {
             .stats
             .stripped_urls
             .saturating_add(parsed.stats.stripped_urls);
-        if let Some(sr_id) = shadow_root_ancestor(self, id) {
+        if let Some(sr_id) = shadow_root_ancestor(self, target_id) {
             for css in &parsed.styles {
                 self.shadow_styles.push((sr_id, css.clone()));
             }
-        } else {
+        } else if !in_template {
             self.styles.extend(parsed.styles.iter().cloned());
         }
-        if !parsed.styles.is_empty() { self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT)); }
+        if (!parsed.styles.is_empty() || self.is_style_node_or_parent(target_id)) && !in_template {
+            self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
+        }
         let existing: Vec<NodeId> = self
-            .node(id)
+            .node(target_id)
             .map(|n| n.children.clone())
             .unwrap_or_default();
         let mut mask = DirtyMask::NONE;
         for cid in existing {
-            mask = mask.union(mutate_dom(self, DomOp::Remove { parent: id, child: cid })?);
+            mask = mask.union(mutate_dom(self, DomOp::Remove { parent: target_id, child: cid })?);
         }
         let frag = self.create_document_fragment();
+        if in_template {
+            for css in &parsed.styles {
+                let st_el = self.create_element("style");
+                if let Some(el) = self.element_mut(st_el) {
+                    el.value = css.clone();
+                }
+                let _ = self.append_child(frag, st_el);
+            }
+        }
         let root_children = parsed
             .node(parsed.root)
             .map(|n| n.children.clone())
@@ -677,7 +967,7 @@ impl Document {
         mask = mask.union(mutate_dom(
             self,
             DomOp::Insert {
-                parent: id,
+                parent: target_id,
                 child: frag,
                 before: None,
             },
@@ -719,12 +1009,17 @@ impl Document {
                 dn.children.push(child_dst);
             }
         }
+        if let Some(src_frag) = src.template_content(src_id) {
+            let dst_frag = self.transplant_from(src, src_frag, depth.saturating_add(1))?;
+            self.template_contents.push((dst_id, dst_frag));
+        }
         Ok(dst_id)
     }
 
     pub fn get_inner_html(&self, id: NodeId) -> String {
+        let target_id = self.template_content(id).unwrap_or(id);
         let mut out = String::new();
-        if let Some(node) = self.node(id) {
+        if let Some(node) = self.node(target_id) {
             for &cid in &node.children {
                 self.serialize_node_html(cid, 0, &mut out);
             }
@@ -762,8 +1057,16 @@ impl Document {
                     out.push('"');
                 }
                 out.push('>');
-                for &cid in &node.children {
-                    self.serialize_node_html(cid, depth.saturating_add(1), out);
+                if el.tag == "style" && node.children.is_empty() && !el.value.is_empty() {
+                    out.push_str(&el.value);
+                } else if el.tag == "template" {
+                    if let Some(frag) = self.template_content(id) {
+                        self.serialize_node_html(frag, depth.saturating_add(1), out);
+                    }
+                } else {
+                    for &cid in &node.children {
+                        self.serialize_node_html(cid, depth.saturating_add(1), out);
+                    }
                 }
                 out.push_str("</");
                 out.push_str(&el.tag);

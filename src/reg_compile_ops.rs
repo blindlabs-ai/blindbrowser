@@ -6,6 +6,49 @@ use crate::reg_compile_ctx::{Compiler, LocalSlot, UpvalAccess};
 use crate::reg_compile_expr::{compile_expr, compile_expr_into, dst_or_alloc};
 use crate::zero_js_ast::{is_forbidden_global, JsTrap};
 
+pub(crate) const CALL_SPILL_THRESHOLD: usize = 96;
+
+pub(crate) fn compile_call_slots(
+    c: &mut Compiler<'_>,
+    first: Option<&RExpr>,
+    rest: &[RExpr],
+) -> Result<u8, JsTrap> {
+    let base = c.cur()?.next_reg;
+    let count = usize::from(first.is_some()).saturating_add(rest.len());
+    if usize::from(base).saturating_add(count) < CALL_SPILL_THRESHOLD {
+        for _ in 0..count {
+            let _ = c.alloc_reg()?;
+        }
+        let mut idx = 0u8;
+        if let Some(e) = first {
+            compile_expr_into(c, e, base)?;
+            idx = 1;
+        }
+        for e in rest {
+            compile_expr_into(c, e, base.saturating_add(idx))?;
+            idx = idx.saturating_add(1);
+        }
+        return Ok(base);
+    }
+    let temp_mark = c.cur()?.temp_top;
+    let mut slots = Vec::with_capacity(count);
+    for e in first.into_iter().chain(rest.iter()) {
+        let slot = c.alloc_expr_temp_slot()?;
+        let r = compile_expr(c, e, None)?;
+        c.store_local_slot(&slot, r)?;
+        c.cur()?.next_reg = base;
+        slots.push(slot);
+    }
+    for _ in 0..count {
+        let _ = c.alloc_reg()?;
+    }
+    for (i, slot) in slots.iter().enumerate() {
+        let _ = c.load_local_slot(slot, Some(base.saturating_add(i as u8)))?;
+    }
+    c.cur()?.temp_top = temp_mark;
+    Ok(base)
+}
+
 pub(crate) fn compile_binary(
     c: &mut Compiler<'_>,
     op: RBinOp,
@@ -13,8 +56,8 @@ pub(crate) fn compile_binary(
     right: &RExpr,
     hint: Option<u8>,
 ) -> Result<u8, JsTrap> {
-    let dst = dst_or_alloc(c, hint)?;
     if matches!(op, RBinOp::And | RBinOp::Or | RBinOp::Nullish) {
+        let dst = dst_or_alloc(c, hint)?;
         compile_expr_into(c, left, dst)?;
         let jop = match op {
             RBinOp::And => RegOp::JumpIfFalse,
@@ -35,8 +78,25 @@ pub(crate) fn compile_binary(
         return Ok(dst);
     }
     let saved = c.cur()?.next_reg;
-    let lr = compile_expr(c, left, None)?;
-    let rr = compile_expr(c, right, None)?;
+    let (lr, rr) = if usize::from(saved) >= CALL_SPILL_THRESHOLD {
+        let temp_mark = c.cur()?.temp_top;
+        let lslot = c.alloc_expr_temp_slot()?;
+        let lr0 = compile_expr(c, left, None)?;
+        c.store_local_slot(&lslot, lr0)?;
+        c.cur()?.next_reg = saved;
+        let rslot = c.alloc_expr_temp_slot()?;
+        let rr0 = compile_expr(c, right, None)?;
+        c.store_local_slot(&rslot, rr0)?;
+        c.cur()?.next_reg = saved;
+        let lr = c.load_local_slot(&lslot, None)?;
+        let rr = c.load_local_slot(&rslot, None)?;
+        c.cur()?.temp_top = temp_mark;
+        (lr, rr)
+    } else {
+        let lr = compile_expr(c, left, None)?;
+        let rr = compile_expr(c, right, None)?;
+        (lr, rr)
+    };
     let rop = match op {
         RBinOp::Add => {
             if matches!(left, RExpr::Num(_)) || matches!(right, RExpr::Num(_)) {
@@ -68,8 +128,9 @@ pub(crate) fn compile_binary(
         RBinOp::Instanceof => RegOp::Instanceof,
         _ => RegOp::Add,
     };
+    let dst = hint.unwrap_or(saved);
     c.emit(Inst::abc(rop, dst, lr, rr));
-    c.cur()?.next_reg = saved;
+    c.cur()?.next_reg = if hint.is_some() { saved } else { saved.saturating_add(1) };
     Ok(dst)
 }
 
@@ -447,13 +508,11 @@ fn compile_opt_steps(
                     short_jumps.push(c.emit_jump(RegOp::JumpIfNullish, fn_r)?);
                     c.cur()?.next_reg = cur_r.saturating_add(1);
                 }
-                for _ in *args {
-                    let _ = c.alloc_reg()?;
-                }
-                for (ai, a) in args.iter().enumerate() {
-                    compile_expr_into(c, a, cur_r.saturating_add((ai + 1) as u8))?;
-                }
-                let csite = c.add_call_site(prop, args.len() as u8, false)?;
+                let Ok(argc) = u8::try_from(args.len()) else {
+                    return Err(JsTrap::RuntimeError("too many call args".to_string()));
+                };
+                let _ = compile_call_slots(c, None, args)?;
+                let csite = c.add_call_site(prop, argc, false)?;
                 c.emit_call_method(cur_r, cur_r, csite);
                 c.cur()?.next_reg = cur_r.saturating_add(1);
                 skip_next = true;
@@ -476,12 +535,7 @@ fn compile_opt_steps(
                 if *call_opt {
                     short_jumps.push(c.emit_jump(RegOp::JumpIfNullish, cur_r)?);
                 }
-                for _ in *args {
-                    let _ = c.alloc_reg()?;
-                }
-                for (ai, a) in args.iter().enumerate() {
-                    compile_expr_into(c, a, this_r.saturating_add((ai + 1) as u8))?;
-                }
+                let _ = compile_call_slots(c, None, args)?;
                 let csite = c.add_call_site("call", argc, false)?;
                 c.emit_call_method(cur_r, cur_r, csite);
                 c.cur()?.next_reg = cur_r.saturating_add(1);
@@ -509,13 +563,11 @@ fn compile_opt_steps(
                 if *optional {
                     short_jumps.push(c.emit_jump(RegOp::JumpIfNullish, cur_r)?);
                 }
-                for _ in *args {
-                    let _ = c.alloc_reg()?;
-                }
-                for (ai, a) in args.iter().enumerate() {
-                    compile_expr_into(c, a, cur_r.saturating_add((ai + 1) as u8))?;
-                }
-                c.emit(Inst::abc(RegOp::Call, cur_r, cur_r, args.len() as u8));
+                let Ok(argc) = u8::try_from(args.len()) else {
+                    return Err(JsTrap::RuntimeError("too many call args".to_string()));
+                };
+                let _ = compile_call_slots(c, None, args)?;
+                c.emit(Inst::abc(RegOp::Call, cur_r, cur_r, argc));
                 c.cur()?.next_reg = cur_r.saturating_add(1);
             }
         }
@@ -620,8 +672,8 @@ pub(crate) fn compile_call(
         };
         return compile_opt_chain(c, &synth, hint);
     }
-    let dst = dst_or_alloc(c, hint)?;
     let base = c.cur()?.next_reg;
+    let has_spread = args.iter().any(|a| matches!(a, RExpr::Spread(_)));
     if let RExpr::Prop { obj, prop, optional: prop_opt } = callee {
         if *prop_opt {
             let synth = RExpr::Call {
@@ -629,20 +681,27 @@ pub(crate) fn compile_call(
                 args: args.to_vec(),
                 optional: false,
             };
-            c.cur()?.next_reg = base;
-            return compile_opt_chain(c, &synth, Some(dst));
+            return compile_opt_chain(c, &synth, hint);
         }
-        let obj_r = c.alloc_reg()?;
-        for _ in args {
-            let _ = c.alloc_reg()?;
+        if has_spread {
+            let obj_r = compile_expr(c, obj, None)?;
+            let args_r = c.alloc_reg()?;
+            crate::reg_compile_expr::compile_array_items(c, args, args_r)?;
+            let dst = hint.unwrap_or(base);
+            let site = c.add_call_site(prop, 0, false)?;
+            c.emit(Inst::abc(RegOp::CallMethodSpread, dst, obj_r, args_r));
+            c.emit(Inst(u32::from(site)));
+            c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
+            return Ok(dst);
         }
-        compile_expr_into(c, obj, obj_r)?;
-        for (i, a) in args.iter().enumerate() {
-            compile_expr_into(c, a, obj_r.saturating_add((i + 1) as u8))?;
-        }
-        let site = c.add_call_site(prop, args.len() as u8, false)?;
+        let Ok(argc) = u8::try_from(args.len()) else {
+            return Err(JsTrap::RuntimeError("too many call args".to_string()));
+        };
+        let obj_r = compile_call_slots(c, Some(obj), args)?;
+        let dst = hint.unwrap_or(obj_r);
+        let site = c.add_call_site(prop, argc, false)?;
         c.emit_call_method(dst, obj_r, site);
-        c.cur()?.next_reg = base;
+        c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
         return Ok(dst);
     }
     if let RExpr::Index { obj, idx, optional: idx_opt } = callee {
@@ -652,40 +711,108 @@ pub(crate) fn compile_call(
                 args: args.to_vec(),
                 optional: false,
             };
-            c.cur()?.next_reg = base;
-            return compile_opt_chain(c, &synth, Some(dst));
+            return compile_opt_chain(c, &synth, hint);
+        }
+        if has_spread {
+            let fn_r = c.alloc_reg()?;
+            let obj_r = compile_expr(c, obj, None)?;
+            let idx_r = compile_expr(c, idx, None)?;
+            c.emit(Inst::abc(RegOp::GetIndex, fn_r, obj_r, idx_r));
+            let args_r = c.alloc_reg()?;
+            c.emit(Inst::abc(RegOp::NewArr, args_r, 0, 0));
+            c.emit(Inst::abc(RegOp::ArrayPush, args_r, obj_r, 0));
+            for a in args {
+                let saved = c.cur()?.next_reg;
+                if let RExpr::Spread(inner) = a {
+                    let ar = compile_expr(c, inner, None)?;
+                    c.emit(Inst::abc(RegOp::ArraySpread, args_r, ar, 0));
+                } else {
+                    let ar = compile_expr(c, a, None)?;
+                    c.emit(Inst::abc(RegOp::ArrayPush, args_r, ar, 0));
+                }
+                c.cur()?.next_reg = saved;
+            }
+            let dst = hint.unwrap_or(base);
+            let site = c.add_call_site("call", 0, false)?;
+            c.emit(Inst::abc(RegOp::CallMethodSpread, dst, fn_r, args_r));
+            c.emit(Inst(u32::from(site)));
+            c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
+            return Ok(dst);
         }
         let Ok(argc) = u8::try_from(args.len().saturating_add(1)) else {
             return Err(JsTrap::RuntimeError("too many call args".to_string()));
         };
-        let fn_r = c.alloc_reg()?;
-        let this_r = c.alloc_reg()?;
-        for _ in args {
-            let _ = c.alloc_reg()?;
-        }
-        let arg_end = c.cur()?.next_reg;
-        compile_expr_into(c, obj, this_r)?;
-        c.cur()?.next_reg = arg_end;
-        let idx_r = compile_expr(c, idx, None)?;
-        c.emit(Inst::abc(RegOp::GetIndex, fn_r, this_r, idx_r));
-        c.cur()?.next_reg = arg_end;
-        for (i, a) in args.iter().enumerate() {
-            compile_expr_into(c, a, this_r.saturating_add((i + 1) as u8))?;
-        }
+        let fn_r = if usize::from(base).saturating_add(args.len()).saturating_add(2) < CALL_SPILL_THRESHOLD {
+            let fn_r = c.alloc_reg()?;
+            let this_r = c.alloc_reg()?;
+            for _ in args {
+                let _ = c.alloc_reg()?;
+            }
+            let arg_end = c.cur()?.next_reg;
+            compile_expr_into(c, obj, this_r)?;
+            c.cur()?.next_reg = arg_end;
+            let idx_r = compile_expr(c, idx, None)?;
+            c.emit(Inst::abc(RegOp::GetIndex, fn_r, this_r, idx_r));
+            c.cur()?.next_reg = arg_end;
+            for (i, a) in args.iter().enumerate() {
+                compile_expr_into(c, a, this_r.saturating_add((i + 1) as u8))?;
+            }
+            fn_r
+        } else {
+            let temp_mark = c.cur()?.temp_top;
+            let obj_slot = c.alloc_expr_temp_slot()?;
+            let or0 = compile_expr(c, obj, None)?;
+            c.store_local_slot(&obj_slot, or0)?;
+            c.cur()?.next_reg = base;
+            let fn_slot = c.alloc_expr_temp_slot()?;
+            let or1 = c.load_local_slot(&obj_slot, None)?;
+            let ir1 = compile_expr(c, idx, None)?;
+            let fr1 = c.alloc_reg()?;
+            c.emit(Inst::abc(RegOp::GetIndex, fr1, or1, ir1));
+            c.store_local_slot(&fn_slot, fr1)?;
+            c.cur()?.next_reg = base;
+            let mut arg_slots = Vec::with_capacity(args.len());
+            for a in args {
+                let slot = c.alloc_expr_temp_slot()?;
+                let ar = compile_expr(c, a, None)?;
+                c.store_local_slot(&slot, ar)?;
+                c.cur()?.next_reg = base;
+                arg_slots.push(slot);
+            }
+            let fn_r = c.alloc_reg()?;
+            let this_r = c.alloc_reg()?;
+            for _ in args {
+                let _ = c.alloc_reg()?;
+            }
+            let _ = c.load_local_slot(&fn_slot, Some(fn_r))?;
+            let _ = c.load_local_slot(&obj_slot, Some(this_r))?;
+            for (i, slot) in arg_slots.iter().enumerate() {
+                let _ = c.load_local_slot(slot, Some(this_r.saturating_add((i + 1) as u8)))?;
+            }
+            c.cur()?.temp_top = temp_mark;
+            fn_r
+        };
+        let dst = hint.unwrap_or(fn_r);
         let site = c.add_call_site("call", argc, false)?;
         c.emit_call_method(dst, fn_r, site);
-        c.cur()?.next_reg = base;
+        c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
         return Ok(dst);
     }
-    let fn_r = c.alloc_reg()?;
-    for _ in args {
-        let _ = c.alloc_reg()?;
+    if has_spread {
+        let fn_r = compile_expr(c, callee, None)?;
+        let args_r = c.alloc_reg()?;
+        crate::reg_compile_expr::compile_array_items(c, args, args_r)?;
+        let dst = hint.unwrap_or(base);
+        c.emit(Inst::abc(RegOp::CallSpread, dst, fn_r, args_r));
+        c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
+        return Ok(dst);
     }
-    compile_expr_into(c, callee, fn_r)?;
-    for (i, a) in args.iter().enumerate() {
-        compile_expr_into(c, a, fn_r.saturating_add((i + 1) as u8))?;
-    }
-    c.emit(Inst::abc(RegOp::Call, dst, fn_r, args.len() as u8));
-    c.cur()?.next_reg = base;
+    let Ok(argc) = u8::try_from(args.len()) else {
+        return Err(JsTrap::RuntimeError("too many call args".to_string()));
+    };
+    let fn_r = compile_call_slots(c, Some(callee), args)?;
+    let dst = hint.unwrap_or(fn_r);
+    c.emit(Inst::abc(RegOp::Call, dst, fn_r, argc));
+    c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
     Ok(dst)
 }

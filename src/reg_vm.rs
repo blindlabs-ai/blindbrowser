@@ -38,6 +38,7 @@ pub enum BuiltInProtoKind {
     String,
     Number,
     Boolean,
+    BigInt,
     RegExp,
     Date,
     Error,
@@ -56,12 +57,16 @@ pub enum NativeFn {
     RespText(u32),
     RespJson(u32),
     DateCtor,
+    FunctionCtor,
     ErrorCtor(&'static str),
     ImageCtor,
     RegExpCtor,
     StringCtor,
     NumberCtor,
     BooleanCtor,
+    BigIntCtor,
+    IterNext,
+    ReturnThis,
     SymbolCtor,
     SymbolFor,
     SymbolKeyFor,
@@ -82,6 +87,11 @@ pub enum NativeFn {
     ProtoTearOff { kind: BuiltInProtoKind, method: &'static str },
     RegExpTest(u32),
     RegExpExec(u32),
+    PromCombStep {
+        comb_id: u32,
+        idx: usize,
+        is_reject: bool,
+    },
     BoundFn {
         func: JsWord,
         this_val: JsWord,
@@ -106,6 +116,22 @@ pub struct PromHandler {
     pub on_fulfilled: Option<JsWord>,
     pub on_rejected: Option<JsWord>,
     pub target_prom: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromCombKind {
+    All,
+    AllSettled,
+    Any,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PromCombinator {
+    pub(crate) kind: PromCombKind,
+    pub(crate) target_pid: u32,
+    pub(crate) remaining: usize,
+    pub(crate) settled_out: bool,
+    pub(crate) results: Vec<JsWord>,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +179,7 @@ pub struct RegVm {
     pub syms: SymbolTable,
     pub shapes: ShapeTable,
     pub strings: Vec<String>,
+    pub bigints: Vec<i128>,
     pub objects: Vec<ShapeObj>,
     pub arrays: Vec<Vec<JsWord>>,
     pub closures: Vec<RegClosure>,
@@ -197,10 +224,19 @@ pub struct RegVm {
     pub well_known_syms: HashMap<String, JsWord>,
     pub class_proto_upvals: HashMap<u32, Vec<u32>>,
     pub class_parents: HashMap<u32, JsWord>,
+    pub instantiated_classes: HashSet<u32>,
+    pub proto_owner_class: HashMap<u32, u32>,
     pub last_super_override: Option<JsWord>,
     pub timer_args: HashMap<u64, Vec<JsWord>>,
     pub proxy_targets: HashMap<u32, (JsWord, JsWord)>,
     pub(crate) accessors: HashMap<(u32, u32), (JsWord, JsWord)>,
+    pub(crate) prop_flags: HashMap<(u32, u32), u8>,
+    pub(crate) sym_by_tag: HashMap<String, JsWord>,
+    pub(crate) user_proto_owner: HashMap<u32, u32>,
+    pub(crate) arr_class_id: HashMap<u32, u32>,
+    pub(crate) current_new_target: JsWord,
+    pub(crate) iter_cur_val: JsWord,
+    pub(crate) prom_combinators: Vec<PromCombinator>,
     pub fuel_trace: Option<FuelExhaustTrace>,
 }
 
@@ -230,6 +266,7 @@ impl RegVm {
         let init_fuel_limit = policy.max_fuel;
         let mut vm = Self {
             policy, syms, shapes: ShapeTable::default(), strings: Vec::new(),
+            bigints: Vec::new(),
             objects: Vec::new(), arrays: Vec::new(), closures: Vec::new(),
             native_fns: Vec::new(), classes: Vec::new(), maps: Vec::new(),
             sets: Vec::new(), u8arrays: Vec::new(), promises: Vec::new(),
@@ -255,14 +292,24 @@ impl RegVm {
             well_known_syms: HashMap::new(),
             class_proto_upvals: HashMap::new(),
             class_parents: HashMap::new(),
+            instantiated_classes: HashSet::new(),
+            proto_owner_class: HashMap::new(),
             last_super_override: None,
             timer_args: HashMap::new(),
             proxy_targets: HashMap::new(),
             accessors: HashMap::new(),
+            prop_flags: HashMap::new(),
+            sym_by_tag: HashMap::new(),
+            user_proto_owner: HashMap::new(),
+            arr_class_id: HashMap::new(),
+            current_new_target: JsWord::UNDEFINED,
+            iter_cur_val: JsWord::UNDEFINED,
+            prom_combinators: Vec::new(),
             fuel_trace: None,
         };
-        let natives: [(&str, NativeFn); 25] = [
+        let natives: [(&str, NativeFn); 27] = [
             ("Date", NativeFn::DateCtor),
+            ("Function", NativeFn::FunctionCtor),
             ("Error", NativeFn::ErrorCtor("Error")),
             ("TypeError", NativeFn::ErrorCtor("TypeError")),
             ("RangeError", NativeFn::ErrorCtor("RangeError")),
@@ -274,6 +321,7 @@ impl RegVm {
             ("String", NativeFn::StringCtor),
             ("Number", NativeFn::NumberCtor),
             ("Boolean", NativeFn::BooleanCtor),
+            ("BigInt", NativeFn::BigIntCtor),
             ("Symbol", NativeFn::SymbolCtor),
             ("isNaN", NativeFn::IsNaN),
             ("isFinite", NativeFn::IsFinite),
@@ -311,10 +359,11 @@ impl RegVm {
             Some(d) => format!("@@sym:{id}:{d}"),
             None => format!("@@sym:{id}:"),
         };
-        let w = self.alloc_str(tag);
+        let w = self.alloc_str(tag.clone());
         if let Some(sid) = w.as_str_id() {
             self.sym_descs.insert(sid, desc);
         }
+        self.sym_by_tag.insert(tag, w);
         Ok(w)
     }
 
@@ -324,11 +373,12 @@ impl RegVm {
         }
         self.check_heap()?;
         let tag = format!("@@sym_for:{key}");
-        let w = self.alloc_str(tag);
+        let w = self.alloc_str(tag.clone());
         if let Some(sid) = w.as_str_id() {
             self.sym_descs.insert(sid, Some(key.clone()));
             self.sym_global_rev.insert(sid, key.clone());
         }
+        self.sym_by_tag.insert(tag, w);
         self.sym_global_reg.insert(key, w);
         Ok(w)
     }
@@ -383,6 +433,32 @@ impl RegVm {
         self.accessors.get(&(oid, sym.0)).copied()
     }
 
+    pub(crate) fn set_prop_flags(&mut self, oid: u32, sym: SymId, flags: u8) {
+        if flags == 0 {
+            self.prop_flags.remove(&(oid, sym.0));
+        } else {
+            self.prop_flags.insert((oid, sym.0), flags);
+        }
+    }
+
+    pub(crate) fn get_prop_flags(&self, oid: u32, sym: SymId) -> u8 {
+        if self.prop_flags.is_empty() { 0 } else { self.prop_flags.get(&(oid, sym.0)).copied().unwrap_or(0) }
+    }
+
+    pub(crate) fn is_prop_writable(&self, oid: u32, sym: SymId) -> bool {
+        (self.get_prop_flags(oid, sym) & 1) == 0
+    }
+
+    pub(crate) fn is_prop_enumerable(&self, oid: u32, sym: SymId) -> bool {
+        (self.get_prop_flags(oid, sym) & 2) == 0
+    }
+
+    pub(crate) fn user_proto_method_pid(&self, oid: u32, sym: SymId) -> Option<u32> {
+        let key = self.user_proto_owner.get(&oid).copied()?;
+        if (key & 0x8000_0000) == 0 { return None; }
+        self.lookup_class_method(key & 0x7FFF_FFFF, sym)
+    }
+
     pub fn heap_len(&self) -> usize {
         self.objects.len()
             .saturating_add(self.arrays.len())
@@ -391,7 +467,19 @@ impl RegVm {
             .saturating_add(self.sets.len())
             .saturating_add(self.u8arrays.len())
             .saturating_add(self.promises.len())
+            .saturating_add(self.bigints.len())
             .saturating_add(self.native_fns.len().saturating_sub(self.builtin_nat_count))
+    }
+
+    pub(crate) fn alloc_bigint(&mut self, v: i128) -> Result<JsWord, JsTrap> {
+        self.check_heap()?;
+        let id = self.bigints.len() as u32;
+        self.bigints.push(v);
+        Ok(JsWord::from_bigint_id(id))
+    }
+
+    pub(crate) fn bigint_val(&self, id: u32) -> i128 {
+        self.bigints.get(id as usize).copied().unwrap_or(0)
     }
 
     pub fn word_to_jsval(&self, w: JsWord) -> JsVal {
@@ -488,7 +576,7 @@ impl RegVm {
         let prog = parse_reg_program(source)?;
         let pbase = self.protos.len() as u32;
         let cbase = self.classes.len() as u32;
-        let unit = compile_reg_program(&prog, &mut self.syms, &mut self.strings, pbase, cbase)?;
+        let unit = compile_reg_program(&prog, &mut self.syms, &mut self.strings, &mut self.bigints, pbase, cbase)?;
         self.protos.extend(unit.protos);
         self.classes.extend(unit.classes);
         let timers_before = self.timers.len();
@@ -657,7 +745,9 @@ impl RegVm {
         if !is_catchable(trap) {
             return None;
         }
-        if op_u8 != RegOp::Throw as u8 && self.last_exc == JsWord::UNDEFINED {
+        if op_u8 != RegOp::Throw as u8
+            && !(matches!(trap, JsTrap::RuntimeError(_)) && self.last_exc != JsWord::UNDEFINED)
+        {
             self.last_exc = self.alloc_str(format!("{trap:?}"));
         }
         Some(catch_pc)
@@ -721,6 +811,8 @@ impl RegVm {
                 | RegOp::SetPropICWide
                 | RegOp::CallMethodWide
                 | RegOp::SuperMethodWide
+                | RegOp::CallMethodSpread
+                | RegOp::DefineClassMethod
         )
     }
 
@@ -764,7 +856,7 @@ impl RegVm {
         (head_hint_pc.min(trap_pc), trap_pc)
     }
 
-    fn cold_inst_symbol(
+    pub(crate) fn cold_inst_symbol(
         &self,
         proto_id: u32,
         code: &crate::reg_bytecode::RegProtoCode,
@@ -792,7 +884,7 @@ impl RegVm {
             RegOp::CallMethod | RegOp::SuperMethod => {
                 code.call_sites.get(inst.c()).map(|s| s.sym)
             }
-            RegOp::CallMethodWide | RegOp::SuperMethodWide => {
+            RegOp::CallMethodWide | RegOp::SuperMethodWide | RegOp::CallMethodSpread => {
                 let site = code.ops.get(pc.saturating_add(1)).map_or(0, |w| w.0 as usize);
                 code.call_sites.get(site).map(|s| s.sym)
             }
@@ -853,6 +945,37 @@ impl RegVm {
             }
         }
         out
+    }
+}
+
+pub(crate) fn parse_bigint(raw: &str) -> Result<i128, JsTrap> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    let (radix, body, neg) = if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (16, rest, false)
+    } else if let Some(rest) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        (2, rest, false)
+    } else if let Some(rest) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        (8, rest, false)
+    } else if let Some(rest) = s.strip_prefix('-') {
+        (10, rest, true)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (10, rest, false)
+    } else {
+        (10, s, false)
+    };
+    if body.is_empty() {
+        return Err(JsTrap::TypeError(format!("Cannot convert {raw} to a BigInt")));
+    }
+    if neg {
+        let with_sign = format!("-{body}");
+        i128::from_str_radix(&with_sign, radix)
+            .map_err(|_| JsTrap::TypeError(format!("Cannot convert {raw} to a BigInt")))
+    } else {
+        i128::from_str_radix(body, radix)
+            .map_err(|_| JsTrap::TypeError(format!("Cannot convert {raw} to a BigInt")))
     }
 }
 
@@ -1387,7 +1510,11 @@ mod tests {
         "#).expect("bind/console/timer isolation/toString tags");
         assert_eq!(vm.format_word(fn_w), "105|0|[object Date],[object Error],[object Object]");
         assert_eq!(vm.eval_ts("fired").unwrap(), JsWord::from_int(42));
-        assert!(matches!(vm.eval_ts("Function.prototype.bind"), Err(JsTrap::DynamicCodeForbidden)));
+        assert!(matches!(vm.eval_ts("Function('return 1')"), Err(JsTrap::DynamicCodeForbidden)));
+        assert!(matches!(vm.eval_ts("new Function('x', 'return x')"), Err(JsTrap::DynamicCodeForbidden)));
+        assert!(matches!(vm.eval_ts("(() => {}).constructor('return 1')"), Err(JsTrap::DynamicCodeForbidden)));
+        assert!(matches!(vm.eval_ts("Function.prototype.pwn = 1;"), Err(JsTrap::PrototypePollutionBlocked)));
+        assert_eq!(vm.eval_ts("typeof Function === 'function' && ((() => {}) instanceof Function)").unwrap(), JsWord::TRUE);
         assert_eq!(vm.eval_ts("1 + 1").unwrap(), JsWord::from_int(2));
         assert!(vm.console_logs().iter().any(|l| l.contains("console_bind_ok")));
         assert!(matches!(vm.eval_ts("setTimeout('1+1', 0)"), Err(JsTrap::DynamicCodeForbidden)));

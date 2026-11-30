@@ -100,7 +100,7 @@ fn find_canvas_bg(ctx: &Ctx<'_>) -> ColorRgba {
     for want in ["body", "html"] {
         for n in &ctx.doc.nodes {
             if let NodeKind::Element(el) = &n.kind {
-                if el.tag == want {
+                if el.tag == want && !ctx.doc.is_in_inert_template(n.id) {
                     let bg = ctx.style(n.id).background;
                     if bg.a > 0 { return bg; }
                 }
