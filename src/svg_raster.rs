@@ -91,17 +91,26 @@ fn compile_svg_children(
                 let cy = attr_f32(doc, cid, "cy", 0.0);
                 let rx = attr_f32(doc, cid, "rx", 0.0);
                 let ry = attr_f32(doc, cid, "ry", 0.0);
-                let rot = doc.get_attr(cid, "transform").and_then(parse_rotate_attr);
-                let mut pts = Vec::with_capacity(20);
-                for step in 0..20u32 {
-                    let ang = (step as f32) * (core::f32::consts::TAU / 20.0);
-                    let (mut px, mut py) = (cx + rx * ang.cos(), cy + ry * ang.sin());
-                    if let Some((rad, rcx, rcy)) = rot {
+                let rot_cs = doc
+                    .get_attr(cid, "transform")
+                    .and_then(parse_rotate_attr)
+                    .map(|(rad, rcx, rcy)| (rad.cos(), rad.sin(), rcx, rcy));
+                const ELLIPSE_STEP_RAD: f32 = core::f32::consts::TAU * 0.05;
+                let (dc, ds) = (ELLIPSE_STEP_RAD.cos(), ELLIPSE_STEP_RAD.sin());
+                let (mut ux, mut uy) = (1.0f32, 0.0f32);
+                let mut pts = [(0.0f32, 0.0f32); 20];
+                for slot in pts.iter_mut() {
+                    let (mut px, mut py) = (cx + rx * ux, cy + ry * uy);
+                    if let Some((rc, rs, rcx, rcy)) = rot_cs {
                         let (dx, dy) = (px - rcx, py - rcy);
-                        px = rcx + dx * rad.cos() - dy * rad.sin();
-                        py = rcy + dx * rad.sin() + dy * rad.cos();
+                        px = rcx + dx * rc - dy * rs;
+                        py = rcy + dx * rs + dy * rc;
                     }
-                    pts.push((ctx.sx(px), ctx.sy(py)));
+                    *slot = (ctx.sx(px), ctx.sy(py));
+                    let nx = ux * dc - uy * ds;
+                    let ny = ux * ds + uy * dc;
+                    ux = nx;
+                    uy = ny;
                 }
                 if let Some(c) = ctx.fill { raster_fill_poly(out, &pts, c, ctx.dst); }
                 if let Some(c) = ctx.stroke { raster_stroke_poly(out, &pts, true, ctx.stroke_w, c, ctx.dst); }
@@ -181,19 +190,34 @@ pub(crate) fn raster_line(
     let steps = ((p1.0 - p0.0).abs().max((p1.1 - p0.1).abs()).ceil() as u32)
         .min(clip.w.max(clip.h).max(1))
         .max(1);
-    let (stride, thick, mut s) = ((steps / 64).max(1), w.max(1), 0u32);
+    let (stride, thick, mut s) = ((steps >> 6).max(1), w.max(1), 0u32);
+    let step_x = (p1.0 - p0.0) / (steps.max(1) as f32);
+    let step_y = (p1.1 - p0.1) / (steps.max(1) as f32);
     let half = (thick as f32) * 0.5;
     while s <= steps {
-        let t = (s as f32) / (steps as f32);
         let rect = RectU32 {
-            x: to_u32(p0.0 + (p1.0 - p0.0) * t - half),
-            y: to_u32(p0.1 + (p1.1 - p0.1) * t - half),
+            x: to_u32(p0.0 + step_x * (s as f32) - half),
+            y: to_u32(p0.1 + step_y * (s as f32) - half),
             w: thick,
             h: thick,
         };
         out.push(PaintCmd::FillRect { rect, color: c, radius: 0 });
         s = s.saturating_add(stride);
     }
+}
+
+#[inline]
+fn recip_f32(d: f32) -> f32 {
+    let abs_d = d.abs();
+    if abs_d <= 1e-12 || !abs_d.is_finite() {
+        return 0.0;
+    }
+    let sign = d.to_bits() & 0x8000_0000;
+    let mut y = f32::from_bits(0x7EEF_FFFFu32.saturating_sub(abs_d.to_bits()));
+    y = y * (2.0f32 - abs_d * y);
+    y = y * (2.0f32 - abs_d * y);
+    y = y * (2.0f32 - abs_d * y);
+    f32::from_bits(y.to_bits() | sign)
 }
 
 pub(crate) fn raster_fill_poly(
@@ -210,18 +234,39 @@ pub(crate) fn raster_fill_poly(
     }
     let y0 = to_u32(min_y).max(clip.y);
     let y1 = to_u32(max_y).min(clip.y.saturating_add(clip.h));
-    let (step, mut y) = (((y1.saturating_sub(y0)) / 64).max(1), y0);
-    while y <= y1 {
-        let (fy, mut xs) = (y as f32 + 0.5, Vec::new());
+    let step = (y1.saturating_sub(y0) >> 6).max(1);
+    let mut xs_buf = [0.0f32; 64];
+    for scan in 0..=64u32 {
+        let y = y0.saturating_add(scan.saturating_mul(step));
+        if y > y1 { break; }
+        let fy = y as f32 + 0.5;
+        let mut x_cnt = 0usize;
         for idx in 0..pts.len() {
             let nxt = if idx.saturating_add(1) < pts.len() { idx.saturating_add(1) } else { 0 };
             let (Some(&(ax, ay)), Some(&(bx, by))) = (pts.get(idx), pts.get(nxt)) else { continue };
             if (ay <= fy && by > fy) || (by <= fy && ay > fy) {
-                xs.push(ax + ((fy - ay) / (by - ay)) * (bx - ax));
+                let dy = by - ay;
+                if dy != 0.0 && x_cnt < xs_buf.len() {
+                    if let Some(slot) = xs_buf.get_mut(x_cnt) {
+                        *slot = ax + ((fy - ay) * recip_f32(dy)) * (bx - ax);
+                        x_cnt = x_cnt.saturating_add(1);
+                    }
+                }
             }
         }
-        xs.sort_by(|a, b| a.total_cmp(b));
-        for pair in xs.chunks_exact(2) {
+        for i in 1..x_cnt {
+            let Some(&key) = xs_buf.get(i) else { break };
+            let mut j = i;
+            while j > 0 {
+                let prev = j.saturating_sub(1);
+                let Some(&pv) = xs_buf.get(prev) else { break };
+                if pv.total_cmp(&key).is_le() { break; }
+                if let Some(dst) = xs_buf.get_mut(j) { *dst = pv; }
+                j = prev;
+            }
+            if let Some(dst) = xs_buf.get_mut(j) { *dst = key; }
+        }
+        for pair in xs_buf[..x_cnt].chunks_exact(2) {
             if let (Some(&lx), Some(&rx)) = (pair.first(), pair.get(1)) {
                 let sx = to_u32(lx).max(clip.x);
                 let ex = to_u32(rx).min(clip.x.saturating_add(clip.w));
@@ -231,6 +276,5 @@ pub(crate) fn raster_fill_poly(
                 }
             }
         }
-        y = y.saturating_add(step);
     }
 }

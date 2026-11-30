@@ -1,6 +1,9 @@
 //! AST definitions and parser core for the ZeroJS/ZeroTS V2 register compiler.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::reg_lex::{lex_reg, RegTok};
+use crate::reg_parse_expr::parse_reg_expr;
 use crate::reg_parse_stmt::parse_reg_stmt;
 use crate::zero_js_ast::JsTrap;
 
@@ -22,6 +25,26 @@ pub enum Pattern {
     Ident(String),
     Array(Vec<String>),
     Object(Vec<(String, String)>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PatKey {
+    Static(String),
+    Dyn(RExpr),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum RichPat {
+    Ident(String),
+    Hole,
+    Array {
+        elems: Vec<(RichPat, Option<RExpr>)>,
+        rest: Option<Box<RichPat>>,
+    },
+    Object {
+        props: Vec<(PatKey, RichPat, Option<RExpr>)>,
+        rest: Option<Box<RichPat>>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +73,7 @@ pub enum RExpr {
     This,
     Array(Vec<RExpr>),
     Object(Vec<(String, RExpr)>),
-    Func { params: Vec<String>, body: Vec<RStmt>, is_async: bool },
+    Func { name: Option<String>, params: Vec<String>, body: Vec<RStmt>, is_async: bool, is_arrow: bool },
     Unary { op: RUnOp, expr: Box<RExpr> },
     Await(Box<RExpr>),
     Binary { op: RBinOp, left: Box<RExpr>, right: Box<RExpr> },
@@ -58,6 +81,7 @@ pub enum RExpr {
     Ternary { cond: Box<RExpr>, then_e: Box<RExpr>, else_e: Box<RExpr> },
     Assign { target: RTarget, value: Box<RExpr> },
     Compound { target: RTarget, op: RBinOp, value: Box<RExpr> },
+    Update { target: RTarget, is_inc: bool, is_prefix: bool },
     Prop { obj: Box<RExpr>, prop: String, optional: bool },
     Index { obj: Box<RExpr>, idx: Box<RExpr>, optional: bool },
     Call { callee: Box<RExpr>, args: Vec<RExpr>, optional: bool },
@@ -122,13 +146,16 @@ pub struct RProgram {
 
 pub struct RParser {
     pub toks: Vec<RegTok>,
+    pub nl: Vec<bool>,
     pub pos: usize,
     pub depth: usize,
+    pub gen_seq: u32,
+    pub allow_in: bool,
 }
 
 pub fn parse_reg_program(src: &str) -> Result<RProgram, JsTrap> {
-    let toks = lex_reg(src)?;
-    let mut p = RParser { toks, pos: 0, depth: 0 };
+    let (toks, nl) = lex_reg(src)?;
+    let mut p = RParser { toks, nl, pos: 0, depth: 0, gen_seq: 0, allow_in: true };
     let mut stmts = Vec::new();
     while !matches!(p.peek(), RegTok::Eof) {
         stmts.push(parse_reg_stmt(&mut p)?);
@@ -136,58 +163,54 @@ pub fn parse_reg_program(src: &str) -> Result<RProgram, JsTrap> {
     Ok(RProgram { stmts })
 }
 
-impl RParser {
-    pub fn peek(&self) -> &RegTok {
-        self.toks.get(self.pos).unwrap_or(&RegTok::Eof)
+pub(crate) fn parse_reg_expr_str(src: &str) -> Result<RExpr, JsTrap> {
+    let (toks, nl) = lex_reg(src)?;
+    let mut p = RParser { toks, nl, pos: 0, depth: 0, gen_seq: 0, allow_in: true };
+    let e = parse_reg_expr(&mut p)?;
+    if !matches!(p.peek(), RegTok::Eof) {
+        return Err(JsTrap::ParseError(format!("unexpected token: {:?}", p.peek())));
     }
+    Ok(e)
+}
 
-    pub fn peek_n(&self, n: usize) -> &RegTok {
-        self.toks.get(self.pos.saturating_add(n)).unwrap_or(&RegTok::Eof)
+impl RParser {
+    pub fn peek(&self) -> &RegTok { self.toks.get(self.pos).unwrap_or(&RegTok::Eof) }
+    pub fn peek_n(&self, n: usize) -> &RegTok { self.toks.get(self.pos.saturating_add(n)).unwrap_or(&RegTok::Eof) }
+    pub fn nl_before(&self) -> bool { self.nl.get(self.pos).copied().unwrap_or(true) }
+    pub fn nl_before_n(&self, n: usize) -> bool { self.nl.get(self.pos.saturating_add(n)).copied().unwrap_or(true) }
+    pub fn with_in<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.allow_in;
+        self.allow_in = true;
+        let res = f(self);
+        self.allow_in = prev;
+        res
     }
+    pub fn leave(&mut self) { self.depth = self.depth.saturating_sub(1); }
 
     pub fn bump(&mut self) -> RegTok {
         let tok = self.toks.get(self.pos).cloned().unwrap_or(RegTok::Eof);
-        if self.pos < self.toks.len() {
-            self.pos = self.pos.saturating_add(1);
-        }
+        if self.pos < self.toks.len() { self.pos = self.pos.saturating_add(1); }
         tok
     }
 
     pub fn eat(&mut self, want: &RegTok) -> bool {
-        if self.peek() == want {
-            let _ = self.bump();
-            true
-        } else {
-            false
-        }
+        if self.peek() == want { let _ = self.bump(); true } else { false }
     }
 
     pub fn req_tok(&mut self, want: &RegTok) -> Result<(), JsTrap> {
-        if self.eat(want) {
-            Ok(())
-        } else {
-            Err(JsTrap::ParseError(format!("expected {want:?}, got {:?}", self.peek())))
-        }
+        if self.eat(want) { Ok(()) } else { Err(JsTrap::ParseError(format!("expected {want:?}, got {:?}", self.peek()))) }
     }
 
     pub fn enter(&mut self) -> Result<(), JsTrap> {
         self.depth = self.depth.saturating_add(1);
-        if self.depth > 64 {
-            return Err(JsTrap::ParseError("max nesting depth exceeded".to_string()));
-        }
+        if self.depth > 64 { return Err(JsTrap::ParseError("max nesting depth exceeded".to_string())); }
         Ok(())
-    }
-
-    pub fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
     }
 
     pub fn expect_ident(&mut self) -> Result<String, JsTrap> {
         match self.bump() {
-            RegTok::Ident(s) => Ok(s),
-            RegTok::Default => Ok("default".to_string()),
-            RegTok::Of => Ok("of".to_string()),
-            RegTok::In => Ok("in".to_string()),
+            RegTok::Ident(s) => Ok(s), RegTok::Default => Ok("default".to_string()),
+            RegTok::Of => Ok("of".to_string()), RegTok::In => Ok("in".to_string()),
             RegTok::Async => Ok("async".to_string()),
             other => Err(JsTrap::ParseError(format!("expected ident, got {other:?}"))),
         }
@@ -196,7 +219,8 @@ impl RParser {
     pub fn expect_prop_name(&mut self) -> Result<String, JsTrap> {
         let tok = self.bump();
         let kw = match tok {
-            RegTok::Ident(s) | RegTok::PrivateIdent(s) => return Ok(s),
+            RegTok::Ident(s) => return Ok(s),
+            RegTok::PrivateIdent(s) => return Ok(format!("\x01priv:{s}")),
             RegTok::Let => "let", RegTok::Const => "const", RegTok::Var => "var",
             RegTok::Function => "function", RegTok::Return => "return",
             RegTok::If => "if", RegTok::Else => "else", RegTok::While => "while",
@@ -215,56 +239,108 @@ impl RParser {
         Ok(kw.to_string())
     }
 
-    pub fn parse_params(&mut self) -> Result<Vec<String>, JsTrap> {
+    pub(crate) fn next_tmp(&mut self, prefix: &str) -> String {
+        let n = self.gen_seq;
+        self.gen_seq = self.gen_seq.saturating_add(1);
+        format!("{prefix}{n}")
+    }
+
+    pub(crate) fn next_cls_base() -> String {
+        static CLS_BASE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = CLS_BASE_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("__cls_base_{n}")
+    }
+
+    pub fn parse_params(&mut self) -> Result<(Vec<String>, Vec<RStmt>), JsTrap> {
         self.req_tok(&RegTok::LParen)?;
         let mut params = Vec::new();
+        let mut prologue = Vec::new();
         while !matches!(self.peek(), RegTok::RParen | RegTok::Eof) {
-            let _ = self.eat(&RegTok::Spread);
-            if matches!(self.peek(), RegTok::LBracket | RegTok::LBrace) {
-                self.skip_balanced_pat()?;
-                params.push(format!("__p{}", params.len()));
-            } else {
-                params.push(self.expect_ident()?);
+            if self.eat(&RegTok::Spread) {
+                let pat = crate::reg_parse_stmt::parse_pattern_rich(self)?;
+                let rest_idx = params.len();
+                let rest_init = RExpr::Call {
+                    callee: Box::new(RExpr::Prop {
+                        obj: Box::new(RExpr::Ident("arguments".to_string())),
+                        prop: "slice".to_string(),
+                        optional: false,
+                    }),
+                    args: vec![RExpr::Num(rest_idx as f64)],
+                    optional: false,
+                };
+                crate::reg_parse_stmt::lower_pat(self, pat, true, false, rest_init, &mut prologue);
+                let _ = self.eat(&RegTok::Comma);
+                break;
             }
-            if self.eat(&RegTok::Eq) {
-                let _ = crate::reg_parse_expr::parse_assign_expr(self)?;
+            let pat = crate::reg_parse_stmt::parse_pattern_rich(self)?;
+            let def = if self.eat(&RegTok::Eq) {
+                Some(crate::reg_parse_expr::parse_assign_expr(self)?)
+            } else {
+                None
+            };
+            let pname = match pat {
+                RichPat::Ident(ref name) => name.clone(),
+                _ => self.next_tmp("__p"),
+            };
+            params.push(pname.clone());
+            if let Some(def_expr) = def {
+                prologue.push(RStmt::If {
+                    cond: RExpr::Binary {
+                        op: RBinOp::StrictEq,
+                        left: Box::new(RExpr::Ident(pname.clone())),
+                        right: Box::new(RExpr::Undefined),
+                    },
+                    then_b: vec![RStmt::Expr(RExpr::Assign {
+                        target: RTarget::Var(pname.clone()),
+                        value: Box::new(def_expr),
+                    })],
+                    else_b: Vec::new(),
+                });
+            }
+            if !matches!(pat, RichPat::Ident(_)) {
+                crate::reg_parse_stmt::lower_pat(
+                    self,
+                    pat,
+                    true,
+                    false,
+                    RExpr::Ident(pname),
+                    &mut prologue,
+                );
             }
             if !self.eat(&RegTok::Comma) {
                 break;
             }
         }
         self.req_tok(&RegTok::RParen)?;
-        Ok(params)
+        Ok((params, prologue))
     }
 
-    fn skip_balanced_pat(&mut self) -> Result<(), JsTrap> {
-        let (open, close) = match self.bump() {
-            RegTok::LBracket => (RegTok::LBracket, RegTok::RBracket),
-            RegTok::LBrace => (RegTok::LBrace, RegTok::RBrace),
-            other => return Err(JsTrap::ParseError(format!("expected pattern, got {other:?}"))),
-        };
-        let mut depth: usize = 1;
-        while depth > 0 && !matches!(self.peek(), RegTok::Eof) {
-            let t = self.bump();
-            if t == open {
-                depth = depth.saturating_add(1);
-            } else if t == close {
-                depth = depth.saturating_sub(1);
-            }
+    pub(crate) fn parse_static_prop_key(&mut self) -> Result<String, JsTrap> {
+        if self.eat(&RegTok::LBracket) {
+            let expr = self.with_in(|p| crate::reg_parse_expr::parse_assign_expr(p))?;
+            self.req_tok(&RegTok::RBracket)?;
+            return Ok(match expr {
+                RExpr::Str(s) => s,
+                RExpr::Num(n) => format!("{n}"),
+                _ => "__computed__".to_string(),
+            });
         }
-        if depth != 0 {
-            return Err(JsTrap::ParseError("unclosed destructuring pattern".to_string()));
+        match self.peek().clone() {
+            RegTok::Str(s) => { let _ = self.bump(); Ok(s) }
+            RegTok::Num(n) => { let _ = self.bump(); Ok(format!("{n}")) }
+            _ => self.expect_prop_name(),
         }
-        Ok(())
     }
 
     pub fn parse_block(&mut self) -> Result<Vec<RStmt>, JsTrap> {
         self.req_tok(&RegTok::LBrace)?;
-        let mut stmts = Vec::new();
-        while !matches!(self.peek(), RegTok::RBrace | RegTok::Eof) {
-            stmts.push(parse_reg_stmt(self)?);
-        }
-        self.req_tok(&RegTok::RBrace)?;
-        Ok(stmts)
+        self.with_in(|p| {
+            let mut stmts = Vec::new();
+            while !matches!(p.peek(), RegTok::RBrace | RegTok::Eof) {
+                stmts.push(parse_reg_stmt(p)?);
+            }
+            p.req_tok(&RegTok::RBrace)?;
+            Ok(stmts)
+        })
     }
 }

@@ -177,15 +177,19 @@ pub(crate) fn compute_style_v2_scoped_with_host(
             st.custom_vars.insert(d.prop.clone(), d.val.clone());
         }
     }
-    let var_snap = st.custom_vars.clone();
+    let mut var_snap = st.custom_vars.clone();
     for d in &ordered {
         if d.prop.starts_with("--") && d.val.contains("var(") {
-            let mut lookup = var_snap.clone();
-            match parent.custom_vars.get(&d.prop) {
-                Some(pv) => { lookup.insert(d.prop.clone(), pv.clone()); }
-                None => { lookup.remove(&d.prop); }
+            let saved = match parent.custom_vars.get(&d.prop) {
+                Some(pv) => var_snap.insert(d.prop.clone(), pv.clone()),
+                None => var_snap.remove(&d.prop),
+            };
+            let resolved = resolve_var_expr(&d.val, &var_snap, 0);
+            if let Some(old) = saved {
+                var_snap.insert(d.prop.clone(), old);
+            } else {
+                var_snap.remove(&d.prop);
             }
-            let resolved = resolve_var_expr(&d.val, &lookup, 0);
             st.custom_vars.insert(d.prop.clone(), resolved);
         }
     }

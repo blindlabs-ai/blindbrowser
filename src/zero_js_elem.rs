@@ -1,8 +1,8 @@
 //! Element DOM method dispatch, Shadow DOM, classList/dataset/innerHTML, and event binding helpers for ZeroJS.
 
 use crate::html_dom::{
-    composed_event_path, Document, DomEventPhase, EventDispatchResult, EventTraceEntry, NodeId,
-    ShadowMode,
+    composed_event_path, event_prop_to_type, DirtyMask, Document, DomEventPhase,
+    EventDispatchResult, EventTraceEntry, NodeId, SelectorPred, ShadowMode,
 };
 use crate::zero_js_ast::JsTrap;
 use crate::zero_js_dom::JsVal;
@@ -98,7 +98,9 @@ impl ZeroJsVm {
             "setStyle" => {
                 let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
                 let v = args.get(1).map(JsVal::to_display_string).unwrap_or_default();
-                Ok(JsVal::Bool(doc.set_inline_style(nid, &k, &v)))
+                let ok = doc.set_inline_style(nid, &k, &v);
+                if ok { doc.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT)); }
+                Ok(JsVal::Bool(ok))
             }
             "setAttribute" => {
                 let k = args.first().map(JsVal::to_display_string).unwrap_or_default();
@@ -235,8 +237,32 @@ impl ZeroJsVm {
                 self.listeners.push(EventBinding { node_id: nid, event: ev, handler });
                 Ok(JsVal::Bool(true))
             }
+            "querySelector" => {
+                let s = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                Ok(doc.query_selector_in(nid, &s).map_or(JsVal::Null, JsVal::Element))
+            }
+            "querySelectorAll" | "getElementsByTagName" | "getElementsByClassName" => {
+                let q = args.first().map(JsVal::to_display_string).unwrap_or_default();
+                let pred = match name { "querySelectorAll" => SelectorPred::Css(&q), "getElementsByTagName" => SelectorPred::Tag(&q), _ => SelectorPred::Class(&q) };
+                self.alloc_array(doc.match_subtree(nid, pred, false).into_iter().map(JsVal::Element).collect())
+            }
+            "onload" | "onerror" | "onclick" | "oninput" => Ok(JsVal::Bool(self.set_element_event_handler(nid, name, args.first().unwrap_or(&JsVal::Null), doc)?)),
             _ => Err(JsTrap::TypeError(format!("unknown element method: {name}"))),
         }
+    }
+
+    pub fn set_element_event_handler(&mut self, nid: NodeId, prop: &str, val: &JsVal, doc: &mut Document) -> Result<bool, JsTrap> {
+        let Some(ev) = event_prop_to_type(prop) else { return Ok(false); };
+        self.listeners.retain(|b| !(b.node_id == nid && b.event == ev));
+        let (bind, tag) = match val {
+            JsVal::Null => (None, None),
+            JsVal::Func(fid) => (Some(ListenerTarget::Func(*fid)), Some("fn")),
+            JsVal::Str(s) => (Some(ListenerTarget::Named(s.clone())), Some(s.as_str())),
+            _ => return Err(JsTrap::TypeError(format!("{prop} requires closure, function name, or null"))),
+        };
+        if let Some(handler) = bind { self.listeners.push(EventBinding { node_id: nid, event: ev.to_string(), handler }); }
+        let _ = doc.set_inline_event_handler(nid, prop, tag);
+        Ok(true)
     }
 
     fn parse_shadow_mode(&self, arg: Option<&JsVal>) -> ShadowMode {

@@ -157,15 +157,16 @@ pub enum HostBuiltin {
 }
 
 impl HostBuiltin {
+    const LUT: [Self; 19] = [
+        Self::Console, Self::Math, Self::Object, Self::Json, Self::Crypto,
+        Self::Zero, Self::Promise, Self::Document, Self::BlindFetch, Self::Array,
+        Self::MapCtor, Self::SetCtor, Self::Uint8ArrayCtor, Self::Window,
+        Self::Location, Self::Navigator, Self::Fetch, Self::SetTimeout,
+        Self::QueueMicrotask,
+    ];
+
+    #[inline]
     pub fn from_u32(v: u32) -> Option<Self> {
-        match v {
-            0 => Some(Self::Console), 1 => Some(Self::Math), 2 => Some(Self::Object),
-            3 => Some(Self::Json), 4 => Some(Self::Crypto), 5 => Some(Self::Zero),
-            6 => Some(Self::Promise), 7 => Some(Self::Document), 8 => Some(Self::BlindFetch),
-            9 => Some(Self::Array), 10 => Some(Self::MapCtor), 11 => Some(Self::SetCtor),
-            12 => Some(Self::Uint8ArrayCtor), 13 => Some(Self::Window), 14 => Some(Self::Location),
-            15 => Some(Self::Navigator), 16 => Some(Self::Fetch), 17 => Some(Self::SetTimeout),
-            18 => Some(Self::QueueMicrotask), _ => None,
-        }
+        Self::LUT.get(v as usize).copied()
     }
 }

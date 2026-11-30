@@ -1,7 +1,7 @@
 //! Interned SymbolTable and V8-style Hidden-Class ShapeTable with Inline Cache slots.
 
 use crate::nanbox::JsWord;
-use crate::zero_js_ast::{is_forbidden_prop, JsTrap};
+use crate::zero_js_ast::JsTrap;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +57,9 @@ pub struct ShapeObj {
     pub slots: Vec<JsWord>,
     pub frozen: bool,
     pub class_id: Option<u32>,
+    pub proto: Option<u32>,
+    pub sealed_proto: bool,
+    pub is_user_proto: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -89,7 +92,7 @@ impl ShapeTable {
         sym: SymId,
         syms: &SymbolTable,
     ) -> Result<(ShapeId, u16), JsTrap> {
-        if is_forbidden_prop(syms.resolve(sym)) {
+        if syms.resolve(sym) == "__proto__" {
             return Err(JsTrap::PrototypePollutionBlocked);
         }
         if let Some(existing) = self.lookup(shape, sym) {

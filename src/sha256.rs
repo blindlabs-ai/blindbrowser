@@ -41,58 +41,58 @@ fn compress_block(state: &mut [u32; 8], block: &[u8]) {
         }
     }
 
-    let [h0, h1, h2, h3, h4, h5, h6, h7] = *state;
-    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (h0, h1, h2, h3, h4, h5, h6, h7);
+    let mut s = *state;
 
     for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
+        let s1 = s[4].rotate_right(6) ^ s[4].rotate_right(11) ^ s[4].rotate_right(25);
+        let ch = (s[4] & s[5]) ^ ((!s[4]) & s[6]);
         let ki = K.get(i).copied().unwrap_or(0);
         let wi = w.get(i).copied().unwrap_or(0);
-        let t1 = h
+        let t1 = s[7]
             .wrapping_add(s1)
             .wrapping_add(ch)
             .wrapping_add(ki)
             .wrapping_add(wi);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let s0 = s[0].rotate_right(2) ^ s[0].rotate_right(13) ^ s[0].rotate_right(22);
+        let maj = (s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]);
         let t2 = s0.wrapping_add(maj);
 
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = b;
-        b = a;
-        a = t1.wrapping_add(t2);
+        s = [
+            t1.wrapping_add(t2),
+            s[0],
+            s[1],
+            s[2],
+            s[3].wrapping_add(t1),
+            s[4],
+            s[5],
+            s[6],
+        ];
     }
 
-    *state = [
-        h0.wrapping_add(a),
-        h1.wrapping_add(b),
-        h2.wrapping_add(c),
-        h3.wrapping_add(d),
-        h4.wrapping_add(e),
-        h5.wrapping_add(f),
-        h6.wrapping_add(g),
-        h7.wrapping_add(h),
-    ];
+    for idx in 0..8 {
+        state[idx] = state[idx].wrapping_add(s[idx]);
+    }
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut state = H0;
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len().saturating_add(72));
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
         compress_block(&mut state, chunk);
+    }
+    let rem = chunks.remainder();
+    let mut block = [0u8; 64];
+    block[..rem.len()].copy_from_slice(rem);
+    block[rem.len()] = 0x80;
+    if rem.len() < 56 {
+        block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress_block(&mut state, &block);
+    } else {
+        compress_block(&mut state, &block);
+        let mut last = [0u8; 64];
+        last[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress_block(&mut state, &last);
     }
 
     let mut out = [0u8; 32];

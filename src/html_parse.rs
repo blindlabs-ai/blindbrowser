@@ -2,7 +2,8 @@
 
 use crate::html_dom::{Document, NodeId, ScriptTag};
 use crate::html_sanitize::{
-    decode_entities, is_blocked_tag, is_void_tag, is_zerojs_script_type, parse_attrs,
+    decode_entities, is_allowed_script_attrs, is_blocked_tag, is_void_tag, parse_attrs,
+    parse_html_comment,
 };
 
 pub fn parse_html_sanitized(html: &str) -> Document {
@@ -32,7 +33,13 @@ pub fn parse_html_sanitized(html: &str) -> Document {
             continue;
         }
         if html.get(i..).is_some_and(|s| s.starts_with("<!--")) {
-            i = advance_past(html, i.saturating_add(4), "-->");
+            let (data, next_i) = parse_html_comment(html, i);
+            i = next_i;
+            if skip_tag.is_none() {
+                let parent = stack.last().copied().unwrap_or(doc.root);
+                let cid = doc.create_comment(data);
+                let _ = doc.append_child(parent, cid);
+            }
             continue;
         }
         if html.get(i..).is_some_and(|s| s.starts_with("<!")) {
@@ -94,11 +101,7 @@ pub fn parse_html_sanitized(html: &str) -> Document {
 fn handle_raw_block(doc: &mut Document, tag: &str, attr_str: &str, raw_body: String) {
     let attrs = parse_attrs(attr_str);
     if tag == "script" {
-        let allowed_type = attrs
-            .iter()
-            .find(|(k, _)| k == "type")
-            .map(|(_, v)| is_zerojs_script_type(v))
-            .unwrap_or(true);
+        let allowed_type = is_allowed_script_attrs(&attrs);
         let has_src = attrs.iter().any(|(k, _)| k == "src");
         if has_src {
             doc.stats.stripped_urls = doc.stats.stripped_urls.saturating_add(1);

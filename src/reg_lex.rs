@@ -29,72 +29,117 @@ pub enum RegTok {
     Eof,
 }
 
-pub fn lex_reg(src: &str) -> Result<Vec<RegTok>, JsTrap> {
+fn push_tok(out: &mut Vec<RegTok>, nl_out: &mut Vec<bool>, tok: RegTok, saw_nl: &mut bool) {
+    out.push(tok);
+    nl_out.push(*saw_nl);
+    *saw_nl = false;
+}
+
+fn skip_line_comment(src: &str, b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        let c = b.get(i).copied().unwrap_or(0);
+        if c == b'\n' || c == b'\r' {
+            break;
+        }
+        if c >= 0x80 {
+            if let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) {
+                if ch == '\u{2028}' || ch == '\u{2029}' {
+                    break;
+                }
+                i = i.saturating_add(ch.len_utf8().max(1));
+                continue;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    i
+}
+
+pub fn lex_reg(src: &str) -> Result<(Vec<RegTok>, Vec<bool>), JsTrap> {
     let b = src.as_bytes();
     let mut out = Vec::new();
+    let mut nl_out = Vec::new();
     let mut i: usize = 0;
+    let mut saw_nl = true;
 
-    if b.starts_with(b"#!") {
-        while i < b.len() && b.get(i).copied().unwrap_or(0) != b'\n' {
-            i = i.saturating_add(1);
-        }
+    let mut paren_ctrl: Vec<bool> = Vec::new();
+    let mut last_rparen_ctrl = false;
+
+    if b.starts_with(b"\xef\xbb\xbf") {
+        i = 3;
+    }
+    if b.get(i..).is_some_and(|s| s.starts_with(b"#!")) {
+        i = skip_line_comment(src, b, i.saturating_add(2));
     }
 
     while i < b.len() {
         let c = b.get(i).copied().unwrap_or(0);
-        if c.is_ascii_whitespace() {
+        if c == b'\n' || c == b'\r' {
+            saw_nl = true;
             i = i.saturating_add(1);
             continue;
         }
+        if c.is_ascii_whitespace() { i = i.saturating_add(1); continue; }
         if c >= 0x80 {
             let ch = src.get(i..).and_then(|s| s.chars().next()).unwrap_or('\0');
             let step = ch.len_utf8().max(1);
-            if ch.is_whitespace() || ch == '\u{feff}' {
+            if ch == '\u{2028}' || ch == '\u{2029}' {
+                saw_nl = true;
                 i = i.saturating_add(step);
                 continue;
             }
+            if ch.is_whitespace() || ch == '\u{feff}' { i = i.saturating_add(step); continue; }
             if ch.is_alphabetic() || ch == '_' || ch == '$' {
                 let start = i;
                 i = read_utf8_ident(src, b, i);
-                out.push(kw_or_ident(src.get(start..i).unwrap_or("")));
+                push_tok(&mut out, &mut nl_out, kw_or_ident(src.get(start..i).unwrap_or("")), &mut saw_nl);
                 continue;
             }
             i = i.saturating_add(step);
             continue;
         }
         if c == b'/' && b.get(i.saturating_add(1)).copied() == Some(b'/') {
-            i = i.saturating_add(2);
-            while i < b.len() && b.get(i).copied().unwrap_or(0) != b'\n' {
-                i = i.saturating_add(1);
-            }
+            i = skip_line_comment(src, b, i.saturating_add(2));
+            continue;
+        }
+        if c == b'<' && b.get(i..i.saturating_add(4)) == Some(b"<!--") {
+            i = skip_line_comment(src, b, i.saturating_add(4));
+            continue;
+        }
+        if saw_nl && c == b'-' && b.get(i..i.saturating_add(3)) == Some(b"-->") {
+            i = skip_line_comment(src, b, i.saturating_add(3));
             continue;
         }
         if c == b'/' && b.get(i.saturating_add(1)).copied() == Some(b'*') {
-            i = skip_block_comment(b, i)?;
-            continue;
-        }
-        if c == b'/' && !prev_ends_expr(out.last()) {
-            let (pat, flags, next) = read_regex(src, b, i)?;
-            out.push(RegTok::Regex(pat, flags));
+            let (next, had_nl) = skip_block_comment_nl(src, b, i)?;
+            if had_nl { saw_nl = true; }
             i = next;
             continue;
         }
-        if c == b'#' && b.get(i.saturating_add(1)).copied().is_some_and(is_ident_start) {
+        if c == b'/' && !prev_ends_expr(out.last(), last_rparen_ctrl) {
+            let (pat, flags, next) = read_regex(src, b, i)?;
+            push_tok(&mut out, &mut nl_out, RegTok::Regex(pat, flags), &mut saw_nl);
+            i = next;
+            continue;
+        }
+        if c == b'#'
+            && src.get(i.saturating_add(1)..).and_then(|s| s.chars().next())
+                .is_some_and(|ch| ch.is_alphabetic() || ch == '_' || ch == '$')
+        {
             let start = i;
-            i = i.saturating_add(1);
-            i = read_utf8_ident(src, b, i);
-            out.push(RegTok::PrivateIdent(src.get(start..i).unwrap_or("#").to_string()));
+            i = read_utf8_ident(src, b, i.saturating_add(1));
+            push_tok(&mut out, &mut nl_out, RegTok::PrivateIdent(src.get(start..i).unwrap_or("#").to_string()), &mut saw_nl);
             continue;
         }
         if c == b'"' || c == b'\'' {
             let (s, next) = read_str(src, b, i, c)?;
-            out.push(RegTok::Str(s));
+            push_tok(&mut out, &mut nl_out, RegTok::Str(s), &mut saw_nl);
             i = next;
             continue;
         }
         if c == b'`' {
             let (pieces, next) = read_template(src, b, i)?;
-            out.push(RegTok::Template(pieces));
+            push_tok(&mut out, &mut nl_out, RegTok::Template(pieces), &mut saw_nl);
             i = next;
             continue;
         }
@@ -102,46 +147,43 @@ pub fn lex_reg(src: &str) -> Result<Vec<RegTok>, JsTrap> {
             || (c == b'.' && b.get(i.saturating_add(1)).copied().is_some_and(|x| x.is_ascii_digit()))
         {
             let (n, next) = read_num(src, b, i)?;
-            out.push(RegTok::Num(n));
+            push_tok(&mut out, &mut nl_out, RegTok::Num(n), &mut saw_nl);
             i = next;
             continue;
         }
         if is_ident_start(c) {
             let start = i;
             i = read_utf8_ident(src, b, i);
-            out.push(kw_or_ident(src.get(start..i).unwrap_or("")));
+            push_tok(&mut out, &mut nl_out, kw_or_ident(src.get(start..i).unwrap_or("")), &mut saw_nl);
             continue;
         }
         let (tok, step) = read_op(b, i)?;
-        out.push(tok);
+        if tok == RegTok::LParen {
+            let is_ctrl = matches!(out.last(), Some(RegTok::If | RegTok::While | RegTok::For))
+                || matches!(out.last(), Some(RegTok::Ident(s)) if s == "with");
+            paren_ctrl.push(is_ctrl);
+        } else if tok == RegTok::RParen {
+            last_rparen_ctrl = paren_ctrl.pop().unwrap_or(false);
+        }
+        push_tok(&mut out, &mut nl_out, tok, &mut saw_nl);
         i = i.saturating_add(step);
     }
-    out.push(RegTok::Eof);
-    Ok(out)
+    push_tok(&mut out, &mut nl_out, RegTok::Eof, &mut true);
+    Ok((out, nl_out))
 }
 
-fn prev_ends_expr(prev: Option<&RegTok>) -> bool {
-    matches!(
-        prev,
+fn prev_ends_expr(prev: Option<&RegTok>, last_rparen_ctrl: bool) -> bool {
+    match prev {
+        Some(RegTok::RParen) => !last_rparen_ctrl,
+        Some(RegTok::Ident(s)) => s != "yield",
         Some(
-            RegTok::Ident(_)
-                | RegTok::PrivateIdent(_)
-                | RegTok::Num(_)
-                | RegTok::Str(_)
-                | RegTok::Template(_)
-                | RegTok::Regex(_, _)
-                | RegTok::True
-                | RegTok::False
-                | RegTok::Null
-                | RegTok::Undefined
-                | RegTok::This
-                | RegTok::Super
-                | RegTok::RParen
-                | RegTok::RBracket
-                | RegTok::PlusPlus
-                | RegTok::MinusMinus
-        )
-    )
+            RegTok::PrivateIdent(_) | RegTok::Num(_) | RegTok::Str(_) | RegTok::Template(_)
+            | RegTok::Regex(_, _) | RegTok::True | RegTok::False | RegTok::Null
+            | RegTok::Undefined | RegTok::This | RegTok::Super | RegTok::RBracket
+            | RegTok::PlusPlus | RegTok::MinusMinus,
+        ) => true,
+        _ => false,
+    }
 }
 
 fn read_utf8_ident(src: &str, b: &[u8], mut i: usize) -> usize {
@@ -214,6 +256,30 @@ fn read_regex(src: &str, b: &[u8], start: usize) -> Result<(String, String, usiz
     Err(JsTrap::ParseError("unterminated regex".to_string()))
 }
 
+fn skip_block_comment_nl(src: &str, b: &[u8], mut i: usize) -> Result<(usize, bool), JsTrap> {
+    let mut had_nl = false;
+    i = i.saturating_add(2);
+    while i.saturating_add(1) < b.len() {
+        let c = b.get(i).copied().unwrap_or(0);
+        if c == b'*' && b.get(i.saturating_add(1)).copied() == Some(b'/') {
+            return Ok((i.saturating_add(2), had_nl));
+        }
+        if c == b'\n' || c == b'\r' {
+            had_nl = true;
+        } else if c >= 0x80 {
+            if let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) {
+                if ch == '\u{2028}' || ch == '\u{2029}' {
+                    had_nl = true;
+                }
+                i = i.saturating_add(ch.len_utf8().max(1));
+                continue;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    Err(JsTrap::ParseError("unclosed block comment".to_string()))
+}
+
 fn skip_block_comment(b: &[u8], mut i: usize) -> Result<usize, JsTrap> {
     i = i.saturating_add(2);
     while i.saturating_add(1) < b.len() {
@@ -238,26 +304,14 @@ fn read_escape(src: &str, b: &[u8], esc_pos: usize) -> Result<(Option<char>, usi
     let e = b.get(esc_pos).copied().ok_or_else(|| JsTrap::ParseError("bad escape".to_string()))?;
     let next = esc_pos.saturating_add(1);
     match e {
-        b'n' => Ok((Some('\n'), next)),
-        b'r' => Ok((Some('\r'), next)),
-        b't' => Ok((Some('\t'), next)),
-        b'0' => Ok((Some('\0'), next)),
-        b'b' => Ok((Some('\u{0008}'), next)),
-        b'f' => Ok((Some('\u{000C}'), next)),
-        b'v' => Ok((Some('\u{000B}'), next)),
-        b'\\' => Ok((Some('\\'), next)),
-        b'"' => Ok((Some('"'), next)),
-        b'\'' => Ok((Some('\''), next)),
-        b'`' => Ok((Some('`'), next)),
-        b'/' => Ok((Some('/'), next)),
+        b'n' => Ok((Some('\n'), next)), b'r' => Ok((Some('\r'), next)),
+        b't' => Ok((Some('\t'), next)), b'0' => Ok((Some('\0'), next)),
+        b'b' => Ok((Some('\u{0008}'), next)), b'f' => Ok((Some('\u{000C}'), next)),
+        b'v' => Ok((Some('\u{000B}'), next)), b'\\' => Ok((Some('\\'), next)),
+        b'"' => Ok((Some('"'), next)), b'\'' => Ok((Some('\''), next)),
+        b'`' => Ok((Some('`'), next)), b'/' => Ok((Some('/'), next)),
         b'\n' => Ok((None, next)),
-        b'\r' => {
-            if b.get(next).copied() == Some(b'\n') {
-                Ok((None, next.saturating_add(1)))
-            } else {
-                Ok((None, next))
-            }
-        }
+        b'\r' => Ok((None, if b.get(next).copied() == Some(b'\n') { next.saturating_add(1) } else { next })),
         b'x' => {
             if let Some(v) = decode_hex_n(src, next, 2) {
                 Ok((char::from_u32(v), next.saturating_add(2)))
@@ -512,13 +566,22 @@ fn read_num(src: &str, b: &[u8], start: usize) -> Result<(f64, usize), JsTrap> {
             while i < b.len() && (pred(b.get(i).copied().unwrap_or(0)) || b.get(i).copied() == Some(b'_')) {
                 i = i.saturating_add(1);
             }
-            let clean: String = src.get(dstart..i).unwrap_or("0").chars().filter(|&c| c != '_').collect();
+            let clean: String = src.get(dstart..i).unwrap_or("").chars().filter(|&c| c != '_').collect();
             if b.get(i).copied() == Some(b'n') {
                 i = i.saturating_add(1);
             }
-            let v = u64::from_str_radix(&clean, radix)
-                .map_err(|_| JsTrap::ParseError("bad radix num".to_string()))?;
-            return Ok((v as f64, i));
+            if clean.is_empty() {
+                return Err(JsTrap::ParseError("bad radix num".to_string()));
+            }
+            if let Ok(v) = u64::from_str_radix(&clean, radix) {
+                return Ok((v as f64, i));
+            }
+            let (mut acc, base) = (0.0_f64, f64::from(radix));
+            for ch in clean.chars() {
+                let d = ch.to_digit(radix).ok_or_else(|| JsTrap::ParseError("bad radix num".to_string()))?;
+                acc = acc * base + f64::from(d);
+            }
+            return Ok((acc, i));
         }
     }
     let mut saw_dot = false;
@@ -528,7 +591,13 @@ fn read_num(src: &str, b: &[u8], start: usize) -> Result<(f64, usize), JsTrap> {
             i = i.saturating_add(1);
         } else if c == b'.' && !saw_dot {
             let nxt = b.get(i.saturating_add(1)).copied().unwrap_or(0);
-            if nxt.is_ascii_digit() || (i > start && !is_ident_start(nxt) && nxt != b'.') {
+            let exp_after_dot = matches!(nxt, b'e' | b'E') && {
+                let d = b.get(i.saturating_add(2)).copied().unwrap_or(0);
+                d.is_ascii_digit()
+                    || (matches!(d, b'+' | b'-')
+                        && b.get(i.saturating_add(3)).copied().is_some_and(|x| x.is_ascii_digit()))
+            };
+            if nxt.is_ascii_digit() || exp_after_dot || (i > start && !is_ident_start(nxt)) {
                 saw_dot = true;
                 i = i.saturating_add(1);
             } else {
@@ -588,62 +657,35 @@ fn read_op(b: &[u8], i: usize) -> Result<(RegTok, usize), JsTrap> {
         return Ok((RegTok::UshrEq, 4));
     }
     let hit = match (b0, b1, b2) {
-        (b'=', b'=', b'=') => Some((RegTok::EqEqEq, 3)),
-        (b'!', b'=', b'=') => Some((RegTok::BangEqEq, 3)),
-        (b'>', b'>', b'>') => Some((RegTok::Ushr, 3)),
-        (b'.', b'.', b'.') => Some((RegTok::Spread, 3)),
-        (b'<', b'<', b'=') => Some((RegTok::ShlEq, 3)),
-        (b'>', b'>', b'=') => Some((RegTok::ShrEq, 3)),
-        (b'*', b'*', b'=') => Some((RegTok::StarStarEq, 3)),
-        (b'&', b'&', b'=') => Some((RegTok::AndAndEq, 3)),
-        (b'|', b'|', b'=') => Some((RegTok::OrOrEq, 3)),
-        (b'?', b'?', b'=') => Some((RegTok::QQuestionEq, 3)),
-        (b'=', b'=', _) => Some((RegTok::EqEq, 2)),
-        (b'!', b'=', _) => Some((RegTok::BangEq, 2)),
-        (b'<', b'=', _) => Some((RegTok::LtEq, 2)),
-        (b'>', b'=', _) => Some((RegTok::GtEq, 2)),
-        (b'&', b'&', _) => Some((RegTok::AndAnd, 2)),
-        (b'|', b'|', _) => Some((RegTok::OrOr, 2)),
+        (b'=', b'=', b'=') => Some((RegTok::EqEqEq, 3)), (b'!', b'=', b'=') => Some((RegTok::BangEqEq, 3)),
+        (b'>', b'>', b'>') => Some((RegTok::Ushr, 3)), (b'.', b'.', b'.') => Some((RegTok::Spread, 3)),
+        (b'<', b'<', b'=') => Some((RegTok::ShlEq, 3)), (b'>', b'>', b'=') => Some((RegTok::ShrEq, 3)),
+        (b'*', b'*', b'=') => Some((RegTok::StarStarEq, 3)), (b'&', b'&', b'=') => Some((RegTok::AndAndEq, 3)),
+        (b'|', b'|', b'=') => Some((RegTok::OrOrEq, 3)), (b'?', b'?', b'=') => Some((RegTok::QQuestionEq, 3)),
+        (b'=', b'=', _) => Some((RegTok::EqEq, 2)), (b'!', b'=', _) => Some((RegTok::BangEq, 2)),
+        (b'<', b'=', _) => Some((RegTok::LtEq, 2)), (b'>', b'=', _) => Some((RegTok::GtEq, 2)),
+        (b'&', b'&', _) => Some((RegTok::AndAnd, 2)), (b'|', b'|', _) => Some((RegTok::OrOr, 2)),
         (b'?', b'?', _) => Some((RegTok::QQuestion, 2)),
-        (b'?', b'.', _) => Some((RegTok::QDot, 2)),
-        (b'*', b'*', _) => Some((RegTok::StarStar, 2)),
-        (b'<', b'<', _) => Some((RegTok::Shl, 2)),
-        (b'>', b'>', _) => Some((RegTok::Shr, 2)),
-        (b'+', b'=', _) => Some((RegTok::PlusEq, 2)),
-        (b'-', b'=', _) => Some((RegTok::MinusEq, 2)),
-        (b'*', b'=', _) => Some((RegTok::StarEq, 2)),
-        (b'/', b'=', _) => Some((RegTok::SlashEq, 2)),
-        (b'%', b'=', _) => Some((RegTok::PercentEq, 2)),
-        (b'&', b'=', _) => Some((RegTok::BitAndEq, 2)),
-        (b'|', b'=', _) => Some((RegTok::BitOrEq, 2)),
-        (b'^', b'=', _) => Some((RegTok::BitXorEq, 2)),
-        (b'+', b'+', _) => Some((RegTok::PlusPlus, 2)),
-        (b'-', b'-', _) => Some((RegTok::MinusMinus, 2)),
-        (b'=', b'>', _) => Some((RegTok::Arrow, 2)),
-        (b'(', _, _) => Some((RegTok::LParen, 1)),
-        (b')', _, _) => Some((RegTok::RParen, 1)),
-        (b'{', _, _) => Some((RegTok::LBrace, 1)),
-        (b'}', _, _) => Some((RegTok::RBrace, 1)),
-        (b'[', _, _) => Some((RegTok::LBracket, 1)),
-        (b']', _, _) => Some((RegTok::RBracket, 1)),
-        (b';', _, _) => Some((RegTok::Semi, 1)),
-        (b',', _, _) => Some((RegTok::Comma, 1)),
-        (b'.', _, _) => Some((RegTok::Dot, 1)),
-        (b':', _, _) => Some((RegTok::Colon, 1)),
-        (b'?', _, _) => Some((RegTok::Question, 1)),
-        (b'+', _, _) => Some((RegTok::Plus, 1)),
-        (b'-', _, _) => Some((RegTok::Minus, 1)),
-        (b'*', _, _) => Some((RegTok::Star, 1)),
-        (b'/', _, _) => Some((RegTok::Slash, 1)),
-        (b'%', _, _) => Some((RegTok::Percent, 1)),
-        (b'=', _, _) => Some((RegTok::Eq, 1)),
-        (b'!', _, _) => Some((RegTok::Bang, 1)),
-        (b'<', _, _) => Some((RegTok::Lt, 1)),
-        (b'>', _, _) => Some((RegTok::Gt, 1)),
-        (b'&', _, _) => Some((RegTok::BitAnd, 1)),
-        (b'|', _, _) => Some((RegTok::BitOr, 1)),
-        (b'^', _, _) => Some((RegTok::BitXor, 1)),
-        (b'~', _, _) => Some((RegTok::BitNot, 1)),
+        (b'?', b'.', c) if !c.is_ascii_digit() => Some((RegTok::QDot, 2)),
+        (b'*', b'*', _) => Some((RegTok::StarStar, 2)), (b'<', b'<', _) => Some((RegTok::Shl, 2)),
+        (b'>', b'>', _) => Some((RegTok::Shr, 2)), (b'+', b'=', _) => Some((RegTok::PlusEq, 2)),
+        (b'-', b'=', _) => Some((RegTok::MinusEq, 2)), (b'*', b'=', _) => Some((RegTok::StarEq, 2)),
+        (b'/', b'=', _) => Some((RegTok::SlashEq, 2)), (b'%', b'=', _) => Some((RegTok::PercentEq, 2)),
+        (b'&', b'=', _) => Some((RegTok::BitAndEq, 2)), (b'|', b'=', _) => Some((RegTok::BitOrEq, 2)),
+        (b'^', b'=', _) => Some((RegTok::BitXorEq, 2)), (b'+', b'+', _) => Some((RegTok::PlusPlus, 2)),
+        (b'-', b'-', _) => Some((RegTok::MinusMinus, 2)), (b'=', b'>', _) => Some((RegTok::Arrow, 2)),
+        (b'(', _, _) => Some((RegTok::LParen, 1)), (b')', _, _) => Some((RegTok::RParen, 1)),
+        (b'{', _, _) => Some((RegTok::LBrace, 1)), (b'}', _, _) => Some((RegTok::RBrace, 1)),
+        (b'[', _, _) => Some((RegTok::LBracket, 1)), (b']', _, _) => Some((RegTok::RBracket, 1)),
+        (b';', _, _) => Some((RegTok::Semi, 1)), (b',', _, _) => Some((RegTok::Comma, 1)),
+        (b'.', _, _) => Some((RegTok::Dot, 1)), (b':', _, _) => Some((RegTok::Colon, 1)),
+        (b'?', _, _) => Some((RegTok::Question, 1)), (b'+', _, _) => Some((RegTok::Plus, 1)),
+        (b'-', _, _) => Some((RegTok::Minus, 1)), (b'*', _, _) => Some((RegTok::Star, 1)),
+        (b'/', _, _) => Some((RegTok::Slash, 1)), (b'%', _, _) => Some((RegTok::Percent, 1)),
+        (b'=', _, _) => Some((RegTok::Eq, 1)), (b'!', _, _) => Some((RegTok::Bang, 1)),
+        (b'<', _, _) => Some((RegTok::Lt, 1)), (b'>', _, _) => Some((RegTok::Gt, 1)),
+        (b'&', _, _) => Some((RegTok::BitAnd, 1)), (b'|', _, _) => Some((RegTok::BitOr, 1)),
+        (b'^', _, _) => Some((RegTok::BitXor, 1)), (b'~', _, _) => Some((RegTok::BitNot, 1)),
         _ => None,
     };
     hit.ok_or_else(|| JsTrap::ParseError(format!("unexpected byte: {}", char::from(b0))))

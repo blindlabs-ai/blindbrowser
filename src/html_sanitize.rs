@@ -12,11 +12,86 @@ pub(crate) fn is_void_tag(tag: &str) -> bool {
 }
 
 pub(crate) fn is_zerojs_script_type(ty: &str) -> bool {
-    let low = ty.trim().to_ascii_lowercase();
-    low.is_empty()
-        || low == "text/zerojs"
-        || low == "text/javascript"
-        || low == "application/javascript"
+    let essence = ty
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        essence.as_str(),
+        "" | "text/zerojs"
+            | "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
+
+pub(crate) fn is_zerojs_script_language(lang: &str) -> bool {
+    let low = lang.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "" | "zerojs"
+            | "javascript"
+            | "javascript1.0"
+            | "javascript1.1"
+            | "javascript1.2"
+            | "javascript1.3"
+            | "javascript1.4"
+            | "javascript1.5"
+            | "javascript1.6"
+            | "javascript1.7"
+            | "ecmascript"
+            | "jscript"
+            | "livescript"
+    )
+}
+
+pub(crate) fn is_allowed_script_attrs(attrs: &[(String, String)]) -> bool {
+    if let Some((_, raw_ty)) = attrs.iter().find(|(k, _)| k == "type") {
+        let decoded = crate::html5_entities::decode_html_entities(raw_ty);
+        if !decoded.trim().is_empty() {
+            return is_zerojs_script_type(&decoded);
+        }
+    }
+    if let Some((_, raw_lang)) = attrs.iter().find(|(k, _)| k == "language") {
+        let decoded = crate::html5_entities::decode_html_entities(raw_lang);
+        return is_zerojs_script_language(&decoded);
+    }
+    true
+}
+
+pub(crate) fn parse_html_comment(html: &str, start: usize) -> (&str, usize) {
+    let body_start = start.saturating_add(4);
+    let Some(rest) = html.get(body_start..) else {
+        return ("", html.len());
+    };
+    if rest.starts_with('>') {
+        return ("", body_start.saturating_add(1));
+    }
+    if rest.starts_with("->") {
+        return ("", body_start.saturating_add(2));
+    }
+    match rest.find("-->") {
+        Some(off) => (
+            rest.get(..off).unwrap_or(""),
+            body_start.saturating_add(off).saturating_add(3),
+        ),
+        None => (rest, html.len()),
+    }
 }
 
 pub(crate) fn is_blocked_attr(low: &str) -> bool {

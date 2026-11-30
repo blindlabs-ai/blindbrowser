@@ -47,7 +47,7 @@ fn layout_node(
         return 0;
     };
     match &node.kind {
-        NodeKind::Document => 0,
+        NodeKind::Document | NodeKind::Comment(_) => 0,
         NodeKind::Text(t) => {
             let trimmed = t.trim();
             if trimmed.is_empty() {

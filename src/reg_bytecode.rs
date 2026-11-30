@@ -88,40 +88,32 @@ pub enum RegOp {
 }
 
 impl RegOp {
+    const LUT: [Self; 78] = [
+        Self::LoadConst, Self::LoadInt, Self::LoadSpec, Self::Move,
+        Self::LoadGlobal, Self::StoreGlobal, Self::LoadUpval, Self::StoreUpval,
+        Self::Add, Self::AddInt, Self::AddNum, Self::Sub,
+        Self::Mul, Self::Div, Self::Mod, Self::Pow,
+        Self::BitAnd, Self::BitOr, Self::BitXor, Self::Shl,
+        Self::Shr, Self::Ushr, Self::Eq, Self::Neq,
+        Self::StrictEq, Self::StrictNeq, Self::Lt, Self::Le,
+        Self::Gt, Self::Ge, Self::Neg, Self::Not,
+        Self::BitNot, Self::Typeof, Self::Jump, Self::JumpIfFalse,
+        Self::JumpIfTrue, Self::JumpIfNullish, Self::ForLoopRange, Self::NewObj,
+        Self::NewArr, Self::GetPropIC, Self::SetPropIC, Self::GetPropOpt,
+        Self::GetIndex, Self::SetIndex, Self::GetIndexOpt, Self::MakeClosure,
+        Self::MakeClass, Self::Call, Self::CallMethod, Self::NewCall,
+        Self::Return, Self::TryPush, Self::TryPop, Self::Throw,
+        Self::LoadExc, Self::Await, Self::ToStr, Self::Concat,
+        Self::IterLen, Self::InOp, Self::SuperCall, Self::SuperMethod,
+        Self::StoreGlobalConst, Self::AddGlobal, Self::GetPropICWide, Self::SetPropICWide,
+        Self::GetPropOptWide, Self::CallMethodWide, Self::SuperMethodWide, Self::LoadArgs,
+        Self::NewRegex, Self::ObjKeys, Self::DeleteProp, Self::DeleteIndex,
+        Self::Instanceof, Self::ArrayPush,
+    ];
+
     #[inline]
     pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::LoadConst), 1 => Some(Self::LoadInt), 2 => Some(Self::LoadSpec),
-            3 => Some(Self::Move), 4 => Some(Self::LoadGlobal), 5 => Some(Self::StoreGlobal),
-            6 => Some(Self::LoadUpval), 7 => Some(Self::StoreUpval), 8 => Some(Self::Add),
-            9 => Some(Self::AddInt), 10 => Some(Self::AddNum), 11 => Some(Self::Sub),
-            12 => Some(Self::Mul), 13 => Some(Self::Div), 14 => Some(Self::Mod),
-            15 => Some(Self::Pow), 16 => Some(Self::BitAnd), 17 => Some(Self::BitOr),
-            18 => Some(Self::BitXor), 19 => Some(Self::Shl), 20 => Some(Self::Shr),
-            21 => Some(Self::Ushr), 22 => Some(Self::Eq), 23 => Some(Self::Neq),
-            24 => Some(Self::StrictEq), 25 => Some(Self::StrictNeq), 26 => Some(Self::Lt),
-            27 => Some(Self::Le), 28 => Some(Self::Gt), 29 => Some(Self::Ge),
-            30 => Some(Self::Neg), 31 => Some(Self::Not), 32 => Some(Self::BitNot),
-            33 => Some(Self::Typeof), 34 => Some(Self::Jump), 35 => Some(Self::JumpIfFalse),
-            36 => Some(Self::JumpIfTrue), 37 => Some(Self::JumpIfNullish),
-            38 => Some(Self::ForLoopRange), 39 => Some(Self::NewObj), 40 => Some(Self::NewArr),
-            41 => Some(Self::GetPropIC), 42 => Some(Self::SetPropIC), 43 => Some(Self::GetPropOpt),
-            44 => Some(Self::GetIndex), 45 => Some(Self::SetIndex), 46 => Some(Self::GetIndexOpt),
-            47 => Some(Self::MakeClosure), 48 => Some(Self::MakeClass), 49 => Some(Self::Call),
-            50 => Some(Self::CallMethod), 51 => Some(Self::NewCall), 52 => Some(Self::Return),
-            53 => Some(Self::TryPush), 54 => Some(Self::TryPop), 55 => Some(Self::Throw),
-            56 => Some(Self::LoadExc), 57 => Some(Self::Await), 58 => Some(Self::ToStr),
-            59 => Some(Self::Concat), 60 => Some(Self::IterLen), 61 => Some(Self::InOp),
-            62 => Some(Self::SuperCall), 63 => Some(Self::SuperMethod),
-            64 => Some(Self::StoreGlobalConst), 65 => Some(Self::AddGlobal),
-            66 => Some(Self::GetPropICWide), 67 => Some(Self::SetPropICWide),
-            68 => Some(Self::GetPropOptWide), 69 => Some(Self::CallMethodWide),
-            70 => Some(Self::SuperMethodWide), 71 => Some(Self::LoadArgs),
-            72 => Some(Self::NewRegex), 73 => Some(Self::ObjKeys),
-            74 => Some(Self::DeleteProp), 75 => Some(Self::DeleteIndex),
-            76 => Some(Self::Instanceof), 77 => Some(Self::ArrayPush),
-            _ => None,
-        }
+        Self::LUT.get(usize::from(v)).copied()
     }
 }
 
@@ -183,6 +175,8 @@ pub struct ClassSpec {
     pub parent_name: Option<SymId>,
     pub ctor_proto: Option<u32>,
     pub methods: Vec<(SymId, u32)>,
+    pub static_methods: Vec<(SymId, u32)>,
+    pub static_fields_init: Option<u32>,
 }
 
 #[derive(Clone, Debug)]

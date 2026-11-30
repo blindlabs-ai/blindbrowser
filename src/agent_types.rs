@@ -161,6 +161,10 @@ pub(crate) fn hash_tab_state(
         buf.extend_from_slice(&(node.id as u64).to_le_bytes());
         match &node.kind {
             NodeKind::Document => buf.push(0),
+            NodeKind::Comment(c) => {
+                buf.push(5);
+                buf.extend_from_slice(c.as_bytes());
+            }
             NodeKind::Text(t) => {
                 buf.push(1);
                 buf.extend_from_slice(t.as_bytes());

@@ -1,22 +1,25 @@
 //! Primary literal, template, array, object, and function expression parsers.
 
-use crate::reg_ast::{parse_reg_program, RExpr, RParser, RStmt, TplAst};
+use crate::reg_ast::{parse_reg_expr_str, RExpr, RParser, RStmt, RTarget, TplAst};
 use crate::reg_lex::{RegTok, TplPiece};
-use crate::reg_parse_expr::{parse_assign_expr, parse_reg_expr};
+use crate::reg_parse_expr::{parse_assign_expr, parse_reg_expr_in};
+use crate::reg_parse_stmt::{parse_class_body, prepend_stmts};
 use crate::zero_js_ast::JsTrap;
 
 pub(crate) fn parse_args(p: &mut RParser) -> Result<Vec<RExpr>, JsTrap> {
     p.req_tok(&RegTok::LParen)?;
-    let mut args = Vec::new();
-    while !matches!(p.peek(), RegTok::RParen | RegTok::Eof) {
-        let _ = p.eat(&RegTok::Spread);
-        args.push(parse_assign_expr(p)?);
-        if !p.eat(&RegTok::Comma) {
-            break;
+    p.with_in(|p| {
+        let mut args = Vec::new();
+        while !matches!(p.peek(), RegTok::RParen | RegTok::Eof) {
+            let _ = p.eat(&RegTok::Spread);
+            args.push(parse_assign_expr(p)?);
+            if !p.eat(&RegTok::Comma) {
+                break;
+            }
         }
-    }
-    p.req_tok(&RegTok::RParen)?;
-    Ok(args)
+        p.req_tok(&RegTok::RParen)?;
+        Ok(args)
+    })
 }
 
 pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
@@ -29,76 +32,158 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
         RegTok::Str(s) => Ok(RExpr::Str(s)),
         RegTok::Regex(pattern, flags) => Ok(RExpr::Regex { pattern, flags }),
         RegTok::Template(pieces) => parse_tpl_pieces(pieces),
-        RegTok::Ident(s) => Ok(RExpr::Ident(s)),
-        RegTok::PrivateIdent(s) => Ok(RExpr::Ident(s)),
+        RegTok::Ident(s) | RegTok::PrivateIdent(s) => Ok(RExpr::Ident(s)),
+        RegTok::Of => Ok(RExpr::Ident("of".to_string())),
         RegTok::This => Ok(RExpr::This),
         RegTok::Super => {
             if matches!(p.peek(), RegTok::LParen) {
                 Ok(RExpr::SuperCall(parse_args(p)?))
             } else if p.eat(&RegTok::Dot) {
                 let method = p.expect_prop_name()?;
-                let args = parse_args(p)?;
-                Ok(RExpr::SuperMethod { method, args })
+                if matches!(p.peek(), RegTok::LParen) {
+                    Ok(RExpr::SuperMethod { method, args: parse_args(p)? })
+                } else {
+                    Ok(RExpr::Prop { obj: Box::new(RExpr::This), prop: method, optional: false })
+                }
             } else {
-                Err(JsTrap::ParseError("expected super(...) or super.method(...)".to_string()))
+                Ok(RExpr::This)
             }
         }
         RegTok::LParen => {
-            let e = parse_reg_expr(p)?;
+            let e = parse_reg_expr_in(p)?;
             p.req_tok(&RegTok::RParen)?;
             Ok(e)
         }
         RegTok::LBracket => {
-            let mut items = Vec::new();
-            while !matches!(p.peek(), RegTok::RBracket | RegTok::Eof) {
-                if p.eat(&RegTok::Comma) {
-                    items.push(RExpr::Undefined);
-                    continue;
+            p.with_in(|p| {
+                let mut items = Vec::new();
+                while !matches!(p.peek(), RegTok::RBracket | RegTok::Eof) {
+                    if p.eat(&RegTok::Comma) {
+                        items.push(RExpr::Undefined);
+                        continue;
+                    }
+                    let _ = p.eat(&RegTok::Spread);
+                    items.push(parse_assign_expr(p)?);
+                    if !p.eat(&RegTok::Comma) {
+                        break;
+                    }
                 }
-                let _ = p.eat(&RegTok::Spread);
-                items.push(parse_assign_expr(p)?);
-                if !p.eat(&RegTok::Comma) {
-                    break;
-                }
-            }
-            p.req_tok(&RegTok::RBracket)?;
-            Ok(RExpr::Array(items))
+                p.req_tok(&RegTok::RBracket)?;
+                Ok(RExpr::Array(items))
+            })
         }
-        RegTok::LBrace => parse_object_lit(p),
+        RegTok::LBrace => p.with_in(parse_object_lit),
         RegTok::Function => {
             let _ = p.eat(&RegTok::Star);
-            if matches!(p.peek(), RegTok::Ident(_)) {
-                let _ = p.bump();
-            }
-            let params = p.parse_params()?;
-            let body = p.parse_block()?;
-            Ok(RExpr::Func { params, body, is_async: false })
+            let opt_name = if matches!(p.peek(), RegTok::Ident(_)) {
+                Some(p.expect_ident()?)
+            } else {
+                None
+            };
+            let (params, prologue) = p.parse_params()?;
+            let body = prepend_stmts(prologue, p.parse_block()?);
+            Ok(RExpr::Func { name: opt_name, params, body, is_async: false, is_arrow: false })
         }
         RegTok::Async => {
             if p.eat(&RegTok::Function) {
                 let _ = p.eat(&RegTok::Star);
-                if matches!(p.peek(), RegTok::Ident(_)) {
-                    let _ = p.bump();
-                }
-                let params = p.parse_params()?;
-                let body = p.parse_block()?;
-                Ok(RExpr::Func { params, body, is_async: true })
+                let opt_name = if matches!(p.peek(), RegTok::Ident(_)) {
+                    Some(p.expect_ident()?)
+                } else {
+                    None
+                };
+                let (params, prologue) = p.parse_params()?;
+                let body = prepend_stmts(prologue, p.parse_block()?);
+                Ok(RExpr::Func { name: opt_name, params, body, is_async: true, is_arrow: false })
             } else {
                 Ok(RExpr::Ident("async".to_string()))
             }
         }
         RegTok::Class => {
-            if matches!(p.peek(), RegTok::Ident(_)) {
-                let _ = p.bump();
+            let opt_name = if matches!(p.peek(), RegTok::Ident(_)) {
+                Some(p.expect_ident()?)
+            } else {
+                None
+            };
+            let ext_expr = if p.eat(&RegTok::Extends) {
+                Some(parse_assign_expr(p)?)
+            } else {
+                None
+            };
+            let (fields, methods) = parse_class_body(p)?;
+            let cls_name = opt_name.unwrap_or_else(|| p.next_tmp("__cls"));
+            if let Some(ext) = ext_expr {
+                let cb_param = p.next_tmp("__cb");
+                let base_global = RParser::next_cls_base();
+                let body = vec![
+                    RStmt::Expr(RExpr::Assign {
+                        target: RTarget::Var(base_global.clone()),
+                        value: Box::new(RExpr::Ident(cb_param.clone())),
+                    }),
+                    RStmt::ClassDecl {
+                        name: cls_name.clone(),
+                        parent: Some(base_global),
+                        fields,
+                        methods,
+                    },
+                    RStmt::Return(Some(RExpr::Ident(cls_name))),
+                ];
+                Ok(RExpr::Call {
+                    callee: Box::new(RExpr::Func {
+                        name: None,
+                        params: vec![cb_param],
+                        body,
+                        is_async: false,
+                        is_arrow: false,
+                    }),
+                    args: vec![ext],
+                    optional: false,
+                })
+            } else {
+                let body = vec![
+                    RStmt::ClassDecl {
+                        name: cls_name.clone(),
+                        parent: None,
+                        fields,
+                        methods,
+                    },
+                    RStmt::Return(Some(RExpr::Ident(cls_name))),
+                ];
+                Ok(RExpr::Call {
+                    callee: Box::new(RExpr::Func {
+                        name: None,
+                        params: Vec::new(),
+                        body,
+                        is_async: false,
+                        is_arrow: false,
+                    }),
+                    args: Vec::new(),
+                    optional: false,
+                })
             }
-            if p.eat(&RegTok::Extends) {
-                let _ = parse_assign_expr(p)?;
-            }
-            let _ = p.parse_block()?;
-            Ok(RExpr::Func { params: Vec::new(), body: Vec::new(), is_async: false })
         }
         other => Err(JsTrap::ParseError(format!("unexpected token: {other:?}"))),
     }
+}
+
+pub(crate) fn split_tagged_template(pieces: Vec<TplPiece>) -> Result<Vec<RExpr>, JsTrap> {
+    let mut raws = Vec::new();
+    let mut vals = Vec::new();
+    let mut cur = String::new();
+    for piece in pieces {
+        match piece {
+            TplPiece::Lit(s) => cur.push_str(&s),
+            TplPiece::Expr(code) => {
+                raws.push(RExpr::Str(std::mem::take(&mut cur)));
+                vals.push(parse_reg_expr_str(&code)?);
+            }
+        }
+    }
+    raws.push(RExpr::Str(cur));
+    let mut args = Vec::with_capacity(vals.len().saturating_add(1));
+    args.push(RExpr::Array(raws));
+    args.extend(vals);
+    Ok(args)
 }
 
 fn parse_tpl_pieces(pieces: Vec<TplPiece>) -> Result<RExpr, JsTrap> {
@@ -107,24 +192,40 @@ fn parse_tpl_pieces(pieces: Vec<TplPiece>) -> Result<RExpr, JsTrap> {
         match piece {
             TplPiece::Lit(s) => out.push(TplAst::Lit(s)),
             TplPiece::Expr(code) => {
-                let prog = parse_reg_program(&code)?;
-                if let Some(RStmt::Expr(e)) = prog.stmts.into_iter().next() {
-                    out.push(TplAst::Expr(e));
-                } else {
-                    out.push(TplAst::Lit(String::new()));
-                }
+                out.push(TplAst::Expr(parse_reg_expr_str(&code)?));
             }
         }
     }
     Ok(RExpr::Template(out))
 }
 
+fn dyn_set_stmt(idx: RExpr, val: RExpr) -> RStmt {
+    RStmt::Expr(RExpr::Assign {
+        target: RTarget::Index { obj: Box::new(RExpr::Ident("__co".to_string())), idx: Box::new(idx) },
+        value: Box::new(val),
+    })
+}
+
 fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
     let mut entries = Vec::new();
+    let mut dyn_stmts: Vec<RStmt> = Vec::new();
     while !matches!(p.peek(), RegTok::RBrace | RegTok::Eof) {
         if p.eat(&RegTok::Spread) {
             let spread_e = parse_assign_expr(p)?;
-            entries.push(("__spread__".to_string(), spread_e));
+            if dyn_stmts.is_empty() {
+                entries.push(("__spread__".to_string(), spread_e));
+            } else {
+                let assign_fn = RExpr::Prop {
+                    obj: Box::new(RExpr::Ident("Object".to_string())),
+                    prop: "assign".to_string(),
+                    optional: false,
+                };
+                dyn_stmts.push(RStmt::Expr(RExpr::Call {
+                    callee: Box::new(assign_fn),
+                    args: vec![RExpr::Ident("__co".to_string()), spread_e],
+                    optional: false,
+                }));
+            }
             if !p.eat(&RegTok::Comma) {
                 break;
             }
@@ -141,41 +242,59 @@ fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
             let _ = p.bump();
         }
         let _ = p.eat(&RegTok::Star);
-        let key = if p.eat(&RegTok::LBracket) {
+        let dyn_key = if p.eat(&RegTok::LBracket) {
             let k_expr = parse_assign_expr(p)?;
             p.req_tok(&RegTok::RBracket)?;
-            match k_expr {
-                RExpr::Str(s) => s,
-                RExpr::Num(n) => format!("{n}"),
-                _ => "__computed__".to_string(),
-            }
+            Some(k_expr)
         } else {
-            match p.peek().clone() {
-                RegTok::Str(s) => {
-                    let _ = p.bump();
-                    s
-                }
-                RegTok::Num(n) => {
-                    let _ = p.bump();
-                    format!("{n}")
-                }
-                _ => p.expect_prop_name()?,
-            }
+            None
+        };
+        let static_key = match &dyn_key {
+            Some(RExpr::Str(s)) if s != "__proto__" => Some(s.clone()),
+            Some(RExpr::Num(n)) => Some(format!("{n}")),
+            Some(_) => None,
+            None => Some(p.parse_static_prop_key()?),
         };
         let val = if p.eat(&RegTok::Colon) {
             parse_assign_expr(p)?
         } else if matches!(p.peek(), RegTok::LParen) {
-            let params = p.parse_params()?;
-            let body = p.parse_block()?;
-            RExpr::Func { params, body, is_async }
+            let (params, prologue) = p.parse_params()?;
+            let body = prepend_stmts(prologue, p.parse_block()?);
+            RExpr::Func { name: None, params, body, is_async, is_arrow: false }
+        } else if let Some(ref k) = static_key {
+            RExpr::Ident(k.clone())
         } else {
-            RExpr::Ident(key.clone())
+            return Err(JsTrap::ParseError("expected ':' or '(' after computed key".to_string()));
         };
-        entries.push((key, val));
+        if let Some(k_expr) = dyn_key.filter(|_| static_key.is_none() || !dyn_stmts.is_empty()) {
+            dyn_stmts.push(dyn_set_stmt(k_expr, val));
+        } else if let Some(k) = static_key {
+            if dyn_stmts.is_empty() {
+                entries.push((k, val));
+            } else {
+                dyn_stmts.push(dyn_set_stmt(RExpr::Str(k), val));
+            }
+        }
         if !p.eat(&RegTok::Comma) {
             break;
         }
     }
     p.req_tok(&RegTok::RBrace)?;
-    Ok(RExpr::Object(entries))
+    if dyn_stmts.is_empty() {
+        return Ok(RExpr::Object(entries));
+    }
+    dyn_stmts.push(RStmt::Return(Some(RExpr::Ident("__co".to_string()))));
+    let helper = RExpr::Func {
+        name: None,
+        params: vec!["__co".to_string()],
+        body: dyn_stmts,
+        is_async: false,
+        is_arrow: false,
+    };
+    let call_fn = RExpr::Prop { obj: Box::new(helper), prop: "call".to_string(), optional: false };
+    Ok(RExpr::Call {
+        callee: Box::new(call_fn),
+        args: vec![RExpr::This, RExpr::Object(entries)],
+        optional: false,
+    })
 }

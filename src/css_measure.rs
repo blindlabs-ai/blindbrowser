@@ -15,11 +15,16 @@ use crate::css_grid_table::css_stack::{
 use crate::css_grid_table::Ctx;
 use crate::html_dom::{composed_children, Document, NodeId, NodeKind};
 
-pub fn resolve_grid_tracks(tracks: &[GridTrack], avail_w: u32, col_gap: u32) -> Vec<u32> {
-    if tracks.is_empty() { return vec![avail_w]; }
+pub fn resolve_grid_tracks_into(tracks: &[GridTrack], avail_w: u32, col_gap: u32, widths: &mut Vec<u32>) {
+    widths.clear();
+    if tracks.is_empty() {
+        widths.push(avail_w);
+        return;
+    }
     let gaps = col_gap.saturating_mul((tracks.len().saturating_sub(1)) as u32);
     let usable = avail_w.saturating_sub(gaps);
-    let (mut widths, mut fixed_sum, mut fr_sum) = (vec![0u32; tracks.len()], 0u32, 0u32);
+    widths.resize(tracks.len(), 0);
+    let (mut fixed_sum, mut fr_sum) = (0u32, 0u32);
     for (idx, tr) in tracks.iter().enumerate() {
         match *tr {
             GridTrack::Px(px) => {
@@ -38,10 +43,17 @@ pub fn resolve_grid_tracks(tracks: &[GridTrack], avail_w: u32, col_gap: u32) -> 
     if fr_sum > 0 {
         for (idx, tr) in tracks.iter().enumerate() {
             if let GridTrack::Fr(f) = *tr {
-                if let Some(s) = widths.get_mut(idx) { *s = rem.saturating_mul(f.max(1)) / fr_sum; }
+                if let Some(s) = widths.get_mut(idx) {
+                    *s = rem.saturating_mul(f.max(1)).checked_div(fr_sum).unwrap_or(0);
+                }
             }
         }
     }
+}
+
+pub fn resolve_grid_tracks(tracks: &[GridTrack], avail_w: u32, col_gap: u32) -> Vec<u32> {
+    let mut widths = Vec::new();
+    resolve_grid_tracks_into(tracks, avail_w, col_gap, &mut widths);
     widths
 }
 
@@ -190,133 +202,257 @@ pub(crate) fn measure_v2(ctx: &Ctx<'_>, id: NodeId, aw: u32, d: usize) -> (u32, 
     measure_v2_ex(ctx, id, aw, d, false)
 }
 
-pub(crate) fn measure_v2_ex(ctx: &Ctx<'_>, id: NodeId, aw: u32, d: usize, shrink: bool) -> (u32, u32) {
-    if d > 48 { return (0, 0); }
-    let Some(node) = ctx.doc.node(id) else { return (0, 0) };
+enum MeasureMode {
+    Grid { tracks: Vec<u32>, cols: usize, col: usize, rh: u32, row_gap: u32, col_gap: u32 },
+    Table { rows: Vec<NodeId>, row_idx: usize, cells: Vec<NodeId>, cell_idx: usize, cell_w: u32, rh: u32 },
+    FlexRow { lw: u32, lh: u32, flex_wrap: bool, col_gap: u32, row_gap: u32 },
+    BlockCol { is_col_flex: bool, kid_shrink: bool, vis: u32, row_gap: u32 },
+}
+
+struct MeasureFrame {
+    id: NodeId,
+    aw: u32,
+    d: usize,
+    bw: u32,
+    hp: u32,
+    vp: u32,
+    iw: u32,
+    kids: Vec<NodeId>,
+    kid_idx: usize,
+    cw: u32,
+    ch: u32,
+    mode: MeasureMode,
+}
+
+fn measure_img(ctx: &Ctx<'_>, id: NodeId, st: &StyleV2, aw: u32) -> (u32, u32) {
+    let aw_attr = ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
+    let ah_attr = ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
+    let cap_w = st.max_width.map_or(aw, |mx| aw.min(mx));
+    let fw = st.width.or(aw_attr).unwrap_or(cap_w).min(cap_w);
+    let fh = match (st.height, aw_attr, ah_attr) {
+        (Some(eh), _, _) => eh,
+        (None, Some(aw0), Some(ah0)) if aw0 > 0 => fw.saturating_mul(ah0) / aw0,
+        (None, _, Some(ah0)) => ah0,
+        _ => fw.saturating_mul(9) / 16,
+    };
+    let (rw, rh) = apply_aspect_ratio(st, fw, fh, 0, cap_w, cap_w);
+    (rw, rh.max(st.min_height.unwrap_or(0)))
+}
+
+fn measure_leaf_or_frame(
+    ctx: &Ctx<'_>,
+    id: NodeId,
+    aw: u32,
+    d: usize,
+    shrink: bool,
+) -> Result<(u32, u32), MeasureFrame> {
+    if d > 48 { return Ok((0, 0)); }
+    let Some(node) = ctx.doc.node(id) else { return Ok((0, 0)); };
     let st = ctx.style(id);
-    match &node.kind {
-        NodeKind::Document => (aw, 0),
+    let el = match &node.kind {
+        NodeKind::Document => return Ok((aw, 0)),
+        NodeKind::Comment(_) => return Ok((0, 0)),
         NodeKind::Text(t) => {
             let lines = wrap_text_lines_styled(t, st.font_size, st.font_bold, aw, st.preserve_newlines, st.nowrap);
             let mw = lines.iter().map(|l| text_width_px(l, st.font_size, st.font_bold)).max().unwrap_or(0);
-            (mw.min(aw), (lines.len() as u32).saturating_mul(st.line_height))
+            return Ok((mw.min(aw), (lines.len() as u32).saturating_mul(st.line_height)));
         }
-        NodeKind::Element(el) => {
-            if st.display == DisplayV2::None { return (0, 0); }
-            if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
-                return (st.width.unwrap_or(220).min(aw), st.height.unwrap_or(30));
+        NodeKind::Element(el) => el,
+    };
+    if st.display == DisplayV2::None { return Ok((0, 0)); }
+    if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
+        return Ok((st.width.unwrap_or(220).min(aw), st.height.unwrap_or(30)));
+    }
+    if el.tag == "img" {
+        return Ok(measure_img(ctx, id, st, aw));
+    }
+    if el.tag == "svg" || el.tag == "canvas" {
+        let aw_attr = st.width.or_else(|| ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
+        let ah_attr = st.height.or_else(|| ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
+        if el.tag == "svg" && aw_attr.is_none() && ah_attr.is_none()
+            && st.aspect_ratio.is_none() && ctx.doc.get_attr(id, "viewbox").is_none()
+        {
+            return Ok((0, 0));
+        }
+        let fw = aw_attr.unwrap_or(200).min(aw);
+        let fh = ah_attr.unwrap_or(120);
+        return Ok(apply_aspect_ratio(st, fw, fh, 0, aw, aw));
+    }
+    let (hp, vp) = (st.padding[1].saturating_add(st.padding[3]), st.padding[0].saturating_add(st.padding[2]));
+    let mut bw = st.width.unwrap_or_else(|| aw.saturating_sub(st.margin[1]).saturating_sub(st.margin[3]));
+    if let Some(mx) = st.max_width { bw = bw.min(mx); }
+    if let Some(mn) = st.min_width { bw = bw.max(mn).min(aw); }
+    let iw = bw.saturating_sub(hp);
+    let mode = if st.display == DisplayV2::Grid {
+        let tracks = resolve_grid_tracks(&st.grid_cols, iw, st.col_gap);
+        let cols = tracks.len().max(1);
+        MeasureMode::Grid { tracks, cols, col: 0, rh: 0, row_gap: st.row_gap, col_gap: st.col_gap }
+    } else if st.display == DisplayV2::Table {
+        let rows = collect_table_rows(ctx.doc, id);
+        let (cells, cell_w) = if let Some(&r0) = rows.first() {
+            let cs = collect_row_cells(ctx.doc, r0);
+            let cw0 = iw.checked_div(cs.len().max(1) as u32).unwrap_or(iw).max(40);
+            (cs, cw0)
+        } else {
+            (Vec::new(), iw.max(40))
+        };
+        MeasureMode::Table { rows, row_idx: 0, cells, cell_idx: 0, cell_w, rh: 24 }
+    } else if st.display == DisplayV2::Flex && st.flex_dir == FlexDirV2::Row {
+        MeasureMode::FlexRow { lw: 0, lh: 0, flex_wrap: st.flex_wrap, col_gap: st.col_gap, row_gap: st.row_gap }
+    } else {
+        let is_col_flex = st.display == DisplayV2::Flex && st.flex_dir == FlexDirV2::Column;
+        let kid_shrink = shrink || (is_col_flex && st.align != AlignV2::Stretch);
+        MeasureMode::BlockCol { is_col_flex, kid_shrink, vis: 0, row_gap: st.row_gap }
+    };
+    let kids = if st.display == DisplayV2::Table {
+        Vec::new()
+    } else {
+        composed_children(ctx.doc, id).into_iter().filter(|&cid| {
+            let cst = ctx.style(cid);
+            cst.display != DisplayV2::None && !matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed)
+        }).collect()
+    };
+    Err(MeasureFrame { id, aw, d, bw, hp, vp, iw, kids, kid_idx: 0, cw: 0, ch: 0, mode })
+}
+
+fn apply_child_measurement(ctx: &Ctx<'_>, frame: &mut MeasureFrame, w: u32, h: u32) {
+    match &mut frame.mode {
+        MeasureMode::Grid { cols, col, rh, .. } => {
+            if let Some(&cid) = frame.kids.get(frame.kid_idx) {
+                let span = (ctx.style(cid).grid_col_span as usize).max(1).min(*cols);
+                *rh = (*rh).max(h);
+                *col = col.saturating_add(span);
             }
-            if el.tag == "img" {
-                let aw_attr = ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
-                let ah_attr = ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
-                let cap_w = st.max_width.map_or(aw, |mx| aw.min(mx));
-                let fw = st.width.or(aw_attr).unwrap_or(cap_w).min(cap_w);
-                let fh = if let Some(eh) = st.height {
-                    eh
-                } else if let (Some(aw0), Some(ah0)) = (aw_attr, ah_attr) {
-                    if aw0 > 0 { fw.saturating_mul(ah0) / aw0 } else { ah0 }
-                } else if let Some(ah0) = ah_attr {
-                    ah0
+            frame.kid_idx = frame.kid_idx.saturating_add(1);
+        }
+        MeasureMode::Table { cell_idx, rh, .. } => {
+            *rh = (*rh).max(h);
+            *cell_idx = cell_idx.saturating_add(1);
+        }
+        MeasureMode::FlexRow { lw, lh, flex_wrap, col_gap, row_gap } => {
+            if let Some(&cid) = frame.kids.get(frame.kid_idx) {
+                let cst = ctx.style(cid);
+                let wm = w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
+                let hm = h.saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
+                let add = wm.saturating_add(if *lw > 0 { *col_gap } else { 0 });
+                if *flex_wrap && *lw > 0 && lw.saturating_add(add) > frame.iw {
+                    frame.cw = frame.cw.max(*lw);
+                    frame.ch = frame.ch.saturating_add(*lh).saturating_add(*row_gap);
+                    *lw = wm;
+                    *lh = hm;
                 } else {
-                    fw.saturating_mul(9) / 16
-                };
-                let (rw, rh) = apply_aspect_ratio(st, fw, fh, 0, cap_w, cap_w);
-                return (rw, rh.max(st.min_height.unwrap_or(0)));
-            }
-            if el.tag == "svg" || el.tag == "canvas" {
-                let aw_attr = st.width.or_else(|| ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
-                let ah_attr = st.height.or_else(|| ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
-                if el.tag == "svg"
-                    && aw_attr.is_none()
-                    && ah_attr.is_none()
-                    && st.aspect_ratio.is_none()
-                    && ctx.doc.get_attr(id, "viewbox").is_none()
-                {
-                    return (0, 0);
-                }
-                let fw = aw_attr.unwrap_or(200).min(aw);
-                let fh = ah_attr.unwrap_or(120);
-                return apply_aspect_ratio(st, fw, fh, 0, aw, aw);
-            }
-            let (hp, vp) = (st.padding[1].saturating_add(st.padding[3]), st.padding[0].saturating_add(st.padding[2]));
-            let mut bw = st.width.unwrap_or_else(|| aw.saturating_sub(st.margin[1]).saturating_sub(st.margin[3]));
-            if let Some(mx) = st.max_width { bw = bw.min(mx); }
-            if let Some(mn) = st.min_width { bw = bw.max(mn).min(aw); }
-            let iw = bw.saturating_sub(hp);
-            let kids = composed_children(ctx.doc, id);
-            let (mut cw, mut ch) = (0u32, 0u32);
-            if st.display == DisplayV2::Grid {
-                let tracks = resolve_grid_tracks(&st.grid_cols, iw, st.col_gap);
-                let cols = tracks.len().max(1);
-                let (mut col, mut rh) = (0usize, 0u32);
-                for &cid in &kids {
-                    let cst = ctx.style(cid);
-                    if cst.display == DisplayV2::None
-                        || matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed)
-                    {
-                        continue;
-                    }
-                    let span = (cst.grid_col_span as usize).max(1).min(cols);
-                    if col.saturating_add(span) > cols {
-                        ch = ch.saturating_add(rh).saturating_add(st.row_gap);
-                        col = 0; rh = 0;
-                    }
-                    let sw = span_track_width(&tracks, col, span, st.col_gap);
-                    let (_, ih) = measure_v2_ex(ctx, cid, sw, d.saturating_add(1), false);
-                    rh = rh.max(ih);
-                    col = col.saturating_add(span);
-                }
-                ch = ch.saturating_add(rh);
-                cw = iw;
-            } else if st.display == DisplayV2::Table {
-                for r in collect_table_rows(ctx.doc, id) {
-                    let cells = collect_row_cells(ctx.doc, r);
-                    let cell_w = iw.checked_div(cells.len().max(1) as u32).unwrap_or(iw).max(40);
-                    let mut rh = 24u32;
-                    for cell in cells { rh = rh.max(measure_v2_ex(ctx, cell, cell_w, d.saturating_add(1), false).1); }
-                    ch = ch.saturating_add(rh);
-                }
-                cw = iw;
-            } else if st.display == DisplayV2::Flex && st.flex_dir == FlexDirV2::Row {
-                let (mut lw, mut lh) = (0u32, 0u32);
-                for &cid in &kids {
-                    let cst = ctx.style(cid);
-                    if cst.display == DisplayV2::None || matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed) { continue; }
-                    let (w, h) = measure_v2_ex(ctx, cid, iw, d.saturating_add(1), true);
-                    let wm = w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
-                    let hm = h.saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
-                    let add = wm.saturating_add(if lw > 0 { st.col_gap } else { 0 });
-                    if st.flex_wrap && lw > 0 && lw.saturating_add(add) > iw {
-                        cw = cw.max(lw); ch = ch.saturating_add(lh).saturating_add(st.row_gap);
-                        lw = wm; lh = hm;
-                    } else {
-                        lw = lw.saturating_add(add); lh = lh.max(hm);
-                    }
-                }
-                cw = cw.max(lw); ch = ch.saturating_add(lh);
-            } else {
-                let is_col_flex = st.display == DisplayV2::Flex && st.flex_dir == FlexDirV2::Column;
-                let kid_shrink = shrink || (is_col_flex && st.align != AlignV2::Stretch);
-                let mut vis = 0u32;
-                for &cid in &kids {
-                    let cst = ctx.style(cid);
-                    if cst.display == DisplayV2::None || matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed) { continue; }
-                    let (w, h) = measure_v2_ex(ctx, cid, iw, d.saturating_add(1), kid_shrink);
-                    if is_col_flex && vis > 0 { ch = ch.saturating_add(st.row_gap); }
-                    vis = vis.saturating_add(1);
-                    cw = cw.max(w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]));
-                    ch = ch.saturating_add(h).saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
+                    *lw = lw.saturating_add(add);
+                    *lh = (*lh).max(hm);
                 }
             }
-            let mut fw = if let Some(ew) = st.width { ew.min(bw) }
-                else if shrink || st.fit_content || matches!(st.display, DisplayV2::Inline | DisplayV2::InlineBlock) || st.inline_flex {
-                    cw.saturating_add(hp).min(bw)
-                } else { bw };
-            if let Some(mn) = st.min_width { fw = fw.max(mn).min(bw); }
-            let ch_vp = ch.saturating_add(vp);
-            let fh = st.height.unwrap_or(ch_vp).max(st.min_height.unwrap_or(0));
-            apply_aspect_ratio(st, fw, fh, ch_vp, aw, bw)
+            frame.kid_idx = frame.kid_idx.saturating_add(1);
         }
+        MeasureMode::BlockCol { is_col_flex, vis, row_gap, .. } => {
+            if let Some(&cid) = frame.kids.get(frame.kid_idx) {
+                let cst = ctx.style(cid);
+                if *is_col_flex && *vis > 0 { frame.ch = frame.ch.saturating_add(*row_gap); }
+                *vis = vis.saturating_add(1);
+                frame.cw = frame.cw.max(w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]));
+                frame.ch = frame.ch.saturating_add(h).saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
+            }
+            frame.kid_idx = frame.kid_idx.saturating_add(1);
+        }
+    }
+}
+
+fn next_child_call(ctx: &Ctx<'_>, frame: &mut MeasureFrame) -> Option<(NodeId, u32, usize, bool)> {
+    let next_d = frame.d.saturating_add(1);
+    match &mut frame.mode {
+        MeasureMode::Grid { tracks, cols, col, rh, row_gap, col_gap } => {
+            let Some(&cid) = frame.kids.get(frame.kid_idx) else {
+                frame.ch = frame.ch.saturating_add(*rh);
+                frame.cw = frame.iw;
+                return None;
+            };
+            let span = (ctx.style(cid).grid_col_span as usize).max(1).min(*cols);
+            if col.saturating_add(span) > *cols {
+                frame.ch = frame.ch.saturating_add(*rh).saturating_add(*row_gap);
+                *col = 0;
+                *rh = 0;
+            }
+            let sw = span_track_width(tracks, *col, span, *col_gap);
+            Some((cid, sw, next_d, false))
+        }
+        MeasureMode::Table { rows, row_idx, cells, cell_idx, cell_w, rh } => {
+            let n_rows = rows.len();
+            loop {
+                if *row_idx >= n_rows || *cell_idx < cells.len() {
+                    break;
+                }
+                frame.ch = frame.ch.saturating_add(*rh);
+                *row_idx = row_idx.saturating_add(1);
+                if let Some(&rid) = rows.get(*row_idx) {
+                    *cells = collect_row_cells(ctx.doc, rid);
+                    *cell_w = frame.iw.checked_div(cells.len().max(1) as u32).unwrap_or(frame.iw).max(40);
+                    *rh = 24;
+                    *cell_idx = 0;
+                }
+            }
+            if *row_idx >= rows.len() {
+                frame.cw = frame.iw;
+                return None;
+            }
+            cells.get(*cell_idx).copied().map(|cid| (cid, *cell_w, next_d, false))
+        }
+        MeasureMode::FlexRow { lw, lh, .. } => {
+            if let Some(&cid) = frame.kids.get(frame.kid_idx) {
+                Some((cid, frame.iw, next_d, true))
+            } else {
+                frame.cw = frame.cw.max(*lw);
+                frame.ch = frame.ch.saturating_add(*lh);
+                None
+            }
+        }
+        MeasureMode::BlockCol { kid_shrink, .. } => {
+            frame.kids.get(frame.kid_idx).copied().map(|cid| (cid, frame.iw, next_d, *kid_shrink))
+        }
+    }
+}
+
+fn finish_container_frame(ctx: &Ctx<'_>, frame: MeasureFrame, shrink: bool) -> (u32, u32) {
+    let st = ctx.style(frame.id);
+    let mut fw = if let Some(ew) = st.width { ew.min(frame.bw) }
+        else if shrink || st.fit_content || matches!(st.display, DisplayV2::Inline | DisplayV2::InlineBlock) || st.inline_flex {
+            frame.cw.saturating_add(frame.hp).min(frame.bw)
+        } else { frame.bw };
+    if let Some(mn) = st.min_width { fw = fw.max(mn).min(frame.bw); }
+    let ch_vp = frame.ch.saturating_add(frame.vp);
+    let fh = st.height.unwrap_or(ch_vp).max(st.min_height.unwrap_or(0));
+    apply_aspect_ratio(st, fw, fh, ch_vp, frame.aw, frame.bw)
+}
+
+pub(crate) fn measure_v2_ex(ctx: &Ctx<'_>, id: NodeId, aw: u32, d: usize, shrink: bool) -> (u32, u32) {
+    let mut stack: Vec<(MeasureFrame, bool)> = Vec::new();
+    let mut pending: Option<(NodeId, u32, usize, bool)> = Some((id, aw, d, shrink));
+    let mut child_res: Option<(u32, u32)> = None;
+    loop {
+        if let Some((nid, naw, nd, nshrink)) = pending.take() {
+            match measure_leaf_or_frame(ctx, nid, naw, nd, nshrink) {
+                Ok(sz) => child_res = Some(sz),
+                Err(frame) => stack.push((frame, nshrink)),
+            }
+            continue;
+        }
+        let Some((frame, f_shrink)) = stack.last_mut() else {
+            return child_res.unwrap_or((0, 0));
+        };
+        if let Some((w, h)) = child_res.take() {
+            apply_child_measurement(ctx, frame, w, h);
+        }
+        if let Some(next_call) = next_child_call(ctx, frame) {
+            pending = Some(next_call);
+            continue;
+        }
+        let f_shrink = *f_shrink;
+        let Some((done_frame, _)) = stack.pop() else {
+            return (0, 0);
+        };
+        child_res = Some(finish_container_frame(ctx, done_frame, f_shrink));
     }
 }
 

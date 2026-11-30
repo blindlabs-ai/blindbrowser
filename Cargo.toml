@@ -1,8 +1,11 @@
 [package]
 name = "blindbrowser"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
-description = "Zero-dependency minified secure browser engine, ZeroJS/ZeroTS V2 NaN-boxed register VM, and native agentic CoW DOM"
+license = "Apache-2.0"
+repository = "https://github.com/blindlabs-ai/blindbrowser"
+homepage = "https://blindlabs.ai/os/"
+description = "Zero-dependency W^X-enforced secure browser engine, ZeroRun V2 NaN-boxed register JS/TS VM, and native agentic CoW DOM"
 
 [[bin]]
 name = "zerorun"

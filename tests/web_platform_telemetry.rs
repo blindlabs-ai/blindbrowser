@@ -15,14 +15,20 @@
 //!   writes JSON + Markdown artifacts to `BLINDBROWSER_TELEMETRY_OUT` (default prefix:
 //!   `/tmp/blindbrowser_telemetry_scoreboard`).
 
+use blindbrowser::agent_dom::{decode_data_js_url, resolve_script_url};
 use blindbrowser::{
     parse_html5, BrowserTab, FetchHook, JsPolicy, JsTrap, JsVal, RegVm, ScriptTag,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 struct SiteSpec {
@@ -473,81 +479,351 @@ fn corpus_specs() -> Vec<SiteSpec> {
     ]
 }
 
-fn resolve_script_url(base_url: &str, src: &str) -> String {
-    let s = src.trim();
-    if s.starts_with("https://") || s.starts_with("http://") {
-        return s.to_string();
+const MAX_EXT_PER_SITE: usize = 3;
+
+fn is_http_or_https(url: &str) -> bool {
+    url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn is_data_url(url: &str) -> bool {
+    url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+}
+
+fn is_allowed_external_script_mime(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or("").trim();
+    if essence.is_empty() {
+        return true;
     }
-    if let Some(rest) = s.strip_prefix("//") {
-        return format!("https://{rest}");
+    essence.eq_ignore_ascii_case("text/javascript")
+        || essence.eq_ignore_ascii_case("application/javascript")
+        || essence.eq_ignore_ascii_case("application/ecmascript")
+        || essence.eq_ignore_ascii_case("text/ecmascript")
+        || essence.eq_ignore_ascii_case("application/x-javascript")
+        || essence.eq_ignore_ascii_case("text/x-javascript")
+        || essence.eq_ignore_ascii_case("text/zerojs")
+}
+
+struct JsonPayloadScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonPayloadScanner<'a> {
+    fn new(raw: &'a str) -> Self {
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        Self { bytes: trimmed.as_bytes(), pos: 0 }
     }
-    let after_scheme = base_url
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(base_url);
-    let scheme = base_url
-        .split_once("://")
-        .map(|(sc, _)| sc)
-        .unwrap_or("https");
-    let no_q = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
-    let (host, path) = match no_q.find('/') {
-        Some(idx) => (&no_q[..idx], &no_q[idx..]),
-        None => (no_q, "/"),
-    };
-    if s.starts_with('/') {
-        format!("{scheme}://{host}{s}")
-    } else {
-        let dir = match path.rfind('/') {
-            Some(idx) => &path[..=idx],
-            None => "/",
-        };
-        format!("{scheme}://{host}{dir}{s}")
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn scan_string(&mut self) -> bool {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return false;
+        }
+        self.pos = self.pos.saturating_add(1);
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos = self.pos.saturating_add(1);
+            if b == b'"' {
+                return true;
+            }
+            if b == b'\\' {
+                let Some(&esc) = self.bytes.get(self.pos) else { return false; };
+                self.pos = self.pos.saturating_add(1);
+                if esc == b'u' {
+                    for _ in 0..4 {
+                        let Some(&hex) = self.bytes.get(self.pos) else { return false; };
+                        if !hex.is_ascii_hexdigit() {
+                            return false;
+                        }
+                        self.pos = self.pos.saturating_add(1);
+                    }
+                } else if !matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                    return false;
+                }
+            } else if b < 0x20 {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn scan_number(&mut self) -> bool {
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos = self.pos.saturating_add(1);
+        }
+        match self.bytes.get(self.pos).copied() {
+            Some(b'0') => self.pos = self.pos.saturating_add(1),
+            Some(b'1'..=b'9') => {
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos = self.pos.saturating_add(1);
+                }
+            }
+            _ => return false,
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos = self.pos.saturating_add(1);
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos = self.pos.saturating_add(1);
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos = self.pos.saturating_add(1);
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos = self.pos.saturating_add(1);
+            }
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos = self.pos.saturating_add(1);
+            }
+        }
+        true
+    }
+
+    fn scan_value(&mut self, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b'"') => self.scan_string(),
+            Some(b'{') => self.scan_object(depth.saturating_add(1)),
+            Some(b'[') => self.scan_array(depth.saturating_add(1)),
+            Some(b't') => self.consume_lit(b"true"),
+            Some(b'f') => self.consume_lit(b"false"),
+            Some(b'n') => self.consume_lit(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.scan_number(),
+            _ => false,
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &[u8]) -> bool {
+        if self.bytes.get(self.pos..self.pos.saturating_add(lit.len())) == Some(lit) {
+            self.pos = self.pos.saturating_add(lit.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn scan_array(&mut self, depth: usize) -> bool {
+        if self.bytes.get(self.pos) != Some(&b'[') {
+            return false;
+        }
+        self.pos = self.pos.saturating_add(1);
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos = self.pos.saturating_add(1);
+            return true;
+        }
+        loop {
+            if !self.scan_value(depth) {
+                return false;
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos = self.pos.saturating_add(1),
+                Some(&b']') => {
+                    self.pos = self.pos.saturating_add(1);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn scan_object(&mut self, depth: usize) -> bool {
+        if self.bytes.get(self.pos) != Some(&b'{') {
+            return false;
+        }
+        self.pos = self.pos.saturating_add(1);
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos = self.pos.saturating_add(1);
+            return true;
+        }
+        loop {
+            self.skip_ws();
+            if !self.scan_string() {
+                return false;
+            }
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return false;
+            }
+            self.pos = self.pos.saturating_add(1);
+            if !self.scan_value(depth) {
+                return false;
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos = self.pos.saturating_add(1),
+                Some(&b'}') => {
+                    self.pos = self.pos.saturating_add(1);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
     }
 }
 
-fn fetch_live_url(url: &str, max_bytes: usize) -> Result<(String, String), String> {
-    let out = Command::new("curl")
-        .args([
-            "-sS",
-            "-L",
-            "--compressed",
-            "--max-time",
-            "12",
-            "--connect-timeout",
-            "6",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "-A",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            "-H",
-            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "-H",
-            "Accept-Language: en-US,en;q=0.9",
-            "-w",
-            "\n__BLIND_STATUS__:%{http_code} %{url_effective}",
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("curl_spawn:{e}"))?;
-    if !out.status.success() {
-        let stderr = sanitize_ascii(&String::from_utf8_lossy(&out.stderr), 80);
-        return Err(format!("curl_exit:{stderr}"));
+fn is_strict_json_object_payload(raw: &str) -> bool {
+    let mut scanner = JsonPayloadScanner::new(raw);
+    if !scanner.bytes.starts_with(b"{") || !scanner.scan_object(0) {
+        return false;
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let marker = "\n__BLIND_STATUS__:";
-    let Some(pos) = raw.rfind(marker) else {
-        return Err("missing_status_marker".to_string());
-    };
-    let body = raw.get(..pos).unwrap_or("").to_string();
-    let meta = raw.get(pos.saturating_add(marker.len())..).unwrap_or("").trim();
-    let mut parts = meta.splitn(2, ' ');
-    let code_str = parts.next().unwrap_or("000");
-    let eff_url = parts.next().unwrap_or(url).trim().to_string();
-    let code = code_str.parse::<u16>().unwrap_or(0);
-    if !(200..400).contains(&code) {
-        return Err(format!("http_{code}"));
+    scanner.skip_ws();
+    scanner.pos == scanner.bytes.len()
+}
+
+fn is_non_js_html_payload(raw: &str) -> bool {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+    let head = trimmed.get(..16).unwrap_or(trimmed).to_ascii_lowercase();
+    head.starts_with("<!doctype")
+        || head.starts_with("<html")
+        || head.starts_with("<?xml")
+        || head.starts_with("<head")
+        || head.starts_with("<body")
+}
+
+fn is_non_js_external_payload(body: &str) -> bool {
+    is_strict_json_object_payload(body) || is_non_js_html_payload(body)
+}
+
+fn collect_external_scripts_mime_capped<F>(
+    base_url: &str,
+    tags: &[ScriptTag],
+    mut fetch_http: F,
+) -> BTreeMap<String, String>
+where
+    F: FnMut(&str) -> Result<(Option<String>, String), String>,
+{
+    let mut ext_map = BTreeMap::new();
+    let mut fetched_ext = 0usize;
+    for tag in tags {
+        if fetched_ext >= MAX_EXT_PER_SITE {
+            break;
+        }
+        if let ScriptTag::External(src) = tag {
+            let resolved = resolve_script_url(base_url, src);
+            if !is_http_or_https(&resolved) || ext_map.contains_key(&resolved) {
+                continue;
+            }
+            let low = resolved.to_ascii_lowercase();
+            if resolved.contains("..") || low.contains("%2e%2e") || low.contains("tok_") {
+                continue;
+            }
+            if let Ok((mime_opt, js_body)) = fetch_http(&resolved) {
+                if mime_opt.as_deref().is_some_and(|m| !is_allowed_external_script_mime(m))
+                    || is_non_js_external_payload(&js_body)
+                {
+                    continue;
+                }
+                ext_map.insert(resolved, js_body);
+                fetched_ext = fetched_ext.saturating_add(1);
+            }
+        }
     }
-    Ok((eff_url, body))
+    for tag in tags {
+        if fetched_ext >= MAX_EXT_PER_SITE {
+            break;
+        }
+        if let ScriptTag::External(src) = tag {
+            let resolved = resolve_script_url(base_url, src);
+            if !is_data_url(&resolved) || ext_map.contains_key(&resolved) {
+                continue;
+            }
+            if let Ok(Some(js_body)) = decode_data_js_url(&resolved) {
+                ext_map.insert(resolved, js_body);
+                fetched_ext = fetched_ext.saturating_add(1);
+            }
+        }
+    }
+    ext_map
+}
+
+fn collect_external_scripts_capped<F>(
+    base_url: &str,
+    tags: &[ScriptTag],
+    mut fetch_http: F,
+) -> BTreeMap<String, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    collect_external_scripts_mime_capped(base_url, tags, |u| {
+        fetch_http(u).map(|body| (None, body))
+    })
+}
+
+const DEFAULT_AIRLOCK_SOCK: &str = "/tmp/.cosmic_ctrl/fetch.sock";
+
+fn decode_airlock_response(raw: &[u8], fallback_url: &str, max_bytes: usize) -> Result<(String, String), String> {
+    if raw.len() >= 9 && raw[0] <= 9 {
+        let ulen = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+        if ulen <= 4096 && raw.len() >= 9usize.saturating_add(ulen) {
+            let bpos = 5 + ulen;
+            let blen = u32::from_le_bytes([raw[bpos], raw[bpos + 1], raw[bpos + 2], raw[bpos + 3]]) as usize;
+            if bpos + 4 + blen == raw.len() {
+                if blen > max_bytes { return Err("airlock_body_exceeded".into()); }
+                let (u, body) = (String::from_utf8_lossy(&raw[5..bpos]).into_owned(), String::from_utf8_lossy(&raw[bpos + 4..]).into_owned());
+                return if raw[0] == 0 {
+                    Ok((if u.is_empty() { fallback_url.into() } else { u }, body))
+                } else { Err(format!("airlock_{}:{}", raw[0], sanitize_ascii(&body, 64))) };
+            }
+        }
+    }
+    let (text, marker) = (String::from_utf8_lossy(raw), "\n__BLIND_STATUS__:");
+    let Some(pos) = text.rfind(marker) else { return Err("airlock_malformed_frame".into()); };
+    let body = text.get(..pos).unwrap_or("");
+    if body.len() > max_bytes { return Err("airlock_body_exceeded".into()); }
+    let mut parts = text.get(pos.saturating_add(marker.len())..).unwrap_or("").trim().splitn(2, ' ');
+    let code = parts.next().unwrap_or("0").parse::<u16>().unwrap_or(0);
+    if !(200..400).contains(&code) { return Err(format!("http_{code}")); }
+    Ok((parts.next().unwrap_or(fallback_url).trim().into(), body.into()))
+}
+
+fn fetch_via_airlock_sock(sock_path: &str, kind: &str, url: &str, max_bytes: usize) -> Result<(String, String), String> {
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| format!("airlock_connect:{e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream.write_all(format!("{kind} {url}\n").as_bytes()).map_err(|e| format!("airlock_write:{e}"))?;
+    let _ = stream.shutdown(Shutdown::Write);
+    let (cap, mut raw) = (max_bytes.saturating_add(4128), Vec::new());
+    stream.take((cap as u64).saturating_add(1)).read_to_end(&mut raw).map_err(|e| format!("airlock_read:{e}"))?;
+    if raw.len() > cap { return Err("airlock_body_exceeded".into()); }
+    decode_airlock_response(&raw, url, max_bytes)
+}
+
+fn fetch_live_url(kind: &str, url: &str, max_bytes: usize) -> Result<(String, String), String> {
+    if let Some(sock) = env::var("BLINDBROWSER_AIRLOCK_SOCK").ok().filter(|s| !s.trim().is_empty()) {
+        return fetch_via_airlock_sock(&sock, kind, url, max_bytes);
+    } else if Path::new(DEFAULT_AIRLOCK_SOCK).exists() {
+        return fetch_via_airlock_sock(DEFAULT_AIRLOCK_SOCK, kind, url, max_bytes);
+    }
+    let bin = env::var("BLINDBROWSER_COSMIC_BRIDGE_BIN").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let rel = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../firmware/blindos/cosmic_bridge/target/release/cosmic_bridge");
+            if rel.exists() { rel } else { PathBuf::from("cosmic_bridge") }
+        });
+    let out = Command::new(bin).args(["--fetch-once", kind, url]).output().map_err(|e| format!("bridge_spawn:{e}"))?;
+    if out.stdout.is_empty() && !out.status.success() {
+        return Err(format!("bridge_exit:{}", sanitize_ascii(&String::from_utf8_lossy(&out.stderr), 80)));
+    }
+    decode_airlock_response(&out.stdout, url, max_bytes)
 }
 
 struct BucketAccumulator {
@@ -674,6 +950,7 @@ fn evaluate_site_corpus(
         }
     }
 
+    let data_budget = ext_map.keys().filter(|u| is_data_url(u)).count();
     let ext_arc = Arc::new(ext_map);
     let mut tab = BrowserTab::new(1280, 720);
     let ext_reader = Arc::clone(&ext_arc);
@@ -684,6 +961,7 @@ fn evaluate_site_corpus(
             .ok_or_else(|| format!("unfetched:{u}"))
     }));
     tab.set_fetch_hook(make_fetch_hook());
+    tab.set_max_data_scripts(Some(data_budget));
 
     let (tab_seq_ok, paint_cmds, agent_nodes, fuel_used) =
         match tab.load_page(url, html, css, telemetry_policy()) {
@@ -799,29 +1077,12 @@ fn run_live_scoreboard(specs: &[SiteSpec]) -> Scoreboard {
     let mut acc = BucketAccumulator::new();
     let mut sites = Vec::with_capacity(specs.len());
     for spec in specs {
-        match fetch_live_url(spec.url, 4 * 1024 * 1024) {
+        match fetch_live_url("HTML", spec.url, 4 * 1024 * 1024) {
             Ok((eff_url, html)) => {
                 let parsed = parse_html5(&html);
-                let mut ext_map = BTreeMap::new();
-                let mut fetched_ext = 0usize;
-                for tag in &parsed.script_tags {
-                    if fetched_ext >= 3 {
-                        break;
-                    }
-                    if let ScriptTag::External(src) = tag {
-                        let resolved = resolve_script_url(&eff_url, src);
-                        if ext_map.contains_key(&resolved) {
-                            continue;
-                        }
-                        if resolved.contains("..") || resolved.to_ascii_lowercase().contains("tok_") {
-                            continue;
-                        }
-                        if let Ok((_, js_body)) = fetch_live_url(&resolved, 1024 * 1024) {
-                            ext_map.insert(resolved, js_body);
-                            fetched_ext = fetched_ext.saturating_add(1);
-                        }
-                    }
-                }
+                let ext_map = collect_external_scripts_capped(&eff_url, &parsed.script_tags, |u| {
+                    fetch_live_url("JS", u, 1024 * 1024).map(|(_, body)| body)
+                });
                 let tel = evaluate_site_corpus(
                     (spec.id, &eff_url),
                     (&html, ""),
@@ -1110,6 +1371,163 @@ fn counterfactual_trap_bucketing_and_monotonic_wave_contraction() {
 }
 
 #[test]
+fn airlock_socket_and_decoder_reject_oversize_without_external_fetcher() {
+    use std::os::unix::net::UnixListener;
+    let sock = format!("/tmp/bb_telemetry_airlock_{}.sock", std::process::id());
+    let _ = fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).expect("bind mock airlock sock");
+    let srv = std::thread::spawn(move || {
+        for (st, u, b) in [(0u8, "https://blindlabs.ai/final", "<html>ok</html>"), (2u8, "", "ssrf_blocked")] {
+            let (mut s, mut req) = (listener.accept().expect("accept").0, String::new());
+            s.read_to_string(&mut req).expect("read req");
+            assert!(req.starts_with("HTML https://blindlabs.ai/"), "unexpected req: {req}");
+            let mut f = vec![st];
+            f.extend_from_slice(&(u.len() as u32).to_le_bytes()); f.extend_from_slice(u.as_bytes());
+            f.extend_from_slice(&(b.len() as u32).to_le_bytes()); f.extend_from_slice(b.as_bytes());
+            s.write_all(&f).expect("write frame");
+        }
+    });
+    let (eff, body) = fetch_via_airlock_sock(&sock, "HTML", "https://blindlabs.ai/", 1024).expect("ok frame");
+    assert_eq!((eff.as_str(), body.as_str()), ("https://blindlabs.ai/final", "<html>ok</html>"));
+    let err = fetch_via_airlock_sock(&sock, "HTML", "https://blindlabs.ai/ssrf", 1024).unwrap_err();
+    assert!(err.starts_with("airlock_2:") && body != err, "expected status 2 err, got {err}");
+    srv.join().expect("server thread");
+    let _ = fs::remove_file(&sock);
+    let mut big = vec![0u8; 9 + 64];
+    big[5..9].copy_from_slice(&64u32.to_le_bytes());
+    assert!(decode_airlock_response(&big, "https://blindlabs.ai/", 16).is_err());
+    assert_eq!(decode_airlock_response(b"body\n__BLIND_STATUS__:200 https://blindlabs.ai/", "u", 64).expect("text").1, "body");
+}
+
+#[test]
+fn external_cap_shared_across_http_and_data_js_with_airlock() {
+    let fb_html = concat!(
+        r#"<script src="data:application/x-javascript; charset=utf-8;base64,dmFyIHMxID0gMTs="></script>"#,
+        r#"<script src="data:text/javascript,var%20s2%20%3D%202%3B"></script>"#,
+        r#"<script src="data:application/javascript,var%20s3%20%3D%203%3B"></script>"#,
+        r#"<script src="data:text/javascript,var%20s4%20%3D%204%3B"></script>"#,
+        r#"<script src="data:text/javascript,var%20s5%20%3D%205%3B"></script>"#,
+        r#"<script src="data:text/javascript,var%20s6%20%3D%206%3B"></script>"#,
+    );
+    let fb_parsed = parse_html5(fb_html);
+    let mut http_calls: Vec<String> = Vec::new();
+    let fb_ext = collect_external_scripts_capped(
+        "https://www.facebook.com/",
+        &fb_parsed.script_tags,
+        |u| {
+            http_calls.push(u.to_string());
+            Ok("var unused = 0;".to_string())
+        },
+    );
+    assert!(http_calls.is_empty(), "data: scripts must never trigger HTTP fetch: {http_calls:?}");
+    assert_eq!(fb_ext.len(), MAX_EXT_PER_SITE);
+    let mut acc = BucketAccumulator::new();
+    let fb_tel = evaluate_site_corpus(
+        ("fb_test", "https://www.facebook.com/"),
+        (fb_html, ""),
+        fb_ext,
+        BTreeMap::new(),
+        "offline_fixture".to_string(),
+        &mut acc,
+    );
+    assert_eq!((fb_tel.external_total, fb_tel.external_fetched, fb_tel.external_iso_ok), (6, 3, 3));
+    assert_eq!((fb_tel.tab_seq_total, fb_tel.tab_seq_ok), (3, 3));
+
+    let mixed_html = concat!(
+        r#"<script src="data:text/html,%3Cb%3Ebad%3C%2Fb%3E"></script>"#,
+        r#"<script src="data:application/json,%7B%7D"></script>"#,
+        r#"<script src="javascript:alert(1)"></script>"#,
+        r#"<script src="../escape.js"></script>"#,
+        r#"<script src="./secret.js?k=tok_123"></script>"#,
+        r#"<script src="./studio.bundle.js"></script>"#,
+        r#"<script src="data:text/javascript,var%20d1%20%3D%2010%3B"></script>"#,
+        r#"<script src="data:text/javascript,var%20d2%20%3D%2020%3B"></script>"#,
+        r#"<script src="data:text/javascript,var%20d3%20%3D%2030%3B"></script>"#,
+    );
+    let mixed_parsed = parse_html5(mixed_html);
+    let mut mixed_calls: Vec<String> = Vec::new();
+    let mixed_ext = collect_external_scripts_capped(
+        "https://blindlabs.ai/developers/",
+        &mixed_parsed.script_tags,
+        |u| {
+            mixed_calls.push(u.to_string());
+            Ok("var studio_ok = 1;".to_string())
+        },
+    );
+    assert_eq!(mixed_calls, vec!["https://blindlabs.ai/developers/studio.bundle.js".to_string()]);
+    assert_eq!(mixed_ext.len(), MAX_EXT_PER_SITE);
+    let mixed_tel = evaluate_site_corpus(
+        ("mixed_test", "https://blindlabs.ai/developers/"),
+        (mixed_html, ""),
+        mixed_ext,
+        BTreeMap::new(),
+        "offline_fixture".to_string(),
+        &mut acc,
+    );
+    assert_eq!((mixed_tel.external_fetched, mixed_tel.external_iso_ok), (3, 3));
+    assert_eq!((mixed_tel.tab_seq_total, mixed_tel.tab_seq_ok), (3, 3));
+}
+
+#[test]
+fn external_non_js_mime_and_raw_json_gating_preserve_signal2() {
+    let json_payload = r#"{"country":"US","state":"TX","stateName":"Texas","continent":"NA"}"#;
+    let html_payload = "<!DOCTYPE html><html><body>soft 404</body></html>";
+    let mut raw_vm = RegVm::new(telemetry_policy());
+    assert!(
+        raw_vm.eval_ts(json_payload).is_err(),
+        "raw JSON object must fail JS parse if not gated"
+    );
+    assert!(!is_allowed_external_script_mime("application/json; charset=utf-8"));
+    assert!(!is_allowed_external_script_mime("application/ld+json"));
+    assert!(!is_allowed_external_script_mime("text/html"));
+    assert!(is_allowed_external_script_mime("text/javascript; charset=utf-8"));
+    assert!(is_allowed_external_script_mime("application/javascript"));
+    assert!(is_strict_json_object_payload(json_payload));
+    assert!(is_non_js_external_payload(html_payload));
+    assert!(!is_strict_json_object_payload("{ var jsBlock = 1; }"));
+    assert!(!is_strict_json_object_payload("{ foo: bar(); }"));
+    assert!(!is_strict_json_object_payload("{\"k\":1}; window.x = 2;"));
+
+    let gitlab_like_html = concat!(
+        r#"<script id="geo" src="https://geolocation.onetrust.com/cookieconsentpub/v1/geo/location/geofeed" type="text/javascript"></script>"#,
+        r#"<script src="/assets/data.js"></script>"#,
+        r#"<script src="/assets/boot.js"></script>"#,
+        r#"<script src="/assets/evil_proto.js"></script>"#,
+    );
+    let parsed = parse_html5(gitlab_like_html);
+    let gated = collect_external_scripts_mime_capped("https://about.gitlab.com/", &parsed.script_tags, |u| {
+        if u.contains("geofeed") {
+            Ok((None, json_payload.to_string()))
+        } else if u.ends_with("/data.js") {
+            Ok((Some("application/json; charset=utf-8".to_string()), "var shadowed = 1;".to_string()))
+        } else if u.ends_with("/boot.js") {
+            Ok((Some("text/javascript; charset=utf-8".to_string()), "var boot_ok = 1;".to_string()))
+        } else {
+            Ok((Some("application/javascript".to_string()), "Object.prototype.pwn = 1;".to_string()))
+        }
+    });
+    assert!(!gated.contains_key("https://geolocation.onetrust.com/cookieconsentpub/v1/geo/location/geofeed"));
+    assert!(!gated.contains_key("https://about.gitlab.com/assets/data.js"));
+    assert_eq!(gated.get("https://about.gitlab.com/assets/boot.js").map(String::as_str), Some("var boot_ok = 1;"));
+    assert!(gated.contains_key("https://about.gitlab.com/assets/evil_proto.js"));
+
+    let mut acc = BucketAccumulator::new();
+    let (seq_ok, seq_tot, seq_non_sec, seq_sec) = eval_site_sequential_traps(
+        "gitlab_mime_gate",
+        "https://about.gitlab.com/",
+        gitlab_like_html,
+        &gated,
+        &mut acc,
+    );
+    assert_eq!((seq_ok, seq_tot, seq_non_sec, seq_sec), (1, 2, 0, 1));
+    assert_ne!(
+        seq_non_sec,
+        1,
+        "counterfactual: ungated geofeed raw JSON causes 1 K1-Parse Colon trap whereas gated produces 0"
+    );
+}
+
+#[test]
 fn live_top10_global_web_telemetry_oracle() {
     if env::var("BLINDBROWSER_TELEMETRY").ok().as_deref() != Some("1") {
         return;
@@ -1134,4 +1552,344 @@ fn live_top10_global_web_telemetry_oracle() {
     fs::write(&md_path, &md).expect("write telemetry md");
     println!("{md}");
     println!("ARTIFACTS: json={json_path} md={md_path}");
+}
+
+const TOP100_CORPUS: &[(&str, &str, &str)] = &[
+    ("google", "search", "https://www.google.com/"),
+    ("bing", "search", "https://www.bing.com/"),
+    ("duckduckgo", "search", "https://duckduckgo.com/"),
+    ("yahoo", "search", "https://www.yahoo.com/"),
+    ("brave_search", "search", "https://search.brave.com/"),
+    ("ecosia", "search", "https://www.ecosia.org/"),
+    ("startpage", "search", "https://www.startpage.com/"),
+    ("yandex", "search", "https://yandex.com/"),
+    ("baidu", "search", "https://www.baidu.com/"),
+    ("naver", "search", "https://www.naver.com/"),
+    ("facebook", "social", "https://www.facebook.com/"),
+    ("instagram", "social", "https://www.instagram.com/"),
+    ("x", "social", "https://x.com/"),
+    ("reddit", "social", "https://www.reddit.com/"),
+    ("linkedin", "social", "https://www.linkedin.com/"),
+    ("pinterest", "social", "https://www.pinterest.com/"),
+    ("tumblr", "social", "https://www.tumblr.com/"),
+    ("discord", "social", "https://discord.com/"),
+    ("hackernews", "social", "https://news.ycombinator.com/"),
+    ("mastodon", "social", "https://mastodon.social/"),
+    ("youtube", "video", "https://www.youtube.com/"),
+    ("twitch", "video", "https://www.twitch.tv/"),
+    ("vimeo", "video", "https://vimeo.com/"),
+    ("dailymotion", "video", "https://www.dailymotion.com/"),
+    ("netflix", "video", "https://www.netflix.com/"),
+    ("spotify", "video", "https://open.spotify.com/"),
+    ("soundcloud", "video", "https://soundcloud.com/"),
+    ("tiktok", "video", "https://www.tiktok.com/"),
+    ("imdb", "video", "https://www.imdb.com/"),
+    ("rottentomatoes", "video", "https://www.rottentomatoes.com/"),
+    ("bbc", "news", "https://www.bbc.com/"),
+    ("cnn", "news", "https://www.cnn.com/"),
+    ("nytimes", "news", "https://www.nytimes.com/"),
+    ("theguardian", "news", "https://www.theguardian.com/"),
+    ("reuters", "news", "https://www.reuters.com/"),
+    ("apnews", "news", "https://apnews.com/"),
+    ("npr", "news", "https://www.npr.org/"),
+    ("bloomberg", "news", "https://www.bloomberg.com/"),
+    ("forbes", "news", "https://www.forbes.com/"),
+    ("techcrunch", "news", "https://techcrunch.com/"),
+    ("github", "dev", "https://github.com/"),
+    ("gitlab", "dev", "https://gitlab.com/"),
+    ("stackoverflow", "dev", "https://stackoverflow.com/"),
+    ("npmjs", "dev", "https://www.npmjs.com/"),
+    ("crates_io", "dev", "https://crates.io/"),
+    ("pypi", "dev", "https://pypi.org/"),
+    ("rust_lang", "dev", "https://www.rust-lang.org/"),
+    ("python_org", "dev", "https://www.python.org/"),
+    ("nodejs", "dev", "https://nodejs.org/"),
+    ("codepen", "dev", "https://codepen.io/"),
+    ("wikipedia", "docs", "https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+    ("mdn", "docs", "https://developer.mozilla.org/en-US/"),
+    ("docs_rs", "docs", "https://docs.rs/"),
+    ("ms_learn", "docs", "https://learn.microsoft.com/en-us/"),
+    ("react_dev", "docs", "https://react.dev/"),
+    ("vuejs", "docs", "https://vuejs.org/"),
+    ("archlinux", "docs", "https://archlinux.org/"),
+    ("kernel_org", "docs", "https://www.kernel.org/"),
+    ("w3_org", "docs", "https://www.w3.org/"),
+    ("arxiv", "docs", "https://arxiv.org/"),
+    ("amazon", "commerce", "https://www.amazon.com/"),
+    ("ebay", "commerce", "https://www.ebay.com/"),
+    ("walmart", "commerce", "https://www.walmart.com/"),
+    ("etsy", "commerce", "https://www.etsy.com/"),
+    ("shopify", "commerce", "https://www.shopify.com/"),
+    ("target", "commerce", "https://www.target.com/"),
+    ("bestbuy", "commerce", "https://www.bestbuy.com/"),
+    ("apple", "commerce", "https://www.apple.com/"),
+    ("craigslist", "commerce", "https://www.craigslist.org/"),
+    ("booking", "commerce", "https://www.booking.com/"),
+    ("openai", "ai", "https://openai.com/"),
+    ("anthropic", "ai", "https://www.anthropic.com/"),
+    ("huggingface", "ai", "https://huggingface.co/"),
+    ("deepmind", "ai", "https://deepmind.google/"),
+    ("perplexity", "ai", "https://www.perplexity.ai/"),
+    ("mistral", "ai", "https://mistral.ai/"),
+    ("cohere", "ai", "https://cohere.com/"),
+    ("kaggle", "ai", "https://www.kaggle.com/"),
+    ("pytorch", "ai", "https://pytorch.org/"),
+    ("blindlabs", "ai", "https://blindlabs.ai/"),
+    ("aws", "cloud", "https://aws.amazon.com/"),
+    ("gcloud", "cloud", "https://cloud.google.com/"),
+    ("azure", "cloud", "https://azure.microsoft.com/"),
+    ("cloudflare", "cloud", "https://www.cloudflare.com/"),
+    ("vercel", "cloud", "https://vercel.com/"),
+    ("netlify", "cloud", "https://www.netlify.com/"),
+    ("digitalocean", "cloud", "https://www.digitalocean.com/"),
+    ("hetzner", "cloud", "https://www.hetzner.com/"),
+    ("oracle", "cloud", "https://www.oracle.com/"),
+    ("ibm", "cloud", "https://www.ibm.com/"),
+    ("paypal", "finance", "https://www.paypal.com/"),
+    ("stripe", "finance", "https://stripe.com/"),
+    ("coinbase", "finance", "https://www.coinbase.com/"),
+    ("yahoo_finance", "finance", "https://finance.yahoo.com/"),
+    ("tradingview", "finance", "https://www.tradingview.com/"),
+    ("wise", "finance", "https://wise.com/"),
+    ("notion", "finance", "https://www.notion.so/"),
+    ("figma", "finance", "https://www.figma.com/"),
+    ("trello", "finance", "https://trello.com/"),
+    ("dropbox", "finance", "https://www.dropbox.com/"),
+];
+
+fn is_signal2_tag_block(missing_op: &str) -> bool {
+    missing_op == "disallowed element tag: script"
+        || missing_op == "disallowed element tag: iframe"
+        || missing_op == "disallowed element tag: style"
+}
+
+fn eval_site_sequential_traps(
+    site_id: &str,
+    url: &str,
+    html: &str,
+    ext_map: &BTreeMap<String, String>,
+    acc: &mut BucketAccumulator,
+) -> (usize, usize, usize, usize) {
+    let parsed = parse_html5(html);
+    let mut seq_doc = parsed.clone();
+    let mut seq_vm = RegVm::new(telemetry_policy());
+    seq_vm.set_page_url(url);
+    let empty_fetch = Arc::new(BTreeMap::<String, String>::new());
+    let fr = Arc::clone(&empty_fetch);
+    seq_vm.set_fetch_hook(Some(FetchHook::new(move |u: &str| {
+        fr.get(u).cloned().ok_or_else(|| format!("unfetched:{u}"))
+    })));
+    let mut seen_ext = BTreeSet::new();
+    let (mut ok, mut tot, mut non_sec, mut sec) = (0usize, 0usize, 0usize, 0usize);
+    for tag in &parsed.script_tags {
+        let src = match tag {
+            ScriptTag::Inline(s) => s.as_str(),
+            ScriptTag::External(u) => {
+                let r = resolve_script_url(url, u);
+                if !seen_ext.insert(r.clone()) {
+                    continue;
+                }
+                match ext_map.get(&r) {
+                    Some(b) => b.as_str(),
+                    None => continue,
+                }
+            }
+        };
+        tot = tot.saturating_add(1);
+        match seq_vm.eval_ts_with_doc(src, Some(&mut seq_doc)) {
+            Ok(_) => ok = ok.saturating_add(1),
+            Err(trap) => {
+                let (k, op) = classify_trap(&trap);
+                if k == "K5-Security" || is_signal2_tag_block(&op) {
+                    sec = sec.saturating_add(1);
+                    acc.record("K5-Security", op, site_id);
+                } else {
+                    non_sec = non_sec.saturating_add(1);
+                    acc.record(k, op, site_id);
+                }
+            }
+        }
+    }
+    (ok, tot, non_sec, sec)
+}
+
+#[test]
+fn offline_top100_corpus_gate_and_pareto_invariants() {
+    assert_eq!(TOP100_CORPUS.len(), 100, "Top-100 corpus must contain 100 sites");
+    let mut ids = BTreeSet::new();
+    let mut urls = BTreeSet::new();
+    let mut cats: BTreeMap<&str, usize> = BTreeMap::new();
+    for &(id, cat, url) in TOP100_CORPUS {
+        assert!(id.is_ascii() && cat.is_ascii() && url.is_ascii());
+        assert!(url.starts_with("https://"), "corpus must use https: {url}");
+        assert!(ids.insert(id), "duplicate site id: {id}");
+        assert!(urls.insert(url), "duplicate site url: {url}");
+        *cats.entry(cat).or_insert(0) += 1;
+    }
+    assert_eq!(cats.len(), 10, "expected 10 site categories");
+    assert!(cats.values().all(|&n| n == 10), "expected 10 sites per category: {cats:?}");
+
+    let wave1_specs = vec![
+        SiteSpec {
+            id: "top100_parse_vm",
+            url: "https://example.org/",
+            offline_html: concat!(
+                "<!doctype html><html><body><div id='app'>boot</div>",
+                "<script><!-- legacy html comment\n",
+                "var e = Math.random; var f = function e(n) { return n <= 1 ? 1 : n * e(n - 1); };\n",
+                "let i = 0; let pre = i++; let dot = 1..toString();\n",
+                "const obj = { v: 7, read(k) { return this.v + k; } };\n",
+                "const out = [f(4), pre, i, dot, obj['read'](5)].join(':');\n",
+                "</script>",
+                "<script>const el = document.getElementById('app'); el.toggleAttribute('data-ok');\n",
+                "const u = new URL('/path', location); const buf = new Uint8Array(4); crypto.getRandomValues(buf);\n",
+                "el.textContent = (el instanceof EventTarget && el instanceof Node && el instanceof Element) + ':' + el.hasAttribute('data-ok') + ':' + u.pathname;\n",
+                "</script></body></html>",
+            ),
+            offline_css: "#app{color:#0f172a;}",
+            offline_scripts: &[],
+            offline_fetches: &[],
+        },
+        SiteSpec {
+            id: "top100_signal2_lock",
+            url: "https://secure.example.org/",
+            offline_html: concat!(
+                "<!doctype html><html><body><div id='sec'>ok</div>",
+                "<script>document.createElement('script');</script>",
+                "<script>document.createElement('iframe');</script>",
+                "<script>Element.prototype.polluted = 1;</script>",
+                "<script>import('https://evil.example/x.js');</script>",
+                "</body></html>",
+            ),
+            offline_css: "#sec{color:#111111;}",
+            offline_scripts: &[],
+            offline_fetches: &[],
+        },
+    ];
+    let sb_wave1 = run_offline_scoreboard(&wave1_specs[..1]);
+    assert_eq!(sb_wave1.total_non_sec_traps, 0, "Wave-1 Pareto laws must pass: {sb_wave1:?}");
+    assert_eq!(sb_wave1.passed_scripts_seq, 2);
+
+    let mut acc_sec = BucketAccumulator::new();
+    let (_, tot_sec, non_sec_cnt, sec_cnt) = eval_site_sequential_traps(
+        "top100_signal2_lock",
+        "https://secure.example.org/",
+        wave1_specs[1].offline_html,
+        &BTreeMap::new(),
+        &mut acc_sec,
+    );
+    assert_eq!((tot_sec, non_sec_cnt, sec_cnt), (4, 0, 4), "all 4 Signal-2 vectors must fail closed");
+    let sb_sec = run_offline_scoreboard(&wave1_specs);
+    let delta = compare_waves(&sb_sec, &sb_wave1);
+    assert!(delta.contracted_strictly, "Wave-1 must contract strictly over failing wave");
+}
+
+#[test]
+fn live_top100_global_web_telemetry_gate() {
+    if env::var("BLINDBROWSER_TOP100").ok().as_deref() != Some("1") {
+        return;
+    }
+    use std::sync::Mutex;
+    let queue = Arc::new(Mutex::new(0usize));
+    let out_rows = Arc::new(Mutex::new(Vec::<(usize, SiteTelemetry, Vec<(&'static str, String)>)>::new()));
+    let mut workers = Vec::new();
+    for _ in 0..12 {
+        let q = Arc::clone(&queue);
+        let rows = Arc::clone(&out_rows);
+        workers.push(std::thread::spawn(move || loop {
+            let idx = {
+                let mut g = q.lock().expect("queue lock");
+                if *g >= TOP100_CORPUS.len() {
+                    break;
+                }
+                let cur = *g;
+                *g = g.saturating_add(1);
+                cur
+            };
+            let (id, _, url) = TOP100_CORPUS[idx];
+            let mut local_acc = BucketAccumulator::new();
+            let tel = match fetch_live_url("HTML", url, 4 * 1024 * 1024) {
+                Ok((eff_url, html)) => {
+                    let parsed = parse_html5(&html);
+                    let ext_map = collect_external_scripts_capped(&eff_url, &parsed.script_tags, |u| {
+                        fetch_live_url("JS", u, 1024 * 1024).map(|(_, body)| body)
+                    });
+                    let mut site_tel = evaluate_site_corpus(
+                        (id, &eff_url),
+                        (&html, ""),
+                        ext_map.clone(),
+                        BTreeMap::new(),
+                        "live_200".to_string(),
+                        &mut BucketAccumulator::new(),
+                    );
+                    let (seq_ok, seq_tot, seq_non_sec, seq_sec) =
+                        eval_site_sequential_traps(id, &eff_url, &html, &ext_map, &mut local_acc);
+                    site_tel.tab_seq_ok = seq_ok;
+                    site_tel.tab_seq_total = seq_tot;
+                    site_tel.traps_non_sec = seq_non_sec;
+                    site_tel.traps_security = seq_sec;
+                    site_tel
+                }
+                Err(err) => SiteTelemetry {
+                    site_id: id.to_string(),
+                    url: url.to_string(),
+                    fetch_status: sanitize_ascii(&err, 48),
+                    html_bytes: 0,
+                    inline_total: 0,
+                    inline_iso_ok: 0,
+                    external_total: 0,
+                    external_fetched: 0,
+                    external_iso_ok: 0,
+                    tab_seq_ok: 0,
+                    tab_seq_total: 0,
+                    traps_non_sec: 0,
+                    traps_security: 0,
+                    paint_cmds: 0,
+                    agent_nodes: 0,
+                    dom_nodes: 0,
+                    fuel_used: 0,
+                },
+            };
+            let site_buckets: Vec<(&'static str, String)> = local_acc
+                .into_sorted_buckets()
+                .into_iter()
+                .flat_map(|b| std::iter::repeat((b.kernel, b.missing_op)).take(b.hit_count))
+                .collect();
+            rows.lock().expect("rows lock").push((idx, tel, site_buckets));
+        }));
+    }
+    for w in workers {
+        w.join().expect("worker join");
+    }
+    let mut sorted = out_rows.lock().expect("rows lock").drain(..).collect::<Vec<_>>();
+    sorted.sort_by_key(|(idx, _, _)| *idx);
+    let mut acc = BucketAccumulator::new();
+    let mut sites = Vec::with_capacity(sorted.len());
+    for (_, tel, buckets) in sorted {
+        for (k, op) in buckets {
+            acc.record(k, op, &tel.site_id);
+        }
+        sites.push(tel);
+    }
+    let sb = finalize_scoreboard("live_top100", sites, acc);
+    let live_200 = sb.sites.iter().filter(|s| s.fetch_status == "live_200").count();
+    let non_sec_tot = sb.total_scripts_seq.saturating_sub(sb.total_sec_traps);
+    let permille = if non_sec_tot > 0 { (sb.passed_scripts_seq * 1000) / non_sec_tot } else { 0 };
+    let compile_hits = sb.kernel_totals.get("K1-Compile").copied().unwrap_or(0);
+    let parse_hits = sb.kernel_totals.get("K1-Parse").copied().unwrap_or(0);
+
+    let json = render_scoreboard_json(&sb);
+    let md = render_scoreboard_markdown(&sb);
+    assert!(json.is_ascii() && md.is_ascii(), "Top-100 artifacts must be 7-bit ASCII");
+    let prefix = env::var("BLINDBROWSER_TOP100_OUT")
+        .unwrap_or_else(|_| "/tmp/blindbrowser_top100_scoreboard".to_string());
+    fs::write(format!("{prefix}.json"), &json).expect("write top100 json");
+    fs::write(format!("{prefix}.md"), &md).expect("write top100 md");
+
+    assert!(live_200 >= 75, "expected >= 75 live_200 sites, got {live_200}");
+    assert!(sb.total_sec_traps >= 1, "expected live Signal-2 security enforcement");
+    assert_eq!(compile_hits, 0, "K1-Compile traps must be 0: {md}");
+    assert!(parse_hits <= 3, "K1-Parse traps exceeded 3: {parse_hits}");
+    assert!(permille >= 900, "Top-100 true non-sec permille {permille} < 900 ({}/{non_sec_tot})", sb.passed_scripts_seq);
+    println!("TOP100_GATE_OK live_200={live_200}/100 seq_non_sec={}/{non_sec_tot} ({permille} permille) sec_traps={}", sb.passed_scripts_seq, sb.total_sec_traps);
 }

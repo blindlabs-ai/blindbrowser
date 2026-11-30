@@ -19,6 +19,7 @@ pub fn parse_viewbox(raw: &str) -> Option<ViewBox> {
 }
 
 #[derive(Clone, Copy)]
+#[repr(C, align(64))]
 pub(crate) struct SvgCtx {
     pub(crate) vb: ViewBox,
     pub(crate) dst: RectU32,

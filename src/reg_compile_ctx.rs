@@ -5,16 +5,31 @@ use crate::reg_ast::RStmt;
 use crate::reg_bytecode::{
     CallSite, ClassSpec, Inst, PropSite, RegOp, RegProto, RegProtoCode, UpvalDesc,
 };
-use crate::reg_compiler::compile_stmt;
-use crate::zero_js_ast::{is_forbidden_prop, JsTrap};
+use crate::reg_compiler::compile_body_hoisted;
+use crate::zero_js_ast::JsTrap;
 use std::sync::Arc;
+
+pub(crate) const SPILL_REG_FLOOR: u8 = 128;
+pub(crate) const ENV_SPILL_REG: u8 = 249;
+
+#[derive(Clone, Debug)]
+pub(crate) enum LocalSlot {
+    Reg(u8),
+    Env(String),
+}
 
 #[derive(Clone)]
 pub(crate) struct LocalVar {
     pub name: String,
-    pub reg: u8,
+    pub slot: LocalSlot,
     pub is_const: bool,
     pub captured: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum UpvalAccess {
+    Direct(u8),
+    EnvProp { env_up: u8, key: String },
 }
 
 #[derive(Default)]
@@ -32,11 +47,16 @@ pub(crate) struct FuncBuilder {
     pub upvals: Vec<UpvalDesc>,
     pub locals: Vec<LocalVar>,
     pub scope_depth: usize,
+    pub reg_floor: u8,
     pub next_reg: u8,
+    pub env_reg: Option<u8>,
+    pub spill_seq: u32,
     pub loops: Vec<LoopCtx>,
     pub param_count: u8,
     pub is_async: bool,
+    pub is_arrow: bool,
     pub owner_class: Option<u32>,
+    pub wide_jumps: Vec<(usize, usize)>,
 }
 
 pub(crate) struct Compiler<'a> {
@@ -59,11 +79,11 @@ impl Compiler<'_> {
     }
 
     pub fn resolve_prop_name(&self, name: &str) -> Result<String, JsTrap> {
-        if name.starts_with('#') {
+        if let Some(priv_name) = name.strip_prefix("\x01priv:") {
             let cid = self
                 .enclosing_class()
-                .ok_or_else(|| JsTrap::ParseError(format!("private field outside class: {name}")))?;
-            Ok(format!("\x01p{cid}:{name}"))
+                .ok_or_else(|| JsTrap::ParseError(format!("private field outside class: {priv_name}")))?;
+            Ok(format!("\x01p{cid}:{priv_name}"))
         } else {
             Ok(name.to_string())
         }
@@ -73,19 +93,35 @@ impl Compiler<'_> {
         let mut fb = FuncBuilder {
             ops: Vec::new(), consts: Vec::new(), syms: Vec::new(), prop_sites: Vec::new(),
             call_sites: Vec::new(), upvals: Vec::new(), locals: Vec::new(), scope_depth: 0,
-            next_reg: 0, loops: Vec::new(), param_count, is_async, owner_class: None,
+            reg_floor: 0, next_reg: 0, env_reg: None, spill_seq: 0,
+            loops: Vec::new(), param_count, is_async, is_arrow: false, owner_class: None,
+            wide_jumps: Vec::new(),
         };
         if reserve_this {
             fb.locals.push(LocalVar {
-                name: "this".to_string(), reg: 0, is_const: true, captured: false,
+                name: "\x01this".to_string(),
+                slot: LocalSlot::Reg(0),
+                is_const: true,
+                captured: false,
             });
+            fb.reg_floor = 1;
             fb.next_reg = 1;
         }
         self.stack.push(fb);
     }
 
     pub fn pop_func(&mut self) -> Result<u32, JsTrap> {
-        let fb = self.stack.pop().ok_or_else(|| JsTrap::RuntimeError("compiler stack".to_string()))?;
+        let mut fb = self.stack.pop().ok_or_else(|| JsTrap::RuntimeError("compiler stack".to_string()))?;
+        if let Some(env_r) = fb.env_reg {
+            fb.ops.insert(0, Inst::abc(RegOp::NewObj, env_r, 0, 0));
+            for (wp, wt) in &mut fb.wide_jumps {
+                *wp = wp.saturating_add(1);
+                *wt = wt.saturating_add(1);
+            }
+        }
+        if !fb.wide_jumps.is_empty() {
+            resolve_wide_jumps(&mut fb.ops, &mut fb.wide_jumps)?;
+        }
         let id = self.proto_base.saturating_add(self.protos.len() as u32);
         let code = Arc::new(RegProtoCode {
             ops: fb.ops, consts: fb.consts, syms: fb.syms, call_sites: fb.call_sites,
@@ -102,7 +138,7 @@ impl Compiler<'_> {
 
     pub fn alloc_reg(&mut self) -> Result<u8, JsTrap> {
         let fb = self.cur()?;
-        if fb.next_reg >= 250 {
+        if fb.next_reg >= ENV_SPILL_REG {
             return Err(JsTrap::RuntimeError("register file overflow".to_string()));
         }
         let r = fb.next_reg;
@@ -110,11 +146,149 @@ impl Compiler<'_> {
         Ok(r)
     }
 
-    pub fn alloc_local(&mut self, name: &str, is_const: bool) -> Result<u8, JsTrap> {
-        let r = self.alloc_reg()?;
+    pub fn alloc_pinned_reg(&mut self) -> Result<u8, JsTrap> {
         let fb = self.cur()?;
-        fb.locals.push(LocalVar { name: name.to_string(), reg: r, is_const, captured: false });
+        if fb.reg_floor >= 248 {
+            return Err(JsTrap::RuntimeError("register file overflow".to_string()));
+        }
+        let r = fb.reg_floor;
+        fb.reg_floor = r.saturating_add(1);
+        fb.next_reg = fb.reg_floor;
         Ok(r)
+    }
+
+    pub fn pin_reg(&mut self, r: u8) -> Result<u8, JsTrap> {
+        let floor = self.cur()?.reg_floor;
+        if r < floor {
+            self.cur()?.next_reg = floor;
+            return Ok(r);
+        }
+        if floor >= 248 {
+            return Err(JsTrap::RuntimeError("register file overflow".to_string()));
+        }
+        if r != floor {
+            self.emit(Inst::abc(RegOp::Move, floor, r, 0));
+        }
+        let fb = self.cur()?;
+        fb.reg_floor = floor.saturating_add(1);
+        fb.next_reg = fb.reg_floor;
+        Ok(floor)
+    }
+
+    pub fn rewind_scratch(&mut self) {
+        if let Ok(fb) = self.cur() {
+            fb.next_reg = fb.reg_floor;
+        }
+    }
+
+    pub fn ensure_env_if_at_limit(&mut self) -> Result<(), JsTrap> {
+        let need = {
+            let fb = self.cur()?;
+            let spill_limit = SPILL_REG_FLOOR.max(fb.param_count.saturating_add(1));
+            fb.env_reg.is_none() && fb.reg_floor >= spill_limit
+        };
+        if need {
+            let _ = self.ensure_env_reg()?;
+        }
+        Ok(())
+    }
+
+    pub fn ensure_env_reg(&mut self) -> Result<u8, JsTrap> {
+        if let Some(r) = self.cur()?.env_reg {
+            return Ok(r);
+        }
+        self.cur()?.env_reg = Some(ENV_SPILL_REG);
+        Ok(ENV_SPILL_REG)
+    }
+
+    pub fn alloc_local_slot(&mut self, name: &str, is_const: bool) -> Result<LocalSlot, JsTrap> {
+        let (reg_floor, spill_limit) = {
+            let fb = self.cur()?;
+            (fb.reg_floor, SPILL_REG_FLOOR.max(fb.param_count.saturating_add(1)))
+        };
+        if reg_floor < spill_limit {
+            let r = self.alloc_pinned_reg()?;
+            let slot = LocalSlot::Reg(r);
+            let fb = self.cur()?;
+            fb.locals.push(LocalVar {
+                name: name.to_string(),
+                slot: slot.clone(),
+                is_const,
+                captured: false,
+            });
+            return Ok(slot);
+        }
+        let _ = self.ensure_env_reg()?;
+        let fb = self.cur()?;
+        let seq = fb.spill_seq;
+        fb.spill_seq = seq.saturating_add(1);
+        let key = format!("\x01v{seq}:{name}");
+        let slot = LocalSlot::Env(key);
+        fb.locals.push(LocalVar {
+            name: name.to_string(),
+            slot: slot.clone(),
+            is_const,
+            captured: false,
+        });
+        Ok(slot)
+    }
+
+    pub fn store_local_slot(&mut self, slot: &LocalSlot, val_r: u8) -> Result<(), JsTrap> {
+        match slot {
+            LocalSlot::Reg(r) => {
+                if *r != val_r {
+                    self.emit(Inst::abc(RegOp::Move, *r, val_r, 0));
+                }
+                Ok(())
+            }
+            LocalSlot::Env(key) => {
+                let env_r = self.ensure_env_reg()?;
+                let site = self.add_prop_site(key)?;
+                self.emit_set_prop(env_r, val_r, site);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn load_local_slot(&mut self, slot: &LocalSlot, hint: Option<u8>) -> Result<u8, JsTrap> {
+        match slot {
+            LocalSlot::Reg(r) => {
+                if let Some(d) = hint {
+                    if d != *r {
+                        self.emit(Inst::abc(RegOp::Move, d, *r, 0));
+                    }
+                    Ok(d)
+                } else {
+                    Ok(*r)
+                }
+            }
+            LocalSlot::Env(key) => {
+                let dst = if let Some(h) = hint { h } else { self.alloc_reg()? };
+                let env_r = self.ensure_env_reg()?;
+                let site = self.add_prop_site(key)?;
+                self.emit_get_prop(dst, env_r, site, false);
+                Ok(dst)
+            }
+        }
+    }
+
+    pub fn release_scope(&mut self, prev_locals: usize, prev_floor: u8) -> Result<(), JsTrap> {
+        let fb = self.cur()?;
+        let max_cap_floor = fb.locals.get(prev_locals..).map_or(0, |sl| {
+            sl.iter()
+                .filter(|l| l.captured)
+                .filter_map(|l| match l.slot {
+                    LocalSlot::Reg(r) => Some(r.saturating_add(1)),
+                    LocalSlot::Env(_) => None,
+                })
+                .max()
+                .unwrap_or(0)
+        });
+        fb.locals.truncate(prev_locals);
+        let next_floor = prev_floor.max(max_cap_floor);
+        fb.reg_floor = next_floor;
+        fb.next_reg = next_floor;
+        Ok(())
     }
 
     pub fn emit(&mut self, inst: Inst) {
@@ -176,12 +350,15 @@ impl Compiler<'_> {
     pub fn patch_jump_to(&mut self, pos: usize, target: usize) -> Result<(), JsTrap> {
         let fb = self.cur()?;
         let delta = (target as i32) - (pos as i32) - 1;
-        let sbx = i16::try_from(delta).map_err(|_| JsTrap::RuntimeError("jump overflow".to_string()))?;
-        if let Some(slot) = fb.ops.get_mut(pos) {
-            let a = slot.a() as u8;
-            if let Some(op) = RegOp::from_u8(slot.op_u8()) {
-                *slot = Inst::asbx(op, a, sbx);
+        if let Ok(sbx) = i16::try_from(delta) {
+            if let Some(slot) = fb.ops.get_mut(pos) {
+                let a = slot.a() as u8;
+                if let Some(op) = RegOp::from_u8(slot.op_u8()) {
+                    *slot = Inst::asbx(op, a, sbx);
+                }
             }
+        } else {
+            fb.wide_jumps.push((pos, target));
         }
         Ok(())
     }
@@ -215,9 +392,6 @@ impl Compiler<'_> {
 
     pub fn add_prop_site(&mut self, name: &str) -> Result<u16, JsTrap> {
         let resolved = self.resolve_prop_name(name)?;
-        if is_forbidden_prop(&resolved) {
-            return Err(JsTrap::PrototypePollutionBlocked);
-        }
         let sym = self.syms.intern(&resolved);
         let fb = self.cur()?;
         if fb.prop_sites.len() >= 128 {
@@ -232,9 +406,6 @@ impl Compiler<'_> {
 
     pub fn add_call_site(&mut self, name: &str, argc: u8, optional: bool) -> Result<u16, JsTrap> {
         let resolved = self.resolve_prop_name(name)?;
-        if is_forbidden_prop(&resolved) {
-            return Err(JsTrap::PrototypePollutionBlocked);
-        }
         let sym = self.syms.intern(&resolved);
         let fb = self.cur()?;
         if let Some(pos) = fb.call_sites.iter().position(|s| {
@@ -247,26 +418,78 @@ impl Compiler<'_> {
         u16::try_from(idx).map_err(|_| JsTrap::RuntimeError("call site overflow".to_string()))
     }
 
-    pub fn resolve_local(&self, func_idx: usize, name: &str) -> Option<(u8, bool)> {
+    pub fn resolve_local_slot(&self, func_idx: usize, name: &str) -> Option<(LocalSlot, bool)> {
         let fb = self.stack.get(func_idx)?;
-        fb.locals.iter().rev().find(|l| l.name == name).map(|l| (l.reg, l.is_const))
+        fb.locals.iter().rev().find(|l| l.name == name).map(|l| (l.slot.clone(), l.is_const))
     }
 
-    pub fn resolve_upval(&mut self, func_idx: usize, name: &str) -> Option<u8> {
+    pub fn resolve_upval_access(&mut self, func_idx: usize, name: &str) -> Option<UpvalAccess> {
         if func_idx == 0 {
             return None;
         }
         let parent = func_idx.saturating_sub(1);
-        if let Some((reg, _)) = self.resolve_local(parent, name) {
-            if let Some(pfb) = self.stack.get_mut(parent) {
-                if let Some(loc) = pfb.locals.iter_mut().rev().find(|l| l.name == name) {
-                    loc.captured = true;
+        if let Some((slot, _)) = self.resolve_local_slot(parent, name) {
+            match slot {
+                LocalSlot::Reg(reg) => {
+                    if let Some(pfb) = self.stack.get_mut(parent) {
+                        if let Some(loc) = pfb.locals.iter_mut().rev().find(|l| l.name == name) {
+                            loc.captured = true;
+                        }
+                    }
+                    return self.add_upval(func_idx, true, reg).map(UpvalAccess::Direct);
+                }
+                LocalSlot::Env(key) => {
+                    let env_r = self.stack.get(parent)?.env_reg?;
+                    if let Some(pfb) = self.stack.get_mut(parent) {
+                        if let Some(loc) = pfb.locals.iter_mut().rev().find(|l| l.name == name) {
+                            loc.captured = true;
+                        }
+                    }
+                    let env_up = self.add_upval(func_idx, true, env_r)?;
+                    return Some(UpvalAccess::EnvProp { env_up, key });
                 }
             }
-            return self.add_upval(func_idx, true, reg);
         }
-        let up = self.resolve_upval(parent, name)?;
-        self.add_upval(func_idx, false, up)
+        match self.resolve_upval_access(parent, name)? {
+            UpvalAccess::Direct(up) => self.add_upval(func_idx, false, up).map(UpvalAccess::Direct),
+            UpvalAccess::EnvProp { env_up, key } => {
+                let my_env_up = self.add_upval(func_idx, false, env_up)?;
+                Some(UpvalAccess::EnvProp { env_up: my_env_up, key })
+            }
+        }
+    }
+
+    pub fn load_upval_access(&mut self, acc: &UpvalAccess, dst: u8) -> Result<(), JsTrap> {
+        match acc {
+            UpvalAccess::Direct(up) => {
+                self.emit(Inst::abx(RegOp::LoadUpval, dst, u16::from(*up)));
+                Ok(())
+            }
+            UpvalAccess::EnvProp { env_up, key } => {
+                let site = self.add_prop_site(key)?;
+                self.emit(Inst::abx(RegOp::LoadUpval, dst, u16::from(*env_up)));
+                self.emit_get_prop(dst, dst, site, false);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn store_upval_access(&mut self, acc: &UpvalAccess, val_r: u8) -> Result<(), JsTrap> {
+        match acc {
+            UpvalAccess::Direct(up) => {
+                self.emit(Inst::abx(RegOp::StoreUpval, val_r, u16::from(*up)));
+                Ok(())
+            }
+            UpvalAccess::EnvProp { env_up, key } => {
+                let saved = self.cur()?.next_reg;
+                let env_tmp = self.alloc_reg()?;
+                let site = self.add_prop_site(key)?;
+                self.emit(Inst::abx(RegOp::LoadUpval, env_tmp, u16::from(*env_up)));
+                self.emit_set_prop(env_tmp, val_r, site);
+                self.cur()?.next_reg = saved;
+                Ok(())
+            }
+        }
     }
 
     fn add_upval(&mut self, func_idx: usize, is_local: bool, index: u8) -> Option<u8> {
@@ -291,6 +514,15 @@ impl Compiler<'_> {
         self.compile_method_body(params, body, is_async, None)
     }
 
+    pub fn compile_arrow_body(
+        &mut self,
+        params: &[String],
+        body: &[RStmt],
+        is_async: bool,
+    ) -> Result<u32, JsTrap> {
+        self.compile_body_inner(params, body, is_async, None, true)
+    }
+
     pub fn compile_method_body(
         &mut self,
         params: &[String],
@@ -298,21 +530,188 @@ impl Compiler<'_> {
         is_async: bool,
         owner_class: Option<u32>,
     ) -> Result<u32, JsTrap> {
-        self.push_func(params.len() as u8, is_async, true);
-        self.cur()?.owner_class = owner_class;
+        self.compile_body_inner(params, body, is_async, owner_class, false)
+    }
+
+    fn compile_body_inner(
+        &mut self,
+        params: &[String],
+        body: &[RStmt],
+        is_async: bool,
+        owner_class: Option<u32>,
+        is_arrow: bool,
+    ) -> Result<u32, JsTrap> {
+        self.push_func(params.len() as u8, is_async, !is_arrow);
+        let fb = self.cur()?;
+        fb.is_arrow = is_arrow;
+        fb.owner_class = owner_class;
+        if is_arrow {
+            fb.reg_floor = 1;
+            fb.next_reg = 1;
+        }
         for p in params {
-            let _ = self.alloc_local(p, false)?;
+            let _ = self.alloc_local_slot(p, false)?;
         }
-        for s in body {
-            let saved = self.cur()?.next_reg;
-            let _ = compile_stmt(self, s)?;
-            if matches!(s, RStmt::Expr(_)) {
-                self.cur()?.next_reg = saved;
-            }
-        }
+        compile_body_hoisted(self, body)?;
         let undef = self.alloc_reg()?;
         self.emit(Inst::abc(RegOp::LoadSpec, undef, 0, 0));
         self.emit(Inst::abc(RegOp::Return, undef, 0, 0));
         self.pop_func()
+    }
+}
+
+fn is_wide_op(op: RegOp) -> bool {
+    matches!(
+        op,
+        RegOp::GetPropICWide
+            | RegOp::SetPropICWide
+            | RegOp::GetPropOptWide
+            | RegOp::CallMethodWide
+            | RegOp::SuperMethodWide
+    )
+}
+
+fn is_rel_jump_op(op: RegOp) -> bool {
+    matches!(
+        op,
+        RegOp::Jump | RegOp::JumpIfFalse | RegOp::JumpIfTrue | RegOp::JumpIfNullish | RegOp::TryPush
+    )
+}
+
+fn patch_inst_sbx(ops: &mut [Inst], pos: usize, target: usize) -> bool {
+    let delta = (target as i32) - (pos as i32) - 1;
+    let Ok(sbx) = i16::try_from(delta) else {
+        return false;
+    };
+    if let Some(slot) = ops.get_mut(pos) {
+        let a = slot.a() as u8;
+        if let Some(op) = RegOp::from_u8(slot.op_u8()) {
+            *slot = Inst::asbx(op, a, sbx);
+        }
+    }
+    true
+}
+
+fn find_trampoline_mid(ops: &[Inst], raw_mid: usize) -> usize {
+    let mut wide_data = vec![false; ops.len().saturating_add(1)];
+    let mut skip = false;
+    for (pc, inst) in ops.iter().enumerate() {
+        if skip {
+            if let Some(slot) = wide_data.get_mut(pc) {
+                *slot = true;
+            }
+            skip = false;
+            continue;
+        }
+        if RegOp::from_u8(inst.op_u8()).is_some_and(is_wide_op) {
+            skip = true;
+        }
+    }
+    let mut mid = raw_mid.min(ops.len());
+    for _ in 0..8 {
+        if wide_data.get(mid).copied().unwrap_or(false) {
+            mid = mid.saturating_add(1);
+        }
+        let scan_end = mid.saturating_add(260).min(ops.len());
+        let mut bumped = false;
+        let mut pc = mid;
+        while pc < scan_end {
+            if !wide_data.get(pc).copied().unwrap_or(false) {
+                if let Some(inst) = ops.get(pc) {
+                    if RegOp::from_u8(inst.op_u8()) == Some(RegOp::ForLoopRange) {
+                        let span_start = pc.saturating_sub(usize::from(inst.c()));
+                        if span_start <= mid {
+                            mid = pc.saturating_add(1);
+                            bumped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            pc = pc.saturating_add(1);
+        }
+        if !bumped {
+            break;
+        }
+    }
+    mid.min(ops.len())
+}
+
+fn resolve_wide_jumps(
+    ops: &mut Vec<Inst>,
+    wide_jumps: &mut Vec<(usize, usize)>,
+) -> Result<(), JsTrap> {
+    for _ in 0..4096 {
+        let Some((pos, target)) = wide_jumps.pop() else {
+            return Ok(());
+        };
+        if patch_inst_sbx(ops, pos, target) {
+            continue;
+        }
+        let raw_mid = if target > pos {
+            pos.saturating_add(24000)
+        } else {
+            pos.saturating_sub(24000)
+        };
+        let mid = find_trampoline_mid(ops, raw_mid);
+        ops.splice(mid..mid, [Inst::asbx(RegOp::Jump, 0, 1), Inst::asbx(RegOp::Jump, 0, 0)]);
+
+        let mut promoted: Vec<(usize, usize)> = Vec::new();
+        let mut pc = 0usize;
+        while pc < ops.len() {
+            if pc == mid || pc == mid.saturating_add(1) {
+                pc = pc.saturating_add(1);
+                continue;
+            }
+            let inst = ops.get(pc).copied().unwrap_or(Inst(0));
+            let Some(op) = RegOp::from_u8(inst.op_u8()) else {
+                pc = pc.saturating_add(1);
+                continue;
+            };
+            if is_wide_op(op) {
+                pc = pc.saturating_add(2);
+                continue;
+            }
+            if is_rel_jump_op(op) {
+                let orig_pc = if pc < mid { pc } else { pc.saturating_sub(2) };
+                if orig_pc != pos && !wide_jumps.iter().any(|&(wp, _)| wp == orig_pc) {
+                    let orig_target = ((orig_pc as isize) + 1 + (inst.sbx() as isize)) as usize;
+                    let new_target = if orig_target >= mid {
+                        orig_target.saturating_add(2)
+                    } else {
+                        orig_target
+                    };
+                    if !patch_inst_sbx(ops, pc, new_target) {
+                        promoted.push((pc, new_target));
+                    }
+                }
+            }
+            pc = pc.saturating_add(1);
+        }
+
+        for (wp, wt) in wide_jumps.iter_mut() {
+            if *wp >= mid {
+                *wp = wp.saturating_add(2);
+            }
+            if *wt >= mid {
+                *wt = wt.saturating_add(2);
+            }
+        }
+        wide_jumps.extend(promoted);
+
+        let new_pos = if pos >= mid { pos.saturating_add(2) } else { pos };
+        let new_target = if target >= mid { target.saturating_add(2) } else { target };
+        let tramp = mid.saturating_add(1);
+        if !patch_inst_sbx(ops, new_pos, tramp) {
+            return Err(JsTrap::RuntimeError("jump overflow".to_string()));
+        }
+        if !patch_inst_sbx(ops, tramp, new_target) {
+            wide_jumps.push((tramp, new_target));
+        }
+    }
+    if wide_jumps.is_empty() {
+        Ok(())
+    } else {
+        Err(JsTrap::RuntimeError("jump overflow".to_string()))
     }
 }

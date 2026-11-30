@@ -1,5 +1,6 @@
 target/
 **/target/
+dist/
 *.wasm
 **/__pycache__/
 *.pyc

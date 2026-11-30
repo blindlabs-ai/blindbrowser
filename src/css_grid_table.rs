@@ -226,14 +226,17 @@ fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, fram
     let child_frame = frame.next_depth();
     let (mut cy, mut ix, mut lh) = (area.y, area.x, 0u32);
     for cid in children {
-        let cst = ctx.style(cid).clone();
-        if cst.display == DisplayV2::None { continue; }
-        if matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed) {
+        let (display, position, inline_flex) = {
+            let cst = ctx.style(cid);
+            (cst.display, cst.position, cst.inline_flex)
+        };
+        if display == DisplayV2::None { continue; }
+        if matches!(position, PositionV2::Absolute | PositionV2::Fixed) {
             layout_out_of_flow(ctx, cid, area, cb, frame);
             continue;
         }
         let (mw, mh) = measure_v2(ctx, cid, area.w, child_frame.depth);
-        if (matches!(cst.display, DisplayV2::Inline | DisplayV2::InlineBlock) || cst.inline_flex)
+        if (matches!(display, DisplayV2::Inline | DisplayV2::InlineBlock) || inline_flex)
             && ctx.doc.element(cid).is_some()
         {
             if ix > area.x && ix.saturating_add(mw) > area.x.saturating_add(area.w) {
@@ -265,7 +268,7 @@ pub(crate) fn layout_node(
     let Some(node) = ctx.doc.node(id) else { return 0 };
     let st = ctx.style(id).clone();
     match &node.kind {
-        NodeKind::Document => 0,
+        NodeKind::Document | NodeKind::Comment(_) => 0,
         NodeKind::Text(t) => {
             let mut paint_path = frame.stack.clone();
             paint_path.push((0, 0));
@@ -275,11 +278,11 @@ pub(crate) fn layout_node(
             let lines = wrap_text_lines_styled(t, st.font_size, st.font_bold, area.w, st.preserve_newlines, st.nowrap);
             let lead = st.line_height.saturating_sub(st.font_size) / 2;
             let mut ty = area.y;
-            for line in &lines {
-                let text = if use_ellipsis && text_width_px(line, st.font_size, st.font_bold) > area.w {
-                    truncate_text_ellipsis(line, st.font_size, st.font_bold, area.w)
+            for line in lines {
+                let text = if use_ellipsis && text_width_px(&line, st.font_size, st.font_bold) > area.w {
+                    truncate_text_ellipsis(&line, st.font_size, st.font_bold, area.w)
                 } else {
-                    line.clone()
+                    line
                 };
                 let lw = text_width_px(&text, st.font_size, st.font_bold);
                 let tx = match st.text_align {

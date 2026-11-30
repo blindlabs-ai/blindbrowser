@@ -165,6 +165,110 @@ pub fn measure_text(text: &str, font_size: u32, max_w: u32) -> (u32, u32) {
     (cap, lines.saturating_mul(line_height(font_size)))
 }
 
+struct NodeMeasureFrame<'a> {
+    st: ComputedStyle,
+    tag: &'a str,
+    children: &'a [NodeId],
+    idx: usize,
+    avail_w: u32,
+    depth: usize,
+    h_pad: u32,
+    v_pad: u32,
+    box_w: u32,
+    inner_w: u32,
+    content_w: u32,
+    content_h: u32,
+    visible_count: u32,
+}
+
+fn measure_leaf_or_push<'a>(
+    doc: &'a Document,
+    id: NodeId,
+    parent_style: &ComputedStyle,
+    rules: &[CssRule],
+    avail_w: u32,
+    depth: usize,
+) -> Result<(u32, u32, ComputedStyle), NodeMeasureFrame<'a>> {
+    if depth > 48 {
+        return Ok((0, 0, *parent_style));
+    }
+    let Some(node) = doc.node(id) else {
+        return Ok((0, 0, *parent_style));
+    };
+    match &node.kind {
+        NodeKind::Document => Ok((avail_w, 0, *parent_style)),
+        NodeKind::Comment(_) => Ok((0, 0, *parent_style)),
+        NodeKind::Text(t) => {
+            let (tw, th) = measure_text(t, parent_style.font_size, avail_w);
+            Ok((tw, th, *parent_style))
+        }
+        NodeKind::Element(el) => {
+            let st = compute_style(el, parent_style, rules);
+            if st.display == Display::None {
+                return Ok((0, 0, st));
+            }
+            let h_pad = st.padding.left.saturating_add(st.padding.right);
+            let v_pad = st.padding.top.saturating_add(st.padding.bottom);
+            let h_mar = st.margin.left.saturating_add(st.margin.right);
+            let box_w = st.width.unwrap_or_else(|| avail_w.saturating_sub(h_mar));
+            let inner_w = box_w.saturating_sub(h_pad);
+            if el.tag == "input" || el.tag == "textarea" {
+                return Ok((st.width.unwrap_or(220), st.height.unwrap_or(30), st));
+            }
+            Err(NodeMeasureFrame {
+                st,
+                tag: el.tag.as_str(),
+                children: node.children.as_slice(),
+                idx: 0,
+                avail_w,
+                depth,
+                h_pad,
+                v_pad,
+                box_w,
+                inner_w,
+                content_w: 0,
+                content_h: 0,
+                visible_count: 0,
+            })
+        }
+    }
+}
+
+fn apply_node_child(frame: &mut NodeMeasureFrame<'_>, cw: u32, ch: u32, cst: ComputedStyle) {
+    frame.idx = frame.idx.saturating_add(1);
+    if cst.display == Display::None || (cw == 0 && ch == 0) {
+        return;
+    }
+    let cm_w = cw.saturating_add(cst.margin.left).saturating_add(cst.margin.right);
+    let cm_h = ch.saturating_add(cst.margin.top).saturating_add(cst.margin.bottom);
+    if frame.st.display == Display::Flex && frame.st.flex_direction == FlexDir::Row {
+        if frame.visible_count > 0 {
+            frame.content_w = frame.content_w.saturating_add(frame.st.gap);
+        }
+        frame.content_w = frame.content_w.saturating_add(cm_w);
+        frame.content_h = frame.content_h.max(cm_h);
+    } else {
+        if frame.st.display == Display::Flex && frame.visible_count > 0 {
+            frame.content_h = frame.content_h.saturating_add(frame.st.gap);
+        }
+        frame.content_w = frame.content_w.max(cm_w);
+        frame.content_h = frame.content_h.saturating_add(cm_h);
+    }
+    frame.visible_count = frame.visible_count.saturating_add(1);
+}
+
+fn finish_node_frame(frame: NodeMeasureFrame<'_>) -> (u32, u32, ComputedStyle) {
+    let final_w = if let Some(explicit_w) = frame.st.width {
+        explicit_w
+    } else if frame.tag == "button" || frame.tag == "a" || frame.tag == "span" {
+        frame.content_w.saturating_add(frame.h_pad).min(frame.avail_w)
+    } else {
+        frame.box_w
+    };
+    let final_h = frame.st.height.unwrap_or_else(|| frame.content_h.saturating_add(frame.v_pad));
+    (final_w, final_h, frame.st)
+}
+
 pub fn measure_node(
     doc: &Document,
     id: NodeId,
@@ -173,66 +277,31 @@ pub fn measure_node(
     avail_w: u32,
     depth: usize,
 ) -> (u32, u32, ComputedStyle) {
-    if depth > 48 {
-        return (0, 0, *parent_style);
-    }
-    let Some(node) = doc.node(id) else {
-        return (0, 0, *parent_style);
-    };
-    match &node.kind {
-        NodeKind::Document => (avail_w, 0, *parent_style),
-        NodeKind::Text(t) => {
-            let (tw, th) = measure_text(t, parent_style.font_size, avail_w);
-            (tw, th, *parent_style)
+    let mut stack: Vec<NodeMeasureFrame<'_>> = Vec::new();
+    let mut pending: Option<(NodeId, ComputedStyle, u32, usize)> =
+        Some((id, *parent_style, avail_w, depth));
+    let mut child_res: Option<(u32, u32, ComputedStyle)> = None;
+    loop {
+        if let Some((nid, pstyle, naw, nd)) = pending.take() {
+            match measure_leaf_or_push(doc, nid, &pstyle, rules, naw, nd) {
+                Ok(res) => child_res = Some(res),
+                Err(frame) => stack.push(frame),
+            }
+            continue;
         }
-        NodeKind::Element(el) => {
-            let st = compute_style(el, parent_style, rules);
-            if st.display == Display::None {
-                return (0, 0, st);
-            }
-            let h_pad = st.padding.left.saturating_add(st.padding.right);
-            let v_pad = st.padding.top.saturating_add(st.padding.bottom);
-            let h_mar = st.margin.left.saturating_add(st.margin.right);
-            let box_w = st.width.unwrap_or_else(|| avail_w.saturating_sub(h_mar));
-            let inner_w = box_w.saturating_sub(h_pad);
-            if el.tag == "input" || el.tag == "textarea" {
-                return (st.width.unwrap_or(220), st.height.unwrap_or(30), st);
-            }
-            let mut content_w: u32 = 0;
-            let mut content_h: u32 = 0;
-            let mut visible_count: u32 = 0;
-            for &cid in &node.children {
-                let (cw, ch, cst) =
-                    measure_node(doc, cid, &st, rules, inner_w, depth.saturating_add(1));
-                if cst.display == Display::None || (cw == 0 && ch == 0) {
-                    continue;
-                }
-                let cm_w = cw.saturating_add(cst.margin.left).saturating_add(cst.margin.right);
-                let cm_h = ch.saturating_add(cst.margin.top).saturating_add(cst.margin.bottom);
-                if st.display == Display::Flex && st.flex_direction == FlexDir::Row {
-                    if visible_count > 0 {
-                        content_w = content_w.saturating_add(st.gap);
-                    }
-                    content_w = content_w.saturating_add(cm_w);
-                    content_h = content_h.max(cm_h);
-                } else {
-                    if st.display == Display::Flex && visible_count > 0 {
-                        content_h = content_h.saturating_add(st.gap);
-                    }
-                    content_w = content_w.max(cm_w);
-                    content_h = content_h.saturating_add(cm_h);
-                }
-                visible_count = visible_count.saturating_add(1);
-            }
-            let final_w = if let Some(explicit_w) = st.width {
-                explicit_w
-            } else if el.tag == "button" || el.tag == "a" || el.tag == "span" {
-                content_w.saturating_add(h_pad).min(avail_w)
-            } else {
-                box_w
-            };
-            let final_h = st.height.unwrap_or_else(|| content_h.saturating_add(v_pad));
-            (final_w, final_h, st)
+        let Some(frame) = stack.last_mut() else {
+            return child_res.unwrap_or((0, 0, *parent_style));
+        };
+        if let Some((cw, ch, cst)) = child_res.take() {
+            apply_node_child(frame, cw, ch, cst);
         }
+        if let Some(&cid) = frame.children.get(frame.idx) {
+            pending = Some((cid, frame.st, frame.inner_w, frame.depth.saturating_add(1)));
+            continue;
+        }
+        let Some(done) = stack.pop() else {
+            return (0, 0, *parent_style);
+        };
+        child_res = Some(finish_node_frame(done));
     }
 }

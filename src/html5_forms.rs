@@ -22,37 +22,41 @@ pub struct FormModel {
 }
 
 pub(crate) fn sync_form_controls(doc: &mut Document) {
+    let mut kids_buf: Vec<NodeId> = Vec::new();
     for id in 0..doc.nodes.len() {
-        let Some(tag) = doc.element(id).map(|e| e.tag.clone()) else {
-            continue;
-        };
-        if tag == "textarea" && doc.get_value(id).unwrap_or("").is_empty() {
+        let is_textarea = doc.element(id).is_some_and(|e| e.tag == "textarea");
+        if is_textarea && doc.get_value(id).unwrap_or("").is_empty() {
             let txt = doc.text_content(id);
             if !txt.is_empty() {
                 let _ = doc.set_value(id, &txt);
             }
-        } else if tag == "select" {
-            let kids = doc.node(id).map(|n| n.children.clone()).unwrap_or_default();
-            let (mut chosen, mut first_opt) = (None, None);
-            for cid in kids {
+            continue;
+        }
+        let is_select = doc.element(id).is_some_and(|e| e.tag == "select");
+        if is_select {
+            kids_buf.clear();
+            if let Some(n) = doc.node(id) {
+                kids_buf.extend_from_slice(&n.children);
+            }
+            let (mut chosen, mut first_opt): (Option<NodeId>, Option<NodeId>) = (None, None);
+            for &cid in &kids_buf {
                 let Some(cel) = doc.element(cid).filter(|e| e.tag == "option") else {
                     continue;
                 };
-                let val = if !cel.value.is_empty() {
-                    cel.value.clone()
-                } else {
-                    doc.text_content(cid).trim().to_string()
-                };
                 if first_opt.is_none() {
-                    first_opt = Some(val.clone());
+                    first_opt = Some(cid);
                 }
                 if cel.attrs.iter().any(|a| a.name == "selected") {
-                    chosen = Some(val);
+                    chosen = Some(cid);
                     break;
                 }
             }
-            if let Some(v) = chosen.or(first_opt) {
-                let _ = doc.set_value(id, &v);
+            if let Some(opt_id) = chosen.or(first_opt) {
+                let val = match doc.element(opt_id) {
+                    Some(cel) if !cel.value.is_empty() => cel.value.clone(),
+                    _ => doc.text_content(opt_id).trim().to_string(),
+                };
+                let _ = doc.set_value(id, &val);
             }
         }
     }
@@ -68,7 +72,7 @@ pub fn extract_forms(doc: &Document) -> Vec<FormModel> {
             continue;
         }
         let mut fields = Vec::new();
-        collect_form_fields(doc, node.id, &mut fields, 0);
+        collect_form_fields(doc, node.id, &mut fields);
         out.push(FormModel {
             form_id: node.id,
             action: doc.get_attr(node.id, "action").unwrap_or("").to_string(),
@@ -79,14 +83,18 @@ pub fn extract_forms(doc: &Document) -> Vec<FormModel> {
     out
 }
 
-fn collect_form_fields(doc: &Document, id: NodeId, out: &mut Vec<FormField>, depth: usize) {
-    if depth > 48 {
-        return;
-    }
-    let Some(node) = doc.node(id) else {
+fn collect_form_fields(doc: &Document, root: NodeId, out: &mut Vec<FormField>) {
+    let Some(root_node) = doc.node(root) else {
         return;
     };
-    for &cid in &node.children {
+    let mut stack: Vec<(&[NodeId], usize)> = Vec::new();
+    stack.push((root_node.children.as_slice(), 0));
+    while let Some((children, idx)) = stack.last_mut() {
+        let Some(&cid) = children.get(*idx) else {
+            stack.pop();
+            continue;
+        };
+        *idx = idx.saturating_add(1);
         if let Some(el) = doc.element(cid) {
             if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
                 out.push(FormField {
@@ -99,7 +107,13 @@ fn collect_form_fields(doc: &Document, id: NodeId, out: &mut Vec<FormField>, dep
                     disabled: el.attrs.iter().any(|a| a.name == "disabled"),
                 });
             }
-            collect_form_fields(doc, cid, out, depth.saturating_add(1));
+            if stack.len() <= 48 {
+                if let Some(cnode) = doc.node(cid) {
+                    if !cnode.children.is_empty() {
+                        stack.push((cnode.children.as_slice(), 0));
+                    }
+                }
+            }
         }
     }
 }

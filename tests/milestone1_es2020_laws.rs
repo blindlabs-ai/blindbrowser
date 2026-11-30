@@ -358,3 +358,133 @@ fetch("/api/cards.json")
     assert_eq!(blocked_calls.load(Ordering::Acquire), 0);
     assert!(rep_allow.blocked_traps.iter().any(|t| matches!(t, JsTrap::EgressBlocked(_))));
 }
+
+#[test]
+fn class_static_extends_es5_ctor_bound_error_and_signal2_traps() {
+    let mut vm = RegVm::new(JsPolicy::default());
+    let res = vm
+        .eval_ts(r#"
+class Base {
+  static tag = "BASE";
+  static greet(x) { return this.tag + ":" + x; }
+  static shadow() { return "base_s"; }
+}
+class Sub extends Base {
+  static shadow() { return "sub_s"; }
+}
+const tear = Sub.greet;
+const inst = new Sub();
+const ns = {
+  BaseFn: function(v) { this.v = v; }
+};
+ns.BaseFn.prototype.read = function() { return "es5:" + this.v; };
+class FromEs5 extends ns.BaseFn {
+  constructor(v, extra) { super(v); this.extra = extra; }
+}
+const e5 = new FromEs5(7, "ok");
+
+class MyErr extends Error {
+  constructor(m, code) { super(m); this.code = code; }
+}
+const err = new MyErr("boom", 503);
+
+class BoundBase {
+  constructor(a, b) { this.sum = a + b; }
+}
+const BoundCtor = BoundBase.bind(null, 10);
+class FromBound extends BoundCtor {
+  constructor(b) { super(b); }
+}
+const eb = new FromBound(32);
+
+const fnCtx = { val: 99 };
+function readVal(k) { return this.val + k; }
+const boundByApply = readVal.call.apply(readVal.bind, [readVal, fnCtx]);
+
+[
+  Sub.tag,
+  Sub.shadow(),
+  tear("hi"),
+  String(inst.m === undefined),
+  String(inst.constructor === Sub),
+  e5.read() + "/" + e5.extra,
+  String(e5 instanceof ns.BaseFn && e5 instanceof FromEs5),
+  err.name + ":" + err.message + ":" + err.code + ":" + (err instanceof Error),
+  String(eb.sum),
+  String(boundByApply(1)),
+  new Date(1970, 1, 1).toUTCString()
+].join("|")
+"#)
+        .expect("class static, extends es5/Error/bound, and Date.toUTCString");
+    assert_eq!(
+        vm.word_to_jsval(res),
+        JsVal::Str("BASE|sub_s|undefined:hi|true|true|es5:7/ok|true|Error:boom:503:true|42|100|Sun, 01 Feb 1970 00:00:00 GMT".to_string())
+    );
+
+    // Signal-2 immutable prototype and __proto__ mutation traps
+    for trap_src in [
+        "class C {} C.__proto__ = {};",
+        "Error.prototype.polluted = 1;",
+        "class D extends Error {} D.prototype; Error.prototype.x = 2;",
+    ] {
+        let mut trap_vm = RegVm::new(JsPolicy::default());
+        assert_eq!(
+            trap_vm.eval_ts(trap_src),
+            Err(JsTrap::PrototypePollutionBlocked),
+            "must block Signal-2 mutation: {trap_src}"
+        );
+    }
+}
+
+#[test]
+fn elem_method_tearoff_expando_shadow_and_async_rejection_contract() {
+    let mut doc = blindbrowser::parse_html5("<!doctype html><html><body><div id='b'>hi</div></body></html>");
+    let mut vm = RegVm::new(JsPolicy::default());
+    let out = vm
+        .eval_ts_with_doc(
+            r#"
+const el = document.getElementById("b");
+let hits = 0;
+const tBefore = typeof el.addEventListener;
+if (el.addEventListener) {
+  el.addEventListener("click", () => { hits += 1; });
+}
+const detached = el.addEventListener;
+detached("click", () => { hits += 10; });
+el.dispatchEvent("click");
+
+el.addEventListener = 42;
+const shadowed = el.addEventListener;
+
+let asyncCaught = "";
+async function failSoft() {
+  throw Error("enum_soft");
+}
+failSoft().catch((e) => { asyncCaught = e.message; });
+
+tBefore + "|" + hits + "|" + shadowed
+"#,
+            Some(&mut doc),
+        )
+        .expect("elem tearoff + async rejection");
+    let caught_w = vm
+        .eval_ts_with_doc("asyncCaught", Some(&mut doc))
+        .expect("read asyncCaught after microtask drain");
+    assert_eq!(vm.word_to_jsval(out), JsVal::Str("function|11|42".to_string()));
+    assert_eq!(vm.word_to_jsval(caught_w), JsVal::Str("enum_soft".to_string()));
+
+    let mut sec_vm = RegVm::new(JsPolicy::default());
+    assert_eq!(
+        sec_vm.eval_ts_with_doc(
+            r#"const el = document.getElementById("b"); el.__proto__ = {};"#,
+            Some(&mut doc),
+        ),
+        Err(JsTrap::PrototypePollutionBlocked)
+    );
+    let mut fuel_vm = RegVm::new(JsPolicy { max_fuel: 200, ..JsPolicy::default() });
+    assert_eq!(
+        fuel_vm.eval_ts("async function spin() { while (true) {} } spin();"),
+        Err(JsTrap::FuelExhausted)
+    );
+}
+

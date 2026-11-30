@@ -107,11 +107,21 @@ impl Canvas2dContext {
     }
 
     pub fn arc(&mut self, cx: f32, cy: f32, radius: f32, start_angle: f32, end_angle: f32) {
-        let (r, span) = (radius.max(0.0), end_angle - start_angle);
-        for s in 0..=24usize {
-            let ang = start_angle + span * ((s as f32) / 24.0);
-            self.line_to(cx + r * ang.cos(), cy + r * ang.sin());
+        let mut pts = [(0.0f32, 0.0f32); 25];
+        arc_points_25(
+            self.origin_x as f32,
+            self.origin_y as f32,
+            cx,
+            cy,
+            radius.max(0.0),
+            start_angle,
+            end_angle - start_angle,
+            &mut pts,
+        );
+        if self.subpath_start.is_none() {
+            self.subpath_start = Some(pts[0]);
         }
+        self.path.extend_from_slice(&pts);
     }
 
     pub fn fill(&mut self) {
@@ -140,5 +150,27 @@ impl Canvas2dContext {
 
     fn local_rect(&self, x: f32, y: f32, w: f32, h: f32) -> RectU32 {
         mk_rect(x + self.origin_x as f32, y + self.origin_y as f32, w, h)
+    }
+}
+
+fn arc_points_25(
+    ox: f32,
+    oy: f32,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start_angle: f32,
+    span: f32,
+    pts: &mut [(f32, f32); 25],
+) {
+    let d_ang = span * (1.0f32 / 24.0);
+    let (dc, ds) = (d_ang.cos(), d_ang.sin());
+    let (mut vx, mut vy) = (r * start_angle.cos(), r * start_angle.sin());
+    for slot in pts.iter_mut() {
+        *slot = (ox + cx + vx, oy + cy + vy);
+        let nx = vx * dc - vy * ds;
+        let ny = vx * ds + vy * dc;
+        vx = nx;
+        vy = ny;
     }
 }

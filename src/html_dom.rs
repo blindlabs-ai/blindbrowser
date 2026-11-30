@@ -13,7 +13,7 @@ pub use crate::html_dom::dom_shadow::{
     ShadowMode, WhenDefinedStatus, MAX_DOM_DEPTH, MAX_DOM_NODES,
 };
 pub use crate::html_parse::parse_html_sanitized;
-use crate::html_query::{matches_ancestors, matches_simple_selector};
+use crate::html_query::{matches_ancestors, matches_simple_selector, split_selector_groups};
 use crate::zero_js_ast::JsTrap;
 
 pub type NodeId = usize;
@@ -39,6 +39,7 @@ pub enum NodeKind {
     Document,
     Element(ElementData),
     Text(String),
+    Comment(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +67,16 @@ pub enum ScriptTag {
     External(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectorPred<'a> { Css(&'a str), Tag(&'a str), Class(&'a str) }
+
+pub fn event_prop_to_type(prop: &str) -> Option<&'static str> {
+    match prop {
+        "onload" => Some("load"), "onerror" => Some("error"),
+        "onclick" => Some("click"), "oninput" => Some("input"), _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
     pub nodes: Vec<DomNode>,
@@ -80,6 +91,7 @@ pub struct Document {
     pub event_listeners: Vec<DomEventListener>,
     pub dirty_mask: DirtyMask,
     pub dom_epoch: u64,
+    pub dirty_gen: u64,
     next_listener_id: u64,
 }
 
@@ -106,7 +118,16 @@ impl Document {
             event_listeners: Vec::new(),
             dirty_mask: DirtyMask::NONE,
             dom_epoch: 0,
+            dirty_gen: 0,
             next_listener_id: 1,
+        }
+    }
+
+    pub fn mark_dirty(&mut self, mask: DirtyMask) {
+        if !mask.is_empty() {
+            self.dirty_mask = self.dirty_mask.union(mask);
+            self.dom_epoch = self.dom_epoch.saturating_add(1);
+            self.dirty_gen = self.dirty_gen.saturating_add(1);
         }
     }
 
@@ -117,14 +138,14 @@ impl Document {
     pub fn element(&self, id: NodeId) -> Option<&ElementData> {
         match &self.nodes.get(id)?.kind {
             NodeKind::Element(el) => Some(el),
-            NodeKind::Document | NodeKind::Text(_) => None,
+            NodeKind::Document | NodeKind::Text(_) | NodeKind::Comment(_) => None,
         }
     }
 
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut ElementData> {
         match &mut self.nodes.get_mut(id)?.kind {
             NodeKind::Element(el) => Some(el),
-            NodeKind::Document | NodeKind::Text(_) => None,
+            NodeKind::Document | NodeKind::Text(_) | NodeKind::Comment(_) => None,
         }
     }
 
@@ -161,6 +182,49 @@ impl Document {
             node_role: DomNodeRole::Normal,
         });
         id
+    }
+
+    pub fn create_comment(&mut self, data: &str) -> NodeId {
+        let id = self.nodes.len();
+        self.nodes.push(DomNode {
+            id,
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Comment(data.to_string()),
+            shadow_root: None,
+            assigned_slot: None,
+            node_role: DomNodeRole::Normal,
+        });
+        id
+    }
+
+    pub fn is_comment(&self, id: NodeId) -> bool {
+        matches!(self.node(id).map(|n| &n.kind), Some(NodeKind::Comment(_)))
+    }
+
+    pub fn comment_data(&self, id: NodeId) -> Option<&str> {
+        match &self.node(id)?.kind {
+            NodeKind::Comment(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn set_comment_data(&mut self, id: NodeId, data: &str) -> bool {
+        self.is_comment(id) && self.set_text_content(id, data)
+    }
+
+    pub fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let pid = self.node(id)?.parent?;
+        let children = &self.node(pid)?.children;
+        let pos = children.iter().position(|&c| c == id)?;
+        pos.checked_sub(1).and_then(|i| children.get(i)).copied()
+    }
+
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let pid = self.node(id)?.parent?;
+        let children = &self.node(pid)?.children;
+        let pos = children.iter().position(|&c| c == id)?;
+        children.get(pos.saturating_add(1)).copied()
     }
 
     pub fn create_document_fragment(&mut self) -> NodeId {
@@ -224,11 +288,7 @@ impl Document {
             hnode.shadow_root = Some(sr_id);
         }
         assign_slots(self, host);
-        self.dirty_mask = self
-            .dirty_mask
-            .union(DirtyMask::SLOTS)
-            .union(DirtyMask::LAYOUT);
-        self.dom_epoch = self.dom_epoch.saturating_add(1);
+        self.mark_dirty(DirtyMask::SLOTS.union(DirtyMask::LAYOUT));
         Ok(sr_id)
     }
 
@@ -395,37 +455,37 @@ impl Document {
         })
     }
 
-    pub fn query_selector(&self, selector: &str) -> Option<NodeId> {
-        let parts: Vec<&str> = selector.split_whitespace().collect();
-        let last = *parts.last()?;
-        for node in &self.nodes {
-            if matches_simple_selector(self, node.id, last)
-                && matches_ancestors(self, node.id, &parts)
-            {
-                return Some(node.id);
-            }
-        }
-        None
-    }
-
-    pub fn query_selector_all(&self, selector: &str) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        for sub in selector.split(',') {
-            let parts: Vec<&str> = sub.split_whitespace().collect();
-            let Some(&last) = parts.last() else {
-                continue;
+    pub fn match_subtree(&self, root: NodeId, pred: SelectorPred<'_>, first_only: bool) -> Vec<NodeId> {
+        let Some(root_node) = self.node(root) else { return Vec::new(); };
+        let (css, tag, cls) = match pred {
+            SelectorPred::Css(s) => (split_selector_groups(s), "", Vec::new()),
+            SelectorPred::Tag(t) => (Vec::new(), t.trim(), Vec::new()),
+            SelectorPred::Class(c) => (Vec::new(), "", c.split_whitespace().collect()),
+        };
+        if css.is_empty() && tag.is_empty() && cls.is_empty() { return Vec::new(); }
+        let (mut out, mut stack, mut visited) = (Vec::new(), root_node.children.iter().rev().copied().collect::<Vec<_>>(), 0usize);
+        while let Some(nid) = stack.pop() {
+            if visited >= MAX_DOM_NODES { break; }
+            visited = visited.saturating_add(1);
+            let ok = match pred {
+                SelectorPred::Css(_) => css.iter().any(|p| p.last().is_some_and(|&l| matches_simple_selector(self, nid, l) && matches_ancestors(self, nid, p))),
+                SelectorPred::Tag(_) => self.element(nid).is_some_and(|e| tag == "*" || e.tag.eq_ignore_ascii_case(tag)),
+                SelectorPred::Class(_) => self.element(nid).is_some_and(|e| cls.iter().all(|w| e.classes.iter().any(|c| c == w))),
             };
-            for node in &self.nodes {
-                if matches_simple_selector(self, node.id, last)
-                    && matches_ancestors(self, node.id, &parts)
-                    && !out.contains(&node.id)
-                {
-                    out.push(node.id);
-                }
-            }
+            if ok { out.push(nid); if first_only { return out; } }
+            if let Some(node) = self.node(nid) { stack.extend(node.children.iter().rev().copied()); }
         }
         out
     }
+
+    pub fn query_selector(&self, selector: &str) -> Option<NodeId> { self.query_selector_in(self.root, selector) }
+    pub fn query_selector_all(&self, selector: &str) -> Vec<NodeId> { self.query_selector_all_in(self.root, selector) }
+    pub fn query_selector_in(&self, root: NodeId, selector: &str) -> Option<NodeId> { self.match_subtree(root, SelectorPred::Css(selector), true).into_iter().next() }
+    pub fn query_selector_all_in(&self, root: NodeId, selector: &str) -> Vec<NodeId> { self.match_subtree(root, SelectorPred::Css(selector), false) }
+    pub fn get_elements_by_tag_name(&self, tag: &str) -> Vec<NodeId> { self.get_elements_by_tag_name_in(self.root, tag) }
+    pub fn get_elements_by_tag_name_in(&self, root: NodeId, tag: &str) -> Vec<NodeId> { self.match_subtree(root, SelectorPred::Tag(tag), false) }
+    pub fn get_elements_by_class_name(&self, classes: &str) -> Vec<NodeId> { self.get_elements_by_class_name_in(self.root, classes) }
+    pub fn get_elements_by_class_name_in(&self, root: NodeId, classes: &str) -> Vec<NodeId> { self.match_subtree(root, SelectorPred::Class(classes), false) }
 
     pub fn set_text_content(&mut self, id: NodeId, text: &str) -> bool {
         if id >= self.nodes.len() {
@@ -596,6 +656,7 @@ impl Document {
         } else {
             self.styles.extend(parsed.styles.iter().cloned());
         }
+        if !parsed.styles.is_empty() { self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT)); }
         let existing: Vec<NodeId> = self
             .node(id)
             .map(|n| n.children.clone())
@@ -680,6 +741,11 @@ impl Document {
         };
         match &node.kind {
             NodeKind::Text(t) => out.push_str(t),
+            NodeKind::Comment(c) => {
+                out.push_str("<!--");
+                out.push_str(c);
+                out.push_str("-->");
+            }
             NodeKind::Document => {
                 for &cid in &node.children {
                     self.serialize_node_html(cid, depth.saturating_add(1), out);
@@ -785,6 +851,14 @@ impl Document {
         let before = self.event_listeners.len();
         self.event_listeners.retain(|l| l.id != listener_id);
         self.event_listeners.len() != before
+    }
+
+    pub fn set_inline_event_handler(&mut self, node_id: NodeId, prop: &str, handler_tag: Option<&str>) -> bool {
+        let Some(ev) = event_prop_to_type(prop) else { return false; };
+        if node_id >= self.nodes.len() { return false; }
+        self.event_listeners.retain(|l| !(l.node_id == node_id && l.event_type == ev && l.handler_tag.starts_with("prop:")));
+        if let Some(tag) = handler_tag { let _ = self.add_event_listener(node_id, ev, false, false, &format!("prop:{tag}")); }
+        true
     }
 
     pub fn dispatch_event_with<F>(&mut self, event: &mut DomEvent, mut invoke: F) -> EventDispatchResult

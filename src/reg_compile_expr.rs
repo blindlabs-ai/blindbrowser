@@ -3,9 +3,12 @@
 use crate::nanbox::JsWord;
 use crate::reg_ast::{RExpr, RUnOp, TplAst};
 use crate::reg_bytecode::{Inst, RegOp};
-use crate::reg_compile_ctx::Compiler;
-use crate::reg_compile_ops::{compile_assign, compile_binary, compile_call};
-use crate::zero_js_ast::{is_forbidden_global, is_forbidden_prop, JsTrap};
+use crate::reg_compile_ctx::{Compiler, LocalSlot, LocalVar};
+use crate::reg_compile_ops::{
+    compile_assign, compile_binary, compile_call, compile_opt_chain, compile_opt_delete,
+    compile_update, has_opt_step,
+};
+use crate::zero_js_ast::{is_forbidden_global, JsTrap};
 
 pub(crate) fn compile_expr(
     c: &mut Compiler<'_>,
@@ -52,7 +55,20 @@ pub(crate) fn compile_expr(
         RExpr::Template(parts) => compile_template(c, parts, hint),
         RExpr::This => {
             let dst = dst_or_alloc(c, hint)?;
-            c.emit(Inst::abc(RegOp::Move, dst, 0, 0));
+            if c.cur()?.is_arrow {
+                let fi = c.stack.len().saturating_sub(1);
+                if let Some(acc) = c.resolve_upval_access(fi, "\x01this") {
+                    c.load_upval_access(&acc, dst)?;
+                } else {
+                    let sym = c.add_sym("globalThis")?;
+                    c.emit(Inst::abx(RegOp::LoadGlobal, dst, sym));
+                }
+            } else if c.stack.len() == 1 {
+                let sym = c.add_sym("globalThis")?;
+                c.emit(Inst::abx(RegOp::LoadGlobal, dst, sym));
+            } else {
+                c.emit(Inst::abc(RegOp::Move, dst, 0, 0));
+            }
             Ok(dst)
         }
         RExpr::Ident(name) => {
@@ -60,18 +76,12 @@ pub(crate) fn compile_expr(
                 return Err(JsTrap::DynamicCodeForbidden);
             }
             let fi = c.stack.len().saturating_sub(1);
-            if let Some((reg, _)) = c.resolve_local(fi, name) {
-                if let Some(d) = hint {
-                    if d != reg {
-                        c.emit(Inst::abc(RegOp::Move, d, reg, 0));
-                    }
-                    return Ok(d);
-                }
-                return Ok(reg);
+            if let Some((slot, _)) = c.resolve_local_slot(fi, name) {
+                return c.load_local_slot(&slot, hint);
             }
             let dst = dst_or_alloc(c, hint)?;
-            if let Some(up) = c.resolve_upval(fi, name) {
-                c.emit(Inst::abx(RegOp::LoadUpval, dst, u16::from(up)));
+            if let Some(acc) = c.resolve_upval_access(fi, name) {
+                c.load_upval_access(&acc, dst)?;
                 return Ok(dst);
             }
             if name == "arguments" && c.stack.len() > 1 {
@@ -84,7 +94,8 @@ pub(crate) fn compile_expr(
         }
         RExpr::Array(items) => {
             let dst = dst_or_alloc(c, hint)?;
-            if items.len() <= 64 {
+            let cur_next = usize::from(c.cur()?.next_reg);
+            if items.len() <= 8 && cur_next.saturating_add(items.len()) < 216 {
                 let base = c.cur()?.next_reg;
                 for _ in items {
                     let _ = c.alloc_reg()?;
@@ -109,9 +120,6 @@ pub(crate) fn compile_expr(
             let dst = dst_or_alloc(c, hint)?;
             c.emit(Inst::abc(RegOp::NewObj, dst, 0, 0));
             for (k, v) in entries {
-                if is_forbidden_prop(k) {
-                    return Err(JsTrap::PrototypePollutionBlocked);
-                }
                 let saved = c.cur()?.next_reg;
                 let vr = compile_expr(c, v, None)?;
                 let site = c.add_prop_site(k)?;
@@ -120,9 +128,50 @@ pub(crate) fn compile_expr(
             }
             Ok(dst)
         }
-        RExpr::Func { params, body, is_async } => {
+        RExpr::Func { name, params, body, is_async, is_arrow } => {
             let dst = dst_or_alloc(c, hint)?;
-            let pid = c.compile_func_body(params, body, *is_async)?;
+            let self_name = if *is_arrow {
+                None
+            } else {
+                name.as_ref().filter(|fname| !params.iter().any(|p| p == *fname))
+            };
+            if let Some(fname) = self_name {
+                let had_env = c.cur()?.env_reg.is_some();
+                let env_r = c.ensure_env_reg()?;
+                let seq = {
+                    let fb = c.cur()?;
+                    let s = fb.spill_seq;
+                    fb.spill_seq = s.saturating_add(1);
+                    s
+                };
+                let nfe_key = format!("\x01nfe_{seq}_{fname}");
+                c.cur()?.locals.push(LocalVar {
+                    name: fname.clone(),
+                    slot: LocalSlot::Env(nfe_key.clone()),
+                    is_const: true,
+                    captured: false,
+                });
+                let res = c.compile_func_body(params, body, *is_async);
+                let was_captured = c.cur()
+                    .ok()
+                    .and_then(|fb| fb.locals.pop())
+                    .is_some_and(|lv| lv.captured);
+                let pid = res?;
+                if !was_captured && !had_env {
+                    c.cur()?.env_reg = None;
+                }
+                c.emit(Inst::abx(RegOp::MakeClosure, dst, pid as u16));
+                if was_captured {
+                    let site = c.add_prop_site(&nfe_key)?;
+                    c.emit_set_prop(env_r, dst, site);
+                }
+                return Ok(dst);
+            }
+            let pid = if *is_arrow {
+                c.compile_arrow_body(params, body, *is_async)?
+            } else {
+                c.compile_func_body(params, body, *is_async)?
+            };
             c.emit(Inst::abx(RegOp::MakeClosure, dst, pid as u16));
             Ok(dst)
         }
@@ -138,6 +187,7 @@ pub(crate) fn compile_expr(
                 }
                 RUnOp::Delete => compile_delete(c, expr, dst),
                 _ => {
+                    let saved = c.cur()?.next_reg;
                     let src = compile_expr(c, expr, None)?;
                     let rop = match op {
                         RUnOp::Neg => RegOp::Neg,
@@ -147,18 +197,24 @@ pub(crate) fn compile_expr(
                         RUnOp::Void | RUnOp::Delete => RegOp::Not,
                     };
                     c.emit(Inst::abc(rop, dst, src, 0));
+                    c.cur()?.next_reg = saved;
                     Ok(dst)
                 }
             }
         }
         RExpr::Await(inner) => {
             let dst = dst_or_alloc(c, hint)?;
+            let saved = c.cur()?.next_reg;
             let src = compile_expr(c, inner, None)?;
             c.emit(Inst::abc(RegOp::Await, dst, src, 0));
+            c.cur()?.next_reg = saved;
             Ok(dst)
         }
         RExpr::Binary { op, left, right } => compile_binary(c, *op, left, right, hint),
         RExpr::Seq(items) => {
+            if items.len() == 1 && has_opt_step(&items[0]) {
+                return compile_opt_chain(c, &items[0], hint);
+            }
             if items.is_empty() {
                 return emit_spec(c, hint, 0);
             }
@@ -176,30 +232,41 @@ pub(crate) fn compile_expr(
         }
         RExpr::Ternary { cond, then_e, else_e } => {
             let dst = dst_or_alloc(c, hint)?;
+            let saved = c.cur()?.next_reg;
             let cr = compile_expr(c, cond, None)?;
             let j_else = c.emit_jump(RegOp::JumpIfFalse, cr)?;
-            let _ = compile_expr(c, then_e, Some(dst))?;
+            c.cur()?.next_reg = saved;
+            compile_expr_into(c, then_e, dst)?;
             let j_end = c.emit_jump(RegOp::Jump, 0)?;
             c.patch_jump(j_else)?;
-            let _ = compile_expr(c, else_e, Some(dst))?;
+            c.cur()?.next_reg = saved;
+            compile_expr_into(c, else_e, dst)?;
             c.patch_jump(j_end)?;
+            c.cur()?.next_reg = saved;
             Ok(dst)
         }
         RExpr::Assign { target, value } => compile_assign(c, target, value, None, hint),
         RExpr::Compound { target, op, value } => compile_assign(c, target, value, Some(*op), hint),
+        RExpr::Update { target, is_inc, is_prefix } => {
+            compile_update(c, target, *is_inc, *is_prefix, hint)
+        }
         RExpr::Prop { obj, prop, optional } => {
             let dst = dst_or_alloc(c, hint)?;
+            let saved = c.cur()?.next_reg;
             let or = compile_expr(c, obj, None)?;
             let site = c.add_prop_site(prop)?;
             c.emit_get_prop(dst, or, site, *optional);
+            c.cur()?.next_reg = saved;
             Ok(dst)
         }
         RExpr::Index { obj, idx, optional } => {
             let dst = dst_or_alloc(c, hint)?;
+            let saved = c.cur()?.next_reg;
             let or = compile_expr(c, obj, None)?;
             let ir = compile_expr(c, idx, None)?;
             let rop = if *optional { RegOp::GetIndexOpt } else { RegOp::GetIndex };
             c.emit(Inst::abc(rop, dst, or, ir));
+            c.cur()?.next_reg = saved;
             Ok(dst)
         }
         RExpr::Call { callee, args, optional } => compile_call(c, callee, args, *optional, hint),
@@ -251,11 +318,11 @@ pub(crate) fn compile_expr(
 fn compile_delete(c: &mut Compiler<'_>, expr: &RExpr, dst: u8) -> Result<u8, JsTrap> {
     let saved = c.cur()?.next_reg;
     match expr {
+        RExpr::Seq(items) if items.len() == 1 && has_opt_step(&items[0]) => {
+            return compile_opt_delete(c, &items[0], dst);
+        }
         RExpr::Prop { obj, prop, .. } => {
             let resolved = c.resolve_prop_name(prop)?;
-            if is_forbidden_prop(&resolved) {
-                return Err(JsTrap::PrototypePollutionBlocked);
-            }
             let or = compile_expr(c, obj, None)?;
             let kr = c.alloc_reg()?;
             let kk = c.add_str_const(&resolved)?;

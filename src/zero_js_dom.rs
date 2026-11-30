@@ -157,12 +157,21 @@ fn loose_eq(a: &JsVal, b: &JsVal) -> bool {
     }
 }
 
+pub fn url_has_path_smuggling(url: &str) -> bool {
+    let path_part = url.trim().split(['?', '#']).next().unwrap_or("");
+    if path_part.contains("..") {
+        return true;
+    }
+    let lower = path_part.to_ascii_lowercase();
+    lower.contains("%2e%2e") || lower.contains("%2e.") || lower.contains(".%2e")
+}
+
 pub fn check_egress_url(url: &str, net: &NetCapability) -> Result<String, JsTrap> {
     let trimmed = url.trim();
     if trimmed.contains("tok_") || trimmed.to_ascii_lowercase().contains("tok_") {
         return Err(JsTrap::EgressBlocked(format!("secret_prefix:{trimmed}")));
     }
-    if trimmed.contains("..") || trimmed.contains("%2e%2e") || trimmed.to_ascii_lowercase().contains("%2e%2e") {
+    if url_has_path_smuggling(trimmed) {
         return Err(JsTrap::EgressBlocked(format!("path_smuggling:{trimmed}")));
     }
     let rest = trimmed

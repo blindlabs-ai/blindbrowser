@@ -4,7 +4,7 @@ use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, SymId};
 use crate::reg_bytecode::{Inst, RegOp, RegProtoCode};
 use crate::reg_vm::{NativeFn, RegVm};
-use crate::zero_js_ast::{is_forbidden_global, is_forbidden_prop, JsTrap};
+use crate::zero_js_ast::{is_forbidden_global, JsTrap};
 
 pub(crate) struct FrameExec<'a> {
     pub proto_id: u32,
@@ -18,11 +18,157 @@ pub(crate) struct FrameExec<'a> {
 }
 
 impl RegVm {
+    #[inline]
+    fn is_non_prim(w: JsWord) -> bool {
+        !w.is_nullish() && !w.is_number() && w != JsWord::TRUE && w != JsWord::FALSE && w.as_str_id().is_none()
+    }
+
+    fn find_custom_obj_method(&self, oid: u32, name: &str) -> Option<JsWord> {
+        let sym = self.syms.get(name)?;
+        let mut cur = Some(oid);
+        for _ in 0..16 {
+            let id = cur?;
+            let o = self.objects.get(id as usize)?;
+            if o.sealed_proto {
+                return None;
+            }
+            if let Some(slot) = self.shapes.lookup(o.shape, sym) {
+                return o.slots.get(usize::from(slot)).copied();
+            }
+            cur = o.proto;
+        }
+        None
+    }
+
+    fn to_primitive_add(&mut self, w: JsWord, mut doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
+        if !Self::is_non_prim(w) {
+            return Ok(w);
+        }
+        if let Some(oid) = w.as_obj_id() {
+            let is_date = self
+                .syms
+                .get("__date_ms")
+                .and_then(|s| self.objects.get(oid as usize).and_then(|o| self.shapes.lookup(o.shape, s)))
+                .is_some();
+            if is_date {
+                let s = self.call_word_or_to_string(w, doc)?;
+                return Ok(s);
+            }
+            if let Some(f) = self.find_custom_obj_method(oid, "valueOf") {
+                if self.is_callable_word(f) {
+                    let res = self.call_word(f, w, &[], doc.as_deref_mut())?;
+                    if !Self::is_non_prim(res) {
+                        return Ok(res);
+                    }
+                }
+            }
+            if let Some(f) = self.find_custom_obj_method(oid, "toString") {
+                if self.is_callable_word(f) {
+                    let res = self.call_word(f, w, &[], doc)?;
+                    if !Self::is_non_prim(res) {
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+        Ok(self.alloc_str(self.format_word(w)))
+    }
+
+    fn call_word_or_to_string(&mut self, w: JsWord, doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
+        let sym = self.syms.intern("toString");
+        match self.call_method_sym(w, sym, &[], doc) {
+            Ok(v) if !Self::is_non_prim(v) => Ok(v),
+            _ => Ok(self.alloc_str(self.format_word(w))),
+        }
+    }
+
+    fn format_thrown_word(&self, exc: JsWord) -> String {
+        if let Some(oid) = exc.as_obj_id() {
+            let name = self.get_obj_prop_by_name(oid, "name").and_then(|w| w.as_str_id()).and_then(|sid| self.strings.get(sid as usize)).cloned();
+            let msg = self.get_obj_prop_by_name(oid, "message").map(|w| self.format_word(w));
+            match (name, msg) {
+                (Some(n), Some(m)) if !n.is_empty() && !m.is_empty() => return format!("{n}: {m}"),
+                (Some(n), _) if !n.is_empty() => return n,
+                (None, Some(m)) if !m.is_empty() => return format!("Error: {m}"),
+                _ => {}
+            }
+        }
+        self.format_word(exc)
+    }
+
+    fn is_nonneg_int_index(&self, idx: JsWord) -> bool {
+        if let Some(i) = idx.as_int() {
+            return i >= 0;
+        }
+        if let Some(n) = idx.as_f64() {
+            return n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < (u32::MAX as f64);
+        }
+        idx.as_str_id()
+            .and_then(|sid| self.strings.get(sid as usize))
+            .is_some_and(|s| s.parse::<usize>().is_ok())
+    }
+
+    fn accessor_oid_for_key(&self, obj: JsWord, idx: JsWord) -> Option<u32> {
+        if self.accessors.is_empty() || self.is_nonneg_int_index(idx) {
+            return None;
+        }
+        obj.as_obj_id().or_else(|| self.get_callable_props_oid(obj))
+    }
+
+    fn get_index_accessor_or_word(
+        &mut self,
+        obj: JsWord,
+        idx: JsWord,
+        opt: bool,
+        mut doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        if opt && obj.is_nullish() {
+            return Ok(JsWord::UNDEFINED);
+        }
+        if !self.proxy_targets.is_empty() && obj.as_obj_id().is_some_and(|oid| self.proxy_targets.contains_key(&oid)) {
+            let k = self.format_word(idx);
+            return self.proxy_get_prop_depth(obj.as_obj_id().unwrap_or(0), &k, obj, doc, 0);
+        }
+        if let Some(oid) = self.accessor_oid_for_key(obj, idx) {
+            let k = self.format_word(idx);
+            self.check_prop_read_guard(obj, &k)?;
+            let sym = self.syms.intern(&k);
+            if let Some(v) = self.try_get_accessor_prop(obj, oid, sym, doc.as_deref_mut())? {
+                return Ok(v);
+            }
+        }
+        self.get_index_word(obj, idx, opt, doc.as_deref())
+    }
+
+    fn set_index_accessor_or_word(
+        &mut self,
+        obj: JsWord,
+        idx: JsWord,
+        val: JsWord,
+        mut doc: Option<&mut Document>,
+    ) -> Result<(), JsTrap> {
+        if !self.proxy_targets.is_empty() && obj.as_obj_id().is_some_and(|oid| self.proxy_targets.contains_key(&oid)) {
+            let k = self.format_word(idx);
+            let _ = self.proxy_set_prop_depth(obj.as_obj_id().unwrap_or(0), &k, val, obj, doc, 0)?;
+            return Ok(());
+        }
+        if let Some(oid) = self.accessor_oid_for_key(obj, idx) {
+            let k = self.format_word(idx);
+            self.check_prop_write_guard(obj, &k)?;
+            let sealed = self.objects.get(oid as usize).is_some_and(|o| o.sealed_proto);
+            let sym = self.syms.intern(&k);
+            if !sealed && self.try_set_accessor_prop(obj, oid, sym, val, doc.as_deref_mut())? {
+                return Ok(());
+            }
+        }
+        self.set_index_word(obj, idx, val, doc)
+    }
+
     pub(crate) fn exec_slow_op(
         &mut self,
         inst: Inst,
         fx: &mut FrameExec<'_>,
-        doc: Option<&mut Document>,
+        mut doc: Option<&mut Document>,
     ) -> Result<(), JsTrap> {
         let Some(op) = RegOp::from_u8(inst.op_u8()) else {
             return Err(JsTrap::RuntimeError("bad opcode".to_string()));
@@ -63,32 +209,41 @@ impl RegVm {
                 let next = if let (Some(lv), Some(rv)) = (cur.as_int(), rb.as_int()) {
                     lv.checked_add(rv)
                         .map_or_else(|| JsWord::from_f64(f64::from(lv) + f64::from(rv)), JsWord::from_int)
-                } else if cur.as_str_id().is_some() || rb.as_str_id().is_some() {
-                    let mut s = self.format_word(cur);
-                    s.push_str(&self.format_word(rb));
-                    self.alloc_str(s)
                 } else {
-                    JsWord::from_num(self.to_num(cur) + self.to_num(rb))
+                    let lc = if Self::is_non_prim(cur) { self.to_primitive_add(cur, doc.as_deref_mut())? } else { cur };
+                    let rc_p = if Self::is_non_prim(rb) { self.to_primitive_add(rb, doc)? } else { rb };
+                    if lc.as_str_id().is_some() || rc_p.as_str_id().is_some() {
+                        let mut s = self.format_word(lc);
+                        s.push_str(&self.format_word(rc_p));
+                        self.alloc_str(s)
+                    } else {
+                        JsWord::from_num(self.to_num(lc) + self.to_num(rc_p))
+                    }
                 };
                 self.set_window_prop(sym, next)?;
                 set_r(fx.regs, a, next);
             }
             RegOp::LoadUpval => {
-                let uid = fx.upvals.get(inst.bx()).copied().unwrap_or(0);
-                set_r(fx.regs, a, self.upvals.get(uid as usize).copied().unwrap_or(JsWord::UNDEFINED));
+                let v = fx.upvals.get(inst.bx())
+                    .and_then(|&uid| self.upvals.get(uid as usize).copied())
+                    .unwrap_or(JsWord::UNDEFINED);
+                set_r(fx.regs, a, v);
             }
             RegOp::StoreUpval => {
-                let uid = fx.upvals.get(inst.bx()).copied().unwrap_or(0);
-                let va = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
-                if let Some(slot) = self.upvals.get_mut(uid as usize) { *slot = va; }
+                if let Some(&uid) = fx.upvals.get(inst.bx()) {
+                    let va = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
+                    if let Some(slot) = self.upvals.get_mut(uid as usize) { *slot = va; }
+                }
             }
             RegOp::Add | RegOp::AddInt | RegOp::AddNum => {
-                let v = if rb.as_str_id().is_some() || rc.as_str_id().is_some() {
-                    let mut s = self.format_word(rb);
-                    s.push_str(&self.format_word(rc));
+                let lb = if Self::is_non_prim(rb) { self.to_primitive_add(rb, doc.as_deref_mut())? } else { rb };
+                let lc = if Self::is_non_prim(rc) { self.to_primitive_add(rc, doc)? } else { rc };
+                let v = if lb.as_str_id().is_some() || lc.as_str_id().is_some() {
+                    let mut s = self.format_word(lb);
+                    s.push_str(&self.format_word(lc));
                     self.alloc_str(s)
                 } else {
-                    JsWord::from_num(self.to_num(rb) + self.to_num(rc))
+                    JsWord::from_num(self.to_num(lb) + self.to_num(lc))
                 };
                 set_r(fx.regs, a, v);
             }
@@ -103,12 +258,12 @@ impl RegVm {
                 set_r(fx.regs, a, JsWord::from_f64(if r == 0.0 { f64::NAN } else { self.to_num(rb) % r }));
             }
             RegOp::Pow => set_r(fx.regs, a, JsWord::from_num(self.to_num(rb).powf(self.to_num(rc)))),
-            RegOp::BitAnd => set_r(fx.regs, a, JsWord::from_int((self.to_num(rb) as i32) & (self.to_num(rc) as i32))),
-            RegOp::BitOr => set_r(fx.regs, a, JsWord::from_int((self.to_num(rb) as i32) | (self.to_num(rc) as i32))),
-            RegOp::BitXor => set_r(fx.regs, a, JsWord::from_int((self.to_num(rb) as i32) ^ (self.to_num(rc) as i32))),
-            RegOp::Shl => set_r(fx.regs, a, JsWord::from_int((self.to_num(rb) as i32).wrapping_shl(self.to_num(rc) as u32 & 31))),
-            RegOp::Shr => set_r(fx.regs, a, JsWord::from_int((self.to_num(rb) as i32).wrapping_shr(self.to_num(rc) as u32 & 31))),
-            RegOp::Ushr => set_r(fx.regs, a, JsWord::from_num(((self.to_num(rb) as u32).wrapping_shr(self.to_num(rc) as u32 & 31)) as f64)),
+            RegOp::BitAnd => set_r(fx.regs, a, JsWord::from_int(js_to_int32(self.to_num(rb)) & js_to_int32(self.to_num(rc)))),
+            RegOp::BitOr => set_r(fx.regs, a, JsWord::from_int(js_to_int32(self.to_num(rb)) | js_to_int32(self.to_num(rc)))),
+            RegOp::BitXor => set_r(fx.regs, a, JsWord::from_int(js_to_int32(self.to_num(rb)) ^ js_to_int32(self.to_num(rc)))),
+            RegOp::Shl => set_r(fx.regs, a, JsWord::from_int(js_to_int32(self.to_num(rb)).wrapping_shl(js_to_uint32(self.to_num(rc)) & 31))),
+            RegOp::Shr => set_r(fx.regs, a, JsWord::from_int(js_to_int32(self.to_num(rb)).wrapping_shr(js_to_uint32(self.to_num(rc)) & 31))),
+            RegOp::Ushr => set_r(fx.regs, a, JsWord::from_num(f64::from(js_to_uint32(self.to_num(rb)).wrapping_shr(js_to_uint32(self.to_num(rc)) & 31)))),
             RegOp::Eq => set_r(fx.regs, a, JsWord::from_bool(self.loose_eq(rb, rc))),
             RegOp::Neq => set_r(fx.regs, a, JsWord::from_bool(!self.loose_eq(rb, rc))),
             RegOp::StrictEq => set_r(fx.regs, a, JsWord::from_bool(self.strict_eq(rb, rc))),
@@ -123,8 +278,20 @@ impl RegVm {
             }
             RegOp::Neg => set_r(fx.regs, a, JsWord::from_num(-self.to_num(rb))),
             RegOp::Not => set_r(fx.regs, a, JsWord::from_bool(!self.is_truthy(rb))),
-            RegOp::BitNot => set_r(fx.regs, a, JsWord::from_int(!(self.to_num(rb) as i32))),
-            RegOp::Typeof => { let s = self.typeof_word(rb); let w = self.alloc_str(s.to_string()); set_r(fx.regs, a, w); }
+            RegOp::BitNot => set_r(fx.regs, a, JsWord::from_int(!js_to_int32(self.to_num(rb)))),
+            RegOp::Typeof => {
+                let s = if rb.as_str_id().is_some_and(|sid| self.sym_descs.contains_key(&sid)) {
+                    "symbol"
+                } else if rb.as_nat_id().is_some_and(|nid| matches!(self.native_fns.get(nid as usize), Some(NativeFn::ReflectObj))) {
+                    "object"
+                } else if !self.proxy_targets.is_empty() && rb.as_obj_id().is_some_and(|oid| self.proxy_targets.contains_key(&oid)) {
+                    if self.is_callable_word(rb) { "function" } else { "object" }
+                } else {
+                    self.typeof_word(rb)
+                };
+                let w = self.alloc_str(s.to_string());
+                set_r(fx.regs, a, w);
+            }
             RegOp::Jump => *fx.pc = ((*fx.pc as i32) + inst.sbx()) as usize,
             RegOp::JumpIfFalse => if !self.is_truthy(fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED)) { *fx.pc = ((*fx.pc as i32) + inst.sbx()) as usize; },
             RegOp::JumpIfTrue => if self.is_truthy(fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED)) { *fx.pc = ((*fx.pc as i32) + inst.sbx()) as usize; },
@@ -136,23 +303,44 @@ impl RegVm {
                 let arr = self.alloc_arr(items)?;
                 set_r(fx.regs, a, arr);
             }
-            RegOp::GetPropIC => { let v = self.get_prop_ic(rb, fx.proto_id, c, false, doc.as_deref())?; set_r(fx.regs, a, v); }
-            RegOp::GetPropOpt => { let v = self.get_prop_ic(rb, fx.proto_id, c, true, doc.as_deref())?; set_r(fx.regs, a, v); }
+            RegOp::GetPropIC => { let v = self.get_prop_ic(rb, fx.proto_id, c, false, doc)?; set_r(fx.regs, a, v); }
+            RegOp::GetPropOpt => { let v = self.get_prop_ic(rb, fx.proto_id, c, true, doc)?; set_r(fx.regs, a, v); }
             RegOp::SetPropIC => {
                 let obj = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
                 self.set_prop_ic(obj, rb, fx.proto_id, c, doc)?;
             }
-            RegOp::GetIndex => { let v = self.get_index_word(rb, rc, false, doc.as_deref())?; set_r(fx.regs, a, v); }
-            RegOp::GetIndexOpt => { let v = self.get_index_word(rb, rc, true, doc.as_deref())?; set_r(fx.regs, a, v); }
+            RegOp::GetIndex | RegOp::GetIndexOpt => {
+                let opt = op == RegOp::GetIndexOpt;
+                let v = self.get_index_accessor_or_word(rb, rc, opt, doc)?;
+                set_r(fx.regs, a, v);
+            }
             RegOp::SetIndex => {
                 let obj = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
-                self.set_index_word(obj, rb, rc, doc)?;
+                self.set_index_accessor_or_word(obj, rb, rc, doc)?;
             }
             RegOp::MakeClosure => {
                 let cl = self.alloc_closure(inst.bx() as u32, fx.regs, fx.upvals, fx.open_upvals)?;
                 set_r(fx.regs, a, cl);
             }
-            RegOp::MakeClass => set_r(fx.regs, a, JsWord::from_class_id(inst.bx() as u32)),
+            RegOp::MakeClass => {
+                let cid = inst.bx() as u32;
+                self.capture_class_upvals(cid, fx.regs, fx.upvals, fx.open_upvals);
+                if let Some(parent_sym) = self.classes.get(cid as usize).and_then(|c| c.parent_name) {
+                    let parent_w = self.globals.get(&parent_sym).copied().unwrap_or(JsWord::UNDEFINED);
+                    self.class_parents.insert(cid, parent_w);
+                }
+                let cls_w = JsWord::from_class_id(cid);
+                set_r(fx.regs, a, cls_w);
+                if let Some(init_pid) = self.classes.get(cid as usize).and_then(|c| c.static_fields_init) {
+                    if !fx.open_upvals.is_empty() {
+                        self.flush_open_upvals(fx.regs, fx.open_upvals);
+                    }
+                    let _ = self.exec_class_frame(init_pid, cls_w, &[], doc)?;
+                    if !fx.open_upvals.is_empty() {
+                        self.reload_open_upvals(fx.regs, fx.open_upvals);
+                    }
+                }
+            }
             RegOp::Call => {
                 let mut args = Vec::with_capacity(c);
                 for i in 1..=c { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
@@ -185,9 +373,19 @@ impl RegVm {
                 for i in 0..c { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
                 let this_val = fx.regs.first().copied().unwrap_or(JsWord::UNDEFINED);
                 if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
-                self.call_super_ctor(owner_cid, this_val, &args, doc)?;
+                let super_this = self.call_super_ctor(owner_cid, this_val, &args, doc)?;
                 if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
-                set_r(fx.regs, a, this_val);
+                set_r(fx.regs, 0, super_this);
+                if super_this != this_val {
+                    for &(reg, uid) in fx.open_upvals.iter() {
+                        if reg == 0 {
+                            if let Some(slot) = self.upvals.get_mut(uid as usize) {
+                                *slot = super_this;
+                            }
+                        }
+                    }
+                }
+                set_r(fx.regs, a, super_this);
             }
             RegOp::SuperMethod => {
                 let owner_cid = fx.code.owner_class.ok_or_else(|| JsTrap::TypeError("super outside class".to_string()))?;
@@ -205,7 +403,7 @@ impl RegVm {
             RegOp::Throw => {
                 let exc = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
                 self.last_exc = exc;
-                return Err(JsTrap::RuntimeError(self.format_word(exc)));
+                return Err(JsTrap::RuntimeError(self.format_thrown_word(exc)));
             }
             RegOp::LoadExc => set_r(fx.regs, a, self.last_exc),
             RegOp::Await => {
@@ -217,7 +415,7 @@ impl RegVm {
                         if p.rejected {
                             let ev = p.value;
                             self.last_exc = ev;
-                            return Err(JsTrap::RuntimeError(self.format_word(ev)));
+                            return Err(JsTrap::RuntimeError(self.format_thrown_word(ev)));
                         }
                         p.value
                     } else { JsWord::UNDEFINED }
@@ -241,13 +439,13 @@ impl RegVm {
             RegOp::GetPropICWide => {
                 let site = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
                 *fx.pc = fx.pc.saturating_add(1);
-                let v = self.get_prop_ic(rb, fx.proto_id, site, false, doc.as_deref())?;
+                let v = self.get_prop_ic(rb, fx.proto_id, site, false, doc)?;
                 set_r(fx.regs, a, v);
             }
             RegOp::GetPropOptWide => {
                 let site = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
                 *fx.pc = fx.pc.saturating_add(1);
-                let v = self.get_prop_ic(rb, fx.proto_id, site, true, doc.as_deref())?;
+                let v = self.get_prop_ic(rb, fx.proto_id, site, true, doc)?;
                 set_r(fx.regs, a, v);
             }
             RegOp::SetPropICWide => {
@@ -328,27 +526,64 @@ impl RegVm {
         Ok(())
     }
 
-    fn collect_obj_keys(&mut self, obj_w: JsWord) -> Vec<JsWord> {
-        if let Some(oid) = obj_w.as_obj_id() {
-            let names: Vec<String> = self
-                .objects
-                .get(oid as usize)
-                .map(|o| {
-                    self.shapes
-                        .prop_syms(o.shape)
-                        .iter()
-                        .map(|&s| self.syms.resolve(s).to_string())
-                        .filter(|k| !k.starts_with('\x01'))
-                        .collect()
-                })
-                .unwrap_or_default();
-            return names.into_iter().map(|s| self.alloc_str(s)).collect();
+    pub(crate) fn collect_obj_keys(&mut self, obj_w: JsWord) -> Vec<JsWord> {
+        let mut cur_w = obj_w;
+        if !self.proxy_targets.is_empty() {
+            if let Some(oid) = obj_w.as_obj_id() {
+                if let Some(&(target, handler)) = self.proxy_targets.get(&oid) {
+                    if target == JsWord::UNDEFINED {
+                        return Vec::new();
+                    }
+                    if let Ok(trap) = self.get_prop_by_name_val(handler, "ownKeys", None) {
+                        if self.is_callable_word(trap) {
+                            if let Ok(arr_w) = self.call_word(trap, handler, &[target], None) {
+                                if let Some(aid) = arr_w.as_arr_id() {
+                                    return self.arrays.get(aid as usize).cloned().unwrap_or_default();
+                                }
+                            }
+                        }
+                    }
+                    cur_w = target;
+                }
+            }
         }
+        let obj_w = cur_w;
+        let mut out = Vec::new();
         if let Some(aid) = obj_w.as_arr_id() {
             let len = self.arrays.get(aid as usize).map_or(0, Vec::len);
-            let mut out = Vec::with_capacity(len);
+            out.reserve(len);
             for i in 0..len {
                 out.push(self.alloc_str(i.to_string()));
+            }
+            if self.get_callable_props_oid(obj_w).is_none() {
+                return out;
+            }
+        }
+        if let Some(oid) = obj_w.as_obj_id().or_else(|| self.get_callable_props_oid(obj_w)) {
+            let mut names: Vec<String> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut cur_oid = Some(oid);
+            for _ in 0..16 {
+                let Some(id) = cur_oid else { break; };
+                let Some(o) = self.objects.get(id as usize) else { break; };
+                if o.sealed_proto {
+                    break;
+                }
+                for &s in self.shapes.prop_syms(o.shape) {
+                    let k = self.syms.resolve(s);
+                    if !k.starts_with('\x01')
+                        && !k.starts_with("@@sym:")
+                        && !k.starts_with("@@sym_for:")
+                        && k != "constructor"
+                        && seen.insert(k.to_string())
+                    {
+                        names.push(k.to_string());
+                    }
+                }
+                cur_oid = o.proto;
+            }
+            for s in names {
+                out.push(self.alloc_str(s));
             }
             return out;
         }
@@ -365,19 +600,71 @@ impl RegVm {
         Vec::new()
     }
 
-    fn eval_instanceof(&self, lhs: JsWord, rhs: JsWord) -> bool {
-        if let Some(target_cid) = rhs.as_class_id() {
-            if let Some(oid) = lhs.as_obj_id() {
-                let mut cur = self.objects.get(oid as usize).and_then(|o| o.class_id);
-                for _ in 0..16 {
-                    let Some(cid) = cur else { break; };
-                    if cid == target_cid {
-                        return true;
-                    }
+    fn proto_chain_matches(&self, lhs: JsWord, target_pid: u32) -> bool {
+        let mut found = false;
+        if let Some(oid) = lhs.as_obj_id() {
+            let mut cur = self.objects.get(oid as usize).and_then(|o| o.proto);
+            for _ in 0..64 {
+                if let Some(poid) = cur {
+                    found |= poid == target_pid;
+                    cur = self.objects.get(poid as usize).and_then(|o| o.proto);
+                }
+            }
+        }
+        found
+    }
+
+    fn class_chain_matches(&self, lhs: JsWord, target_cid: u32) -> bool {
+        let mut found = false;
+        if let Some(oid) = lhs.as_obj_id() {
+            let mut cur = self.objects.get(oid as usize).and_then(|o| o.class_id);
+            for _ in 0..64 {
+                if let Some(cid) = cur {
+                    found |= cid == target_cid;
                     cur = self.resolve_parent_class(cid);
                 }
             }
-            return false;
+        }
+        found
+    }
+
+    fn eval_instanceof(&self, lhs: JsWord, rhs: JsWord) -> bool {
+        let mut cur_lhs = lhs;
+        if !self.proxy_targets.is_empty() {
+            for _ in 0..8 {
+                let Some(oid) = cur_lhs.as_obj_id() else { break; };
+                let Some(&(target, _)) = self.proxy_targets.get(&oid) else { break; };
+                if target == JsWord::UNDEFINED {
+                    return false;
+                }
+                cur_lhs = target;
+            }
+        }
+        let mut rhs = self.unwrap_bound_target_ro(rhs);
+        if !self.proxy_targets.is_empty() {
+            for _ in 0..8 {
+                let Some(oid) = rhs.as_obj_id() else { break; };
+                let Some(&(target, _)) = self.proxy_targets.get(&oid) else { break; };
+                if target == JsWord::UNDEFINED {
+                    return false;
+                }
+                rhs = target;
+            }
+        }
+        let lhs = cur_lhs;
+        if let Some(target_cid) = rhs.as_class_id() {
+            if let Some(target_pid) = self.get_user_fn_proto_oid_ro(rhs) {
+                if self.proto_chain_matches(lhs, target_pid) {
+                    return true;
+                }
+            }
+            if crate::reg_intrinsics::reg_webapi::webapi_instanceof(self, lhs, target_cid) {
+                return true;
+            }
+            return self.class_chain_matches(lhs, target_cid);
+        }
+        if let Some(target_pid) = self.get_user_fn_proto_oid_ro(rhs) {
+            return self.proto_chain_matches(lhs, target_pid);
         }
         if let Some(host) = rhs.as_host() {
             return match host {
@@ -398,6 +685,11 @@ impl RegVm {
             };
         }
         if let Some(nid) = rhs.as_nat_id() {
+            if let Some(&target_pid) = self.builtin_protos.get(&(nid & 0x3FFF_FFFF)) {
+                if self.proto_chain_matches(lhs, target_pid) {
+                    return true;
+                }
+            }
             let Some(oid) = lhs.as_obj_id() else { return false; };
             let Some(o) = self.objects.get(oid as usize) else { return false; };
             return match self.native_fns.get(nid as usize) {
@@ -430,10 +722,49 @@ impl RegVm {
         false
     }
 
-    fn eval_in_op(&mut self, key_w: JsWord, obj_w: JsWord) -> Result<bool, JsTrap> {
+    fn proxy_has_prop_depth(
+        &mut self,
+        oid: u32,
+        key: &str,
+        key_w: JsWord,
+        depth: usize,
+    ) -> Result<bool, JsTrap> {
+        if depth >= 16 {
+            return Err(JsTrap::CallDepthExceeded);
+        }
+        self.check_prop_read_guard(JsWord::from_obj_id(oid), key)?;
+        let Some(&(target, handler)) = self.proxy_targets.get(&oid) else {
+            return Ok(false);
+        };
+        if target == JsWord::UNDEFINED {
+            return Err(JsTrap::TypeError("Cannot perform 'has' on a proxy that has been revoked".to_string()));
+        }
+        self.check_prop_read_guard(target, key)?;
+        let trap = self.get_prop_by_name_val(handler, "has", None)?;
+        if !trap.is_nullish() {
+            if !self.is_callable_word(trap) {
+                return Err(JsTrap::TypeError("Proxy 'has' trap is not callable".to_string()));
+            }
+            let res = self.call_word(trap, handler, &[target, key_w], None)?;
+            return Ok(self.is_truthy(res));
+        }
+        if let Some(t_oid) = target.as_obj_id() {
+            if self.proxy_targets.contains_key(&t_oid) {
+                return self.proxy_has_prop_depth(t_oid, key, key_w, depth.saturating_add(1));
+            }
+        }
+        self.eval_in_op(key_w, target)
+    }
+
+    pub(crate) fn eval_in_op(&mut self, key_w: JsWord, obj_w: JsWord) -> Result<bool, JsTrap> {
         let key = self.format_word(key_w);
-        if is_forbidden_prop(&key) {
-            return Err(JsTrap::PrototypePollutionBlocked);
+        self.check_prop_read_guard(obj_w, &key)?;
+        if !self.proxy_targets.is_empty() {
+            if let Some(oid) = obj_w.as_obj_id() {
+                if self.proxy_targets.contains_key(&oid) {
+                    return self.proxy_has_prop_depth(oid, &key, key_w, 0);
+                }
+            }
         }
         if obj_w.as_host() == Some(HostBuiltin::Window) {
             if is_forbidden_global(&key) {
@@ -442,26 +773,64 @@ impl RegVm {
             let sym = self.syms.intern(&key);
             return Ok(self.globals.contains_key(&sym));
         }
-        if let Some(oid) = obj_w.as_obj_id() {
-            let sym = self.syms.intern(&key);
-            if let Some(o) = self.objects.get(oid as usize) {
-                if self.shapes.lookup(o.shape, sym).is_some() {
-                    return Ok(true);
-                }
-                if let Some(cid) = o.class_id {
-                    return Ok(self.lookup_class_method(cid, sym).is_some());
-                }
-            }
-            return Ok(false);
-        }
         if let Some(aid) = obj_w.as_arr_id() {
             if key == "length" { return Ok(true); }
             if let Ok(idx) = key.parse::<usize>() {
-                return Ok(self.arrays.get(aid as usize).is_some_and(|a| idx < a.len()));
+                if self.arrays.get(aid as usize).is_some_and(|a| idx < a.len()) {
+                    return Ok(true);
+                }
             }
+        }
+        if let Some(cid) = obj_w.as_class_id() {
+            let sym = self.syms.intern(&key);
+            if self.lookup_class_static_prop(cid, sym).is_some() {
+                return Ok(true);
+            }
+        }
+        if let Some(oid) = obj_w.as_obj_id().or_else(|| self.get_callable_props_oid(obj_w)) {
+            let sym = self.syms.intern(&key);
+            let mut cur_oid = Some(oid);
+            for _ in 0..16 {
+                let Some(id) = cur_oid else { break; };
+                let (has_own, cid, is_sealed, next_proto) = match self.objects.get(id as usize) {
+                    Some(o) => (
+                        self.shapes.lookup(o.shape, sym).is_some(),
+                        o.class_id,
+                        o.sealed_proto,
+                        o.proto,
+                    ),
+                    None => break,
+                };
+                if has_own {
+                    return Ok(true);
+                }
+                if let Some(c) = cid {
+                    if (key == "constructor" && next_proto.is_none()) || self.lookup_class_method(c, sym).is_some() {
+                        return Ok(true);
+                    }
+                }
+                if is_sealed && self.get_builtin_proto_method_mut(id, &key)?.is_some() {
+                    return Ok(true);
+                }
+                cur_oid = next_proto;
+            }
+            return Ok(false);
         }
         Ok(false)
     }
+}
+
+#[inline]
+fn js_to_uint32(n: f64) -> u32 {
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    n.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+#[inline]
+fn js_to_int32(n: f64) -> i32 {
+    js_to_uint32(n) as i32
 }
 
 #[inline]

@@ -61,7 +61,7 @@ pub(crate) fn collect_doc_style_nodes(doc: &Document) -> String {
             Some(pn) => match &pn.kind {
                 NodeKind::Document => true,
                 NodeKind::Element(pe) => matches!(pe.tag.as_str(), "html" | "head" | "body"),
-                NodeKind::Text(_) => false,
+                NodeKind::Text(_) | NodeKind::Comment(_) => false,
             },
         };
         if parent_is_doc {

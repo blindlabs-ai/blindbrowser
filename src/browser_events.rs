@@ -27,8 +27,14 @@ impl DomEventDispatch {
     pub fn prevent_default(&mut self) { self.default_prevented = true; }
 }
 
-pub fn build_event_path(doc: &Document, target: NodeId) -> Vec<EventStep> {
-    let mut ancestors = Vec::new();
+pub fn build_event_path_into(
+    doc: &Document,
+    target: NodeId,
+    ancestors: &mut Vec<NodeId>,
+    path: &mut Vec<EventStep>,
+) {
+    ancestors.clear();
+    path.clear();
     let mut cur = doc.node(target).and_then(|n| n.parent);
     let mut hops: usize = 0;
     while let Some(pid) = cur {
@@ -37,14 +43,19 @@ pub fn build_event_path(doc: &Document, target: NodeId) -> Vec<EventStep> {
         ancestors.push(pid);
         cur = doc.node(pid).and_then(|n| n.parent);
     }
-    let mut path = Vec::with_capacity(ancestors.len().saturating_mul(2).saturating_add(1));
     for &aid in ancestors.iter().rev() {
         path.push(EventStep { node_id: aid, phase: EventPhase::Capture });
     }
     path.push(EventStep { node_id: target, phase: EventPhase::Target });
-    for &aid in &ancestors {
+    for &aid in ancestors.iter() {
         path.push(EventStep { node_id: aid, phase: EventPhase::Bubble });
     }
+}
+
+pub fn build_event_path(doc: &Document, target: NodeId) -> Vec<EventStep> {
+    let mut ancestors = Vec::new();
+    let mut path = Vec::new();
+    build_event_path_into(doc, target, &mut ancestors, &mut path);
     path
 }
 
@@ -157,6 +168,7 @@ fn dump_tree(doc: &Document, id: NodeId, depth: usize, out: &mut Vec<String>) {
     let pad = "  ".repeat(depth);
     match &node.kind {
         NodeKind::Document => out.push("#document".to_string()),
+        NodeKind::Comment(c) => out.push(format!("{pad}<!--{c}-->")),
         NodeKind::Text(t) => if !t.trim().is_empty() { out.push(format!("{pad}\"{}\"", t.trim())); },
         NodeKind::Element(el) => {
             let suffix = if el.id.is_empty() { String::new() } else { format!(" #{}", el.id) };

@@ -179,6 +179,14 @@ impl MutationObserverHub {
             .unwrap_or_default()
     }
 
+    pub fn has_pending_records(&self) -> bool { self.observers.iter().any(|s| s.active && !s.queue.is_empty()) }
+
+    pub fn drain_pending_batches(&mut self) -> Vec<(ObserverId, Vec<MutationRecord>)> {
+        self.observers.iter_mut().enumerate()
+            .filter_map(|(idx, s)| (s.active && !s.queue.is_empty()).then(|| (idx, std::mem::take(&mut s.queue))))
+            .collect()
+    }
+
     pub(crate) fn record_mutation(&mut self, nodes: &[DomNode], rec: MutationRecord) {
         if self.observers.is_empty() {
             return;
@@ -742,7 +750,19 @@ pub fn composed_children(doc: &Document, node_id: NodeId) -> Vec<NodeId> {
 
 pub fn composed_text_content(doc: &Document, root: NodeId) -> String {
     let mut out = String::new();
-    for nid in ComposedTreeIter::new(doc, root) {
+    let mut iter = ComposedTreeIter::new(doc, root);
+    let mut skip_depth: Option<usize> = None;
+    while let Some((nid, depth)) = iter.next_with_depth() {
+        if let Some(sd) = skip_depth {
+            if depth > sd {
+                continue;
+            }
+            skip_depth = None;
+        }
+        if depth > 0 && doc.element(nid).is_some_and(|e| e.tag == "script") {
+            skip_depth = Some(depth);
+            continue;
+        }
         if let Some(NodeKind::Text(t)) = doc.node(nid).map(|n| &n.kind) {
             out.push_str(t);
         }
@@ -892,10 +912,7 @@ pub fn mutate_dom(doc: &mut Document, op: DomOp) -> Result<DirtyMask, JsTrap> {
         } => apply_set_attr(doc, target, &name, value.as_deref())?,
         DomOp::SetText { target, text } => apply_set_text(doc, target, &text)?,
     };
-    if !mask.is_empty() {
-        doc.dirty_mask = doc.dirty_mask.union(mask);
-        doc.dom_epoch = doc.dom_epoch.saturating_add(1);
-    }
+    doc.mark_dirty(mask);
     Ok(mask)
 }
 
@@ -1161,10 +1178,16 @@ fn apply_set_text(doc: &mut Document, target: NodeId, text: &str) -> Result<Dirt
     if target >= doc.nodes.len() {
         return Err(JsTrap::TypeError("DOM target out of bounds".to_string()));
     }
-    if let Some(NodeKind::Text(old)) = doc.nodes.get(target).map(|n| &n.kind) {
-        let old_str = old.clone();
-        if let Some(NodeKind::Text(slot)) = doc.nodes.get_mut(target).map(|n| &mut n.kind) {
-            *slot = text.to_string();
+    let char_old = match doc.nodes.get(target).map(|n| &n.kind) {
+        Some(NodeKind::Text(old) | NodeKind::Comment(old)) => Some(old.clone()),
+        _ => None,
+    };
+    if let Some(old_str) = char_old {
+        if let Some(node) = doc.nodes.get_mut(target) {
+            match &mut node.kind {
+                NodeKind::Text(slot) | NodeKind::Comment(slot) => *slot = text.to_string(),
+                _ => {}
+            }
         }
         if !doc.mutation_observers.is_empty() {
             let rec = MutationRecord {

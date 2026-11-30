@@ -30,6 +30,25 @@ impl std::fmt::Debug for FetchHook {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltInProtoKind {
+    Object,
+    Array,
+    Function,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Date,
+    Error,
+    Promise,
+    Map,
+    Set,
+    Uint8Array,
+    Document,
+    WebClass(u32),
+}
+
 #[derive(Clone, Debug)]
 pub enum NativeFn {
     PromiseResolve(u32),
@@ -43,14 +62,24 @@ pub enum NativeFn {
     StringCtor,
     NumberCtor,
     BooleanCtor,
+    SymbolCtor,
+    SymbolFor,
+    SymbolKeyFor,
     IsNaN,
     IsFinite,
     ParseInt,
     ParseFloat,
     EncodeUriComponent,
     DecodeUriComponent,
+    EncodeUri,
+    DecodeUri,
+    ProxyCtor,
+    ProxyRevoke(u32),
+    ReflectObj,
+    ReflectMethod(&'static str),
     Noop,
     ConstReturn(JsWord),
+    ProtoTearOff { kind: BuiltInProtoKind, method: &'static str },
     RegExpTest(u32),
     RegExpExec(u32),
     BoundFn {
@@ -60,8 +89,17 @@ pub enum NativeFn {
     },
 }
 
+pub(crate) const COLL_TOMB: JsWord = JsWord(0xFFF8_2000_0000_0004);
+
+#[derive(Clone, Debug, Default)]
+pub struct OpenHashIndex {
+    pub slots: Vec<u32>,
+    pub live: usize,
+    pub used: usize,
+}
+
 #[derive(Clone, Debug)]
-pub struct RegClosure { pub proto_id: u32, pub upvals: Vec<u32> }
+pub struct RegClosure { pub proto_id: u32, pub upvals: Vec<u32>, pub props_obj: Option<u32> }
 
 #[derive(Clone, Copy, Debug)]
 pub struct PromHandler {
@@ -100,6 +138,15 @@ pub struct RegEventBinding {
     pub handler: JsWord,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FuelExhaustTrace {
+    pub proto_id: u32,
+    pub last_backedge_pc: usize,
+    pub hot_op_tag: u8,
+    pub last_global_or_prop: String,
+    pub loop_summary: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct RegVm {
     pub policy: JsPolicy,
@@ -130,10 +177,31 @@ pub struct RegVm {
     pub blocked_traps: Vec<JsTrap>,
     pub egress_attempts: Vec<String>,
     pub fuel_used: u64,
+    pub(crate) fuel_limit: u64,
     pub call_depth: usize,
     pub last_exc: JsWord,
     pub builtin_nat_count: usize,
     pub builtin_closure_count: usize,
+    pub builtin_class_count: usize,
+    pub fn_props: HashMap<u32, u32>,
+    pub builtin_protos: HashMap<u32, u32>,
+    pub builtin_proto_kinds: HashMap<u32, BuiltInProtoKind>,
+    pub user_protos: HashMap<u32, JsWord>,
+    pub elem_expandos: HashMap<u32, u32>,
+    pub map_ht: HashMap<u32, OpenHashIndex>,
+    pub set_ht: HashMap<u32, OpenHashIndex>,
+    pub next_sym_id: u64,
+    pub sym_descs: HashMap<u32, Option<String>>,
+    pub sym_global_reg: HashMap<String, JsWord>,
+    pub sym_global_rev: HashMap<u32, String>,
+    pub well_known_syms: HashMap<String, JsWord>,
+    pub class_proto_upvals: HashMap<u32, Vec<u32>>,
+    pub class_parents: HashMap<u32, JsWord>,
+    pub last_super_override: Option<JsWord>,
+    pub timer_args: HashMap<u64, Vec<JsWord>>,
+    pub proxy_targets: HashMap<u32, (JsWord, JsWord)>,
+    pub(crate) accessors: HashMap<(u32, u32), (JsWord, JsWord)>,
+    pub fuel_trace: Option<FuelExhaustTrace>,
 }
 
 const HOST_GLOBALS: [(&str, HostBuiltin); 21] = [
@@ -157,6 +225,9 @@ impl RegVm {
         for (name, host) in HOST_GLOBALS {
             globals.insert(syms.intern(name), JsWord::from_host(host));
         }
+        globals.insert(syms.intern("NaN"), JsWord::from_f64(f64::NAN));
+        globals.insert(syms.intern("Infinity"), JsWord::from_f64(f64::INFINITY));
+        let init_fuel_limit = policy.max_fuel;
         let mut vm = Self {
             policy, syms, shapes: ShapeTable::default(), strings: Vec::new(),
             objects: Vec::new(), arrays: Vec::new(), closures: Vec::new(),
@@ -168,10 +239,29 @@ impl RegVm {
             page_url: "about:blank".to_string(), fetch_hook: None,
             fixtures: BTreeMap::new(), console_logs: Vec::new(),
             blocked_traps: Vec::new(), egress_attempts: Vec::new(),
-            fuel_used: 0, call_depth: 0, last_exc: JsWord::UNDEFINED,
+            fuel_used: 0, fuel_limit: init_fuel_limit, call_depth: 0, last_exc: JsWord::UNDEFINED,
             builtin_nat_count: 0, builtin_closure_count: 0,
+            builtin_class_count: 0,
+            fn_props: HashMap::new(),
+            builtin_protos: HashMap::new(),
+            builtin_proto_kinds: HashMap::new(),
+            user_protos: HashMap::new(),
+            elem_expandos: HashMap::new(),
+            map_ht: HashMap::new(), set_ht: HashMap::new(),
+            next_sym_id: 0,
+            sym_descs: HashMap::new(),
+            sym_global_reg: HashMap::new(),
+            sym_global_rev: HashMap::new(),
+            well_known_syms: HashMap::new(),
+            class_proto_upvals: HashMap::new(),
+            class_parents: HashMap::new(),
+            last_super_override: None,
+            timer_args: HashMap::new(),
+            proxy_targets: HashMap::new(),
+            accessors: HashMap::new(),
+            fuel_trace: None,
         };
-        let natives: [(&str, NativeFn); 20] = [
+        let natives: [(&str, NativeFn); 25] = [
             ("Date", NativeFn::DateCtor),
             ("Error", NativeFn::ErrorCtor("Error")),
             ("TypeError", NativeFn::ErrorCtor("TypeError")),
@@ -184,12 +274,17 @@ impl RegVm {
             ("String", NativeFn::StringCtor),
             ("Number", NativeFn::NumberCtor),
             ("Boolean", NativeFn::BooleanCtor),
+            ("Symbol", NativeFn::SymbolCtor),
             ("isNaN", NativeFn::IsNaN),
             ("isFinite", NativeFn::IsFinite),
             ("parseInt", NativeFn::ParseInt),
             ("parseFloat", NativeFn::ParseFloat),
             ("encodeURIComponent", NativeFn::EncodeUriComponent),
             ("decodeURIComponent", NativeFn::DecodeUriComponent),
+            ("encodeURI", NativeFn::EncodeUri),
+            ("decodeURI", NativeFn::DecodeUri),
+            ("Proxy", NativeFn::ProxyCtor),
+            ("Reflect", NativeFn::ReflectObj),
             ("clearTimeout", NativeFn::Noop),
             ("clearInterval", NativeFn::Noop),
         ];
@@ -202,10 +297,67 @@ impl RegVm {
         crate::reg_intrinsics::install_web_apis(&mut vm);
         vm.builtin_nat_count = vm.native_fns.len();
         vm.builtin_closure_count = vm.closures.len();
+        vm.builtin_class_count = vm.classes.len();
         vm
     }
 
     pub fn policy(&self) -> &JsPolicy { &self.policy }
+
+    pub(crate) fn alloc_symbol(&mut self, desc: Option<String>) -> Result<JsWord, JsTrap> {
+        self.check_heap()?;
+        let id = self.next_sym_id;
+        self.next_sym_id = self.next_sym_id.saturating_add(1);
+        let tag = match &desc {
+            Some(d) => format!("@@sym:{id}:{d}"),
+            None => format!("@@sym:{id}:"),
+        };
+        let w = self.alloc_str(tag);
+        if let Some(sid) = w.as_str_id() {
+            self.sym_descs.insert(sid, desc);
+        }
+        Ok(w)
+    }
+
+    pub(crate) fn symbol_for(&mut self, key: String) -> Result<JsWord, JsTrap> {
+        if let Some(&existing) = self.sym_global_reg.get(&key) {
+            return Ok(existing);
+        }
+        self.check_heap()?;
+        let tag = format!("@@sym_for:{key}");
+        let w = self.alloc_str(tag);
+        if let Some(sid) = w.as_str_id() {
+            self.sym_descs.insert(sid, Some(key.clone()));
+            self.sym_global_rev.insert(sid, key.clone());
+        }
+        self.sym_global_reg.insert(key, w);
+        Ok(w)
+    }
+
+    pub(crate) fn symbol_key_for(&mut self, sym: JsWord) -> Result<JsWord, JsTrap> {
+        let Some(sid) = sym.as_str_id().filter(|id| self.sym_descs.contains_key(id)) else {
+            return Err(JsTrap::TypeError("Symbol.keyFor requires a symbol".to_string()));
+        };
+        if let Some(key) = self.sym_global_rev.get(&sid).cloned() {
+            return Ok(self.alloc_str(key));
+        }
+        Ok(JsWord::UNDEFINED)
+    }
+
+    pub(crate) fn get_symbol_static_prop(&mut self, name: &str) -> Result<Option<JsWord>, JsTrap> {
+        if let Some(&cached) = self.well_known_syms.get(name) {
+            return Ok(Some(cached));
+        }
+        let val = match name {
+            "for" => self.alloc_native(NativeFn::SymbolFor)?,
+            "keyFor" => self.alloc_native(NativeFn::SymbolKeyFor)?,
+            "iterator" | "asyncIterator" | "toStringTag" | "dispose" | "asyncDispose"
+            | "hasInstance" | "toPrimitive" | "species" | "match" | "replace" | "search"
+            | "split" => self.alloc_symbol(Some(format!("Symbol.{name}")))?,
+            _ => return Ok(None),
+        };
+        self.well_known_syms.insert(name.to_string(), val);
+        Ok(Some(val))
+    }
     pub fn set_page_url(&mut self, url: &str) { self.page_url = url.to_string(); }
     pub fn set_fetch_hook(&mut self, hook: Option<FetchHook>) { self.fetch_hook = hook; }
 
@@ -217,6 +369,19 @@ impl RegVm {
     pub fn blocked_traps(&self) -> &[JsTrap] { &self.blocked_traps }
     pub fn egress_attempts(&self) -> &[String] { &self.egress_attempts }
     pub fn fuel_used(&self) -> u64 { self.fuel_used }
+    pub fn fuel_trace(&self) -> Option<&FuelExhaustTrace> { self.fuel_trace.as_ref() }
+
+    pub(crate) fn set_accessor(&mut self, oid: u32, sym: SymId, get: JsWord, set: JsWord) {
+        self.accessors.insert((oid, sym.0), (get, set));
+    }
+
+    pub(crate) fn clear_accessor(&mut self, oid: u32, sym: SymId) {
+        self.accessors.remove(&(oid, sym.0));
+    }
+
+    pub(crate) fn get_accessor(&self, oid: u32, sym: SymId) -> Option<(JsWord, JsWord)> {
+        self.accessors.get(&(oid, sym.0)).copied()
+    }
 
     pub fn heap_len(&self) -> usize {
         self.objects.len()
@@ -259,25 +424,32 @@ impl RegVm {
             .collect();
         let mut fired: usize = 0;
         let elem = JsWord::from_elem_id(node_id as u32);
+        let mut first_trap: Option<JsTrap> = None;
         for h in handlers {
             let target = if let Some(sid) = h.as_str_id() {
-                let fname = self.strings.get(sid as usize).cloned().unwrap_or_default();
-                let sym = self.syms.intern(&fname);
-                self.globals.get(&sym).copied()
+                let sym = self
+                    .strings
+                    .get(sid as usize)
+                    .map(|fname| self.syms.intern(fname));
+                sym.and_then(|s| self.globals.get(&s).copied())
             } else {
                 Some(h)
             };
             if let Some(fn_w) = target {
                 if let Err(trap) = self.call_word(fn_w, elem, &[elem], Some(doc)) {
-                    self.blocked_traps.push(trap.clone());
-                    return Err(trap);
+                    first_trap = Some(trap);
+                    break;
                 }
                 if let Err(trap) = self.drain_microtasks(Some(doc)) {
-                    self.blocked_traps.push(trap.clone());
-                    return Err(trap);
+                    first_trap = Some(trap);
+                    break;
                 }
                 fired = fired.saturating_add(1);
             }
+        }
+        if let Some(trap) = first_trap {
+            self.blocked_traps.push(trap.clone());
+            return Err(trap);
         }
         Ok(fired)
     }
@@ -309,13 +481,32 @@ impl RegVm {
     }
 
     fn eval_js_inner(&mut self, source: &str, mut doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
+        self.fuel_limit = self.fuel_used.saturating_add(self.policy.max_fuel);
+        if self.fuel_used < self.fuel_limit {
+            self.fuel_trace = None;
+        }
         let prog = parse_reg_program(source)?;
         let pbase = self.protos.len() as u32;
         let cbase = self.classes.len() as u32;
         let unit = compile_reg_program(&prog, &mut self.syms, &mut self.strings, pbase, cbase)?;
         self.protos.extend(unit.protos);
         self.classes.extend(unit.classes);
-        let out = self.exec_frame(unit.main_proto, JsWord::UNDEFINED, &[], &[], doc.as_deref_mut())?;
+        let timers_before = self.timers.len();
+        let microtasks_before = self.microtasks.len();
+        let out = match self.exec_frame(unit.main_proto, JsWord::from_host(HostBuiltin::Window), &[], &[], doc.as_deref_mut()) {
+            Ok(v) => v,
+            Err(trap) => {
+                if !is_catchable(&trap) {
+                    while self.timers.len() > timers_before {
+                        if let Some(t) = self.timers.pop() {
+                            self.timer_args.remove(&t.seq);
+                        }
+                    }
+                    self.microtasks.truncate(microtasks_before);
+                }
+                return Err(trap);
+            }
+        };
         self.drain_microtasks(doc)?;
         Ok(out)
     }
@@ -331,9 +522,14 @@ impl RegVm {
         if self.call_depth >= self.policy.max_call_depth {
             return Err(JsTrap::CallDepthExceeded);
         }
+        let max_fuel = self.fuel_limit;
+        if self.fuel_used >= max_fuel {
+            return Err(JsTrap::FuelExhausted);
+        }
         let code = self.protos.get(proto_id as usize)
             .ok_or_else(|| JsTrap::RuntimeError("bad proto".to_string()))?
             .code.clone();
+        self.fuel_used = self.fuel_used.saturating_add(1);
         self.call_depth = self.call_depth.saturating_add(1);
         let mut regs = [JsWord::UNDEFINED; 256];
         regs[0] = this_val;
@@ -343,17 +539,22 @@ impl RegVm {
         let mut try_stack: Vec<usize> = Vec::new();
         let mut open_upvals: Vec<(u8, u32)> = Vec::new();
         let mut pc: usize = 0;
-        let max_fuel = self.policy.max_fuel;
         let mut fuel = max_fuel.saturating_sub(self.fuel_used);
+        let mut op_tick: u32 = 0;
         let ops = code.ops.as_slice();
         let res = loop {
             let Some(&inst) = ops.get(pc) else { break Ok(JsWord::UNDEFINED); };
-            if fuel == 0 { self.fuel_used = max_fuel; break Err(JsTrap::FuelExhausted); }
-            fuel = fuel.saturating_sub(1);
+            let prev_pc = pc;
             pc = pc.saturating_add(1);
             let op_u8 = inst.op_u8();
             let a = inst.a();
             if op_u8 == RegOp::ForLoopRange as u8 {
+                if fuel == 0 {
+                    self.fuel_used = max_fuel;
+                    self.record_cold_fuel_trace(proto_id, &code, prev_pc, prev_pc, op_u8);
+                    break Err(JsTrap::FuelExhausted);
+                }
+                fuel = fuel.saturating_sub(1);
                 let lim = regs.get(inst.b()).copied().unwrap_or(JsWord::UNDEFINED);
                 let cur = regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
                 if let (Some(iv), Some(lv)) = (cur.as_int(), lim.as_int()) {
@@ -366,6 +567,15 @@ impl RegVm {
                 if let Some(slot) = regs.get_mut(a) { *slot = JsWord::from_f64(next_f); }
                 if next_f < lim.to_num_lossy() { pc = pc.saturating_sub(inst.c().saturating_add(1)); }
                 continue;
+            }
+            op_tick = op_tick.wrapping_add(1);
+            if (op_tick & 31) == 0 {
+                if fuel == 0 {
+                    self.fuel_used = max_fuel;
+                    self.record_cold_fuel_trace(proto_id, &code, prev_pc, prev_pc, op_u8);
+                    break Err(JsTrap::FuelExhausted);
+                }
+                fuel = fuel.saturating_sub(1);
             }
             if op_u8 == RegOp::AddInt as u8 || op_u8 == RegOp::AddNum as u8 {
                 let l = regs.get(inst.b()).copied().unwrap_or(JsWord::UNDEFINED);
@@ -405,21 +615,244 @@ impl RegVm {
             let step = self.exec_slow_op(inst, &mut fx, doc.as_deref_mut());
             fuel = max_fuel.saturating_sub(self.fuel_used);
             if let Err(trap) = step {
-                if let Some(catch_pc) = try_stack.pop() {
-                    if is_catchable(&trap) {
-                        if op_u8 != RegOp::Throw as u8 && self.last_exc == JsWord::UNDEFINED {
-                            self.last_exc = self.alloc_str(format!("{trap:?}"));
-                        }
-                        pc = catch_pc;
-                        continue;
-                    }
+                if let Some(catch_pc) = self.try_catch_pc(op_u8, &trap, &mut try_stack) {
+                    pc = catch_pc;
+                    continue;
+                }
+                if code.is_async && is_catchable(&trap) {
+                    if !open_upvals.is_empty() { self.flush_open_upvals(&regs, &open_upvals); }
+                    let err_w = self.trap_err_word(&trap);
+                    self.last_exc = JsWord::UNDEFINED;
+                    self.fuel_used = max_fuel.saturating_sub(fuel);
+                    let rej = self.make_rejected_promise(err_w);
+                    fuel = max_fuel.saturating_sub(self.fuel_used);
+                    break rej;
                 }
                 break Err(trap);
+            }
+            if pc < prev_pc {
+                if fuel == 0 {
+                    self.fuel_used = max_fuel;
+                    self.record_cold_fuel_trace(proto_id, &code, pc, prev_pc, op_u8);
+                    break Err(JsTrap::FuelExhausted);
+                }
+                fuel = fuel.saturating_sub(1);
             }
         };
         self.fuel_used = max_fuel.saturating_sub(fuel);
         self.call_depth = self.call_depth.saturating_sub(1);
         res
+    }
+
+    pub(crate) fn trap_err_word(&mut self, trap: &JsTrap) -> JsWord {
+        if self.last_exc != JsWord::UNDEFINED {
+            self.last_exc
+        } else {
+            self.alloc_str(format!("{trap:?}"))
+        }
+    }
+
+    fn try_catch_pc(&mut self, op_u8: u8, trap: &JsTrap, try_stack: &mut Vec<usize>) -> Option<usize> {
+        let catch_pc = try_stack.pop()?;
+        if !is_catchable(trap) {
+            return None;
+        }
+        if op_u8 != RegOp::Throw as u8 && self.last_exc == JsWord::UNDEFINED {
+            self.last_exc = self.alloc_str(format!("{trap:?}"));
+        }
+        Some(catch_pc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_cold_drain_trace(&mut self, cb: Option<JsWord>, label: &str) {
+        if self.fuel_trace.is_some() {
+            return;
+        }
+        let pid = cb
+            .and_then(|w| w.as_func_id())
+            .and_then(|fid| self.closures.get(fid as usize))
+            .map_or(0, |cl| cl.proto_id);
+        let op_summary = self
+            .protos
+            .get(pid as usize)
+            .map(|p| Self::format_cold_loop_summary(&p.code.ops, 0, p.code.ops.len().saturating_sub(1), 0))
+            .unwrap_or_default();
+        self.fuel_trace = Some(FuelExhaustTrace {
+            proto_id: pid,
+            last_backedge_pc: 0,
+            hot_op_tag: RegOp::Call as u8,
+            last_global_or_prop: label.to_string(),
+            loop_summary: op_summary,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_cold_fuel_trace(
+        &mut self,
+        proto_id: u32,
+        code: &crate::reg_bytecode::RegProtoCode,
+        head_hint_pc: usize,
+        trap_pc: usize,
+        op_u8: u8,
+    ) {
+        if self.fuel_trace.is_some() {
+            return;
+        }
+        let ops = code.ops.as_slice();
+        let (loop_head, backedge_pc) = Self::find_cold_loop_bounds(ops, head_hint_pc, trap_pc);
+        let last_global_or_prop = self.extract_cold_symbol(proto_id, code, loop_head, backedge_pc, trap_pc);
+        let loop_summary = Self::format_cold_loop_summary(ops, loop_head, backedge_pc, trap_pc);
+        self.fuel_trace = Some(FuelExhaustTrace {
+            proto_id,
+            last_backedge_pc: backedge_pc,
+            hot_op_tag: op_u8,
+            last_global_or_prop,
+            loop_summary,
+        });
+    }
+
+    fn is_wide_op(op: RegOp) -> bool {
+        matches!(
+            op,
+            RegOp::GetPropICWide
+                | RegOp::GetPropOptWide
+                | RegOp::SetPropICWide
+                | RegOp::CallMethodWide
+                | RegOp::SuperMethodWide
+        )
+    }
+
+    fn backedge_target(ops: &[crate::reg_bytecode::Inst], pc: usize) -> Option<usize> {
+        let inst = ops.get(pc)?;
+        let op = RegOp::from_u8(inst.op_u8())?;
+        if op == RegOp::ForLoopRange {
+            let next_pc = pc.saturating_add(1);
+            return Some(next_pc.saturating_sub(inst.c().saturating_add(1)));
+        }
+        if matches!(op, RegOp::Jump | RegOp::JumpIfFalse | RegOp::JumpIfTrue | RegOp::JumpIfNullish)
+            && inst.sbx() < 0
+        {
+            let target = ((pc.saturating_add(1) as i32) + inst.sbx()).max(0) as usize;
+            return Some(target);
+        }
+        None
+    }
+
+    fn find_cold_loop_bounds(
+        ops: &[crate::reg_bytecode::Inst],
+        head_hint_pc: usize,
+        trap_pc: usize,
+    ) -> (usize, usize) {
+        if let Some(target) = Self::backedge_target(ops, trap_pc) {
+            return (target, trap_pc);
+        }
+        let mut i = trap_pc;
+        while i < ops.len() {
+            if let Some(target) = Self::backedge_target(ops, i) {
+                if target <= trap_pc {
+                    return (target, i);
+                }
+            }
+            let step = ops
+                .get(i)
+                .and_then(|inst| RegOp::from_u8(inst.op_u8()))
+                .map_or(1, |op| if Self::is_wide_op(op) { 2 } else { 1 });
+            i = i.saturating_add(step);
+        }
+        (head_hint_pc.min(trap_pc), trap_pc)
+    }
+
+    fn cold_inst_symbol(
+        &self,
+        proto_id: u32,
+        code: &crate::reg_bytecode::RegProtoCode,
+        pc: usize,
+    ) -> Option<SymId> {
+        let inst = code.ops.get(pc)?;
+        let op = RegOp::from_u8(inst.op_u8())?;
+        match op {
+            RegOp::LoadGlobal | RegOp::StoreGlobal | RegOp::StoreGlobalConst => {
+                code.syms.get(inst.bx()).copied()
+            }
+            RegOp::AddGlobal => code.syms.get(inst.c()).copied(),
+            RegOp::GetPropIC | RegOp::GetPropOpt | RegOp::SetPropIC => self
+                .protos
+                .get(proto_id as usize)
+                .and_then(|p| p.prop_sites.get(inst.c()))
+                .map(|s| s.sym),
+            RegOp::GetPropICWide | RegOp::GetPropOptWide | RegOp::SetPropICWide => {
+                let site = code.ops.get(pc.saturating_add(1)).map_or(0, |w| w.0 as usize);
+                self.protos
+                    .get(proto_id as usize)
+                    .and_then(|p| p.prop_sites.get(site))
+                    .map(|s| s.sym)
+            }
+            RegOp::CallMethod | RegOp::SuperMethod => {
+                code.call_sites.get(inst.c()).map(|s| s.sym)
+            }
+            RegOp::CallMethodWide | RegOp::SuperMethodWide => {
+                let site = code.ops.get(pc.saturating_add(1)).map_or(0, |w| w.0 as usize);
+                code.call_sites.get(site).map(|s| s.sym)
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_cold_symbol(
+        &self,
+        proto_id: u32,
+        code: &crate::reg_bytecode::RegProtoCode,
+        loop_head: usize,
+        backedge_pc: usize,
+        trap_pc: usize,
+    ) -> String {
+        let hi = trap_pc.min(code.ops.len().saturating_sub(1));
+        for pc in (loop_head..=hi).rev() {
+            if let Some(sym) = self.cold_inst_symbol(proto_id, code, pc) {
+                return self.syms.resolve(sym).to_string();
+            }
+        }
+        let end = backedge_pc.min(code.ops.len().saturating_sub(1));
+        for pc in trap_pc.saturating_add(1)..=end {
+            if let Some(sym) = self.cold_inst_symbol(proto_id, code, pc) {
+                return self.syms.resolve(sym).to_string();
+            }
+        }
+        String::new()
+    }
+
+    fn format_cold_loop_summary(
+        ops: &[crate::reg_bytecode::Inst],
+        loop_head: usize,
+        backedge_pc: usize,
+        trap_pc: usize,
+    ) -> String {
+        let mut out = String::new();
+        let end = backedge_pc.min(ops.len().saturating_sub(1));
+        let mut i = loop_head;
+        let mut count = 0usize;
+        while i <= end && count < 24 {
+            if let Some(inst) = ops.get(i) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                let mark = if i == trap_pc { "*" } else { "" };
+                if let Some(op) = RegOp::from_u8(inst.op_u8()) {
+                    out.push_str(&format!("{mark}{i}:{op:?}"));
+                    let step = if Self::is_wide_op(op) { 2 } else { 1 };
+                    i = i.saturating_add(step);
+                } else {
+                    out.push_str(&format!("{mark}{i}:?"));
+                    i = i.saturating_add(1);
+                }
+                count = count.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        out
     }
 }
 
@@ -623,5 +1056,637 @@ mod tests {
         let out = vm.format_word(out_w);
         assert_ne!(out, "|||false");
         assert_eq!(out, "sid=abc123|dark|blindlabs.ai|true");
+    }
+
+    #[test]
+    fn test_w3_t2_k1_closure_security_o1_dom_regex_perf_counterfactual() {
+        let mut vm = RegVm::new(JsPolicy { max_fuel: 5_000_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        assert_eq!(vm.heap_len(), 0);
+        let bag = vm.eval_ts(r#"function f(){return 1;} f.x=7; f.saveReferrer=()=>42;
+            let ks=Object.keys(f).join(","), h0="x" in f; delete f.x;
+            [f.saveReferrer(), ks, h0, "x" in f].join("|")"#).expect("callable bag");
+        assert_ne!(vm.format_word(bag), "0||false|true");
+        assert_eq!(vm.format_word(bag), "42|x,saveReferrer|true|false");
+        for bad in ["function g(){} g.__proto__={};", "Object.__proto__={};", "function g(){} g[\"__proto__\"]={};"] {
+            let r = vm.eval_ts(bad);
+            assert_ne!(r, Ok(JsWord::UNDEFINED));
+            assert!(matches!(r, Err(JsTrap::PrototypePollutionBlocked)));
+        }
+        assert!(matches!(vm.eval_ts("(1).x = 2;"), Err(JsTrap::TypeError(_))));
+        let coll = vm.eval_ts(r#"let m=new Map([[1,"a"],[2,"b"],[3,"c"]]);
+            m.set(-0.0,"z"); m.set(NaN,"n"); m.delete(2);
+            let ks=[]; m.forEach((v,k)=>ks.push(k+"="+v));
+            let s=new Set([-0.0,0,NaN,NaN,"x","y"]); s.delete("x");
+            let u=new URLSearchParams(new Map([["q","a b"]])); u.set("p","2");
+            let bm=new Map(), bs=new Set();
+            for (let i=0; i<5000; i++) { bm.set("k"+i, i); bs.add(i); }
+            [m.get(0), m.get(NaN), m.size, ks.join(","), s.size, Array.from(s).length, u.toString(),
+             bm.get("k4999"), bm.size, bs.has(4999), bs.size].join("|")"#).expect("o1 map/set");
+        assert_ne!(vm.format_word(coll), "");
+        assert_eq!(vm.format_word(coll), "z|n|4|1=a,3=c,0=z,NaN=n|3|3|q=a+b&p=2|4999|5000|true|5000");
+        let mut doc = crate::html_dom::parse_html_sanitized("<div id='r'><span class='a'>hi</span><video id='v'></video><b id='d'>x</b></div>");
+        let dom = vm.eval_ts_with_doc(r##"let r=document.getElementById("r"), sp=r.querySelector("span");
+            sp.classList.add("b"); let tg=sp.classList.toggle("a"); r.querySelector("#d").remove();
+            let v=document.getElementById("v"); v.load(); HTMLMediaElement.load(); v.onclick=()=>9;
+            localStorage.setItem("k","1"); localStorage.removeItem("k");
+            let it={ next(){ return {value:1,done:false}; } }, r1=it.return(99), r2=it.next();
+            performance.mark("s"); performance.measure("m","s");
+            let C={ __new__:(x)=>({v:x+1}) };
+            [sp.classList.contains("b"), tg, document.getElementsByTagName("b").length, r.querySelectorAll("span").length,
+             localStorage.getItem("k")===null, v.canPlayType("video/mp4"), r1.value, r1.done, r2.done,
+             "a1b2".replace(/(\d)/g,"$1!"), "aba".replaceAll("a","Z"), "x1y2".match(/\d/g).join(","),
+             "x1y2".matchAll(/(\d)/g).length, performance.getEntriesByName("m").length, (new C(41)).v].join("|")"##, Some(&mut doc)).expect("dom");
+        assert_ne!(vm.format_word(dom), "");
+        assert_eq!(vm.format_word(dom), "true|false|0|1|true|probably|99|true|true|a1!b2!|ZbZ|1,2|2|1|42");
+        assert!(vm.listeners.iter().any(|l| l.event == "click"));
+        assert!(matches!(vm.eval_ts("\"ab\".matchAll(/a/)"), Err(JsTrap::TypeError(_))));
+        assert!(matches!(vm.eval_ts("\"ab\".replaceAll(/a/, \"x\")"), Err(JsTrap::TypeError(_))));
+    }
+
+    #[test]
+    fn test_w4_signal1_signal2_proto_airlock_and_top_level_this() {
+        let mut vm = RegVm::new(JsPolicy::default());
+        assert_eq!(vm.heap_len(), 0);
+        // Signal-1: dead polyfill branch must NOT trap at compile time; top-level `this === globalThis`.
+        let ok = vm.eval_ts(r#"
+            let dead = false && (({}).__proto__ = 1);
+            this.gbar_ = { v: 42 };
+            function F() { this.a = 10; }
+            F.prototype.m = function() { return this.a + 7; };
+            let f = new F();
+            function G() {}
+            G.prototype = { k: 9 };
+            let g = new G();
+            let sliced = Array.prototype.slice.call([10, 20, 30], 1).join(",");
+            let has_a = Object.prototype.hasOwnProperty.call({ a: 1 }, "a");
+            let has_ts = Object.prototype.hasOwnProperty.call({ a: 1 }, "toString");
+            [dead, gbar_.v, f.m(), f instanceof F, f.constructor === F,
+             F.prototype.constructor === F, g.k, sliced, has_a, has_ts,
+             "slice" in Array.prototype, "hasOwnProperty" in Object.prototype].join("|")
+        "#).expect("signal1/2 positive");
+        assert_ne!(vm.format_word(ok), "");
+        assert_eq!(
+            vm.format_word(ok),
+            "false|42|17|true|true|true|9|20,30|true|false|true|true"
+        );
+        // Signal-2 traps: built-in prototype mutation/delete + plain `{}.constructor` + live `__proto__`.
+        for bad in [
+            "delete Array.prototype.entries;",
+            "Object.prototype.x = 1;",
+            "({}.constructor.prototype.pwn = 1);",
+            "Object.freeze(Object.prototype); Object.prototype.x = 1;",
+            "let o = {}; o.__proto__ = { pwn: 1 };",
+            "Array.prototype = {};",
+            "window.constructor = 1;",
+        ] {
+            let r = vm.eval_ts(bad);
+            assert_ne!(r, Ok(JsWord::UNDEFINED), "must trap: {bad}");
+            assert!(
+                matches!(r, Err(JsTrap::PrototypePollutionBlocked)),
+                "unexpected trap for {bad}: {r:?}"
+            );
+        }
+        // DOM static descriptor table + elem_expandos (`scrollLeft` non-negative via .max(0.0)).
+        let mut doc = crate::html_dom::parse_html_sanitized("<div id='box'></div>");
+        let dom = vm.eval_ts_with_doc(r#"
+            let b = document.getElementById("box");
+            b.scrollLeft = -15;
+            let s0 = b.scrollLeft;
+            b.scrollLeft = 24;
+            b.nonce = "n1";
+            b._custom = 99;
+            [s0, b.scrollLeft, b.getAttribute("nonce"), b._custom].join("|")
+        "#, Some(&mut doc)).expect("dom expandos");
+        assert_eq!(vm.format_word(dom), "0|24|n1|99");
+    }
+
+    #[test]
+    fn test_w6_arr_len_expandos_symbol_and_closure_inherits() {
+        let mut vm = RegVm::new(JsPolicy { max_fuel: 5_000_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        let res = vm.eval_ts(r#"
+            let a = [1, 2, 3];
+            a.length = 1;
+            let len1 = a.length;
+            a.length = 4;
+            let len2 = a.length;
+            let hole = a[2];
+            a.foo = "bar";
+            a.length = 0;
+            let s = new Set([1, 2]); s.tag = "s1"; s.size = 99;
+            let m = new Map([["k", 7]]); m.tag = "m1"; m.size = 99;
+            let u = new Uint8Array([9, 8]); u.tag = "u1"; u.length = 99;
+            let del_ok = delete a.foo;
+            let after_del = a.foo;
+            [len1, len2, typeof hole, a.length, s.tag, s.size, m.tag, m.size, u.tag, u.length, del_ok, typeof after_del].join("|")
+        "#).expect("arr len & container expandos");
+        assert_eq!(vm.format_word(res), "1|4|undefined|0|s1|2|m1|1|u1|2|true|undefined");
+
+        for bad_len in ["let x=[]; x.length=-1;", "let x=[]; x.length=NaN;", "let x=[]; x.length=1.5;"] {
+            assert!(matches!(vm.eval_ts(bad_len), Err(JsTrap::TypeError(_))), "bad length must trap: {bad_len}");
+        }
+        assert!(matches!(vm.eval_ts("let x=[]; x.length=2000000;"), Err(JsTrap::TypeError(_) | JsTrap::HeapLimitExceeded)));
+
+        let sym_res = vm.eval_ts(r#"
+            let s1 = Symbol("b"), s2 = Symbol("b");
+            let g1 = Symbol.for("k"), g2 = Symbol.for("k");
+            let obj = {};
+            obj[s1] = 11;
+            obj[Symbol.iterator] = 22;
+            obj[Symbol.dispose] = 33;
+            [typeof Symbol, typeof s1, s1 === s2, g1 === g2, Symbol.keyFor(g1),
+             typeof Symbol.keyFor(s1), s1.description, s1.toString(), String(s1),
+             obj[s1], obj[Symbol.iterator], obj[Symbol.dispose],
+             typeof Symbol.asyncIterator, typeof Symbol.toStringTag].join("|")
+        "#).expect("symbol global");
+        assert_eq!(vm.format_word(sym_res), "function|symbol|false|true|k|undefined|b|Symbol(b)|Symbol(b)|11|22|33|symbol|symbol");
+        let new_sym = vm.eval_ts("new Symbol('x');");
+        assert!(matches!(new_sym, Err(JsTrap::TypeError(_))), "new Symbol returned: {new_sym:?}");
+
+        let inh = vm.eval_ts(r#"
+            function CustomErr(msg) { this.message = msg; }
+            function C() {}
+            C.prototype = Error.prototype;
+            CustomErr.prototype = new C();
+            CustomErr.prototype.constructor = CustomErr;
+            let e = new CustomErr("boom");
+            [e instanceof Error, e instanceof CustomErr, e.constructor === CustomErr, e.message].join("|")
+        "#).expect("goog.inherits Error");
+        assert_eq!(vm.format_word(inh), "true|true|true|boom");
+
+        for bad in [
+            "function C(){} C.prototype = Error.prototype; C.prototype.pwn = 1;",
+            "function C(){} C.prototype = Error.prototype; delete C.prototype.toString;",
+            "Error.prototype.pwn = 1;",
+            "function C(){} C.prototype = Error.prototype; (new C()).__proto__ = {};",
+            "Array.prototype = {};",
+            "({}.constructor.prototype.pwn = 1);",
+        ] {
+            assert!(matches!(vm.eval_ts(bad), Err(JsTrap::PrototypePollutionBlocked)), "signal2 must trap: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_w6_class_method_tearoff_and_prom_expando() {
+        let mut vm = RegVm::new(JsPolicy { max_fuel: 5_000_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        let res = vm.eval_ts(r#"
+            class Foo {
+                constructor(v) { this.v = v; this.b = this.m.bind(this); }
+                m() { return this.v; }
+            }
+            class Sub extends Foo {
+                constructor(v) { super(v); }
+                s() { let f = this.m; return f.call(this) + 10; }
+            }
+            let f = new Foo(7);
+            let sub = new Sub(5);
+            let subBind = sub.m.bind(sub);
+            let objProtoSub = Object.create(sub);
+            let prom = new Promise(function() {});
+            prom.expando = 99;
+            let hadBefore = "expando" in prom;
+            let valBefore = prom.expando;
+            let delOk = delete prom.expando;
+            let hadAfter = "expando" in prom;
+            [f.b(), sub.b(), sub.s(), subBind(), objProtoSub.m.call(sub), hadBefore, valBefore, delOk, hadAfter, typeof prom.expando].join("|")
+        "#).expect("class method tearoff and prom expando");
+        assert_eq!(vm.format_word(res), "7|5|15|5|5|true|99|true|false|undefined");
+
+        for bad in [
+            "class Foo { m() { return 1; } } (new Foo()).__proto__;",
+            "({}.constructor);",
+        ] {
+            assert!(matches!(vm.eval_ts(bad), Err(JsTrap::PrototypePollutionBlocked)), "signal2 must trap: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_w6b_class_upval_capture_and_safe_int() {
+        let mut vm = RegVm::new(JsPolicy { max_fuel: 5_000_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        let res = vm.eval_ts(r#"
+            (function() {
+                var sentinel = ["Google Sans", [400, 500]];
+                return function() { return sentinel[0]; };
+            })();
+            var out = (function() {
+                var secret = 41;
+                var pa = class {
+                    constructor(a) { this.x = a + secret; }
+                    read() { return this.x + secret; }
+                };
+                var wa = class {
+                    constructor(a) {
+                        this.a = new pa(a);
+                        this.f = this.m.bind(this);
+                    }
+                    m() { return this.a.read() + secret; }
+                };
+                var w = new wa(1);
+                var torn = w.m;
+                return [
+                    typeof pa,
+                    w.a.x,
+                    w.a.read(),
+                    w.m(),
+                    w.f(),
+                    torn.call(w),
+                    Number.isSafeInteger(9007199254740991),
+                    Number.isSafeInteger(-9007199254740991),
+                    Number.isSafeInteger(9007199254740992),
+                    Number.isSafeInteger(1.5),
+                    Number.isSafeInteger("5")
+                ].join("|");
+            })();
+            out
+        "#).expect("class upval capture and isSafeInteger");
+        assert_eq!(vm.format_word(res), "function|42|83|124|124|124|true|true|false|false|false");
+    }
+
+    #[test]
+    fn test_w6b_class_upval_mutation_and_safe_int_tearoff_parity() {
+        let mut vm = RegVm::new(JsPolicy { max_fuel: 5_000_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        let res = vm.eval_ts(r#"
+            (function() {
+                var outer = 10;
+                var readOuter = function() { return outer; };
+                class Counter {
+                    constructor(delta) { outer += delta; }
+                    bump(d) { outer += d; return outer; }
+                }
+                var c = new Counter(5);
+                var afterCtor = outer;
+                var mRet = c.bump(7);
+                var afterMethod = outer;
+                var boundBump = c.bump.bind(c);
+                var bRet = boundBump(3);
+                var tornBump = c.bump;
+                var tRet = tornBump.call(c, 4);
+                var siblingBefore = readOuter();
+                outer = 100;
+                var afterOuterWrite = c.bump(1);
+                var tear = Number.isSafeInteger;
+                var inputs = [
+                    9007199254740991, -9007199254740991,
+                    9007199254740992, -9007199254740992,
+                    0, -0, 1.5, "5", NaN, Infinity, null, undefined
+                ];
+                var parity = true;
+                for (var i = 0; i < inputs.length; i++) {
+                    if (Number.isSafeInteger(inputs[i]) !== tear(inputs[i])) {
+                        parity = false;
+                    }
+                }
+                return [
+                    afterCtor, mRet, afterMethod, bRet, tRet,
+                    siblingBefore, afterOuterWrite, readOuter(), outer,
+                    parity, tear(9007199254740991), tear(9007199254740992)
+                ].join("|");
+            })()
+        "#).expect("class upval mutation and tearoff parity");
+        assert_eq!(vm.format_word(res), "15|22|22|25|29|29|101|101|101|true|true|false");
+    }
+
+    #[test]
+    fn counterfactual_top100_vm_pareto_and_signal2_locks() {
+        let mut vm = RegVm::new(JsPolicy::default());
+        assert_eq!(vm.heap_len(), 0);
+
+        let uuid_w = vm.eval_ts(r#"
+            ([1e7] + -1e3 + -4e3 + -8e3 + -1e11).replace(/[018]/g, c =>
+                (c ^ 4 & 15 >> c / 4).toString(16)
+            )
+        "#).expect("ToPrimitive array + concat");
+        let uuid_s = vm.format_word(uuid_w);
+        assert_eq!(uuid_s.len(), 36);
+        assert_ne!(uuid_s, "NaN");
+
+        let prim_w = vm.eval_ts(r#"
+            const o1 = { valueOf() { return 10; } };
+            const o2 = { toString() { return "hi"; } };
+            (o1 + 5) + "|" + (o2 + 1) + "|" + Object({ a: 7 }).a + "|" + Array(3).length + "|" + Array(4, 5).join(",")
+        "#).expect("ToPrimitive custom valueOf/toString and callable Object/Array");
+        assert_eq!(vm.format_word(prim_w), "15|hi1|7|3|4,5");
+
+        let fn_w = vm.eval_ts(r#"
+            function add(x, y) { return this.b + x + y; }
+            const ctx = { b: 100 };
+            const bound = add.bind(ctx, 2);
+            const logFn = console.log.bind(console);
+            logFn("console_bind_ok");
+            const st = setTimeout.bind(window);
+            let fired = 0;
+            const badId = st(() => { fired = -999; }, 0);
+            clearTimeout(badId);
+            st((a, b) => { fired = a + b; }, 0, 19, 23);
+            st(() => { throw new TypeError("isolated_timer"); }, 0);
+            const tags = [
+                Object.prototype.toString.call(new Date(0)),
+                Object.prototype.toString.call(new TypeError("x")),
+                Object.prototype.toString.call(Reflect),
+            ].join(",");
+            bound(3) + "|" + fired + "|" + tags
+        "#).expect("bind/console/timer isolation/toString tags");
+        assert_eq!(vm.format_word(fn_w), "105|0|[object Date],[object Error],[object Object]");
+        assert_eq!(vm.eval_ts("fired").unwrap(), JsWord::from_int(42));
+        assert!(matches!(vm.eval_ts("Function.prototype.bind"), Err(JsTrap::DynamicCodeForbidden)));
+        assert_eq!(vm.eval_ts("1 + 1").unwrap(), JsWord::from_int(2));
+        assert!(vm.console_logs().iter().any(|l| l.contains("console_bind_ok")));
+        assert!(matches!(vm.eval_ts("setTimeout('1+1', 0)"), Err(JsTrap::DynamicCodeForbidden)));
+
+        assert!(matches!(
+            vm.eval_ts("setTimeout(undefined, 0); Object.prototype.pwn = 1;"),
+            Err(JsTrap::PrototypePollutionBlocked)
+        ));
+        assert_eq!(vm.eval_ts("40 + 2").unwrap(), JsWord::from_int(42));
+
+        let const_w = vm.eval_ts(r#"
+            const PAGE_DATA = { v: 7 };
+            window.PAGE_DATA = PAGE_DATA;
+            window.PAGE_DATA.v
+        "#).expect("window explicit property write over top-level const");
+        assert_eq!(vm.format_word(const_w), "7");
+        assert!(matches!(vm.eval_ts("PAGE_DATA = 9;"), Err(JsTrap::TypeError(_))));
+        assert!(matches!(vm.eval_ts("window.eval = 1;"), Err(JsTrap::DynamicCodeForbidden)));
+        assert!(matches!(vm.eval_ts("window.__proto__ = {};"), Err(JsTrap::PrototypePollutionBlocked)));
+
+        let date_re_w = vm.eval_ts(r#"
+            const d = new Date("2025-01-15T12:30:00Z");
+            const utc = Date.UTC(2025, 0, 15, 12, 30, 0);
+            const re = /(?<yr>\d{4})-(?<mo>\d{2})/y;
+            const m = re.exec("2026-11");
+            const uri = "https://a.com/q?x=1 2#h";
+            const enc = encodeURI(uri);
+            class CustomErr extends Error {}
+            const ce = new CustomErr("boom");
+            [
+                d.getTime() === utc,
+                d.getTimezoneOffset(),
+                d.getUTCFullYear(),
+                d.getUTCMonth(),
+                d.getUTCDate(),
+                re.sticky,
+                re instanceof RegExp,
+                m.groups.yr,
+                m.groups.mo,
+                m.index,
+                re.lastIndex,
+                decodeURI(enc) === uri && enc.includes("https://"),
+                ce instanceof Error && ce instanceof CustomErr,
+                ce.toString(),
+                (204 >> -6),
+                ((-1) >>> 0),
+                (2147483648 | 0)
+            ].join("|")
+        "#).expect("Date/RegExp/URI/Error/ToInt32");
+        assert_eq!(
+            vm.format_word(date_re_w),
+            "true|0|2025|0|15|true|true|2026|11|0|7|true|true|Error: boom|0|4294967295|-2147483648"
+        );
+        let thrown = vm.eval_ts("throw new TypeError('bad_input');").unwrap_err();
+        assert_eq!(format!("{thrown:?}"), "RuntimeError(\"TypeError: bad_input\")");
+
+        let proxy_w = vm.eval_ts(r#"
+            const log = [];
+            const target = { a: 1, b: 2 };
+            const p = new Proxy(target, {
+                get(t, k, r) { log.push("get:" + k); return Reflect.get(t, k, r); },
+                set(t, k, v, r) { log.push("set:" + k); return Reflect.set(t, k, v, r); },
+                has(t, k) { return k === "secret" || Reflect.has(t, k); },
+                deleteProperty(t, k) { return Reflect.deleteProperty(t, k); }
+            });
+            p.c = 3;
+            const hasSec = ("secret" in p) && ("a" in p);
+            delete p.b;
+            const fnP = new Proxy(function(x) { return x + 1; }, {
+                apply(t, th, a) { return Reflect.apply(t, th, a) * 2; }
+            });
+            class Box { constructor(v) { this.v = v; } }
+            const boxP = Reflect.construct(Box, [21]);
+            const rev = Proxy.revocable({ k: 9 }, {});
+            const beforeRev = rev.proxy.k;
+            rev.revoke();
+            let revThrew = false;
+            try { rev.proxy.k; } catch (e) { revThrew = true; }
+            [
+                typeof Reflect,
+                p.a,
+                p.c,
+                p.b === undefined,
+                hasSec,
+                fnP(5),
+                boxP.v,
+                beforeRev,
+                revThrew,
+                log.join(",")
+            ].join("|")
+        "#).expect("Proxy and Reflect traps");
+        assert_eq!(vm.format_word(proxy_w), "object|1|3|true|true|12|21|9|true|set:c,get:a,get:c,get:b");
+        assert!(matches!(
+            vm.eval_ts("const xp = new Proxy({}, {}); xp.__proto__ = {};"),
+            Err(JsTrap::PrototypePollutionBlocked)
+        ));
+        assert!(matches!(
+            vm.eval_ts("Reflect.set(Object.prototype, 'pwn', 1);"),
+            Err(JsTrap::PrototypePollutionBlocked)
+        ));
+        assert!(matches!(
+            vm.eval_ts("Reflect.setPrototypeOf(Object.prototype, {});"),
+            Err(JsTrap::PrototypePollutionBlocked)
+        ));
+    }
+
+    #[test]
+    fn cold_fuel_exhaust_trace_nonempty_vs_finite_loop() {
+        let mut inf_vm = RegVm::new(JsPolicy { max_fuel: 200_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        assert_eq!(inf_vm.heap_len(), 0);
+        let inf_res = inf_vm.eval_ts("while (true) {}");
+        assert_eq!(inf_res, Err(JsTrap::FuelExhausted));
+        assert_eq!(inf_vm.fuel_used(), 200_000);
+        let trace = inf_vm.fuel_trace().expect("cold FuelExhaustTrace must be populated");
+        assert_ne!(trace.loop_summary, "");
+        assert_ne!(trace.hot_op_tag, 0);
+
+        let mut ok_vm = RegVm::new(JsPolicy { max_fuel: 200_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        let ok_res = ok_vm.eval_ts("let acc = 0; for (let i = 0; i < 1000; i++) { acc += i; } acc;");
+        assert_ne!(ok_res.is_ok(), inf_res.is_ok());
+        assert_eq!(ok_res.unwrap().as_int(), Some(499_500));
+        assert!(ok_vm.fuel_trace().is_none());
+        assert!(ok_vm.fuel_used() < 200_000);
+    }
+
+    #[test]
+    fn per_script_fuel_isolation_and_fn_expando_memoization() {
+        let mut vm = RegVm::new(JsPolicy { max_fuel: 200_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        let s1 = vm.eval_ts("while (true) {}");
+        assert_eq!(s1, Err(JsTrap::FuelExhausted));
+        assert_eq!(vm.fuel_used(), 200_000);
+        assert!(vm.fuel_trace().is_some());
+
+        let s2 = vm.eval_ts(r#"
+            function decode(k, tag) {
+                if (decode.cache === undefined) { decode.cache = {}; }
+                const key = k + ":" + tag;
+                if (!decode.cache[key]) {
+                    let s = [];
+                    for (let i = 0; i < 16; i++) { s.push((i + k) % 26); }
+                    decode.cache[key] = String.fromCharCode(65 + s[0]) + tag;
+                }
+                return decode.cache[key];
+            }
+            const arr = [1, 2, 3, 4];
+            let rot = 0;
+            while (arr[0] !== 3 && rot < 8) { arr.push(arr.shift()); rot++; }
+            decode(2, "ok") + "|" + rot + "|" + Object.keys(decode.cache).length + "|" + decode(2, "ok");
+        "#);
+        assert_ne!(s2, Err(JsTrap::FuelExhausted));
+        assert_eq!(vm.format_word(s2.unwrap()), "Cok|2|1|Cok");
+        assert!(vm.fuel_trace().is_none());
+        assert!(vm.fuel_used() > 200_000);
+
+        let mut zero_vm = RegVm::new(JsPolicy { max_fuel: 0, ..JsPolicy::default() });
+        assert_eq!(zero_vm.eval_ts("1 + 1"), Err(JsTrap::FuelExhausted));
+    }
+
+    #[test]
+    fn comment_and_text_data_node_value_ic_coherence_with_react_expando() {
+        let mut vm = RegVm::new(JsPolicy { max_fuel: 200_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        let mut doc = crate::html5_tree::parse_html5("<div id=\"root\"><!--empty--><span>hi</span></div>");
+        let before = vm.eval_ts_with_doc(r#"
+            const root = document.getElementById("root");
+            const c = root.firstChild;
+            const t = root.lastChild.firstChild;
+            const prevC = c.data;
+            const prevT = t.data;
+            c._react = 1;
+            c.data = "$";
+            const afterDollar = c.data + "|" + c.nodeValue + "|" + c.textContent + "|" + c._react;
+            c.nodeValue = "!";
+            const afterBang = c.data + "|" + c.nodeValue + "|" + c.textContent + "|" + c._react;
+            t.data = "bye";
+            t.nodeValue = "ok";
+            const afterText = t.data + "|" + t.nodeValue + "|" + t.textContent;
+            [prevC, prevT, afterDollar, afterBang, afterText].join("::");
+        "#, Some(&mut doc)).expect("comment and text coherence");
+        let out = vm.format_word(before);
+        let parts: Vec<&str> = out.split("::").collect();
+        assert_eq!(parts.len(), 5);
+        assert_ne!(parts[0], "$");
+        assert_eq!(parts[2], "$|$|$|1");
+        assert_ne!(parts[3], parts[2]);
+        assert_eq!(parts[3], "!|!|!|1");
+        assert_ne!(parts[1], "ok");
+        assert_eq!(parts[4], "ok|ok|ok");
+    }
+
+    #[test]
+    fn accessor_seam_get_set_method_reflect_and_shadowing() {
+        let mut vm = RegVm::new(JsPolicy { max_fuel: 200_000, max_heap_objects: 65_536, ..JsPolicy::default() });
+        let base_w = vm.eval_ts("const base = { _x: 10 }; base;").expect("base");
+        let base_oid = base_w.as_obj_id().expect("base oid");
+        let get_fn = vm.eval_ts("(function() { return this._x * 2; })").expect("get fn");
+        let set_fn = vm.eval_ts("(function(v) { this._x = v + 1; })").expect("set fn");
+        let sym_x = vm.syms.intern("x");
+        vm.set_accessor(base_oid, sym_x, get_fn, set_fn);
+        let m_get = vm.eval_ts("(function() { return () => this._x + 5; })").expect("m get");
+        let sym_m = vm.syms.intern("m");
+        vm.set_accessor(base_oid, sym_m, m_get, JsWord::UNDEFINED);
+
+        let before = vm.eval_ts("base.x").expect("getter");
+        assert_eq!(before.as_int(), Some(20));
+        let res = vm.eval_ts(r#"
+            base.x = 7;
+            const afterSet = base["x"];
+            const viaMethod = base.m();
+            const viaReflectGet = Reflect.get(base, "x");
+            Reflect.set(base, "x", 3);
+            const afterReflect = base.x;
+            const child = Object.create(base);
+            child._x = 100;
+            const protoAcc = child.x;
+            delete base.x;
+            [afterSet, viaMethod, viaReflectGet, afterReflect, protoAcc, base.x === undefined].join("|");
+        "#).expect("accessor ops");
+        let out = vm.format_word(res);
+        assert_ne!(out, "20|13|20|20|20|false");
+        assert_eq!(out, "16|13|16|8|200|true");
+    }
+
+    #[test]
+    fn extends_ctor_hoisted_class_and_arrow_lexical_this_knockouts() {
+        let mut vm = RegVm::new(JsPolicy { max_fuel: 200_000, ..JsPolicy::default() });
+        assert_eq!(vm.heap_len(), 0);
+
+        let ok = vm.eval_ts(r#"
+            function Base(a, b) { this.sum = a + b; }
+            Base.prototype.mul = function(k) { return this.sum * k; };
+            const Bound = Base.bind(null, 10);
+            class SubBound extends Bound { extra() { return this.sum + 1; } }
+            const sb = new SubBound(5);
+
+            class SubErr extends TypeError { tag() { return "E:" + this.message; } }
+            const se = new SubErr("boom");
+
+            class SubRe extends RegExp { has(s) { return this.test(s); } }
+            const sr = new SubRe("ab+", "i");
+
+            class SubUrl extends URL { path() { return this.pathname; } }
+            const su = new SubUrl("https://example.com/ok");
+
+            class SubNum extends Number { doubled() { return this.valueOf() * 2; } }
+            const sn = new SubNum(21);
+
+            let g;
+            const hoistedRes = (function() {
+                g = () => B;
+                class B { v() { return 7; } }
+                class S extends (g()) {}
+                return new S().v();
+            })();
+
+            const a = new (class {
+                constructor() {
+                    this.x = 0;
+                    this.fn = () => { this.x = 1; };
+                    this.deep = () => () => { this.x = 42; };
+                    this.reg = function() { return this; };
+                    this.arr = () => this;
+                }
+            })();
+            const f = a.fn;
+            f();
+            const afterF = a.x;
+            const df = a.deep();
+            df();
+            const afterDeep = a.x;
+            const rf = a.reg;
+            const af = a.arr;
+            const regMatch = (rf() === a);
+            const arrMatch = (af() === a);
+
+            [
+                sb.mul(2), sb.extra(), se.tag(), sr.has("xABBB"),
+                su.path(), sn.doubled(), hoistedRes, afterF, afterDeep,
+                regMatch, arrMatch
+            ].join("|");
+        "#).expect("extends and arrow lexical this");
+        let out = vm.format_word(ok);
+        assert_ne!(out, "0|0|E:|false||0|0|0|0|true|false");
+        assert_eq!(out, "30|16|E:boom|true|/ok|42|7|1|42|false|true");
+
+        for bad_src in [
+            "class Bad extends ({}) {} new Bad();",
+            "class Bad2 extends 123 {} new Bad2();",
+            "class Bad3 extends Math {} new Bad3();",
+        ] {
+            let mut bad_vm = RegVm::new(JsPolicy { max_fuel: 200_000, ..JsPolicy::default() });
+            assert_eq!(
+                bad_vm.eval_ts(bad_src),
+                Err(JsTrap::TypeError("parent is not a constructor".to_string())),
+                "must trap on {bad_src}"
+            );
+        }
+
+        let mut inf_vm = RegVm::new(JsPolicy { max_fuel: 200_000, ..JsPolicy::default() });
+        assert_eq!(inf_vm.eval_ts("while (true) {}"), Err(JsTrap::FuelExhausted));
+        assert_eq!(inf_vm.fuel_used(), 200_000);
     }
 }
