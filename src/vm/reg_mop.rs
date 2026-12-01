@@ -33,8 +33,14 @@ impl RegVm {
             ProtoTier::UserCtor => Ok(()),
             ProtoTier::PrimordialCore => Err(JsTrap::PrototypePollutionBlocked),
             ProtoTier::WebIdlIface => {
-                if name == "__proto__" || name == "constructor" {
+                if name == "__proto__" {
                     return Err(JsTrap::PrototypePollutionBlocked);
+                }
+                if name == "constructor" {
+                    let ok_ctor = val.is_some_and(|v| self.user_ctor_key(v).is_some() || v.as_class_id().is_some());
+                    if !ok_ctor {
+                        return Err(JsTrap::PrototypePollutionBlocked);
+                    }
                 }
                 if let Some(v) = val {
                     let derived = v
@@ -70,7 +76,7 @@ impl RegVm {
         if name == "prototype" && self.user_ctor_key(obj).is_none() && obj.as_obj_id().is_none() {
             return Err(JsTrap::PrototypePollutionBlocked);
         }
-        if name == "constructor" && obj.as_obj_id().is_none() {
+        if name == "constructor" && self.user_ctor_key(obj).is_none() && obj.as_obj_id().is_none() {
             return Err(JsTrap::PrototypePollutionBlocked);
         }
         Ok(())

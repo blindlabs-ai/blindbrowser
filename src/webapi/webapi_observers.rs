@@ -1,0 +1,471 @@
+//! `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, and `PerformanceObserver`.
+
+use crate::constants::webapi::{KEY_IO_INSTANCES, KEY_KIND, KEY_MO_INSTANCES, KEY_PO_INSTANCES, KEY_RO_INSTANCES};
+use super::reg_webapi::{KEY_OBS_CB, KEY_OBS_DOC_ID, KEY_OBS_KIND, KEY_OBS_QUEUE, KEY_OBS_TARGETS};
+use super::webapi_cssom::sync_dirty_css_styles;
+use super::webapi_custom_elements::{flush_ce_reactions, is_callable_word};
+use super::webapi_events::get_obj_str_prop;
+use super::webapi_fetch::ensure_global_arr_id;
+use super::webapi_geom::make_dom_rect_obj;
+use super::webapi_timers::performance_now_ms;
+use crate::html_dom::Document;
+use crate::nanbox::{HostBuiltin, JsWord};
+use crate::reg_vm::RegVm;
+use crate::zero_js_ast::JsTrap;
+
+pub(super) fn init_observer_kind(
+    vm: &mut RegVm,
+    inst: JsWord,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+    obs_kind: &str,
+) -> Result<JsWord, JsTrap> {
+    let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+    if !is_callable_word(cb) {
+        return Err(JsTrap::TypeError(format!("{obs_kind} callback must be a function")));
+    }
+    let kw = vm.alloc_str("Observer".to_string());
+    let okw = vm.alloc_str(obs_kind.to_string());
+    let queue = vm.alloc_arr(Vec::new())?;
+    let targets = vm.alloc_arr(Vec::new())?;
+    for (k, v) in [
+        (KEY_KIND, kw),
+        (KEY_OBS_KIND, okw),
+        (KEY_OBS_CB, cb),
+        (KEY_OBS_QUEUE, queue),
+        (KEY_OBS_TARGETS, targets),
+    ] {
+        vm.set_obj_prop_name(inst, k, v)?;
+    }
+    let list_key = match obs_kind {
+        "MutationObserver" => {
+            if let Some(d) = doc.as_deref_mut() {
+                let obs_id = d.create_mutation_observer();
+                vm.set_obj_prop_name(inst, KEY_OBS_DOC_ID, JsWord::from_int(obs_id as i32))?;
+            }
+            KEY_MO_INSTANCES
+        }
+        "IntersectionObserver" => {
+            let init_oid = args.get(1).and_then(|w| w.as_obj_id());
+            let root = init_oid
+                .and_then(|o| vm.get_obj_prop_by_name(o, "root"))
+                .unwrap_or(JsWord::NULL);
+            let rm_s = init_oid
+                .and_then(|o| vm.get_obj_prop_by_name(o, "rootMargin"))
+                .filter(|&w| !w.is_nullish())
+                .map_or_else(|| "0px".to_string(), |w| vm.format_word(w));
+            let rm = vm.alloc_str(rm_s);
+            vm.set_obj_prop_name(inst, "root", root)?;
+            vm.set_obj_prop_name(inst, "rootMargin", rm)?;
+            KEY_IO_INSTANCES
+        }
+        "PerformanceObserver" => KEY_PO_INSTANCES,
+        _ => KEY_RO_INSTANCES,
+    };
+    let aid = ensure_global_arr_id(vm, list_key)?;
+    if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+        arr.push(inst);
+    }
+    Ok(inst)
+}
+
+fn parse_mo_init(vm: &RegVm, init_word: Option<JsWord>) -> Result<crate::html_dom::dom_shadow::MutationObserverInit, JsTrap> {
+    let Some(oid) = init_word.and_then(|w| w.as_obj_id()) else {
+        return Err(JsTrap::TypeError("MutationObserver.observe requires options object".to_string()));
+    };
+    let bprop = |k: &str| -> Option<bool> {
+        vm.get_obj_prop_by_name(oid, k)
+            .filter(|&w| w != JsWord::UNDEFINED)
+            .map(|w| vm.is_truthy(w))
+    };
+    let mut init = crate::html_dom::dom_shadow::MutationObserverInit {
+        child_list: bprop("childList").unwrap_or(false),
+        attributes: bprop("attributes").unwrap_or(false),
+        character_data: bprop("characterData").unwrap_or(false),
+        subtree: bprop("subtree").unwrap_or(false),
+        attribute_old_value: bprop("attributeOldValue").unwrap_or(false),
+        character_data_old_value: bprop("characterDataOldValue").unwrap_or(false),
+        attribute_filter: Vec::new(),
+    };
+    if let Some(faid) = vm.get_obj_prop_by_name(oid, "attributeFilter").and_then(|w| w.as_arr_id()) {
+        if let Some(items) = vm.arrays.get(faid as usize) {
+            for &w in items {
+                init.attribute_filter.push(vm.format_word(w).trim().to_ascii_lowercase());
+            }
+        }
+        if bprop("attributes").is_none() {
+            init.attributes = true;
+        }
+    }
+    if init.attribute_old_value && bprop("attributes").is_none() {
+        init.attributes = true;
+    }
+    if init.character_data_old_value && bprop("characterData").is_none() {
+        init.character_data = true;
+    }
+    Ok(init)
+}
+
+fn mutation_record_to_js(vm: &mut RegVm, rec: &crate::html_dom::dom_shadow::MutationRecord) -> Result<JsWord, JsTrap> {
+    let obj = vm.alloc_obj(None)?;
+    let ty_w = vm.alloc_str(rec.record_type.clone());
+    let added: Vec<JsWord> = rec.added_nodes.iter().map(|&n| JsWord::from_elem_id(n as u32)).collect();
+    let removed: Vec<JsWord> = rec.removed_nodes.iter().map(|&n| JsWord::from_elem_id(n as u32)).collect();
+    let added_w = vm.alloc_arr(added)?;
+    let removed_w = vm.alloc_arr(removed)?;
+    let attr_w = rec.attribute_name.as_ref().map_or(JsWord::NULL, |s| vm.alloc_str(s.clone()));
+    let old_w = rec.old_value.as_ref().map_or(JsWord::NULL, |s| vm.alloc_str(s.clone()));
+    for (k, v) in [
+        ("type", ty_w),
+        ("target", JsWord::from_elem_id(rec.target as u32)),
+        ("addedNodes", added_w),
+        ("removedNodes", removed_w),
+        ("previousSibling", JsWord::NULL),
+        ("nextSibling", JsWord::NULL),
+        ("attributeName", attr_w),
+        ("attributeNamespace", JsWord::NULL),
+        ("oldValue", old_w),
+    ] {
+        vm.set_obj_prop_name(obj, k, v)?;
+    }
+    Ok(obj)
+}
+
+pub(super) fn call_observer_method(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    name: &str,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let obs_kind = get_obj_str_prop(vm, oid, KEY_OBS_KIND).unwrap_or_default();
+    match name {
+        "observe" => {
+            let target_w = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            if obs_kind == "MutationObserver" {
+                let init = parse_mo_init(vm, args.get(1).copied())?;
+                if let Some(d) = doc.as_deref_mut() {
+                    let nid = if let Some(eid) = target_w.as_elem_id() {
+                        eid as usize
+                    } else if target_w.as_host() == Some(HostBuiltin::Document) {
+                        d.root
+                    } else {
+                        return Ok(JsWord::UNDEFINED);
+                    };
+                    let obs_id = match vm.get_obj_prop_by_name(oid, KEY_OBS_DOC_ID).and_then(|w| w.as_int()) {
+                        Some(id) if id >= 0 => id as usize,
+                        _ => {
+                            let id = d.create_mutation_observer();
+                            vm.set_obj_prop_name(recv, KEY_OBS_DOC_ID, JsWord::from_int(id as i32))?;
+                            id
+                        }
+                    };
+                    d.observe_mutations(obs_id, nid, init)?;
+                }
+            } else if target_w.as_elem_id().is_some() {
+                if let Some(t_aid) = vm.get_obj_prop_by_name(oid, KEY_OBS_TARGETS).and_then(|w| w.as_arr_id()) {
+                    let already = vm.arrays.get(t_aid as usize).is_some_and(|arr| {
+                        arr.iter().any(|w| {
+                            w.as_obj_id()
+                                .and_then(|to| vm.get_obj_prop_by_name(to, "elem"))
+                                == Some(target_w)
+                        })
+                    });
+                    if !already {
+                        let entry = vm.alloc_obj(None)?;
+                        vm.set_obj_prop_name(entry, "elem", target_w)?;
+                        vm.set_obj_prop_name(entry, "last_isect", JsWord::NULL)?;
+                        vm.set_obj_prop_name(entry, "last_ratio", JsWord::from_f64(-1.0))?;
+                        vm.set_obj_prop_name(entry, "last_w", JsWord::from_f64(-1.0))?;
+                        vm.set_obj_prop_name(entry, "last_h", JsWord::from_f64(-1.0))?;
+                        if let Some(arr) = vm.arrays.get_mut(t_aid as usize) {
+                            arr.push(entry);
+                        }
+                    }
+                }
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        "unobserve" => {
+            let target_w = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            if let Some(t_aid) = vm.get_obj_prop_by_name(oid, KEY_OBS_TARGETS).and_then(|w| w.as_arr_id()) {
+                let kept: Vec<JsWord> = vm
+                    .arrays
+                    .get(t_aid as usize)
+                    .map(|arr| {
+                        arr.iter()
+                            .copied()
+                            .filter(|w| {
+                                w.as_obj_id()
+                                    .and_then(|to| vm.get_obj_prop_by_name(to, "elem"))
+                                    != Some(target_w)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(arr) = vm.arrays.get_mut(t_aid as usize) {
+                    *arr = kept;
+                }
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        "disconnect" => {
+            if obs_kind == "MutationObserver" {
+                if let (Some(d), Some(id)) = (
+                    doc.as_deref_mut(),
+                    vm.get_obj_prop_by_name(oid, KEY_OBS_DOC_ID).and_then(|w| w.as_int()),
+                ) {
+                    if id >= 0 {
+                        d.disconnect_mutation_observer(id as usize);
+                    }
+                }
+            }
+            if let Some(t_aid) = vm.get_obj_prop_by_name(oid, KEY_OBS_TARGETS).and_then(|w| w.as_arr_id()) {
+                if let Some(arr) = vm.arrays.get_mut(t_aid as usize) {
+                    arr.clear();
+                }
+            }
+            if let Some(q_aid) = vm.get_obj_prop_by_name(oid, KEY_OBS_QUEUE).and_then(|w| w.as_arr_id()) {
+                if let Some(arr) = vm.arrays.get_mut(q_aid as usize) {
+                    arr.clear();
+                }
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        "takeRecords" => {
+            let mut out = vm
+                .get_obj_prop_by_name(oid, KEY_OBS_QUEUE)
+                .and_then(|w| w.as_arr_id())
+                .and_then(|q_aid| vm.arrays.get_mut(q_aid as usize).map(std::mem::take))
+                .unwrap_or_default();
+            if obs_kind == "MutationObserver" {
+                if let (Some(d), Some(id)) = (
+                    doc.as_deref_mut(),
+                    vm.get_obj_prop_by_name(oid, KEY_OBS_DOC_ID).and_then(|w| w.as_int()),
+                ) {
+                    if id >= 0 {
+                        for rec in d.take_mutation_records(id as usize) {
+                            out.push(mutation_record_to_js(vm, &rec)?);
+                        }
+                    }
+                }
+            }
+            vm.alloc_arr(out)
+        }
+        _ => Err(JsTrap::TypeError(format!("unknown Observer.{name}"))),
+    }
+}
+
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ObserverFlushStats {
+    pub mutations: usize,
+    pub ce_reactions: usize,
+}
+
+pub(crate) fn flush_microtask_observers(vm: &mut RegVm, doc: Option<&mut Document>) -> Result<(), JsTrap> {
+    let _ = flush_microtask_observers_counted(vm, doc)?;
+    Ok(())
+}
+
+pub(crate) fn flush_microtask_observers_counted(
+    vm: &mut RegVm,
+    mut doc: Option<&mut Document>,
+) -> Result<ObserverFlushStats, JsTrap> {
+    let mut stats = ObserverFlushStats::default();
+    let Some(d) = doc.as_deref_mut() else {
+        return Ok(stats);
+    };
+    sync_dirty_css_styles(vm, d)?;
+    for _ in 0..16 {
+        let mut did_work = false;
+        if !d.custom_elements.events().is_empty() {
+            let ce_n = flush_ce_reactions(vm, d)?;
+            stats.ce_reactions = stats.ce_reactions.saturating_add(ce_n);
+            if ce_n > 0 {
+                did_work = true;
+            }
+        }
+        if d.mutation_observers.has_pending_records() {
+            let mos = vm
+                .syms
+                .get(KEY_MO_INSTANCES)
+                .and_then(|s| vm.globals.get(&s))
+                .and_then(|w| w.as_arr_id())
+                .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+                .unwrap_or_default();
+            for mo in mos {
+                let Some(oid) = mo.as_obj_id() else { continue };
+                let Some(obs_id) = vm.get_obj_prop_by_name(oid, KEY_OBS_DOC_ID).and_then(|w| w.as_int()) else {
+                    continue;
+                };
+                if obs_id < 0 {
+                    continue;
+                }
+                let recs = d.take_mutation_records(obs_id as usize);
+                if recs.is_empty() {
+                    continue;
+                }
+                did_work = true;
+                stats.mutations = stats.mutations.saturating_add(recs.len());
+                let mut js_recs = Vec::with_capacity(recs.len());
+                for rec in &recs {
+                    js_recs.push(mutation_record_to_js(vm, rec)?);
+                }
+                let arr_w = vm.alloc_arr(js_recs)?;
+                if let Some(cb) = vm.get_obj_prop_by_name(oid, KEY_OBS_CB).filter(|&w| is_callable_word(w)) {
+                    let _ = vm.call_word(cb, mo, &[arr_w, mo], Some(d))?;
+                }
+            }
+        }
+        if !did_work {
+            break;
+        }
+    }
+    Ok(stats)
+}
+
+pub(crate) fn evaluate_viewport_observers(
+    vm: &mut RegVm,
+    doc: &mut Document,
+    layout: &crate::css_layout::LayoutScene,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Result<(usize, usize), JsTrap> {
+    let mut int_total: usize = 0;
+    let mut res_total: usize = 0;
+    let ios = vm
+        .syms
+        .get(KEY_IO_INSTANCES)
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(|w| w.as_arr_id())
+        .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+        .unwrap_or_default();
+    let now_ms = performance_now_ms(vm);
+    for io in ios {
+        let Some(oid) = io.as_obj_id() else { continue };
+        let Some(cb) = vm.get_obj_prop_by_name(oid, KEY_OBS_CB).filter(|&w| is_callable_word(w)) else {
+            continue;
+        };
+        let (rx0, ry0, rx1, ry1) = if let Some(reid) = vm.get_obj_prop_by_name(oid, "root").and_then(|w| w.as_elem_id()) {
+            let (rx, ry, rw, rh) = layout.bounds_of(reid as usize).unwrap_or((0, 0, 0, 0));
+            (f64::from(rx), f64::from(ry), f64::from(rx) + f64::from(rw), f64::from(ry) + f64::from(rh))
+        } else {
+            (0.0, 0.0, f64::from(viewport_w), f64::from(viewport_h))
+        };
+        let targets = vm
+            .get_obj_prop_by_name(oid, KEY_OBS_TARGETS)
+            .and_then(|w| w.as_arr_id())
+            .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        for t_word in targets {
+            let Some(toid) = t_word.as_obj_id() else { continue };
+            let Some(elem) = vm.get_obj_prop_by_name(toid, "elem") else { continue };
+            let Some(eid) = elem.as_elem_id() else { continue };
+            let bounds = layout.bounds_of(eid as usize);
+            let (tx, ty, tw, th) = bounds.unwrap_or((0, 0, 0, 0));
+            let (tx0, ty0, tw_f, th_f) = (f64::from(tx), f64::from(ty), f64::from(tw), f64::from(th));
+            let (tx1, ty1) = (tx0 + tw_f, ty0 + th_f);
+            let ix0 = tx0.max(rx0);
+            let iy0 = ty0.max(ry0);
+            let ix1 = tx1.min(rx1);
+            let iy1 = ty1.min(ry1);
+            let iw = (ix1 - ix0).max(0.0);
+            let ih = (iy1 - iy0).max(0.0);
+            let inter_area = iw * ih;
+            let target_area = tw_f * th_f;
+            let is_isect = bounds.is_some() && ix1 >= ix0 && iy1 >= iy0 && (iw > 0.0 || ih > 0.0 || (tx0 >= rx0 && tx0 <= rx1 && ty0 >= ry0 && ty0 <= ry1));
+            let ratio = if !is_isect {
+                0.0
+            } else if target_area > 0.0 {
+                (inter_area / target_area).min(1.0).max(0.0)
+            } else {
+                1.0
+            };
+            let prev_isect = vm.get_obj_prop_by_name(toid, "last_isect").unwrap_or(JsWord::NULL);
+            let prev_ratio = vm.get_obj_prop_by_name(toid, "last_ratio").and_then(|w| w.as_f64()).unwrap_or(-1.0);
+            let next_isect = JsWord::from_bool(is_isect);
+            if prev_isect == JsWord::NULL || prev_isect != next_isect || (prev_ratio - ratio).abs() > 1e-6 {
+                vm.set_obj_prop_name(t_word, "last_isect", next_isect)?;
+                vm.set_obj_prop_name(t_word, "last_ratio", JsWord::from_f64(ratio))?;
+                let entry = vm.alloc_obj(None)?;
+                let bcr = make_dom_rect_obj(vm, tx0, ty0, tw_f, th_f)?;
+                let ir = make_dom_rect_obj(vm, ix0, iy0, iw, ih)?;
+                let rb = make_dom_rect_obj(vm, rx0, ry0, (rx1 - rx0).max(0.0), (ry1 - ry0).max(0.0))?;
+                for (k, v) in [
+                    ("target", elem),
+                    ("isIntersecting", next_isect),
+                    ("intersectionRatio", JsWord::from_f64(ratio)),
+                    ("boundingClientRect", bcr),
+                    ("intersectionRect", ir),
+                    ("rootBounds", rb),
+                    ("time", JsWord::from_f64(now_ms)),
+                ] {
+                    vm.set_obj_prop_name(entry, k, v)?;
+                }
+                entries.push(entry);
+            }
+        }
+        if !entries.is_empty() {
+            int_total = int_total.saturating_add(entries.len());
+            let arr_w = vm.alloc_arr(entries)?;
+            let _ = vm.call_word(cb, io, &[arr_w, io], Some(doc))?;
+        }
+    }
+    let ros = vm
+        .syms
+        .get(KEY_RO_INSTANCES)
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(|w| w.as_arr_id())
+        .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+        .unwrap_or_default();
+    for ro in ros {
+        let Some(oid) = ro.as_obj_id() else { continue };
+        let Some(cb) = vm.get_obj_prop_by_name(oid, KEY_OBS_CB).filter(|&w| is_callable_word(w)) else {
+            continue;
+        };
+        let targets = vm
+            .get_obj_prop_by_name(oid, KEY_OBS_TARGETS)
+            .and_then(|w| w.as_arr_id())
+            .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        for t_word in targets {
+            let Some(toid) = t_word.as_obj_id() else { continue };
+            let Some(elem) = vm.get_obj_prop_by_name(toid, "elem") else { continue };
+            let Some(eid) = elem.as_elem_id() else { continue };
+            let (_, _, w, h) = layout.bounds_of(eid as usize).unwrap_or((0, 0, 0, 0));
+            let (wf, hf) = (f64::from(w), f64::from(h));
+            let prev_w = vm.get_obj_prop_by_name(toid, "last_w").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            let prev_h = vm.get_obj_prop_by_name(toid, "last_h").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            if (wf - prev_w).abs() > 1e-6 || (hf - prev_h).abs() > 1e-6 {
+                vm.set_obj_prop_name(t_word, "last_w", JsWord::from_f64(wf))?;
+                vm.set_obj_prop_name(t_word, "last_h", JsWord::from_f64(hf))?;
+                let entry = vm.alloc_obj(None)?;
+                let crect = make_dom_rect_obj(vm, 0.0, 0.0, wf, hf)?;
+                let sz_obj = vm.alloc_obj(None)?;
+                vm.set_obj_prop_name(sz_obj, "inlineSize", JsWord::from_f64(wf))?;
+                vm.set_obj_prop_name(sz_obj, "blockSize", JsWord::from_f64(hf))?;
+                let sz_arr = vm.alloc_arr(vec![sz_obj])?;
+                for (k, v) in [
+                    ("target", elem),
+                    ("contentRect", crect),
+                    ("borderBoxSize", sz_arr),
+                    ("contentBoxSize", sz_arr),
+                ] {
+                    vm.set_obj_prop_name(entry, k, v)?;
+                }
+                entries.push(entry);
+            }
+        }
+        if !entries.is_empty() {
+            res_total = res_total.saturating_add(entries.len());
+            let arr_w = vm.alloc_arr(entries)?;
+            let _ = vm.call_word(cb, ro, &[arr_w, ro], Some(doc))?;
+        }
+    }
+    Ok((int_total, res_total))
+}
+

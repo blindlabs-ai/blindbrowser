@@ -2,7 +2,7 @@
 
 use blindbrowser::{
     compute_layout, parse_html_sanitized, AgentAction, AgentRole, BrowserTab, JsPolicy, JsTrap,
-    JsVal, NetCapability, PaintCmd, ZeroJsVm,
+    JsVal, NetCapability, PaintCmd, RegVm,
 };
 
 #[test]
@@ -137,41 +137,41 @@ fn zerojs_reactive_counter_closures_and_dom_paint_update() {
 fn zerojs_fail_closed_security_traps_and_allowlisted_fetch() {
     let mut doc = parse_html_sanitized("<div id='x'>hi</div>");
 
-    let mut vm_eval = ZeroJsVm::new(JsPolicy::default());
-    assert_eq!(vm_eval.eval_script("eval('1 + 1');", &mut doc), Err(JsTrap::DynamicCodeForbidden));
-    assert_eq!(vm_eval.eval_script("Function('return 1')();", &mut doc), Err(JsTrap::DynamicCodeForbidden));
+    let mut vm_eval = RegVm::new(JsPolicy::default());
+    assert_eq!(vm_eval.eval_ts_with_doc("eval('1 + 1');", Some(&mut doc)), Err(JsTrap::DynamicCodeForbidden));
+    assert_eq!(vm_eval.eval_ts_with_doc("Function('return 1')();", Some(&mut doc)), Err(JsTrap::DynamicCodeForbidden));
 
-    let mut vm_proto = ZeroJsVm::new(JsPolicy::default());
+    let mut vm_proto = RegVm::new(JsPolicy::default());
     assert_eq!(
-        vm_proto.eval_script("let o = {}; o.__proto__ = 1;", &mut doc),
+        vm_proto.eval_ts_with_doc("let o = {}; o.__proto__ = 1;", Some(&mut doc)),
         Err(JsTrap::PrototypePollutionBlocked)
     );
     assert_eq!(
-        vm_proto.eval_script("let o = {}; let k = 'constructor'; o[k];", &mut doc),
+        vm_proto.eval_ts_with_doc("let o = {}; let k = 'constructor'; o[k];", Some(&mut doc)),
         Err(JsTrap::PrototypePollutionBlocked)
     );
 
-    let mut vm_fuel = ZeroJsVm::new(JsPolicy { max_fuel: 250, ..JsPolicy::default() });
-    assert_eq!(vm_fuel.eval_script("while (true) {}", &mut doc), Err(JsTrap::FuelExhausted));
+    let mut vm_fuel = RegVm::new(JsPolicy { max_fuel: 250, ..JsPolicy::default() });
+    assert_eq!(vm_fuel.eval_ts_with_doc("while (true) {}", Some(&mut doc)), Err(JsTrap::FuelExhausted));
 
-    let mut vm_heap = ZeroJsVm::new(JsPolicy { max_heap_objects: 8, ..JsPolicy::default() });
+    let mut vm_heap = RegVm::new(JsPolicy { max_heap_objects: 8, ..JsPolicy::default() });
     assert_eq!(
-        vm_heap.eval_script("let a = []; for (let i = 0; i < 30; i++) { let o = { x: i }; }", &mut doc),
+        vm_heap.eval_ts_with_doc("let a = []; for (let i = 0; i < 30; i++) { a.push({ x: i }); }", Some(&mut doc)),
         Err(JsTrap::HeapLimitExceeded)
     );
 
-    let mut vm_net = ZeroJsVm::new(JsPolicy {
+    let mut vm_net = RegVm::new(JsPolicy {
         net: NetCapability { allowed_hosts: vec!["api.safe.test".to_string()] },
         ..JsPolicy::default()
     });
     vm_net.register_fetch_fixture("https://api.safe.test/v1/ok", "CLEAN_OK");
 
-    let ok_res = vm_net.eval_script("blindFetch('https://api.safe.test/v1/ok');", &mut doc);
-    assert_eq!(ok_res, Ok(JsVal::Str("CLEAN_OK".to_string())));
+    let ok_res = vm_net.eval_ts_with_doc("blindFetch('https://api.safe.test/v1/ok');", Some(&mut doc));
+    assert_eq!(ok_res.as_ref().map(|&w| vm_net.word_to_jsval(w)), Ok(JsVal::Str("CLEAN_OK".to_string())));
 
-    let bad_host = vm_net.eval_script("blindFetch('https://evil.test/steal');", &mut doc);
-    let bad_tok = vm_net.eval_script("blindFetch('https://api.safe.test/v1/ok?k=tok_live_99');", &mut doc);
-    let bad_dot = vm_net.eval_script("blindFetch('https://api.safe.test/v1/../admin');", &mut doc);
+    let bad_host = vm_net.eval_ts_with_doc("blindFetch('https://evil.test/steal');", Some(&mut doc));
+    let bad_tok = vm_net.eval_ts_with_doc("blindFetch('https://api.safe.test/v1/ok?k=tok_live_99');", Some(&mut doc));
+    let bad_dot = vm_net.eval_ts_with_doc("blindFetch('https://api.safe.test/v1/../admin');", Some(&mut doc));
     assert!(matches!(bad_host, Err(JsTrap::EgressBlocked(_))));
     assert!(matches!(bad_tok, Err(JsTrap::EgressBlocked(_))));
     assert!(matches!(bad_dot, Err(JsTrap::EgressBlocked(_))));

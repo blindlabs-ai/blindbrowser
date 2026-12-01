@@ -1,6 +1,6 @@
 //! Register VM slow-path opcode dispatch with live open-upvalue synchronization.
 
-use crate::constants::vm_sentinels::{PREFIX_SYM, PREFIX_SYM_FOR, SENTINEL_CHAR, SLOT_LEN_MASK};
+use crate::constants::vm_sentinels::{PREFIX_SYM, PREFIX_SYM_FOR, SENTINEL_CHAR, SENTINEL_PROTO, SLOT_LEN_MASK};
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, ProtoTier, SymId};
 use crate::reg_bytecode::{Inst, RegOp, RegProtoCode};
@@ -1144,7 +1144,9 @@ impl RegVm {
 
     pub(crate) fn eval_in_op(&mut self, key_w: JsWord, obj_w: JsWord) -> Result<bool, JsTrap> {
         let key = self.format_word(key_w);
-        self.check_prop_read_guard(obj_w, &key)?;
+        if key != "constructor" || obj_w.as_host() == Some(HostBuiltin::Window) {
+            self.check_prop_read_guard(obj_w, &key)?;
+        }
         if !self.proxy_targets.is_empty() {
             if let Some(oid) = obj_w.as_obj_id() {
                 if self.proxy_targets.contains_key(&oid) {
@@ -1175,9 +1177,19 @@ impl RegVm {
         }
         if let Some(oid) = obj_w.as_obj_id().or_else(|| self.get_callable_props_oid(obj_w)) {
             let sym = self.syms.intern(&key);
+            let proto_sym = self.syms.get(SENTINEL_PROTO);
             let mut cur_oid = Some(oid);
+            let mut null_proto = false;
             for _ in 0..16 {
                 let Some(id) = cur_oid else { break; };
+                if let Some(ps) = proto_sym {
+                    if self.objects.get(id as usize).is_some_and(|o| {
+                        self.shapes.lookup(o.shape, ps).and_then(|sl| o.slots.get(usize::from(sl)).copied())
+                            == Some(JsWord::NULL)
+                    }) {
+                        null_proto = true;
+                    }
+                }
                 let (has_own, cid, is_sealed, next_proto) = match self.objects.get(id as usize) {
                     Some(o) => (
                         self.shapes.lookup(o.shape, sym).is_some(),
@@ -1199,6 +1211,13 @@ impl RegVm {
                     return Ok(true);
                 }
                 cur_oid = next_proto;
+            }
+            if !null_proto
+                && (key == "constructor"
+                    || crate::reg_intrinsics_std::is_object_proto_method(&key)
+                    || key == "toLocaleString")
+            {
+                return Ok(true);
             }
             return Ok(false);
         }

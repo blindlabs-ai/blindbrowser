@@ -1,7 +1,12 @@
 //! Per-origin isolated storage (`localStorage`, `sessionStorage`, `document.cookie`)
 //! with strict origin isolation and instant zero-trace Stealth clear.
 
-use crate::constants::codec_util::split_host_port;
+pub use super::reg_cookies::{
+    is_https_origin, normalize_origin, parse_cookie_assignment, serialize_document_cookie,
+    CookieMutation, SameSite, StoredCookie,
+};
+pub(crate) use super::reg_cookies::{get_document_cookie_str, set_document_cookie_str};
+use super::reg_cookies::MAX_COOKIES_PER_ORIGIN;
 use crate::constants::vm_sentinels::{
     KEY_COOKIE_ORIGIN_MAP, KEY_LOCAL_ORIGIN_MAP, KEY_SESSION_ORIGIN_MAP, KEY_STEALTH_MODE,
 };
@@ -12,206 +17,6 @@ use std::collections::BTreeMap;
 
 const MAX_KEYS_PER_ORIGIN: usize = 512;
 const MAX_BYTES_PER_ORIGIN: usize = 1_048_576;
-const MAX_COOKIES_PER_ORIGIN: usize = 128;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SameSite {
-    Strict,
-    Lax,
-    None,
-}
-
-impl SameSite {
-    fn code(self) -> char {
-        match self {
-            Self::Strict => 'S',
-            Self::Lax => 'L',
-            Self::None => 'N',
-        }
-    }
-
-    fn from_code(c: char) -> Self {
-        match c {
-            'S' => Self::Strict,
-            'N' => Self::None,
-            _ => Self::Lax,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredCookie {
-    pub name: String,
-    pub value: String,
-    pub path: String,
-    pub same_site: SameSite,
-    pub secure: bool,
-    pub http_only: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CookieMutation {
-    Set(StoredCookie),
-    Delete(String),
-}
-
-pub fn normalize_origin(url: &str) -> String {
-    let trimmed = url.trim();
-    let Some(pos) = trimmed.find("://") else {
-        return "opaque://null".to_string();
-    };
-    let scheme = trimmed.get(..pos).unwrap_or("").to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
-        return "opaque://null".to_string();
-    }
-    let after = trimmed.get(pos.saturating_add(3)..).unwrap_or("");
-    let auth_len = after.find(['/', '?', '#']).unwrap_or(after.len());
-    let auth = after.get(..auth_len).unwrap_or("");
-    let host_port = auth.split('@').next_back().unwrap_or("").trim();
-    if host_port.is_empty() {
-        return "opaque://null".to_string();
-    }
-    let (host, port) = split_host_port(host_port);
-    if host.is_empty() {
-        return "opaque://null".to_string();
-    }
-    let default_port = match scheme.as_str() {
-        "http" | "ws" => "80",
-        "https" | "wss" => "443",
-        _ => "",
-    };
-    if port.is_empty() || port == default_port {
-        format!("{scheme}://{host}")
-    } else {
-        format!("{scheme}://{host}:{port}")
-    }
-}
-
-pub fn is_https_origin(origin: &str) -> bool {
-    origin.starts_with("https://")
-}
-
-pub fn parse_cookie_assignment(
-    raw: &str,
-    is_https: bool,
-    from_http_header: bool,
-) -> Option<CookieMutation> {
-    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-        return None;
-    }
-    let mut parts = raw.split(';');
-    let first = parts.next()?.trim();
-    if first.is_empty() {
-        return None;
-    }
-    let (name_raw, val_raw) = match first.find('=') {
-        Some(eq) => (first.get(..eq).unwrap_or(""), first.get(eq.saturating_add(1)..).unwrap_or("")),
-        None => return None,
-    };
-    let name = name_raw.trim();
-    if name.is_empty()
-        || name.len() > 256
-        || name.bytes().any(|b| b <= 0x20 || b == b';' || b == b'=')
-    {
-        return None;
-    }
-    let value = val_raw.trim();
-    if value.len() > 4_096 {
-        return None;
-    }
-    let mut path = "/".to_string();
-    let mut same_site = SameSite::Lax;
-    let mut secure = false;
-    let mut http_only = false;
-    let mut delete_now = false;
-
-    for attr in parts {
-        let trimmed = attr.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (ak, av) = match trimmed.find('=') {
-            Some(eq) => (
-                trimmed.get(..eq).unwrap_or("").trim().to_ascii_lowercase(),
-                Some(trimmed.get(eq.saturating_add(1)..).unwrap_or("").trim()),
-            ),
-            None => (trimmed.to_ascii_lowercase(), None),
-        };
-        match ak.as_str() {
-            "path" => {
-                if let Some(p) = av {
-                    if !p.is_empty() && p.starts_with('/') {
-                        path = p.to_string();
-                    }
-                }
-            }
-            "samesite" => {
-                if let Some(sv) = av {
-                    same_site = match sv.to_ascii_lowercase().as_str() {
-                        "strict" => SameSite::Strict,
-                        "none" => SameSite::None,
-                        _ => SameSite::Lax,
-                    };
-                }
-            }
-            "secure" => secure = true,
-            "httponly" => {
-                if from_http_header {
-                    http_only = true;
-                }
-            }
-            "max-age" => {
-                if let Some(mv) = av {
-                    if let Ok(secs) = mv.parse::<i64>() {
-                        if secs <= 0 {
-                            delete_now = true;
-                        }
-                    }
-                }
-            }
-            "expires" => {
-                if let Some(ev) = av {
-                    if ev.contains("1970") || ev.contains("1969") {
-                        delete_now = true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if delete_now {
-        return Some(CookieMutation::Delete(name.to_string()));
-    }
-    if secure && !is_https {
-        return None;
-    }
-    if same_site == SameSite::None && !secure {
-        return None;
-    }
-    Some(CookieMutation::Set(StoredCookie {
-        name: name.to_string(),
-        value: value.to_string(),
-        path,
-        same_site,
-        secure,
-        http_only,
-    }))
-}
-
-pub fn serialize_document_cookie(cookies: &[StoredCookie], is_https: bool) -> String {
-    let mut pairs = Vec::new();
-    for c in cookies {
-        if c.http_only {
-            continue;
-        }
-        if c.secure && !is_https {
-            continue;
-        }
-        pairs.push(format!("{}={}", c.name, c.value));
-    }
-    pairs.join("; ")
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OriginStorageJar {
@@ -434,32 +239,6 @@ fn set_kv_bounded(
     true
 }
 
-fn encode_cookie_record(c: &StoredCookie) -> String {
-    let h = if c.http_only { '1' } else { '0' };
-    let s = if c.secure { '1' } else { '0' };
-    let ss = c.same_site.code();
-    format!("{h}{s}{ss}|{}", c.value)
-}
-
-fn decode_cookie_record(name: &str, raw: &str) -> Option<StoredCookie> {
-    let mut chars = raw.chars();
-    let http_only = chars.next()? == '1';
-    let secure = chars.next()? == '1';
-    let same_site = SameSite::from_code(chars.next()?);
-    if chars.next()? != '|' {
-        return None;
-    }
-    let value = chars.as_str().to_string();
-    Some(StoredCookie {
-        name: name.to_string(),
-        value,
-        path: "/".to_string(),
-        same_site,
-        secure,
-        http_only,
-    })
-}
-
 fn store_global_key(is_local: bool) -> &'static str {
     if is_local {
         KEY_LOCAL_ORIGIN_MAP
@@ -468,7 +247,7 @@ fn store_global_key(is_local: bool) -> &'static str {
     }
 }
 
-fn find_map_str_entry(vm: &RegVm, map_id: u32, key: &str) -> Option<(usize, JsWord)> {
+pub(super) fn find_map_str_entry(vm: &RegVm, map_id: u32, key: &str) -> Option<(usize, JsWord)> {
     let entries = vm.maps.get(map_id as usize)?;
     for (idx, &(kw, vw)) in entries.iter().enumerate() {
         if let Some(sid) = kw.as_str_id() {
@@ -480,13 +259,13 @@ fn find_map_str_entry(vm: &RegVm, map_id: u32, key: &str) -> Option<(usize, JsWo
     None
 }
 
-fn find_origin_map_id(vm: &RegVm, store_key: &str, origin: &str) -> Option<u32> {
+pub(super) fn find_origin_map_id(vm: &RegVm, store_key: &str, origin: &str) -> Option<u32> {
     let sym = vm.syms.get(store_key)?;
     let outer_id = vm.globals.get(&sym)?.as_map_id()?;
     find_map_str_entry(vm, outer_id, origin).and_then(|(_, ov)| ov.as_map_id())
 }
 
-fn get_or_create_origin_map_id(
+pub(super) fn get_or_create_origin_map_id(
     vm: &mut RegVm,
     store_key: &str,
     origin: &str,
@@ -635,88 +414,6 @@ pub(crate) fn call_storage_method(
     }
 }
 
-pub(crate) fn get_document_cookie_str(vm: &RegVm) -> String {
-    let origin = normalize_origin(&vm.page_url);
-    let https = is_https_origin(&origin);
-    let Some(mid) = find_origin_map_id(vm, KEY_COOKIE_ORIGIN_MAP, &origin) else {
-        return String::new();
-    };
-    let Some(entries) = vm.maps.get(mid as usize) else {
-        return String::new();
-    };
-    let mut list = Vec::new();
-    for &(kw, vw) in entries {
-        if let (Some(ksid), Some(vsid)) = (kw.as_str_id(), vw.as_str_id()) {
-            if let (Some(name), Some(enc)) =
-                (vm.strings.get(ksid as usize), vm.strings.get(vsid as usize))
-            {
-                if let Some(c) = decode_cookie_record(name, enc) {
-                    list.push(c);
-                }
-            }
-        }
-    }
-    serialize_document_cookie(&list, https)
-}
-
-pub(crate) fn set_document_cookie_str(
-    vm: &mut RegVm,
-    raw: &str,
-    from_http_header: bool,
-) -> Result<(), JsTrap> {
-    let origin = normalize_origin(&vm.page_url);
-    let https = is_https_origin(&origin);
-    let Some(op) = parse_cookie_assignment(raw, https, from_http_header) else {
-        return Ok(());
-    };
-    let mid = get_or_create_origin_map_id(vm, KEY_COOKIE_ORIGIN_MAP, &origin)?;
-    match op {
-        CookieMutation::Delete(name) => {
-            if let Some((idx, vw)) = find_map_str_entry(vm, mid, &name) {
-                let is_http_only = vw
-                    .as_str_id()
-                    .and_then(|sid| vm.strings.get(sid as usize))
-                    .is_some_and(|s| s.starts_with('1'));
-                if !from_http_header && is_http_only {
-                    return Ok(());
-                }
-                if let Some(entries) = vm.maps.get_mut(mid as usize) {
-                    let _ = entries.remove(idx);
-                }
-            }
-            Ok(())
-        }
-        CookieMutation::Set(cookie) => {
-            let pos = find_map_str_entry(vm, mid, &cookie.name);
-            let encoded = encode_cookie_record(&cookie);
-            if let Some((idx, vw)) = pos {
-                let is_http_only = vw
-                    .as_str_id()
-                    .and_then(|sid| vm.strings.get(sid as usize))
-                    .is_some_and(|s| s.starts_with('1'));
-                if !from_http_header && is_http_only {
-                    return Ok(());
-                }
-                let val_w = vm.alloc_str(encoded);
-                if let Some(slot) = vm.maps.get_mut(mid as usize).and_then(|m| m.get_mut(idx)) {
-                    slot.1 = val_w;
-                }
-            } else {
-                let len = vm.maps.get(mid as usize).map_or(0, Vec::len);
-                if len >= MAX_COOKIES_PER_ORIGIN {
-                    return Ok(());
-                }
-                let key_w = vm.alloc_str(cookie.name);
-                let val_w = vm.alloc_str(encoded);
-                if let Some(entries) = vm.maps.get_mut(mid as usize) {
-                    entries.push((key_w, val_w));
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
 pub(crate) fn set_stealth_mode_vm(vm: &mut RegVm, enabled: bool) {
     let sym = vm.syms.intern(KEY_STEALTH_MODE);
     vm.globals.insert(sym, JsWord::from_bool(enabled));
@@ -780,131 +477,4 @@ fn scrub_vm_inner_map(vm: &mut RegVm, inner_id: u32) -> usize {
         inner.clear();
     }
     count
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::zero_js_dom::{JsPolicy, JsVal};
-
-    #[test]
-    fn origin_storage_jar_isolates_origins_and_stealth_burns_zero_trace() {
-        let mut jar = OriginStorageJar::new(false);
-        assert!(jar.local_set("https://alpha.example:443/app", "token", "secret_alpha"));
-        assert!(jar.local_set("https://beta.example/app", "token", "secret_beta"));
-        assert!(jar.session_set("https://alpha.example/p2", "tab", "s1"));
-        assert!(jar.set_cookie("https://alpha.example/", "sid=abc123; Path=/; Secure; SameSite=Strict", false));
-        assert!(jar.set_cookie("https://alpha.example/", "priv=hidden; HttpOnly; Secure", true));
-        assert!(!jar.set_cookie("http://alpha.example/", "bad=1; Secure", false));
-
-        // Same origin across default port and different path shares storage
-        assert_eq!(jar.local_get("https://alpha.example/other", "token"), Some("secret_alpha"));
-        assert_eq!(jar.local_key("https://alpha.example/", 0), Some("token"));
-        assert_eq!(jar.session_get("https://alpha.example/", "tab"), Some("s1"));
-        jar.session_remove("https://alpha.example/", "tab");
-        assert_eq!(jar.session_get("https://alpha.example/", "tab"), None);
-        assert!(jar.session_set("https://alpha.example/p2", "tab", "s1"));
-        assert!(jar.local_set("https://beta.example/app", "tmp", "1"));
-        jar.local_remove("https://beta.example/app", "tmp");
-        assert_eq!(jar.local_len("https://beta.example/"), 1);
-        jar.session_clear("https://alpha.example/");
-        assert_eq!(jar.session_len("https://alpha.example/"), 0);
-        assert!(jar.session_set("https://alpha.example/p2", "tab", "s1"));
-        assert!(jar.local_set("https://gamma.example/", "k", "v"));
-        jar.local_clear("https://gamma.example/");
-        assert_eq!(jar.local_len("https://gamma.example/"), 0);
-        // Cross-origin and scheme mismatch have zero bleed
-        assert_eq!(jar.local_get("https://beta.example/", "token"), Some("secret_beta"));
-        assert_ne!(
-            jar.local_get("https://alpha.example/", "token"),
-            jar.local_get("https://beta.example/", "token")
-        );
-        assert_eq!(jar.local_get("http://alpha.example/", "token"), None);
-        assert_eq!(jar.local_len("https://alpha.example/"), 1);
-        assert_eq!(jar.local_len("http://alpha.example/"), 0);
-
-        // HttpOnly cookie is hidden from document.cookie and cannot be overwritten by script
-        assert_eq!(jar.document_cookie("https://alpha.example/"), "sid=abc123");
-        assert!(!jar.set_cookie("https://alpha.example/", "priv=pwned", false));
-        assert_eq!(jar.document_cookie("https://beta.example/"), "");
-        assert_ne!(
-            jar.document_cookie("https://alpha.example/"),
-            jar.document_cookie("https://beta.example/")
-        );
-
-        // Max-Age=0 deletes cookie
-        assert!(jar.set_cookie("https://alpha.example/", "sid=; Max-Age=0", false));
-        assert_eq!(jar.document_cookie("https://alpha.example/"), "");
-
-        // Re-populate and prove Stealth mode zero-trace burn
-        assert!(jar.set_cookie("https://alpha.example/", "k=v; Secure", false));
-        let before = jar.local_get("https://alpha.example/", "token").map(str::to_string);
-        jar.set_stealth(true);
-        assert!(jar.is_stealth());
-        let after = jar.local_get("https://alpha.example/", "token").map(str::to_string);
-        assert_ne!(before, after);
-        assert_eq!(after, None);
-        assert_eq!(jar.local_len("https://alpha.example/"), 0);
-        assert_eq!(jar.local_len("https://beta.example/"), 0);
-        assert_eq!(jar.session_len("https://alpha.example/"), 0);
-        assert_eq!(jar.document_cookie("https://alpha.example/"), "");
-    }
-
-    #[test]
-    fn reg_vm_local_session_storage_and_cookie_origin_isolation_counterfactual() {
-        let mut vm = RegVm::new(JsPolicy::default());
-        vm.install_web_apis();
-        vm.set_page_url("https://site-a.test/home");
-        vm.eval_ts(r#"
-localStorage.setItem("user", "alice");
-localStorage.setItem("theme", "dark");
-sessionStorage.setItem("draft", "hello");
-document["cookie"] = "auth=tokA; Path=/; Secure; SameSite=Strict";
-"#)
-            .expect("write origin A");
-
-        let a_read = vm
-            .eval_ts(r#"localStorage.getItem("user") + "|" + localStorage.length + "|" + sessionStorage.getItem("draft") + "|" + document.cookie"#)
-            .expect("read origin A");
-        assert_eq!(
-            vm.word_to_jsval(a_read),
-            JsVal::Str("alice|2|hello|auth=tokA".to_string())
-        );
-
-        // Switch to origin B: zero cross-origin bleed
-        vm.set_page_url("https://site-b.test/home");
-        let b_read = vm
-            .eval_ts(r#"localStorage.getItem("user") + "|" + localStorage.length + "|" + sessionStorage.getItem("draft") + "|" + document.cookie"#)
-            .expect("read origin B");
-        assert_eq!(
-            vm.word_to_jsval(b_read),
-            JsVal::Str("null|0|null|".to_string())
-        );
-        assert_ne!(vm.word_to_jsval(a_read), vm.word_to_jsval(b_read));
-
-        // Origin B writes and clears only origin B; origin A remains intact
-        vm.eval_ts(r#"localStorage.setItem("user", "mallory"); localStorage.clear();"#)
-            .expect("clear origin B");
-        vm.set_page_url("https://site-a.test/settings");
-        let a_still = vm
-            .eval_ts(r#"localStorage.getItem("user") + "|" + localStorage.length"#)
-            .expect("origin A intact");
-        assert_eq!(vm.word_to_jsval(a_still), JsVal::Str("alice|2".to_string()));
-
-        // removeItem updates length
-        vm.eval_ts(r#"localStorage.removeItem("theme");"#).expect("removeItem");
-        let a_after_rm = vm
-            .eval_ts(r#"localStorage.getItem("theme") + "|" + localStorage.length"#)
-            .expect("after remove");
-        assert_eq!(vm.word_to_jsval(a_after_rm), JsVal::Str("null|1".to_string()));
-
-        // Stealth zero-trace burn wipes all origins immediately
-        let wiped = vm.stealth_clear();
-        assert!(wiped >= 3, "expected >=3 wiped entries, got {wiped}");
-        let a_burned = vm
-            .eval_ts(r#"localStorage.getItem("user") + "|" + localStorage.length + "|" + document.cookie"#)
-            .expect("after stealth burn");
-        assert_eq!(vm.word_to_jsval(a_burned), JsVal::Str("null|0|".to_string()));
-        assert_ne!(vm.word_to_jsval(a_still), vm.word_to_jsval(a_burned));
-    }
 }

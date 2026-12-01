@@ -1126,7 +1126,6 @@ impl BrowserTab {
 mod tests {
     use super::*;
     use crate::css_layout::PaintCmd;
-    use crate::zero_js_vm::ZeroJsVm;
     use std::time::Instant;
 
     #[test]
@@ -1179,9 +1178,11 @@ mod tests {
         let box_id = doc.get_element_by_id("box").unwrap();
         assert!(doc.query_selector_in(box_id, ".a").is_some());
         assert_eq!((doc.query_selector_all_in(box_id, "span").len(), doc.get_elements_by_tag_name("SPAN").len(), doc.get_elements_by_class_name("a b").len()), (2, 2, 1));
-        let mut vm = ZeroJsVm::new(JsPolicy::default());
-        assert!(vm.set_element_event_handler(box_id, "onload", &JsVal::Str("init".into()), &mut doc).unwrap());
-        assert!(vm.set_element_event_handler(box_id, "onclick", &JsVal::Null, &mut doc).unwrap());
+        let mut vm = RegVm::new(JsPolicy::default());
+        vm.eval_ts_with_doc("document.getElementById('box').onload = 'init';", Some(&mut doc)).unwrap();
+        assert!(doc.event_listeners.iter().any(|l| l.node_id == box_id && l.event_type == "load" && l.handler_tag == "prop:init"));
+        vm.eval_ts_with_doc("document.getElementById('box').onclick = null;", Some(&mut doc)).unwrap();
+        assert!(!doc.event_listeners.iter().any(|l| l.node_id == box_id && l.event_type == "click"));
         assert!(doc.set_inline_event_handler(box_id, "oninput", Some("on_in")) && !doc.set_inline_event_handler(box_id, "bad", Some("x")));
     }
 

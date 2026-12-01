@@ -1368,8 +1368,8 @@ mod tests {
     use super::*;
     use crate::agent_dom::BrowserTab;
     use crate::html5_tree::parse_html5;
+    use crate::reg_vm::RegVm;
     use crate::zero_js_dom::{JsPolicy, JsVal};
-    use crate::zero_js_vm::ZeroJsVm;
 
     #[test]
     fn ytd_card_shadow_slot_composed_iter_counterfactual() {
@@ -1583,24 +1583,24 @@ mod tests {
     #[test]
     fn zerojs_and_browser_tab_shadow_delegation_end_to_end() {
         let mut doc = parse_html5("<div id=\"root\"><ytd-card id=\"card\"><span slot=\"t\">Hi</span></ytd-card></div>");
-        let mut vm = ZeroJsVm::new(JsPolicy::default());
+        let mut vm = RegVm::new(JsPolicy::default());
         let out = vm
-            .eval_script(
+            .eval_ts_with_doc(
                 "let c = document.getElementById('card');\
-                 let sr = c.attachShadow('open');\
-                 sr.setInnerHTML('<div class=\"in\"><slot name=\"t\"></slot></div>');\
-                 c.classListAdd('active');\
-                 c.setDataset('itemId', 'v42');\
+                 let sr = c.attachShadow({ mode: 'open' });\
+                 sr.innerHTML = '<div class=\"in\"><slot name=\"t\"></slot></div>';\
+                 c.classList.add('active');\
+                 c.dataset.itemId = 'v42';\
                  let f = document.createDocumentFragment();\
                  let n = document.createElement('p');\
-                 n.setText('Tail');\
+                 n.textContent = 'Tail';\
                  f.appendChild(n);\
                  c.appendChild(f);\
-                 c.getDataset('itemId');",
-                &mut doc,
+                 c.dataset.itemId;",
+                Some(&mut doc),
             )
-            .expect("zerojs shadow");
-        assert_eq!(out, JsVal::Str("v42".to_string()));
+            .expect("regvm shadow");
+        assert_eq!(vm.word_to_jsval(out), JsVal::Str("v42".to_string()));
         assert!(doc.class_list_contains(doc.get_element_by_id("card").expect("card"), "active"));
 
         let mut tab = BrowserTab::new(1024, 768);

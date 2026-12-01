@@ -9,7 +9,7 @@ pub mod compiler;
 pub mod constants;
 pub mod css;
 pub mod dom;
-pub mod legacy_vm;
+pub mod js_policy;
 pub mod render;
 pub mod vm;
 pub mod webapi;
@@ -32,11 +32,8 @@ pub(crate) use css::{css_apply_v2, css_flex, css_parse, css_props};
 pub use dom::{html5_entities, html5_forms, html5_tree, html_dom};
 pub(crate) use dom::{html_parse, html_query, html_sanitize};
 
-pub use legacy_vm::{zero_js_ast, zero_js_vm};
-pub(crate) use legacy_vm::{
-    zero_js_bytecode, zero_js_dom, zero_js_emit, zero_js_expr, zero_js_lex, zero_js_primary,
-    zero_js_stmt,
-};
+pub use js_policy as zero_js_ast;
+pub(crate) use js_policy as zero_js_dom;
 
 pub use render::{svg_canvas, svg_parse, svg_raster};
 
@@ -63,6 +60,4 @@ pub use nanbox::{JsWord, PropIc, ShapeId, ShapeTable, SymId, SymbolTable};
 pub use reg_vm::{FetchHook, RegVm};
 pub use svg_canvas::Canvas2dContext;
 pub use ts_strip::strip_typescript;
-pub use zero_js_ast::JsTrap;
-pub use zero_js_dom::{JsPolicy, JsVal, NetCapability};
-pub use zero_js_vm::ZeroJsVm;
+pub use js_policy::{JsPolicy, JsTrap, JsVal, NetCapability};
