@@ -36,6 +36,7 @@ pub(crate) enum PatKey {
 #[derive(Clone, Debug)]
 pub(crate) enum RichPat {
     Ident(String),
+    Target(RTarget),
     Hole,
     Array {
         elems: Vec<(RichPat, Option<RExpr>)>,
@@ -82,6 +83,7 @@ pub enum RExpr {
     Await(Box<RExpr>),
     Binary { op: RBinOp, left: Box<RExpr>, right: Box<RExpr> },
     Seq(Vec<RExpr>),
+    Block { stmts: Vec<RStmt>, value: Box<RExpr> },
     Ternary { cond: Box<RExpr>, then_e: Box<RExpr>, else_e: Box<RExpr> },
     Assign { target: RTarget, value: Box<RExpr> },
     Compound { target: RTarget, op: RBinOp, value: Box<RExpr> },
@@ -143,7 +145,7 @@ pub enum RStmt {
     For { init: Option<Box<RStmt>>, cond: Option<RExpr>, step: Option<RExpr>, body: Vec<RStmt> },
     ForOf { var: String, iter: RExpr, body: Vec<RStmt> },
     ForIn { var: String, is_decl: bool, is_const: bool, obj: RExpr, body: Vec<RStmt> },
-    Try { try_b: Vec<RStmt>, catch_var: Option<String>, catch_b: Vec<RStmt>, finally_b: Vec<RStmt> },
+    Try { try_b: Vec<RStmt>, has_catch: bool, catch_var: Option<String>, catch_b: Vec<RStmt>, finally_b: Vec<RStmt> },
     Throw(RExpr),
     Break(Option<String>),
     Continue(Option<String>),

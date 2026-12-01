@@ -371,10 +371,46 @@ impl RegVm {
         self.is_user_class(w).map(|cid| SLOT_HIGH_BIT | (cid & U31_MAX))
     }
 
-    pub(crate) fn is_plain_unprototyped_obj(&self, oid: u32) -> bool {
-        self.objects.get(oid as usize).is_some_and(|o| {
-            o.proto.is_none() && o.class_id.is_none() && !o.is_user_proto && !o.sealed_proto
-        })
+    pub(crate) fn has_null_proto_chain(&self, start_oid: u32) -> bool {
+        let Some(proto_sym) = self.syms.get(SENTINEL_PROTO) else { return false; };
+        let mut cur = Some(start_oid);
+        for _ in 0..16 {
+            let Some(id) = cur else { break; };
+            let Some(o) = self.objects.get(id as usize) else { break; };
+            if self.shapes.lookup(o.shape, proto_sym).and_then(|sl| o.slots.get(usize::from(sl)).copied()) == Some(JsWord::NULL) {
+                return true;
+            }
+            cur = o.proto;
+        }
+        false
+    }
+
+    pub(crate) fn fallback_obj_proto_prop(&mut self, oid: u32, prop_name: &str) -> Result<JsWord, JsTrap> {
+        if prop_name == "constructor" {
+            if self.builtin_proto_kinds.get(&oid) == Some(&BuiltInProtoKind::Function) {
+                if let Some(fw) = self.find_nat_ctor_word("Function", |f| matches!(f, NativeFn::FunctionCtor)) {
+                    return Ok(fw);
+                }
+            }
+            if let Some(o) = self.objects.get(oid as usize) {
+                if o.proto.is_none() {
+                    if let Some(cid) = o.class_id {
+                        return Ok(JsWord::from_class_id(cid));
+                    }
+                }
+            }
+        }
+        if !self.has_null_proto_chain(oid) {
+            if let Some(obj_proto_oid) = self
+                .resolve_proto_prop_mut(JsWord::from_host(HostBuiltin::Object))?
+                .and_then(|w| w.as_obj_id())
+            {
+                if let Some(mw) = self.get_builtin_proto_method_mut(obj_proto_oid, prop_name)? {
+                    return Ok(mw);
+                }
+            }
+        }
+        Ok(JsWord::UNDEFINED)
     }
 
     pub(crate) fn is_allowed_dunder_proto_read(&self, obj: JsWord) -> bool {
@@ -392,7 +428,11 @@ impl RegVm {
         true
     }
 
-    pub(crate) fn resolve_dunder_proto_read(&mut self, obj: JsWord) -> Result<JsWord, JsTrap> {
+    pub(crate) fn resolve_dunder_proto_read(
+        &mut self,
+        obj: JsWord,
+        doc: Option<&Document>,
+    ) -> Result<JsWord, JsTrap> {
         if let Some(oid) = obj.as_obj_id().or_else(|| self.get_callable_props_oid(obj)) {
             if let Some(sym) = self.syms.get(SENTINEL_PROTO) {
                 if let Some(pw) = self.objects.get(oid as usize).and_then(|o| {
@@ -413,7 +453,14 @@ impl RegVm {
                     .unwrap_or(JsWord::NULL));
             }
         }
-        if let Some(pw) = crate::reg_intrinsics::reg_webapi::webapi_proto_for_non_obj(self, obj)? {
+        if let Some(eid) = obj.as_elem_id() {
+            if let Some(sym) = self.syms.get(SENTINEL_PROTO) {
+                if let Some(pw) = self.get_elem_expando(eid, sym) {
+                    return Ok(pw);
+                }
+            }
+        }
+        if let Some(pw) = crate::reg_intrinsics::reg_webapi::webapi_proto_for_non_obj(self, obj, doc)? {
             return Ok(pw);
         }
         if self.is_callable_word(obj) {
@@ -514,6 +561,9 @@ impl RegVm {
         if self.user_ctor_key(obj).is_some() && self.is_allowed_super_ctor_proto(val) {
             return true;
         }
+        if obj.as_elem_id().is_some() && self.is_allowed_user_proto_target(val) {
+            return true;
+        }
         let is_mutable_user_obj = obj.as_obj_id().is_some_and(|oid| {
             !self.proxy_targets.contains_key(&oid)
                 && self.objects.get(oid as usize).is_some_and(|o| {
@@ -526,6 +576,12 @@ impl RegVm {
     pub(crate) fn try_write_user_ctor_super_proto(&mut self, obj: JsWord, val: JsWord) -> Result<bool, JsTrap> {
         if !self.can_write_user_proto(obj, val) {
             return Ok(false);
+        }
+        if let Some(eid) = obj.as_elem_id() {
+            let sym = self.syms.intern(SENTINEL_PROTO);
+            let oid = self.ensure_elem_expando_oid(eid)?;
+            self.write_obj_slot_sym_raw(oid, sym, val)?;
+            return Ok(true);
         }
         let Some(target_oid) = (if let Some(oid) = obj.as_obj_id() {
             Some(oid)
@@ -985,6 +1041,7 @@ impl RegVm {
             if let Some(pid) = self.objects.get(oid as usize)
                 .and_then(|o| o.class_id)
                 .and_then(|cid| self.lookup_class_method(cid, gsym))
+                .or_else(|| self.user_proto_method_pid(oid, gsym))
             {
                 return self.exec_class_frame(pid, JsWord::from_obj_id(oid), &[], doc);
             }
@@ -998,16 +1055,23 @@ impl RegVm {
         let mut cur_proto = self.objects.get(oid as usize).and_then(|o| o.proto);
         for _ in 0..16 {
             let Some(poid) = cur_proto else { break; };
+            if !self.proxy_targets.is_empty() && self.proxy_targets.contains_key(&poid) {
+                return self.proxy_get_prop_depth(poid, prop_name, JsWord::from_obj_id(oid), doc, 0);
+            }
             let Some(po) = self.objects.get(poid as usize) else { break; };
             if let Some(slot) = self.shapes.lookup(po.shape, sym) {
                 return Ok(po.slots.get(usize::from(slot)).copied().unwrap_or(JsWord::UNDEFINED));
             }
-            if let Some(pid) = po.class_id.and_then(|cid| self.lookup_class_method(cid, sym)) {
+            if let Some(pid) = po.class_id.and_then(|cid| self.lookup_class_method(cid, sym))
+                .or_else(|| self.user_proto_method_pid(poid, sym))
+            {
                 found_class_pid = Some(pid);
                 break;
             }
             if let Some(gsym) = self.syms.get(&format!("{PREFIX_GET}{prop_name}")) {
-                if let Some(pid) = po.class_id.and_then(|cid| self.lookup_class_method(cid, gsym)) {
+                if let Some(pid) = po.class_id.and_then(|cid| self.lookup_class_method(cid, gsym))
+                    .or_else(|| self.user_proto_method_pid(poid, gsym))
+                {
                     return self.exec_class_frame(pid, JsWord::from_obj_id(oid), &[], doc);
                 }
             }
@@ -1022,30 +1086,7 @@ impl RegVm {
         if let Some(pid) = found_class_pid {
             return self.alloc_method_closure(pid);
         }
-        if prop_name == "constructor" {
-            if self.builtin_proto_kinds.get(&oid) == Some(&BuiltInProtoKind::Function) {
-                if let Some(fw) = self.find_nat_ctor_word("Function", |f| matches!(f, NativeFn::FunctionCtor)) {
-                    return Ok(fw);
-                }
-            }
-            if let Some(o) = self.objects.get(oid as usize) {
-                if o.proto.is_none() {
-                    if let Some(cid) = o.class_id {
-                        return Ok(JsWord::from_class_id(cid));
-                    }
-                }
-            }
-        } else {
-            if let Some(obj_proto_oid) = self
-                .resolve_proto_prop_mut(JsWord::from_host(HostBuiltin::Object))?
-                .and_then(|w| w.as_obj_id())
-            {
-                if let Some(mw) = self.get_builtin_proto_method_mut(obj_proto_oid, prop_name)? {
-                    return Ok(mw);
-                }
-            }
-        }
-        Ok(JsWord::UNDEFINED)
+        self.fallback_obj_proto_prop(oid, prop_name)
     }
 
     pub(crate) fn is_callable_word(&self, mut w: JsWord) -> bool {
@@ -1228,7 +1269,7 @@ impl RegVm {
     ) -> Result<JsWord, JsTrap> {
         self.check_prop_read_guard(obj, prop_name)?;
         if prop_name == "__proto__" {
-            return self.resolve_dunder_proto_read(obj);
+            return self.resolve_dunder_proto_read(obj, doc.as_deref());
         }
         if prop_name == "prototype" {
             if let Some(proto_w) = self.resolve_proto_prop_mut(obj)? {
@@ -1432,7 +1473,7 @@ impl RegVm {
         let prop_name = self.syms.resolve(sym).to_string();
         self.check_prop_read_guard(obj, &prop_name)?;
         if prop_name == "__proto__" {
-            return self.resolve_dunder_proto_read(obj);
+            return self.resolve_dunder_proto_read(obj, doc.as_deref());
         }
         if prop_name == "prototype" {
             if let Some(proto_w) = self.resolve_proto_prop_mut(obj)? {
@@ -1570,7 +1611,18 @@ impl RegVm {
             ("checked", ElemPropKind::BoolAttrExpando("checked")),
             ("selected", ElemPropKind::BoolAttrExpando("selected")),
         ];
-        self.check_prop_write_guard(JsWord::from_elem_id(eid as u32), prop)?;
+        self.check_prop_write_guard_val(JsWord::from_elem_id(eid as u32), prop, val)?;
+        if prop == "adoptedStyleSheets" {
+            if let Some(d) = doc.as_deref_mut() {
+                if d.is_shadow_root(eid) {
+                    let sheets = crate::reg_intrinsics::reg_webapi::extract_adopted_sheet_texts(self, val)?;
+                    d.set_shadow_adopted_stylesheets(eid, sheets);
+                    let sym = self.syms.intern(prop);
+                    let oid = self.ensure_elem_expando_oid(eid as u32)?;
+                    return self.set_obj_slot_sym(oid, sym, val);
+                }
+            }
+        }
         if matches!(prop, "data" | "nodeValue") {
             if let Some(d) = doc.as_deref_mut() {
                 if d.is_comment(eid) {
@@ -1596,10 +1648,16 @@ impl RegVm {
             }
         }
         if let Some(ev) = crate::html_dom::event_prop_to_type(prop) {
-            self.listeners.retain(|b| !(b.node_id == eid && b.event == ev));
+            self.listeners.retain(|b| !(b.node_id == eid && b.event == ev && !b.capture));
             let tag = if val.is_nullish() { None }
                 else if val.as_func_id().is_some() || val.as_nat_id().is_some() {
-                    self.listeners.push(crate::reg_vm::RegEventBinding { node_id: eid, event: ev.to_string(), handler: val });
+                    self.listeners.push(crate::reg_vm::RegEventBinding {
+                        node_id: eid,
+                        event: ev.to_string(),
+                        handler: val,
+                        capture: false,
+                        once: false,
+                    });
                     Some("fn".to_string())
                 } else { Some(self.format_word(val)) };
             if let Some(d) = doc {
@@ -1721,7 +1779,13 @@ impl RegVm {
             .ok_or_else(|| JsTrap::RuntimeError("bad prop site".to_string()))?;
         if let Some(eid) = obj.as_elem_id() {
             let prop_ref = self.syms.resolve(sym);
-            if matches!(prop_ref, "__proto__" | "prototype" | "constructor") {
+            if prop_ref == "__proto__" {
+                if self.try_write_user_ctor_super_proto(obj, val)? {
+                    return Ok(());
+                }
+                return Err(JsTrap::PrototypePollutionBlocked);
+            }
+            if prop_ref == "prototype" {
                 return Err(JsTrap::PrototypePollutionBlocked);
             }
             if prop_ref == "textContent" {
@@ -1773,7 +1837,7 @@ impl RegVm {
         }
         let Some(oid) = obj.as_obj_id() else {
             if self.handle_container_prop_write(obj, &prop, val)? { return Ok(()); }
-            if crate::reg_intrinsics::set_non_obj_prop(self, obj, sym, val)? { return Ok(()); }
+            if crate::reg_intrinsics::set_non_obj_prop(self, obj, sym, val, doc.as_deref_mut())? { return Ok(()); }
             if let Some(cid) = obj.as_class_id() {
                 let ssym = self.syms.intern(&format!("{PREFIX_SET}{prop}"));
                 if let Some(crate::reg_vm_call::ClassStaticLookup::Method(pid)) = self.lookup_class_static_prop(cid, ssym) {
@@ -1803,8 +1867,16 @@ impl RegVm {
                 return Ok(());
             }
         }
-        if self.try_call_class_setter(obj, oid, &prop, val, doc)? {
+        if self.try_call_class_setter(obj, oid, &prop, val, doc.as_deref_mut())? {
             return Ok(());
+        }
+        if !self.proxy_targets.is_empty()
+            && self.objects.get(oid as usize).is_some_and(|o| self.shapes.lookup(o.shape, sym).is_none())
+        {
+            if let Some(poid) = self.find_proto_proxy(oid) {
+                let _ = self.proxy_set_prop_depth(poid, &prop, val, obj, doc, 0)?;
+                return Ok(());
+            }
         }
         let readonly = !self.is_prop_writable(oid, sym);
         if let Some(o) = self.objects.get_mut(oid as usize) {
@@ -1885,10 +1957,30 @@ impl RegVm {
         if crate::webapi::webapi_cssom::try_set_css_style_prop(self, oid, sym, val, doc.as_deref_mut())? {
             return Ok(());
         }
-        if self.try_call_class_setter(obj, oid, name, val, doc)? {
+        if self.try_call_class_setter(obj, oid, name, val, doc.as_deref_mut())? {
             return Ok(());
         }
+        if !self.proxy_targets.is_empty()
+            && self.objects.get(oid as usize).is_some_and(|o| self.shapes.lookup(o.shape, sym).is_none())
+        {
+            if let Some(poid) = self.find_proto_proxy(oid) {
+                let _ = self.proxy_set_prop_depth(poid, name, val, obj, doc, 0)?;
+                return Ok(());
+            }
+        }
         self.set_obj_slot_sym(oid, sym, val)
+    }
+
+    fn find_proto_proxy(&self, oid: u32) -> Option<u32> {
+        let mut cur = self.objects.get(oid as usize).and_then(|o| o.proto);
+        for _ in 0..16 {
+            let poid = cur?;
+            if self.proxy_targets.contains_key(&poid) {
+                return Some(poid);
+            }
+            cur = self.objects.get(poid as usize).and_then(|o| o.proto);
+        }
+        None
     }
 
     fn try_call_class_setter(
@@ -1919,12 +2011,15 @@ impl RegVm {
         let setter_pid = self.objects.get(oid as usize)
             .and_then(|o| o.class_id)
             .and_then(|cid| self.lookup_class_method(cid, ssym))
+            .or_else(|| self.user_proto_method_pid(oid, ssym))
             .or_else(|| {
                 let mut cur = self.objects.get(oid as usize).and_then(|o| o.proto);
                 for _ in 0..16 {
                     let poid = cur?;
                     let po = self.objects.get(poid as usize)?;
-                    if let Some(pid) = po.class_id.and_then(|cid| self.lookup_class_method(cid, ssym)) {
+                    if let Some(pid) = po.class_id.and_then(|cid| self.lookup_class_method(cid, ssym))
+                        .or_else(|| self.user_proto_method_pid(poid, ssym))
+                    {
                         return Some(pid);
                     }
                     cur = po.proto;

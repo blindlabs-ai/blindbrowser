@@ -4,7 +4,7 @@ pub use crate::css_text::{
     char_advance_v2, text_width_px, wrap_text_lines, wrap_text_lines_pre, wrap_text_lines_styled,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::css_cascade::{
@@ -12,12 +12,14 @@ use crate::css_cascade::{
     GridTrack, MediaEnv, PositionV2, RuleIndex, StyleV2,
 };
 use crate::css_grid_table::css_stack::{
-    apply_aspect_ratio, collect_doc_style_nodes, collect_host_rules, collect_scoped_rules,
-    collect_slotted_rules, is_shadow_boundary,
+    apply_aspect_ratio, collect_doc_style_nodes, collect_host_rules, collect_scoped_css,
+    collect_scoped_rules, collect_scoped_style_owners, collect_slotted_rules, is_shadow_boundary,
 };
 use crate::css_grid_table::Ctx;
 use crate::css_text::{measure_text_single_line_fast, text_width_px_styled, wrap_text_lines_v2};
+use crate::css_values::eval_length_px;
 use crate::html_dom::{composed_children, Document, NodeId, NodeKind};
+use crate::svg_parse::parse_viewbox;
 
 pub fn resolve_grid_tracks_into(tracks: &[GridTrack], avail_w: u32, col_gap: u32, widths: &mut Vec<u32>) {
     widths.clear();
@@ -67,12 +69,55 @@ pub(crate) fn span_track_width(tracks: &[u32], col: usize, span: usize, col_gap:
     sw
 }
 
+struct CachedScopeRules {
+    sr_rules: Vec<CssRuleV2>,
+    host_rules: Vec<CssRuleV2>,
+    slotted_rules: Vec<CssRuleV2>,
+    sr_index: Option<RuleIndex>,
+}
+
 struct StyleWalk<'a> {
     doc: &'a Document,
     env: &'a MediaEnv,
     out: &'a mut [StyleV2],
     slot_parents: BTreeMap<NodeId, (StyleV2, (u32, u32))>,
     cand_scratch: Vec<usize>,
+    scoped_owners: HashSet<NodeId>,
+    scope_cache: HashMap<String, Arc<CachedScopeRules>>,
+}
+
+impl StyleWalk<'_> {
+    fn get_or_compile_shadow_scope(&mut self, scope_id: NodeId) -> Option<Arc<CachedScopeRules>> {
+        if !self.scoped_owners.contains(&scope_id) {
+            return None;
+        }
+        let css = collect_scoped_css(self.doc, scope_id);
+        if css.trim().is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.scope_cache.get(&css) {
+            return Some(Arc::clone(cached));
+        }
+        let sr_rules = parse_stylesheet_v2(&css, self.env);
+        if sr_rules.is_empty() {
+            return None;
+        }
+        let host_rules = collect_host_rules(&sr_rules);
+        let slotted_rules = collect_slotted_rules(&sr_rules);
+        let sr_index = if sr_rules.len() >= 8 {
+            Some(RuleIndex::build(&sr_rules))
+        } else {
+            None
+        };
+        let entry = Arc::new(CachedScopeRules {
+            sr_rules,
+            host_rules,
+            slotted_rules,
+            sr_index,
+        });
+        self.scope_cache.insert(css, Arc::clone(&entry));
+        Some(entry)
+    }
 }
 
 fn inherit_non_element(parent_st: &StyleV2) -> StyleV2 {
@@ -112,6 +157,12 @@ pub(crate) fn parse_doc_rules_and_index(
     let extra = collect_doc_style_nodes(doc);
     if !extra.is_empty() { all.push_str(&extra); all.push('\n'); }
     all.push_str(stylesheet);
+    for s in doc.doc_adopted_stylesheets() {
+        if !all.is_empty() && !all.ends_with('\n') {
+            all.push('\n');
+        }
+        all.push_str(s);
+    }
     let rules = parse_stylesheet_v2(&all, env);
     let index = RuleIndex::build(&rules);
     (rules, index)
@@ -130,12 +181,15 @@ pub fn compute_box_styles_with_rules(
 ) -> Vec<StyleV2> {
     let mut styles = vec![StyleV2::default(); doc.nodes.len()];
     let root_parent = StyleV2::default();
+    let scoped_owners = collect_scoped_style_owners(doc);
     let mut walk = StyleWalk {
         doc,
         env,
         out: &mut styles,
         slot_parents: BTreeMap::new(),
         cand_scratch: Vec::new(),
+        scoped_owners,
+        scope_cache: HashMap::new(),
     };
     fill_styles(
         &mut walk,
@@ -164,10 +218,14 @@ fn fill_styles(
     if d > 48 { return; }
     let nd = d.saturating_add(1);
     if is_shadow_boundary(w.doc, id) {
-        let sr_rules = collect_scoped_rules(w.doc, id, w.env);
+        let cached = w.get_or_compile_shadow_scope(id);
+        let (sr_rules, sr_index): (&[CssRuleV2], Option<&RuleIndex>) = match &cached {
+            Some(c) => (&c.sr_rules, c.sr_index.as_ref()),
+            None => (&[], None),
+        };
         let st = if w.doc.element(id).is_some() {
             compute_style_v2_full_indexed(
-                w.doc, id, parent_st, &sr_rules, &[], slotted, sz, w.env, Some(id), None, &mut w.cand_scratch,
+                w.doc, id, parent_st, sr_rules, &[], slotted, sz, w.env, Some(id), sr_index, &mut w.cand_scratch,
             )
         } else {
             inherit_non_element(parent_st)
@@ -176,7 +234,7 @@ fn fill_styles(
         if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
         if let Some(node) = w.doc.node(id) {
             for &cid in &node.children {
-                fill_styles(w, cid, &st, &sr_rules, None, Some(id), None, (next_sz, nd));
+                fill_styles(w, cid, &st, sr_rules, sr_index, Some(id), None, (next_sz, nd));
             }
         }
         return;
@@ -185,12 +243,19 @@ fn fill_styles(
         node.shadow_root
             .or_else(|| node.children.iter().copied().find(|&c| is_shadow_boundary(w.doc, c)))
     }) {
-        let sr_rules = collect_scoped_rules(w.doc, sr_id, w.env);
-        let host_rules = collect_host_rules(&sr_rules);
-        let slotted_rules = collect_slotted_rules(&sr_rules);
+        let cached = w.get_or_compile_shadow_scope(sr_id);
+        let (sr_rules, host_rules, slotted_rules, sr_index): (
+            &[CssRuleV2],
+            &[CssRuleV2],
+            &[CssRuleV2],
+            Option<&RuleIndex>,
+        ) = match &cached {
+            Some(c) => (&c.sr_rules, &c.host_rules, &c.slotted_rules, c.sr_index.as_ref()),
+            None => (&[], &[], &[], None),
+        };
         let st = if w.doc.element(id).is_some() {
             compute_style_v2_full_indexed(
-                w.doc, id, parent_st, rules, &host_rules, slotted, sz, w.env, scope_root, index, &mut w.cand_scratch,
+                w.doc, id, parent_st, rules, host_rules, slotted, sz, w.env, scope_root, index, &mut w.cand_scratch,
             )
         } else {
             inherit_non_element(parent_st)
@@ -201,7 +266,7 @@ fn fill_styles(
         if let Some(slot) = w.out.get_mut(sr_id) { *slot = sr_st.clone(); }
         if let Some(sr_node) = w.doc.node(sr_id) {
             for &cid in &sr_node.children {
-                fill_styles(w, cid, &sr_st, &sr_rules, None, Some(sr_id), None, (next_sz, nd));
+                fill_styles(w, cid, &sr_st, sr_rules, sr_index, Some(sr_id), None, (next_sz, nd));
             }
         }
         if let Some(node) = w.doc.node(id) {
@@ -217,7 +282,7 @@ fn fill_styles(
                         let sl = if slotted_rules.is_empty() {
                             None
                         } else {
-                            Some((slotted_rules.as_slice(), sr_id))
+                            Some((slotted_rules, sr_id))
                         };
                         (Some(s_st), s_sz, sl)
                     }
@@ -229,7 +294,11 @@ fn fill_styles(
         }
         return;
     }
-    let scoped = collect_scoped_rules(w.doc, id, w.env);
+    let scoped = if w.scoped_owners.contains(&id) {
+        collect_scoped_rules(w.doc, id, w.env)
+    } else {
+        Vec::new()
+    };
     let merged: Vec<CssRuleV2>;
     let (active_rules, active_index): (&[CssRuleV2], Option<&RuleIndex>) = if scoped.is_empty() {
         (rules, index)
@@ -285,18 +354,92 @@ struct MeasureFrame {
 }
 
 fn measure_img(ctx: &Ctx<'_>, id: NodeId, st: &StyleV2, aw: u32) -> (u32, u32) {
-    let aw_attr = ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
-    let ah_attr = ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
+    let aw_attr = ctx
+        .doc
+        .get_attr(id, "width")
+        .and_then(|v| eval_length_px(v, aw, st.font_size, ctx.env))
+        .map(|n| n.max(0) as u32);
+    let ah_attr = ctx
+        .doc
+        .get_attr(id, "height")
+        .and_then(|v| eval_length_px(v, ctx.env.viewport_h, st.font_size, ctx.env))
+        .map(|n| n.max(0) as u32);
     let cap_w = st.max_width.map_or(aw, |mx| aw.min(mx));
-    let fw = st.width.or(aw_attr).unwrap_or(cap_w).min(cap_w);
+    let has_w = st.width.is_some() || aw_attr.is_some();
+    let fw = st.width.or(aw_attr).unwrap_or_else(|| 300.min(cap_w)).min(cap_w);
     let fh = match (st.height, aw_attr, ah_attr) {
         (Some(eh), _, _) => eh,
         (None, Some(aw0), Some(ah0)) if aw0 > 0 => fw.saturating_mul(ah0) / aw0,
         (None, _, Some(ah0)) => ah0,
-        _ => fw.saturating_mul(9) / 16,
+        _ if has_w => fw.saturating_mul(9) / 16,
+        _ => if cap_w == 0 { 0 } else { 150 },
     };
     let (rw, rh) = apply_aspect_ratio(st, fw, fh, 0, cap_w, cap_w);
     (rw, rh.max(st.min_height.unwrap_or(0)))
+}
+
+fn measure_svg_or_canvas(ctx: &Ctx<'_>, id: NodeId, tag: &str, st: &StyleV2, aw: u32) -> (u32, u32) {
+    let cap_w = st.max_width.map_or(aw, |mx| aw.min(mx));
+    let attr_w = ctx
+        .doc
+        .get_attr(id, "width")
+        .and_then(|v| eval_length_px(v, aw, st.font_size, ctx.env))
+        .map(|n| n.max(0) as u32);
+    let attr_h = ctx
+        .doc
+        .get_attr(id, "height")
+        .and_then(|v| eval_length_px(v, ctx.env.viewport_h, st.font_size, ctx.env))
+        .map(|n| n.max(0) as u32);
+    let w_spec = st.width.or(attr_w);
+    let h_spec = st.height.or(attr_h);
+    if tag == "svg" {
+        let vb = ctx.doc.get_attr(id, "viewbox").and_then(parse_viewbox);
+        if w_spec.is_none() && h_spec.is_none() && st.aspect_ratio.is_none() && vb.is_none() {
+            return (0, 0);
+        }
+        let (fw, fh) = match (w_spec, h_spec, vb) {
+            (Some(w), Some(h), _) => (w.min(cap_w), h),
+            (Some(w), None, Some(v)) => {
+                let cw = w.min(cap_w);
+                let ch = if cw == 0 {
+                    0
+                } else {
+                    ((f64::from(cw) * f64::from(v.height)) / f64::from(v.width)).round().max(1.0) as u32
+                };
+                (cw, ch)
+            }
+            (None, Some(h), Some(v)) => {
+                let cw = if h == 0 {
+                    0
+                } else {
+                    (((f64::from(h) * f64::from(v.width)) / f64::from(v.height)).round().max(1.0) as u32)
+                        .min(cap_w)
+                };
+                (cw, h)
+            }
+            (None, None, Some(v)) => {
+                let raw_w = v.width.round().max(1.0) as u32;
+                let raw_h = v.height.round().max(1.0) as u32;
+                let vw = raw_w.min(cap_w);
+                let vh = if vw == 0 {
+                    0
+                } else if vw < raw_w {
+                    ((f64::from(vw) * f64::from(v.height)) / f64::from(v.width)).round().max(1.0) as u32
+                } else {
+                    raw_h
+                };
+                (vw, vh)
+            }
+            (Some(w), None, None) => (w.min(cap_w), 150),
+            (None, Some(h), None) => (300u32.min(cap_w), h),
+            (None, None, None) => (300u32.min(cap_w), if cap_w == 0 { 0 } else { 150 }),
+        };
+        let (rw, rh) = apply_aspect_ratio(st, fw, fh, 0, cap_w, cap_w);
+        return (rw, rh.max(st.min_height.unwrap_or(0)));
+    }
+    let fw = w_spec.unwrap_or(200).min(cap_w);
+    let fh = h_spec.unwrap_or(120);
+    apply_aspect_ratio(st, fw, fh, 0, cap_w, cap_w)
 }
 
 fn measure_leaf_or_frame(
@@ -338,16 +481,7 @@ fn measure_leaf_or_frame(
         return Ok(measure_img(ctx, id, st, aw));
     }
     if el.tag == "svg" || el.tag == "canvas" {
-        let aw_attr = st.width.or_else(|| ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
-        let ah_attr = st.height.or_else(|| ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
-        if el.tag == "svg" && aw_attr.is_none() && ah_attr.is_none()
-            && st.aspect_ratio.is_none() && ctx.doc.get_attr(id, "viewbox").is_none()
-        {
-            return Ok((0, 0));
-        }
-        let fw = aw_attr.unwrap_or(200).min(aw);
-        let fh = ah_attr.unwrap_or(120);
-        return Ok(apply_aspect_ratio(st, fw, fh, 0, aw, aw));
+        return Ok(measure_svg_or_canvas(ctx, id, &el.tag, st, aw));
     }
     let (hp, vp) = (st.padding[1].saturating_add(st.padding[3]), st.padding[0].saturating_add(st.padding[2]));
     let mut bw = st.width.unwrap_or_else(|| aw.saturating_sub(st.margin[1]).saturating_sub(st.margin[3]));

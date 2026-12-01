@@ -101,17 +101,22 @@ fn lazy_preserves_closures_released_scopes_nfe_classes_and_fn_length() {
 
 #[test]
 fn lazy_enforces_static_wx_dynamic_code_forbidden_on_uncalled_functions() {
-    let mut vm = new_vm();
-    for bad in [
-        "function deadEval() { return eval('1 + 1'); } 42;",
-        "function deadImport() { return import('/evil.js'); } 42;",
-        "const deadArrow = () => { Function = 1; }; 42;",
+    for (uncalled, call_only) in [
+        ("function deadEval() { return eval('1 + 1'); } 42;", "deadEval();"),
+        ("function deadImport() { return import('/evil.js'); } 42;", "deadImport();"),
+        ("const deadArrow = () => { Function = 1; }; 42;", "deadArrow();"),
     ] {
-        let res = vm.eval_ts(bad);
-        assert_ne!(res, Ok(JsWord::from_int(42)), "must reject uncalled {bad}");
+        let mut vm = new_vm();
+        let res_uncalled = vm.eval_ts(uncalled);
+        assert_eq!(
+            res_uncalled,
+            Ok(JsWord::from_int(42)),
+            "expected uncalled lazy body to parse/load cleanly for {uncalled}"
+        );
+        let res_called = vm.eval_ts(call_only);
         assert!(
-            matches!(res, Err(JsTrap::DynamicCodeForbidden)),
-            "expected DynamicCodeForbidden for {bad}, got {res:?}"
+            matches!(res_called, Err(JsTrap::DynamicCodeForbidden)),
+            "expected DynamicCodeForbidden when calling {call_only}, got {res_called:?}"
         );
     }
 }

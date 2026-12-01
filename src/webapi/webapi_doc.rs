@@ -1,7 +1,7 @@
 //! `HTMLScriptElement`, `DOMImplementation`, and `HTMLDocument` WebAPI adapters.
 
 use crate::constants::webapi::{KEY_DOC_CUR_SCRIPT, KEY_DOC_IMPL, KEY_KIND, RECT_KEYS};
-use crate::reg_intrinsics_std::{doc_create_element_checked, doc_create_element_checked_inert, elems_to_arr, validate_create_tag_opts};
+use crate::reg_intrinsics_std::{doc_create_and_upgrade_element, elems_to_arr, validate_create_tag_opts};
 use super::webapi_dom_nodes::{init_char_data_comment, init_char_data_text, init_web_kind};
 use super::webapi_events::{alloc_web_obj, alloc_web_obj_props, class_id_by_name};
 use super::webapi_geom::make_document_range;
@@ -58,21 +58,22 @@ pub(crate) fn make_or_get_current_script_stub(vm: &mut RegVm) -> Result<JsWord, 
 
 pub(super) fn call_html_script_method(
     vm: &mut RegVm,
-    _recv: JsWord,
-    _oid: u32,
+    recv: JsWord,
+    oid: u32,
     name: &str,
-    _args: &[JsWord],
-    _doc: Option<&mut Document>,
+    args: &[JsWord],
+    doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
+    if let Some(res) = super::webapi_dom_nodes::web_elem_event_op(vm, recv, oid, name, args, doc)? {
+        return Ok(res);
+    }
     match name {
-        "remove" | "setAttribute" | "removeAttribute" | "addEventListener"
-        | "removeEventListener" | "focus" | "blur" | "click"
+        "remove" | "setAttribute" | "removeAttribute" | "focus" | "blur" | "click"
         | "append" | "prepend" | "before" | "after" | "replaceWith"
         | "insertAdjacentHTML" | "insertAdjacentElement" | "insertAdjacentText" => Ok(JsWord::UNDEFINED),
         "getAttribute" | "closest" | "querySelector" | "getRootNode" => Ok(JsWord::NULL),
         "hasAttribute" | "toggleAttribute" | "hasAttributes" | "matches"
         | "contains" | "isSameNode" | "isEqualNode" | "hasChildNodes" => Ok(JsWord::FALSE),
-        "dispatchEvent" => Ok(JsWord::TRUE),
         "querySelectorAll" | "getAttributeNames" | "getClientRects" => vm.alloc_arr(Vec::new()),
         "getBoundingClientRect" => {
             let r = vm.alloc_obj(None)?;
@@ -202,8 +203,13 @@ pub(super) fn call_html_document_method(
     oid: u32,
     name: &str,
     args: &[JsWord],
-    doc: Option<&mut Document>,
+    mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
+    if let Some(res) =
+        super::webapi_dom_nodes::web_elem_event_op(vm, recv, oid, name, args, doc.as_deref_mut())?
+    {
+        return Ok(res);
+    }
     if name == "createTreeWalker" {
         return make_tree_walker(vm, args, doc.as_deref());
     }
@@ -225,7 +231,7 @@ pub(super) fn call_html_document_method(
             vm.set_obj_prop_name(inst, "nodeName", tw)?;
             return Ok(inst);
         };
-        return doc_create_element_checked(d, &qname, true);
+        return doc_create_and_upgrade_element(vm, d, &qname, true, false);
     }
     let arg = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
     let Some(d) = doc else {
@@ -256,8 +262,7 @@ pub(super) fn call_html_document_method(
             "querySelectorAll" | "getElementsByTagName" | "getElementsByClassName"
             | "getElementsByName" | "getAnimations" => vm.alloc_arr(Vec::new()),
             "importNode" | "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
-            "write" | "writeln" | "addEventListener" | "removeEventListener" => Ok(JsWord::UNDEFINED),
-            "dispatchEvent" => Ok(JsWord::TRUE),
+            "write" | "writeln" => Ok(JsWord::UNDEFINED),
             _ => Ok(JsWord::NULL),
         };
     };
@@ -266,7 +271,7 @@ pub(super) fn call_html_document_method(
         .and_then(|w| w.as_elem_id())
         .map_or(d.root, |id| id as usize);
     match name {
-        "createElement" => doc_create_element_checked_inert(d, &arg, false),
+        "createElement" => doc_create_and_upgrade_element(vm, d, &arg, false, true),
         "createTextNode" => {
             if d.nodes.len() >= 8_192 {
                 return Err(JsTrap::HeapLimitExceeded);
@@ -297,15 +302,18 @@ pub(super) fn call_html_document_method(
         "getElementById" => Ok(d
             .get_element_by_id(&arg)
             .map_or(JsWord::NULL, |id| JsWord::from_elem_id(id as u32))),
-        "importNode" | "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
+        "importNode" => {
+            let deep = args.get(1).is_some_and(|&w| vm.is_truthy(w));
+            if let Some(eid) = args.first().and_then(|&w| w.as_elem_id()) {
+                return super::reg_webapi::clone_node_and_upgrade(vm, d, eid as usize, deep);
+            }
+            Ok(args.first().copied().unwrap_or(JsWord::NULL))
+        }
+        "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
         "hasFocus" => Ok(JsWord::FALSE),
         "getSelection" | "elementFromPoint" => Ok(JsWord::NULL),
         "getAnimations" => vm.alloc_arr(Vec::new()),
-        "addEventListener" | "removeEventListener" | "write" | "writeln" => Ok(JsWord::UNDEFINED),
-        "dispatchEvent" => {
-            let _ = recv;
-            Ok(JsWord::TRUE)
-        }
+        "write" | "writeln" => Ok(JsWord::UNDEFINED),
         _ => Err(JsTrap::TypeError(format!("unknown HTMLDocument.{name}"))),
     }
 }

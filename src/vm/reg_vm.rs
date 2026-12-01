@@ -165,6 +165,8 @@ pub struct RegEventBinding {
     pub node_id: NodeId,
     pub event: String,
     pub handler: JsWord,
+    pub capture: bool,
+    pub once: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -201,6 +203,7 @@ pub struct RegVm {
     pub next_timer_seq: u64,
     pub listeners: Vec<RegEventBinding>,
     pub page_url: String,
+    pub(crate) doc_ready_state: &'static str,
     pub fetch_hook: Option<FetchHook>,
     pub fixtures: BTreeMap<String, String>,
     pub console_logs: Vec<String>,
@@ -209,6 +212,7 @@ pub struct RegVm {
     pub fuel_used: u64,
     pub(crate) fuel_limit: u64,
     pub call_depth: usize,
+    pub(crate) catch_depth: u32,
     pub last_exc: JsWord,
     pub builtin_nat_count: usize,
     pub builtin_closure_count: usize,
@@ -244,6 +248,7 @@ pub struct RegVm {
     pub(crate) last_eval_result: JsWord,
     pub(crate) gc: GcHeapState,
     pub(crate) lazy_fns: HashMap<u32, Arc<crate::reg_compiler::LazyFnBody>>,
+    pub(crate) reg_pool: Vec<Box<[JsWord; 256]>>,
 }
 
 const HOST_GLOBALS: [(&str, HostBuiltin); 21] = [
@@ -279,10 +284,10 @@ impl RegVm {
             upvals: Vec::new(), protos: Vec::new(), globals,
             const_globals: HashSet::new(), microtasks: VecDeque::new(),
             timers: Vec::new(), next_timer_seq: 0, listeners: Vec::new(),
-            page_url: "about:blank".to_string(), fetch_hook: None,
+            page_url: "about:blank".to_string(), doc_ready_state: "complete", fetch_hook: None,
             fixtures: BTreeMap::new(), console_logs: Vec::new(),
             blocked_traps: Vec::new(), egress_attempts: Vec::new(),
-            fuel_used: 0, fuel_limit: init_fuel_limit, call_depth: 0, last_exc: JsWord::UNDEFINED,
+            fuel_used: 0, fuel_limit: init_fuel_limit, call_depth: 0, catch_depth: 0, last_exc: JsWord::UNDEFINED,
             builtin_nat_count: 0, builtin_closure_count: 0,
             builtin_class_count: 0,
             fn_props: HashMap::new(),
@@ -315,11 +320,13 @@ impl RegVm {
             last_eval_result: JsWord::UNDEFINED,
             gc: GcHeapState::default(),
             lazy_fns: HashMap::new(),
+            reg_pool: Vec::new(),
         };
-        let natives: [(&str, NativeFn); 27] = [
+        let natives: [(&str, NativeFn); 28] = [
             ("Date", NativeFn::DateCtor),
             ("Function", NativeFn::FunctionCtor),
             ("Error", NativeFn::ErrorCtor("Error")),
+            ("EvalError", NativeFn::ErrorCtor("EvalError")),
             ("TypeError", NativeFn::ErrorCtor("TypeError")),
             ("RangeError", NativeFn::ErrorCtor("RangeError")),
             ("SyntaxError", NativeFn::ErrorCtor("SyntaxError")),
@@ -521,35 +528,65 @@ impl RegVm {
     ) -> Result<usize, JsTrap> {
         self.maybe_collect_garbage_quiescent();
         let low_ev = event.to_ascii_lowercase();
-        let handlers: Vec<JsWord> = self
-            .listeners
-            .iter()
-            .filter(|b| b.node_id == node_id && b.event == low_ev)
-            .map(|b| b.handler)
-            .collect();
+        let path = crate::reg_intrinsics_std::build_dom_event_path(Some(doc), node_id, false);
         let mut fired: usize = 0;
         let elem = JsWord::from_elem_id(node_id as u32);
         let mut first_trap: Option<JsTrap> = None;
-        for h in handlers {
-            let target = if let Some(sid) = h.as_str_id() {
-                let sym = self
-                    .strings
-                    .get(sid as usize)
-                    .map(|fname| self.syms.intern(fname));
-                sym.and_then(|s| self.globals.get(&s).copied())
+        let mut hops: Vec<(NodeId, Option<bool>)> = Vec::with_capacity(path.len().saturating_mul(2));
+        for &(hop_id, _) in path.iter().skip(1).rev() {
+            hops.push((hop_id, Some(true)));
+        }
+        hops.push((path[0].0, None));
+        for &(hop_id, _) in path.iter().skip(1) {
+            hops.push((hop_id, Some(false)));
+        }
+        for (hop_id, want_capture) in hops {
+            let handlers: Vec<(JsWord, bool, bool)> = self
+                .listeners
+                .iter()
+                .filter(|b| {
+                    b.node_id == hop_id
+                        && b.event == low_ev
+                        && want_capture.is_none_or(|c| b.capture == c)
+                })
+                .map(|b| (b.handler, b.capture, b.once))
+                .collect();
+            let cur_w = if hop_id == doc.root && node_id != doc.root {
+                JsWord::from_host(HostBuiltin::Document)
             } else {
-                Some(h)
+                JsWord::from_elem_id(hop_id as u32)
             };
-            if let Some(fn_w) = target {
-                if let Err(trap) = self.call_word(fn_w, elem, &[elem], Some(doc)) {
-                    first_trap = Some(trap);
-                    break;
+            for (h, cap, once) in handlers {
+                if once {
+                    if let Some(pos) = self.listeners.iter().position(|b| {
+                        b.node_id == hop_id && b.event == low_ev && b.handler == h && b.capture == cap
+                    }) {
+                        self.listeners.remove(pos);
+                    }
                 }
-                if let Err(trap) = self.drain_microtasks(Some(doc)) {
-                    first_trap = Some(trap);
-                    break;
+                let target = if let Some(sid) = h.as_str_id() {
+                    let sym = self
+                        .strings
+                        .get(sid as usize)
+                        .map(|fname| self.syms.intern(fname));
+                    sym.and_then(|s| self.globals.get(&s).copied())
+                } else {
+                    Some(h)
+                };
+                if let Some(fn_w) = target {
+                    if let Err(trap) = self.call_word(fn_w, cur_w, &[elem], Some(doc)) {
+                        first_trap = Some(trap);
+                        break;
+                    }
+                    if let Err(trap) = self.drain_microtasks(Some(doc)) {
+                        first_trap = Some(trap);
+                        break;
+                    }
+                    fired = fired.saturating_add(1);
                 }
-                fired = fired.saturating_add(1);
+            }
+            if first_trap.is_some() {
+                break;
             }
         }
         if let Some(trap) = first_trap {
@@ -647,12 +684,20 @@ impl RegVm {
         } else {
             this_val
         };
-        let mut regs = [JsWord::UNDEFINED; 256];
+        let mut regs: Box<[JsWord; 256]> = if let Some(mut buf) = self.reg_pool.pop() {
+            buf.fill(JsWord::UNDEFINED);
+            buf
+        } else {
+            match vec![JsWord::UNDEFINED; 256].into_boxed_slice().try_into() {
+                Ok(b) => b,
+                Err(_) => return Err(JsTrap::HeapLimitExceeded),
+            }
+        };
         regs[0] = bound_this;
         for (i, &arg) in args.iter().take(usize::from(code.param_count)).enumerate() {
             if let Some(slot) = regs.get_mut(i.saturating_add(1)) { *slot = arg; }
         }
-        let mut try_stack: Vec<usize> = Vec::new();
+        let mut try_stack: Vec<(usize, bool)> = Vec::new();
         let mut open_upvals: Vec<(u8, u32)> = Vec::new();
         let mut pc: usize = 0;
         let mut fuel = max_fuel.saturating_sub(self.fuel_used);
@@ -738,20 +783,31 @@ impl RegVm {
             }
             fuel = max_fuel.saturating_sub(self.fuel_used);
             if let Err(trap) = step {
-                if let Some(catch_pc) = self.try_catch_pc(op_u8, &trap, &mut try_stack) {
+                let eff_trap = if matches!(trap, JsTrap::DynamicCodeForbidden)
+                    && (self.catch_depth > 0 || code.is_async)
+                {
+                    self.blocked_traps.push(trap.clone());
+                    let msg_w = self.alloc_str("Dynamic code evaluation is blocked by Content Security Policy".to_string());
+                    let err_obj = self.alloc_error_obj("EvalError", &[msg_w]).unwrap_or(msg_w);
+                    self.last_exc = err_obj;
+                    JsTrap::RuntimeError("EvalError: Dynamic code evaluation is blocked by Content Security Policy".to_string())
+                } else {
+                    trap
+                };
+                if let Some(catch_pc) = self.try_catch_pc(op_u8, &eff_trap, &mut try_stack) {
                     pc = catch_pc;
                     continue;
                 }
-                if code.is_async && is_catchable(&trap) {
+                if code.is_async && is_catchable(&eff_trap) {
                     if !open_upvals.is_empty() { self.flush_open_upvals(&regs, &open_upvals); }
-                    let err_w = self.trap_err_word(&trap);
+                    let err_w = self.trap_err_word(&eff_trap);
                     self.last_exc = JsWord::UNDEFINED;
                     self.fuel_used = max_fuel.saturating_sub(fuel);
                     let rej = self.make_rejected_promise(err_w);
                     fuel = max_fuel.saturating_sub(self.fuel_used);
                     break rej;
                 }
-                break Err(trap);
+                break Err(eff_trap);
             }
             self.maybe_collect_garbage_in_frame(&regs, args, upvals, &open_upvals);
             if pc < prev_pc {
@@ -763,8 +819,13 @@ impl RegVm {
                 fuel = fuel.saturating_sub(1);
             }
         };
+        let rem_catches = try_stack.iter().filter(|&&(_, is_catch)| is_catch).count() as u32;
+        self.catch_depth = self.catch_depth.saturating_sub(rem_catches);
         self.fuel_used = max_fuel.saturating_sub(fuel);
         self.call_depth = self.call_depth.saturating_sub(1);
+        if self.reg_pool.len() < 1024 {
+            self.reg_pool.push(regs);
+        }
         res
     }
 
@@ -776,10 +837,13 @@ impl RegVm {
         }
     }
 
-    fn try_catch_pc(&mut self, op_u8: u8, trap: &JsTrap, try_stack: &mut Vec<usize>) -> Option<usize> {
-        let catch_pc = try_stack.pop()?;
+    fn try_catch_pc(&mut self, op_u8: u8, trap: &JsTrap, try_stack: &mut Vec<(usize, bool)>) -> Option<usize> {
         if !is_catchable(trap) {
             return None;
+        }
+        let (catch_pc, is_catch) = try_stack.pop()?;
+        if is_catch {
+            self.catch_depth = self.catch_depth.saturating_sub(1);
         }
         if op_u8 != RegOp::Throw as u8
             && !(matches!(trap, JsTrap::RuntimeError(_)) && self.last_exc != JsWord::UNDEFINED)
@@ -907,7 +971,7 @@ impl RegVm {
             RegOp::CallMethod | RegOp::SuperMethod => {
                 code.call_sites.get(inst.c()).map(|s| s.sym)
             }
-            RegOp::CallMethodWide | RegOp::SuperMethodWide | RegOp::CallMethodSpread => {
+            RegOp::CallMethodWide | RegOp::SuperMethodWide | RegOp::CallMethodSpread | RegOp::SuperMethodSpread => {
                 let site = code.ops.get(pc.saturating_add(1)).map_or(0, |w| w.0 as usize);
                 code.call_sites.get(site).map(|s| s.sym)
             }
@@ -1402,7 +1466,7 @@ mod tests {
 
         for bad in [
             "class Foo { m() { return 1; } } (new Foo()).__proto__;",
-            "({}.constructor);",
+            "({}.constructor.prototype.pwn = 1);",
         ] {
             assert!(matches!(vm.eval_ts(bad), Err(JsTrap::PrototypePollutionBlocked)), "signal2 must trap: {bad}");
         }

@@ -280,6 +280,11 @@ fn ic_fast_path_preserves_proto_security_guards() {
         .expect("elem __proto__ read");
     assert_eq!(vm.word_to_jsval(proto_read), JsVal::Bool(true));
 
+    let plain_ctor_ok = vm
+        .eval_ts_with_doc("plain.constructor === Object", Some(&mut doc))
+        .expect("plain constructor read");
+    assert_eq!(vm.word_to_jsval(plain_ctor_ok), JsVal::Bool(true));
+
     for blocked in [
         "sp.__proto__ = {};",
         "sp.constructor = 1;",
@@ -290,7 +295,7 @@ fn ic_fast_path_preserves_proto_security_guards() {
         "HTMLElement.prototype.constructor = 1;",
         "Object.prototype.pwn = 1;",
         "Element.prototype.pwn = 1;",
-        "plain.constructor;",
+        "plain.constructor.prototype.pwn = 1;",
         "plain.__proto__ = {};",
     ] {
         let res = vm.eval_ts_with_doc(blocked, Some(&mut doc));
@@ -299,6 +304,11 @@ fn ic_fast_path_preserves_proto_security_guards() {
             "expected PrototypePollutionBlocked for `{blocked}`, got {res:?}"
         );
     }
+    let fn_ctor_res = vm.eval_ts_with_doc("plain.constructor.constructor('return 1');", Some(&mut doc));
+    assert!(
+        matches!(fn_ctor_res, Err(JsTrap::DynamicCodeForbidden)),
+        "expected DynamicCodeForbidden for plain.constructor.constructor, got {fn_ctor_res:?}"
+    );
 
     // Verify Proxy & Object.defineProperty accessor traps still fire after IC warmup
     let trapped = vm

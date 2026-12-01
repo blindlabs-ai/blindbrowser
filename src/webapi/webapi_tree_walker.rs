@@ -167,8 +167,15 @@ fn tw_step_filtered(
         let Some((cand, check)) = next_step else {
             return Ok(None);
         };
-        if !is_next && !check && cand == stop_id {
-            return Ok(None);
+        if !is_next && !check {
+            if cand == stop_id {
+                return Ok(None);
+            }
+            if matches!(mode, TwStepMode::Sibling { .. })
+                && tw_filter_res(vm, what, filter, doc, cand, root_id, root_w)? == 1
+            {
+                return Ok(None);
+            }
         }
         n = cand;
         if check {

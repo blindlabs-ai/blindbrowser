@@ -110,14 +110,43 @@ pub(super) fn enqueue_fetch_request(
     Ok(next_id)
 }
 
+fn extract_request_fields(vm: &RegVm, oid: u32) -> (Option<String>, String, Vec<(String, String)>, Vec<u8>) {
+    let url = get_obj_str_prop(vm, oid, "url");
+    let method = get_obj_str_prop(vm, oid, "method").unwrap_or_else(|| "GET".to_string());
+    let headers = vm
+        .get_obj_prop_by_name(oid, "headers")
+        .and_then(|w| w.as_obj_id())
+        .map_or_else(Vec::new, |ho| read_kv_entries(vm, ho, KEY_HDR_ENTRIES));
+    let body = vm
+        .get_obj_prop_by_name(oid, KEY_RESP_U8A)
+        .and_then(|w| w.as_u8a_id())
+        .and_then(|uid| vm.u8arrays.get(uid as usize))
+        .cloned()
+        .unwrap_or_default();
+    (url, method, headers, body)
+}
+
+pub(crate) fn extract_fetch_request_url(vm: &RegVm, input: JsWord) -> Option<String> {
+    let oid = input.as_obj_id()?;
+    if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() != Some("Request") {
+        return None;
+    }
+    get_obj_str_prop(vm, oid, "url")
+}
+
 pub(crate) fn queue_async_fetch_promise(
     vm: &mut RegVm,
     url: &str,
+    input: Option<JsWord>,
     init: Option<JsWord>,
 ) -> Result<JsWord, JsTrap> {
-    let mut method = "GET".to_string();
-    let mut headers = Vec::new();
-    let mut body = Vec::new();
+    let (mut method, mut headers, mut body) = match input.and_then(|w| w.as_obj_id()) {
+        Some(in_oid) if get_obj_str_prop(vm, in_oid, KEY_KIND).as_deref() == Some("Request") => {
+            let (_, m, h, b) = extract_request_fields(vm, in_oid);
+            (m, h, b)
+        }
+        _ => ("GET".to_string(), Vec::new(), Vec::new()),
+    };
     if let Some(init_oid) = init.and_then(|w| w.as_obj_id()) {
         if let Some(mw) = vm.get_obj_prop_by_name(init_oid, "method").filter(|&w| !w.is_nullish()) {
             method = vm.format_word(mw).trim().to_ascii_uppercase();
@@ -329,19 +358,8 @@ pub(super) fn init_request_obj(
     let input = args.first().copied().unwrap_or(JsWord::UNDEFINED);
     let init_oid = args.get(1).and_then(|w| w.as_obj_id());
     let (raw_url, base_method, base_headers, base_body) = if let Some(in_oid) = input.as_obj_id() {
-        let u = get_obj_str_prop(vm, in_oid, "url").unwrap_or_else(|| vm.format_word(input));
-        let m = get_obj_str_prop(vm, in_oid, "method").unwrap_or_else(|| "GET".to_string());
-        let h = vm
-            .get_obj_prop_by_name(in_oid, "headers")
-            .and_then(|w| w.as_obj_id())
-            .map_or_else(Vec::new, |ho| read_kv_entries(vm, ho, KEY_HDR_ENTRIES));
-        let b = vm
-            .get_obj_prop_by_name(in_oid, KEY_RESP_U8A)
-            .and_then(|w| w.as_u8a_id())
-            .and_then(|uid| vm.u8arrays.get(uid as usize))
-            .cloned()
-            .unwrap_or_default();
-        (u, m, h, b)
+        let (u, m, h, b) = extract_request_fields(vm, in_oid);
+        (u.unwrap_or_else(|| vm.format_word(input)), m, h, b)
     } else {
         (vm.format_word(input), "GET".to_string(), Vec::new(), Vec::new())
     };
@@ -358,6 +376,16 @@ pub(super) fn init_request_obj(
         .and_then(|o| vm.get_obj_prop_by_name(o, "body"))
         .filter(|&w| !w.is_nullish())
         .map_or(base_body, |w| word_to_body_bytes(vm, w));
+    let signal = init_oid
+        .and_then(|o| vm.get_obj_prop_by_name(o, "signal"))
+        .filter(|&w| !w.is_nullish())
+        .or_else(|| {
+            input
+                .as_obj_id()
+                .and_then(|o| vm.get_obj_prop_by_name(o, "signal"))
+                .filter(|&w| !w.is_nullish())
+        })
+        .unwrap_or(JsWord::UNDEFINED);
     let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
     if let Some(h_oid) = headers_w.as_obj_id() {
         write_kv_entries(vm, headers_w, h_oid, KEY_HDR_ENTRIES, &headers, true)?;
@@ -371,6 +399,7 @@ pub(super) fn init_request_obj(
         ("url", uw),
         ("method", mw),
         ("headers", headers_w),
+        ("signal", signal),
         ("bodyUsed", JsWord::FALSE),
         (KEY_RESP_U8A, u8w),
         (KEY_RESP_USED, JsWord::FALSE),

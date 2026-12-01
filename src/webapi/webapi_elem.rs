@@ -1,6 +1,6 @@
 //! Element DOM WebAPI method dispatch and `DOMTokenList` (`classList`) adapter.
 
-use crate::constants::webapi::{KEY_CE_PREFIX, KEY_CL_ELEM};
+use crate::constants::webapi::{KEY_CE_PREFIX, KEY_CL_ELEM, KEY_NNM_ELEM};
 use super::webapi_custom_elements::{flush_ce_reactions, try_invoke_ce_method};
 use super::webapi_events::{alloc_web_obj, get_obj_str_prop};
 use super::webapi_media::make_animation_obj;
@@ -34,6 +34,20 @@ fn collect_assigned_nodes_flat(
             out.push(nid);
         }
     }
+}
+
+pub(crate) fn clone_node_and_upgrade(
+    vm: &mut RegVm,
+    d: &mut Document,
+    eid: usize,
+    deep: bool,
+) -> Result<JsWord, JsTrap> {
+    let cloned = d.clone_node(eid, deep)?;
+    if !d.custom_elements.is_empty() {
+        crate::html_dom::dom_shadow::upgrade_subtree_custom_elements(d, cloned);
+        let _ = flush_ce_reactions(vm, d)?;
+    }
+    Ok(JsWord::from_elem_id(cloned as u32))
 }
 
 pub(super) fn try_call_elem_webapi_method(
@@ -114,12 +128,7 @@ pub(super) fn try_call_elem_webapi_method(
         }
         "cloneNode" => {
             let deep = args.first().is_some_and(|&w| vm.is_truthy(w));
-            let cloned = d.clone_node(id, deep)?;
-            if !d.custom_elements.is_empty() {
-                crate::html_dom::dom_shadow::upgrade_subtree_custom_elements(d, cloned);
-                let _ = flush_ce_reactions(vm, d)?;
-            }
-            return Ok(Some(JsWord::from_elem_id(cloned as u32)));
+            return Ok(Some(clone_node_and_upgrade(vm, d, id, deep)?));
         }
         _ => {}
     }
@@ -254,13 +263,46 @@ fn sync_dom_token_list_props(
     doc: Option<&Document>,
     id: usize,
 ) -> Result<(), JsTrap> {
-    let (len, val_str) = doc
+    let classes: Vec<String> = doc
         .and_then(|d| d.element(id))
-        .map_or((0i32, String::new()), |e| (e.classes.len() as i32, e.classes.join(" ")));
-    let vw = vm.alloc_str(val_str);
-    vm.set_obj_prop_name(obj, "length", JsWord::from_int(len))?;
+        .map(|e| e.classes.clone())
+        .unwrap_or_default();
+    let old_len = obj
+        .as_obj_id()
+        .and_then(|oid| vm.get_obj_prop_by_name(oid, "length"))
+        .and_then(|w| w.as_int())
+        .unwrap_or(0)
+        .max(0) as usize;
+    let vw = vm.alloc_str(classes.join(" "));
+    vm.set_obj_prop_name(obj, "length", JsWord::from_int(classes.len() as i32))?;
     vm.set_obj_prop_name(obj, "value", vw)?;
+    for (i, c) in classes.iter().enumerate() {
+        let cw = vm.alloc_str(c.clone());
+        vm.set_obj_prop_name(obj, &i.to_string(), cw)?;
+    }
+    for i in classes.len()..old_len {
+        vm.set_obj_prop_name(obj, &i.to_string(), JsWord::UNDEFINED)?;
+    }
     Ok(())
+}
+
+fn dom_token_list_items(
+    vm: &mut RegVm,
+    oid: u32,
+    eid: u32,
+    doc: Option<&Document>,
+) -> Vec<JsWord> {
+    if let Some(classes) = doc.and_then(|d| d.element(eid as usize)).map(|e| e.classes.clone()) {
+        return classes.into_iter().map(|c| vm.alloc_str(c)).collect();
+    }
+    let len = vm
+        .get_obj_prop_by_name(oid, "length")
+        .and_then(|w| w.as_int())
+        .unwrap_or(0)
+        .max(0) as usize;
+    (0..len)
+        .filter_map(|i| vm.get_obj_prop_by_name(oid, &i.to_string()).filter(|w| *w != JsWord::UNDEFINED))
+        .collect()
 }
 
 pub(crate) fn make_dom_token_list(
@@ -280,9 +322,38 @@ pub(super) fn call_dom_token_list_method(
     oid: u32,
     name: &str,
     args: &[JsWord],
-    doc: Option<&mut Document>,
+    mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     let Some(eid) = vm.get_obj_prop_by_name(oid, KEY_CL_ELEM).and_then(|w| w.as_elem_id()) else { return Ok(JsWord::UNDEFINED); };
+    match name {
+        "values" | "Symbol(Symbol.iterator)" => {
+            let items = dom_token_list_items(vm, oid, eid, doc.as_deref());
+            return crate::reg_intrinsics::alloc_builtin_iter(vm, items);
+        }
+        "keys" => {
+            let len = dom_token_list_items(vm, oid, eid, doc.as_deref()).len();
+            let ks: Vec<JsWord> = (0..len).map(|i| JsWord::from_int(i as i32)).collect();
+            return crate::reg_intrinsics::alloc_builtin_iter(vm, ks);
+        }
+        "entries" => {
+            let items = dom_token_list_items(vm, oid, eid, doc.as_deref());
+            let mut pairs = Vec::with_capacity(items.len());
+            for (i, v) in items.into_iter().enumerate() {
+                pairs.push(vm.alloc_arr(vec![JsWord::from_int(i as i32), v])?);
+            }
+            return crate::reg_intrinsics::alloc_builtin_iter(vm, pairs);
+        }
+        "forEach" => {
+            let items = dom_token_list_items(vm, oid, eid, doc.as_deref());
+            let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            let this_arg = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+            for (i, v) in items.into_iter().enumerate() {
+                let _ = vm.call_word(cb, this_arg, &[v, JsWord::from_int(i as i32), recv], doc.as_deref_mut())?;
+            }
+            return Ok(JsWord::UNDEFINED);
+        }
+        _ => {}
+    }
     let Some(d) = doc else {
         return Ok(match name {
             "contains" | "toggle" | "replace" => JsWord::FALSE,
@@ -352,6 +423,218 @@ pub(super) fn call_dom_token_list_method(
         "contains" => Ok(JsWord::from_bool(d.class_list_contains(id, &a0))),
         "toString" => Ok(vm.alloc_str(d.element(id).map_or_else(String::new, |e| e.classes.join(" ")))),
         _ => Err(JsTrap::TypeError(format!("unknown DOMTokenList.{name}"))),
+    }
+}
+
+fn build_attr_obj(vm: &mut RegVm, eid: u32, name: &str, value: &str) -> Result<JsWord, JsTrap> {
+    let attr_obj = alloc_web_obj(vm, "Attr", "Attr")?;
+    let name_w = vm.alloc_str(name.to_string());
+    let local_name = name.split_once(':').map_or(name, |(_, l)| l);
+    let local_w = if local_name == name {
+        name_w
+    } else {
+        vm.alloc_str(local_name.to_string())
+    };
+    let val_w = vm.alloc_str(value.to_string());
+    let owner = JsWord::from_elem_id(eid);
+    for (k, v) in [
+        ("name", name_w),
+        ("localName", local_w),
+        ("nodeName", name_w),
+        ("value", val_w),
+        ("nodeValue", val_w),
+        ("textContent", val_w),
+        ("specified", JsWord::TRUE),
+        ("ownerElement", owner),
+        ("namespaceURI", JsWord::NULL),
+        ("prefix", JsWord::NULL),
+    ] {
+        vm.set_obj_prop_name(attr_obj, k, v)?;
+    }
+    Ok(attr_obj)
+}
+
+fn is_nnm_reserved_key(name: &str) -> bool {
+    name.starts_with('\x01')
+        || name.parse::<usize>().is_ok()
+        || matches!(
+            name,
+            "length"
+                | "item"
+                | "getNamedItem"
+                | "getNamedItemNS"
+                | "setNamedItem"
+                | "removeNamedItem"
+                | "toString"
+                | "valueOf"
+                | "constructor"
+                | "__proto__"
+        )
+}
+
+pub(crate) fn make_named_node_map(
+    vm: &mut RegVm,
+    eid: u32,
+    doc: Option<&Document>,
+) -> Result<JsWord, JsTrap> {
+    let obj = alloc_web_obj(vm, "NamedNodeMap", "NamedNodeMap")?;
+    vm.set_obj_prop_name(obj, KEY_NNM_ELEM, JsWord::from_elem_id(eid))?;
+    let attrs: Vec<(String, String)> = doc
+        .and_then(|d| d.element(eid as usize))
+        .map(|e| e.attrs.iter().map(|a| (a.name.clone(), a.value.clone())).collect())
+        .unwrap_or_default();
+    let len = attrs.len() as i32;
+    for (idx, (name, val)) in attrs.iter().enumerate() {
+        let attr_obj = build_attr_obj(vm, eid, name, val)?;
+        vm.set_obj_prop_name(obj, &idx.to_string(), attr_obj)?;
+        if !is_nnm_reserved_key(name) {
+            vm.set_obj_prop_name(obj, name, attr_obj)?;
+        }
+    }
+    vm.set_obj_prop_name(obj, "length", JsWord::from_int(len))?;
+    Ok(obj)
+}
+
+fn parse_nnm_index(vm: &RegVm, args: &[JsWord]) -> Option<usize> {
+    let raw_idx = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+    let idx_n = vm.to_num(raw_idx);
+    if idx_n.is_nan() || !idx_n.is_finite() {
+        Some(0usize)
+    } else if idx_n >= 0.0 && idx_n <= u32::MAX as f64 {
+        Some(idx_n.trunc() as usize)
+    } else {
+        None
+    }
+}
+
+pub(super) fn call_named_node_map_method(
+    vm: &mut RegVm,
+    _recv: JsWord,
+    oid: u32,
+    name: &str,
+    args: &[JsWord],
+    doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let Some(eid) = vm.get_obj_prop_by_name(oid, KEY_NNM_ELEM).and_then(|w| w.as_elem_id()) else {
+        return Ok(JsWord::UNDEFINED);
+    };
+    match name {
+        "item" => {
+            let idx_opt = parse_nnm_index(vm, args);
+            if let Some(d) = doc {
+                let pair = idx_opt.and_then(|i| {
+                    d.element(eid as usize)
+                        .and_then(|el| el.attrs.get(i))
+                        .map(|a| (a.name.clone(), a.value.clone()))
+                });
+                return match pair {
+                    Some((n, v)) => build_attr_obj(vm, eid, &n, &v),
+                    None => Ok(JsWord::NULL),
+                };
+            }
+            Ok(idx_opt
+                .and_then(|i| vm.get_obj_prop_by_name(oid, &i.to_string()))
+                .unwrap_or(JsWord::NULL))
+        }
+        "getNamedItem" => {
+            let key = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            if let Some(d) = doc {
+                let pair = d.element(eid as usize).and_then(|el| {
+                    el.attrs
+                        .iter()
+                        .find(|a| a.name == key)
+                        .or_else(|| el.attrs.iter().find(|a| a.name.eq_ignore_ascii_case(&key)))
+                        .map(|a| (a.name.clone(), a.value.clone()))
+                });
+                return match pair {
+                    Some((n, v)) => build_attr_obj(vm, eid, &n, &v),
+                    None => Ok(JsWord::NULL),
+                };
+            }
+            Ok(vm
+                .get_obj_prop_by_name(oid, &key)
+                .filter(|&w| w.as_obj_id().is_some())
+                .unwrap_or(JsWord::NULL))
+        }
+        "getNamedItemNS" => {
+            let local = args
+                .get(1)
+                .copied()
+                .filter(|w| !w.is_nullish())
+                .map(|w| vm.format_word(w));
+            let Some(local) = local else {
+                return Ok(JsWord::NULL);
+            };
+            if let Some(d) = doc {
+                let pair = d.element(eid as usize).and_then(|el| {
+                    el.attrs
+                        .iter()
+                        .find(|a| a.name.split_once(':').map_or(a.name.as_str(), |(_, l)| l) == local)
+                        .map(|a| (a.name.clone(), a.value.clone()))
+                });
+                return match pair {
+                    Some((n, v)) => build_attr_obj(vm, eid, &n, &v),
+                    None => Ok(JsWord::NULL),
+                };
+            }
+            Ok(JsWord::NULL)
+        }
+        "setNamedItem" => {
+            let Some(attr_oid) = args.first().and_then(|w| w.as_obj_id()) else {
+                return Err(JsTrap::TypeError("setNamedItem requires Attr".to_string()));
+            };
+            let aname = get_obj_str_prop(vm, attr_oid, "name").unwrap_or_default();
+            let aval = get_obj_str_prop(vm, attr_oid, "value").unwrap_or_default();
+            let prev = if let Some(d) = doc {
+                let old = d.get_attr(eid as usize, &aname).map(str::to_string);
+                let _ = d.set_attr(eid as usize, &aname, &aval);
+                old
+            } else {
+                None
+            };
+            match prev {
+                Some(old_v) => build_attr_obj(vm, eid, &aname, &old_v),
+                None => Ok(JsWord::NULL),
+            }
+        }
+        "removeNamedItem" => {
+            let key = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            if let Some(d) = doc {
+                if let Some(old_v) = d.get_attr(eid as usize, &key).map(str::to_string) {
+                    let _ = d.remove_attr(eid as usize, &key);
+                    return build_attr_obj(vm, eid, &key, &old_v);
+                }
+            }
+            Ok(JsWord::NULL)
+        }
+        "Symbol(Symbol.iterator)" => {
+            let pairs: Vec<(String, String)> = doc
+                .and_then(|d| d.element(eid as usize))
+                .map(|el| el.attrs.iter().map(|a| (a.name.clone(), a.value.clone())).collect())
+                .unwrap_or_default();
+            let items = if !pairs.is_empty() {
+                let mut out = Vec::with_capacity(pairs.len());
+                for (n, v) in pairs {
+                    out.push(build_attr_obj(vm, eid, &n, &v)?);
+                }
+                out
+            } else {
+                let len = vm
+                    .get_obj_prop_by_name(oid, "length")
+                    .and_then(|w| w.as_int())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    if let Some(aw) = vm.get_obj_prop_by_name(oid, &i.to_string()) {
+                        out.push(aw);
+                    }
+                }
+                out
+            };
+            crate::reg_intrinsics::alloc_builtin_iter(vm, items)
+        }
+        _ => Err(JsTrap::TypeError(format!("unknown NamedNodeMap.{name}"))),
     }
 }
 

@@ -14,6 +14,12 @@ pub(crate) fn expr_may_capture(root: &RExpr) -> bool {
             RExpr::Func { .. } => return true,
             RExpr::Spread(x) | RExpr::Await(x) | RExpr::Unary { expr: x, .. } => work.push(x),
             RExpr::Array(xs) | RExpr::Seq(xs) | RExpr::SuperCall(xs) => work.extend(xs.iter()),
+            RExpr::Block { stmts, value } => {
+                if body_may_capture(stmts) {
+                    return true;
+                }
+                work.push(value);
+            }
             RExpr::Object(entries) => work.extend(entries.iter().map(|(_, v)| v)),
             RExpr::Template(parts) => {
                 for p in parts {
@@ -284,13 +290,12 @@ pub(crate) fn compile_for_iter(
     c.ensure_env_if_at_limit()?;
     let src_raw = compile_expr(c, iter_or_obj, None)?;
     let (iter_slot, len_slot) = if is_of {
-        let arr_slot = c.pin_temp(src_raw)?;
-        let arr_init_r = c.load_local_slot(&arr_slot, None)?;
+        let iter_slot = c.alloc_pinned_temp()?;
         let iter_init_tmp = c.alloc_reg()?;
-        c.emit(Inst::abc(RegOp::IterInit, iter_init_tmp, arr_init_r, 0));
-        c.store_local_slot(&arr_slot, iter_init_tmp)?;
+        c.emit(Inst::abc(RegOp::IterInit, iter_init_tmp, src_raw, 0));
+        c.store_local_slot(&iter_slot, iter_init_tmp)?;
         c.rewind_scratch();
-        (arr_slot, None)
+        (iter_slot, None)
     } else {
         let keys_tmp = c.alloc_reg()?;
         c.emit(Inst::abc(RegOp::ObjKeys, keys_tmp, src_raw, 0));

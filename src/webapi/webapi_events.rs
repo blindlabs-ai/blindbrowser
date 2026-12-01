@@ -2,6 +2,7 @@
 
 use crate::constants::vm_sentinels::KEY_EV_IMM_STOP;
 use crate::constants::webapi::{KEY_KIND, MODIFIER_KEYS, MOUSE_COORD_KEYS, TOUCH_LIST_KEYS, WHEEL_DELTA_KEYS};
+use crate::reg_intrinsics_std::KEY_EV_PATH;
 use super::webapi_custom_elements::is_callable_word;
 use super::webapi_dom_nodes::collect_web_cbs;
 use super::webapi_platform::{init_tagged_obj, set_obj_props};
@@ -90,6 +91,8 @@ pub(super) fn init_event_obj(
         ("defaultPrevented", JsWord::FALSE),
         ("cancelBubble", JsWord::FALSE),
         ("returnValue", JsWord::TRUE),
+        ("eventPhase", JsWord::from_int(0)),
+        ("isTrusted", JsWord::FALSE),
         ("target", JsWord::NULL),
         ("currentTarget", JsWord::NULL),
         ("timeStamp", ts),
@@ -228,7 +231,15 @@ pub(super) fn call_event_method(
             vm.set_obj_prop_name(recv, KEY_EV_IMM_STOP, JsWord::TRUE)?;
             Ok(JsWord::UNDEFINED)
         }
-        "composedPath" => vm.alloc_arr(Vec::new()),
+        "composedPath" => {
+            let items = vm
+                .get_obj_prop_by_name(oid, KEY_EV_PATH)
+                .and_then(|w| w.as_arr_id())
+                .and_then(|aid| vm.arrays.get(aid as usize))
+                .cloned()
+                .unwrap_or_default();
+            vm.alloc_arr(items)
+        }
         "initEvent" | "initCustomEvent" => {
             let ty = vm.alloc_str(args.first().map(|&w| vm.format_word(w)).unwrap_or_default());
             let bub = JsWord::from_bool(args.get(1).is_some_and(|&w| vm.is_truthy(w)));

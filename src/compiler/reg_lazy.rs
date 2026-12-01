@@ -7,7 +7,7 @@ use crate::reg_bytecode::{Inst, RegOp, RegProto, RegProtoCode, UpvalDesc};
 use crate::reg_compile_ctx::{Compiler, UpvalAccess};
 use crate::reg_compiler::{compile_body_hoisted, strip_var_pat};
 use crate::reg_vm::RegVm;
-use crate::zero_js_ast::{is_forbidden_global, JsTrap};
+use crate::zero_js_ast::JsTrap;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -143,7 +143,6 @@ impl<'a> Prescan<'a> {
     fn step_target(&mut self, t: &'a RTarget) -> Result<(), JsTrap> {
         match t {
             RTarget::Var(name) => {
-                if is_forbidden_global(name) { return Err(JsTrap::DynamicCodeForbidden); }
                 if !self.is_bound(name) { self.record_free(name.as_str()); }
             }
             RTarget::Prop { obj, .. } => self.work.push(Work::Expr(obj)),
@@ -159,7 +158,6 @@ impl<'a> Prescan<'a> {
             | RExpr::TaggedStrings { .. } | RExpr::NewTarget => {}
             RExpr::This => if self.fn_is_arrow.iter().all(|&a| a) { self.record_free(crate::constants::vm_sentinels::SENTINEL_THIS); },
             RExpr::Ident(name) => {
-                if name == "eval" { return Err(JsTrap::DynamicCodeForbidden); }
                 if !self.is_bound(name) { self.record_free(name.as_str()); }
             }
             RExpr::Spread(e) | RExpr::Await(e) | RExpr::Unary { expr: e, .. }
@@ -172,6 +170,11 @@ impl<'a> Prescan<'a> {
             },
             RExpr::Array(xs) | RExpr::Seq(xs) | RExpr::SuperCall(xs)
             | RExpr::SuperMethod { args: xs, .. } => self.push_exprs_rev(xs),
+            RExpr::Block { stmts, value } => {
+                self.work.push(Work::PopScope(self.names.len()));
+                self.work.push(Work::Expr(value));
+                self.push_block(stmts, false);
+            }
             RExpr::Object(entries) => for (_, v) in entries.iter().rev() { self.work.push(Work::Expr(v)); },
             RExpr::Ternary { cond, then_e, else_e } => {
                 self.work.push(Work::Expr(else_e)); self.work.push(Work::Expr(then_e));
@@ -182,9 +185,6 @@ impl<'a> Prescan<'a> {
             }
             RExpr::Update { target, .. } => self.work.push(Work::Target(target)),
             RExpr::Call { callee, args, .. } => {
-                if matches!(callee.as_ref(), RExpr::Ident(s) if s == "import") {
-                    return Err(JsTrap::DynamicCodeForbidden);
-                }
                 self.push_exprs_rev(args); self.work.push(Work::Expr(callee));
             }
             RExpr::New { callee, args } => { self.push_exprs_rev(args); self.work.push(Work::Expr(callee)); }
@@ -262,7 +262,7 @@ impl<'a> Prescan<'a> {
                 }
                 self.work.push(Work::Expr(disc));
             }
-            RStmt::Try { try_b, catch_var, catch_b, finally_b } => {
+            RStmt::Try { try_b, has_catch: _, catch_var, catch_b, finally_b } => {
                 self.work.push(Work::Block(finally_b));
                 self.work.push(Work::Catch { var: catch_var.as_deref(), body: catch_b });
                 self.work.push(Work::Block(try_b));

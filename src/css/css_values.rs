@@ -21,73 +21,225 @@ pub struct CssRuleV2 {
 
 pub fn parse_stylesheet_v2(css: &str, env: &MediaEnv) -> Vec<CssRuleV2> {
     let mut rules = Vec::new();
-    parse_blocks(&strip_css_comments(css), env, &mut rules, 0);
+    if css.contains("/*") {
+        let stripped = strip_css_comments(css);
+        parse_blocks(&stripped, env, &mut rules, 0, None);
+    } else {
+        parse_blocks(css, env, &mut rules, 0, None);
+    }
     rules
 }
 
-fn parse_blocks(src: &str, env: &MediaEnv, out: &mut Vec<CssRuleV2>, depth: usize) {
-    if depth > 4 { return; }
-    let (bytes, mut i) = (src.as_bytes(), 0usize);
-    while let Some(rest) = src.get(i..) {
-        let Some(open) = rest.find('{') else { break };
-        let raw_hdr = rest.get(..open).unwrap_or("").trim();
-        let header = raw_hdr.rsplit_once(';').map_or(raw_hdr, |(_, tail)| tail.trim());
-        let body_start = i.saturating_add(open).saturating_add(1);
-        let (mut d, mut end_i, mut k) = (1usize, None, body_start);
-        while k < bytes.len() {
-            match bytes.get(k).copied() {
-                Some(b'{') => d = d.saturating_add(1),
-                Some(b'}') => {
+fn find_matching_brace(bytes: &[u8], body_start: usize) -> Option<usize> {
+    let (mut d, mut k, mut quote, mut esc) = (1usize, body_start, 0u8, false);
+    while k < bytes.len() {
+        let b = bytes[k];
+        if esc {
+            esc = false;
+        } else if quote != 0 {
+            if b == b'\\' { esc = true; }
+            else if b == quote { quote = 0; }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = b,
+                b'{' => d = d.saturating_add(1),
+                b'}' => {
                     d = d.saturating_sub(1);
-                    if d == 0 { end_i = Some(k); break; }
+                    if d == 0 { return Some(k); }
                 }
                 _ => {}
             }
-            k = k.saturating_add(1);
         }
-        let Some(body_end) = end_i else { break };
+        k = k.saturating_add(1);
+    }
+    None
+}
+
+fn find_top_level_open_brace(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let (mut k, mut quote, mut esc) = (start, 0u8, false);
+    while k < bytes.len() {
+        let b = bytes[k];
+        if esc {
+            esc = false;
+        } else if quote != 0 {
+            if b == b'\\' { esc = true; }
+            else if b == quote { quote = 0; }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = b,
+                b'{' => return Some(k),
+                _ => {}
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    None
+}
+
+fn expand_nested_selectors(parents: &[&str], child_hdr: &str) -> Vec<String> {
+    let children = split_top_level(child_hdr, b',');
+    let mut out = Vec::new();
+    for p in parents {
+        for c in &children {
+            if out.len() >= 64 { return out; }
+            if c.contains('&') {
+                out.push(c.replace('&', p));
+            } else {
+                out.push(format!("{p} {c}"));
+            }
+        }
+    }
+    out
+}
+
+fn parse_blocks(
+    src: &str,
+    env: &MediaEnv,
+    out: &mut Vec<CssRuleV2>,
+    depth: usize,
+    parent_sels: Option<&[&str]>,
+) {
+    if depth > 8 { return; }
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut direct_css = String::new();
+    while i < bytes.len() {
+        let Some(open) = find_top_level_open_brace(src, i) else {
+            if parent_sels.is_some() {
+                direct_css.push_str(src.get(i..).unwrap_or(""));
+            }
+            break;
+        };
+        let raw_hdr = src.get(i..open).unwrap_or("").trim();
+        let (header, leading_decls) = match raw_hdr.rsplit_once(';') {
+            Some((lead, tail)) => (tail.trim(), Some(lead)),
+            None => (raw_hdr, None),
+        };
+        if let Some(lead) = leading_decls {
+            if parent_sels.is_some() {
+                direct_css.push_str(lead);
+                direct_css.push(';');
+            }
+        }
+        let body_start = open.saturating_add(1);
+        let Some(body_end) = find_matching_brace(bytes, body_start) else { break };
         let body = src.get(body_start..body_end).unwrap_or("");
         i = body_end.saturating_add(1);
         if let Some(cond) = header.strip_prefix("@media") {
             if media_matches(cond.trim(), env) {
-                parse_blocks(body, env, out, depth.saturating_add(1));
+                parse_blocks(body, env, out, depth.saturating_add(1), parent_sels);
             }
             continue;
         }
-        if header.starts_with("@layer") || header.starts_with("@supports") {
-            parse_blocks(body, env, out, depth.saturating_add(1));
+        if header.starts_with("@layer")
+            || header.starts_with("@supports")
+            || header.starts_with("@container")
+            || header.starts_with("@scope")
+        {
+            parse_blocks(body, env, out, depth.saturating_add(1), parent_sels);
             continue;
         }
         if header.starts_with('@') || header.is_empty() { continue; }
-        let decls = parse_decls_v2(body);
-        if decls.is_empty() { continue; }
-        for sel in header.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            out.push(CssRuleV2 {
-                selector: sel.to_string(),
-                specificity: selector_specificity(sel),
-                decls: decls.clone(),
-            });
+        if let Some(parents) = parent_sels {
+            let nested = expand_nested_selectors(parents, header);
+            let nested_refs: Vec<&str> = nested.iter().map(String::as_str).collect();
+            emit_rule_body(body, &nested_refs, env, out, depth);
+        } else {
+            let sels = split_top_level(header, b',');
+            if !sels.is_empty() {
+                emit_rule_body(body, &sels, env, out, depth);
+            }
         }
     }
+    if let Some(parents) = parent_sels {
+        if !direct_css.trim().is_empty() {
+            let decls = parse_decls_v2(&direct_css);
+            if !decls.is_empty() {
+                for &sel in parents {
+                    out.push(CssRuleV2 {
+                        selector: sel.to_string(),
+                        specificity: selector_specificity(sel),
+                        decls: decls.clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn emit_rule_body(
+    body: &str,
+    sels: &[&str],
+    env: &MediaEnv,
+    out: &mut Vec<CssRuleV2>,
+    depth: usize,
+) {
+    if body.contains('{') && depth < 8 {
+        parse_blocks(body, env, out, depth.saturating_add(1), Some(sels));
+        return;
+    }
+    let decls = parse_decls_v2(body);
+    if decls.is_empty() { return; }
+    for &sel in sels {
+        out.push(CssRuleV2 {
+            selector: sel.to_string(),
+            specificity: selector_specificity(sel),
+            decls: decls.clone(),
+        });
+    }
+}
+
+fn single_media_query_matches(query: &str, env: &MediaEnv) -> bool {
+    let mut q = query.trim();
+    if q.is_empty() { return true; }
+    let mut negate = false;
+    if let Some(rest) = q.strip_prefix("not ").or_else(|| q.strip_prefix("NOT ")) {
+        negate = true;
+        q = rest.trim_start();
+    } else if let Some(rest) = q.strip_prefix("only ").or_else(|| q.strip_prefix("ONLY ")) {
+        q = rest.trim_start();
+    }
+    let mut matched = true;
+    for raw_part in split_top_level(q, b' ') {
+        let p = raw_part.trim();
+        if p.is_empty() || p.eq_ignore_ascii_case("and") { continue; }
+        if !p.starts_with('(') {
+            let ty = p.to_ascii_lowercase();
+            if !matches!(ty.as_str(), "all" | "screen") {
+                matched = false;
+                break;
+            }
+            continue;
+        }
+        let inner = p.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(p).trim();
+        let Some((k, v)) = inner.split_once(':') else { continue };
+        let (key, val) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+        let ok = match key.as_str() {
+            "max-width" => eval_length_px(&val, env.viewport_w, env.root_font_px, env)
+                .is_none_or(|px| (env.viewport_w as i32) <= px),
+            "min-width" => eval_length_px(&val, env.viewport_w, env.root_font_px, env)
+                .is_none_or(|px| (env.viewport_w as i32) >= px),
+            "prefers-color-scheme" => !((val == "dark" && !env.dark_mode) || (val == "light" && env.dark_mode)),
+            _ => true,
+        };
+        if !ok {
+            matched = false;
+            break;
+        }
+    }
+    if negate { !matched } else { matched }
 }
 
 fn media_matches(cond: &str, env: &MediaEnv) -> bool {
-    for part in cond.split("and") {
-        let p = part.trim().trim_start_matches('(').trim_end_matches(')').trim();
-        let Some((k, v)) = p.split_once(':') else { continue };
-        let (key, val) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
-        match key.as_str() {
-            "max-width" => if val.trim_end_matches("px").parse::<u32>().is_ok_and(|px| env.viewport_w > px) { return false; },
-            "min-width" => if val.trim_end_matches("px").parse::<u32>().is_ok_and(|px| env.viewport_w < px) { return false; },
-            "prefers-color-scheme" => if (val == "dark" && !env.dark_mode) || (val == "light" && env.dark_mode) { return false; },
-            _ => {}
-        }
-    }
-    true
+    let parts = split_top_level(cond, b',');
+    if parts.is_empty() { return true; }
+    parts.into_iter().any(|q| single_media_query_matches(q, env))
 }
 
 pub(crate) fn parse_decls_v2(part: &str) -> Vec<CssDeclV2> {
-    part.split(';')
+    split_top_level(part, b';')
+        .into_iter()
         .filter_map(|item| {
             let (k, v) = item.split_once(':')?;
             let k_trim = k.trim();
@@ -110,40 +262,85 @@ pub(crate) fn parse_decls_v2(part: &str) -> Vec<CssDeclV2> {
 }
 
 pub fn resolve_var_expr(raw: &str, vars: &BTreeMap<String, String>, depth: usize) -> String {
-    if depth > 12 { return raw.to_string(); }
-    let Some(pos) = raw.find("var(") else { return raw.to_string() };
-    let after = raw.get(pos.saturating_add(4)..).unwrap_or("");
-    let (mut d, mut end) = (1usize, None);
-    for (idx, &b) in after.as_bytes().iter().enumerate() {
-        if b == b'(' { d = d.saturating_add(1); }
-        else if b == b')' {
-            d = d.saturating_sub(1);
-            if d == 0 { end = Some(idx); break; }
-        }
+    if depth > 16 || !raw.contains("var(") {
+        return raw.to_string();
     }
-    let Some(end_i) = end else { return raw.to_string() };
-    let inner = after.get(..end_i).unwrap_or("");
-    let (name, fb) = inner
-        .split_once(',')
-        .map_or((inner.trim(), None), |(n, f)| (n.trim(), Some(f.trim())));
-    let src = vars.get(name).map(String::as_str).or(fb).unwrap_or("");
-    let repl = resolve_var_expr(src, vars, depth.saturating_add(1));
-    let merged = format!(
-        "{}{}{}",
-        raw.get(..pos).unwrap_or(""), repl, after.get(end_i.saturating_add(1)..).unwrap_or("")
-    );
-    resolve_var_expr(&merged, vars, depth.saturating_add(1))
+    let mut cur = raw.to_string();
+    let mut cursor = 0usize;
+    for _ in 0..64 {
+        let Some(rel) = cur.get(cursor..).and_then(|s| s.find("var(")) else { break };
+        let pos = cursor.saturating_add(rel);
+        let after = cur.get(pos.saturating_add(4)..).unwrap_or("");
+        let (mut d, mut end, mut quote, mut esc) = (1usize, None, 0u8, false);
+        for (idx, &b) in after.as_bytes().iter().enumerate() {
+            if esc {
+                esc = false;
+            } else if quote != 0 {
+                if b == b'\\' { esc = true; }
+                else if b == quote { quote = 0; }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b'(' {
+                d = d.saturating_add(1);
+            } else if b == b')' {
+                d = d.saturating_sub(1);
+                if d == 0 { end = Some(idx); break; }
+            }
+        }
+        let Some(end_i) = end else { break };
+        let inner = after.get(..end_i).unwrap_or("");
+        let (name, fb) = inner
+            .split_once(',')
+            .map_or((inner.trim(), None), |(n, f)| (n.trim(), Some(f.trim())));
+        let repl = if let Some(val) = vars.get(name).filter(|v| !v.is_empty()) {
+            let resolved = resolve_var_expr(val, vars, depth.saturating_add(1));
+            if resolved.is_empty() {
+                fb.map(|f| resolve_var_expr(f, vars, depth.saturating_add(1))).unwrap_or_default()
+            } else {
+                resolved
+            }
+        } else {
+            fb.map(|f| resolve_var_expr(f, vars, depth.saturating_add(1))).unwrap_or_default()
+        };
+        let tail_start = pos.saturating_add(4).saturating_add(end_i).saturating_add(1);
+        cur = format!(
+            "{}{}{}",
+            cur.get(..pos).unwrap_or(""),
+            repl,
+            cur.get(tail_start..).unwrap_or("")
+        );
+        cursor = pos.saturating_add(repl.len());
+    }
+    cur
 }
 
 pub(crate) fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
-    let (mut depth, mut start, mut out) = (0usize, 0usize, Vec::new());
+    let (mut p_depth, mut b_depth, mut quote, mut esc) = (0usize, 0usize, 0u8, false);
+    let (mut start, mut out) = (0usize, Vec::new());
     for (i, &b) in s.as_bytes().iter().enumerate() {
-        if b == b'(' { depth = depth.saturating_add(1); }
-        else if b == b')' { depth = depth.saturating_sub(1); }
-        else if depth == 0 && ((sep == b' ' && b.is_ascii_whitespace()) || (sep != b' ' && b == sep)) {
-            let tok = s.get(start..i).unwrap_or("").trim();
-            if !tok.is_empty() { out.push(tok); }
-            start = i.saturating_add(1);
+        if esc {
+            esc = false;
+            continue;
+        }
+        if quote != 0 {
+            if b == b'\\' { esc = true; }
+            else if b == quote { quote = 0; }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = b,
+            b'(' => p_depth = p_depth.saturating_add(1),
+            b')' => p_depth = p_depth.saturating_sub(1),
+            b'[' => b_depth = b_depth.saturating_add(1),
+            b']' => b_depth = b_depth.saturating_sub(1),
+            _ if p_depth == 0 && b_depth == 0
+                && ((sep == b' ' && b.is_ascii_whitespace()) || (sep != b' ' && b == sep)) =>
+            {
+                let tok = s.get(start..i).unwrap_or("").trim();
+                if !tok.is_empty() { out.push(tok); }
+                start = i.saturating_add(1);
+            }
+            _ => {}
         }
     }
     let tail = s.get(start..).unwrap_or("").trim();
@@ -171,23 +368,13 @@ pub fn eval_length_px(raw: &str, parent_px: u32, font_px: u32, env: &MediaEnv) -
         if vals.len() >= 3 { return Some(vals[1].max(vals[0]).min(vals[2])); }
     }
     if let Some(inner) = s.strip_prefix("calc(").and_then(|t| t.strip_suffix(')')) {
-        let toks = split_top_level(inner, b' ');
-        let mut acc = eval_length_px(toks.first()?, parent_px, font_px, env)? as f32;
-        let mut i: usize = 1;
-        while i.saturating_add(1) < toks.len() {
-            let (op, rhs_s) = (*toks.get(i)?, *toks.get(i.saturating_add(1))?);
-            let rhs = rhs_s.parse::<f32>().ok()
-                .or_else(|| eval_length_px(rhs_s, parent_px, font_px, env).map(|v| v as f32))?;
-            acc = match op {
-                "+" => acc + rhs, "-" => acc - rhs, "*" => acc * rhs,
-                "/" if rhs != 0.0 => acc / rhs, _ => acc,
-            };
-            i = i.saturating_add(2);
-        }
-        return Some(acc.round() as i32);
+        return eval_calc_expr(inner, parent_px, font_px, env);
     }
-    let units: [(&str, f32); 8] = [
-        ("px", 1.0), ("rem", env.root_font_px as f32), ("em", font_px as f32),
+    if let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        return eval_calc_expr(inner, parent_px, font_px, env);
+    }
+    let units: [(&str, f32); 9] = [
+        ("px", 1.0), ("pt", 4.0 / 3.0), ("rem", env.root_font_px as f32), ("em", font_px as f32),
         ("vw", env.viewport_w as f32 / 100.0), ("dvh", env.viewport_h as f32 / 100.0),
         ("svh", env.viewport_h as f32 / 100.0), ("vh", env.viewport_h as f32 / 100.0),
         ("%", parent_px as f32 / 100.0),
@@ -198,6 +385,23 @@ pub fn eval_length_px(raw: &str, parent_px: u32, font_px: u32, env: &MediaEnv) -
         }
     }
     s.parse::<f32>().ok().map(|v| v.round() as i32)
+}
+
+fn eval_calc_expr(inner: &str, parent_px: u32, font_px: u32, env: &MediaEnv) -> Option<i32> {
+    let toks = split_top_level(inner, b' ');
+    let mut acc = eval_length_px(toks.first()?, parent_px, font_px, env)? as f32;
+    let mut i: usize = 1;
+    while i.saturating_add(1) < toks.len() {
+        let (op, rhs_s) = (*toks.get(i)?, *toks.get(i.saturating_add(1))?);
+        let rhs = rhs_s.parse::<f32>().ok()
+            .or_else(|| eval_length_px(rhs_s, parent_px, font_px, env).map(|v| v as f32))?;
+        acc = match op {
+            "+" => acc + rhs, "-" => acc - rhs, "*" => acc * rhs,
+            "/" if rhs != 0.0 => acc / rhs, _ => acc,
+        };
+        i = i.saturating_add(2);
+    }
+    Some(acc.round() as i32)
 }
 
 pub(crate) fn parse_edges_v2(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> [u32; 4] {

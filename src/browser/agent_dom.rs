@@ -2,7 +2,7 @@
 
 pub use crate::agent_types::{
     ActionReceipt, AgentAction, AgentNode, AgentRole, AgentSnapshot, BrowserError, EventLoopTick,
-    MediaChunk, PageLoadReport, PendingFetchReq, PendingScriptChunk,
+    MediaChunk, PageLoadReport, PendingFetchReq, PendingScriptChunk, ScriptFault,
 };
 use crate::agent_types::{classify_agent_role, compute_label, hash_tab_state};
 use crate::constants::codec_util::{decode_base64_bounded, decode_percent_bounded};
@@ -201,6 +201,7 @@ struct CachedStylesheet {
     viewport_h: u32,
     dark_mode: bool,
     style_gen: u64,
+    adopted_style_gen: u64,
     rules: Vec<CssRuleV2>,
     index: RuleIndex,
 }
@@ -261,6 +262,7 @@ pub struct BrowserTab {
     window_load_fired: bool,
     pending_script_waiters: BTreeMap<u64, (NodeId, String)>,
     hydration_faults: Vec<String>,
+    load_page_faults: Vec<ScriptFault>,
     state_sha256: Cell<[u8; 32]>,
     state_hash_dirty: Cell<bool>,
 }
@@ -309,6 +311,7 @@ impl BrowserTab {
             window_load_fired: false,
             pending_script_waiters: BTreeMap::new(),
             hydration_faults: Vec::new(),
+            load_page_faults: Vec::new(),
             state_sha256: Cell::new([0u8; 32]),
             state_hash_dirty: Cell::new(true),
         };
@@ -344,6 +347,49 @@ impl BrowserTab {
 
     pub fn hydration_faults(&self) -> &[String] {
         &self.hydration_faults
+    }
+
+    pub fn load_page_faults(&self) -> &[ScriptFault] {
+        &self.load_page_faults
+    }
+
+    fn record_script_fault(&mut self, script_index: usize, src: &str, error: String) {
+        self.hydration_faults
+            .push(format!("script_fault[{script_index}]:{src}:{error}"));
+        self.load_page_faults.push(ScriptFault {
+            script_index,
+            src: src.to_string(),
+            error,
+        });
+    }
+
+    fn eval_page_script_checked(
+        &mut self,
+        script_index: usize,
+        src_label: &str,
+        source: &str,
+    ) -> Result<(), JsTrap> {
+        let max_bytes = self.vm.policy().max_script_bytes;
+        if source.len() > max_bytes {
+            let trap = JsTrap::RuntimeError(format!(
+                "script_bytes_exceeded:{}>{max_bytes}",
+                source.len()
+            ));
+            let err = format!("{trap:?}");
+            self.vm.blocked_traps.push(trap.clone());
+            self.record_script_fault(script_index, src_label, err);
+            return Err(trap);
+        }
+        match self.vm.eval_ts_with_doc(source, Some(&mut self.doc)) {
+            Ok(_) => Ok(()),
+            Err(trap) => {
+                if self.vm.blocked_traps.last() != Some(&trap) {
+                    self.vm.blocked_traps.push(trap.clone());
+                }
+                self.record_script_fault(script_index, src_label, format!("{trap:?}"));
+                Err(trap)
+            }
+        }
     }
 
     pub fn take_pending_fetches(&mut self) -> Vec<PendingFetchReq> {
@@ -553,11 +599,25 @@ impl BrowserTab {
         label: &str,
         source: &str,
     ) {
+        let max_bytes = self.vm.policy().max_script_bytes;
+        if source.len() > max_bytes {
+            let trap = JsTrap::RuntimeError(format!(
+                "script_bytes_exceeded:{}>{max_bytes}",
+                source.len()
+            ));
+            self.hydration_faults
+                .push(format!("script_chunk_eval_trap:{id}:{label}:{trap:?}"));
+            self.vm.blocked_traps.push(trap);
+            self.fire_script_chunk_event(elem_id, "error");
+            return;
+        }
         self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
         if let Err(trap) = self.vm.eval_ts_with_doc(source, Some(&mut self.doc)) {
             self.hydration_faults
                 .push(format!("script_chunk_eval_trap:{id}:{label}:{trap:?}"));
-            self.vm.blocked_traps.push(trap);
+            if self.vm.blocked_traps.last() != Some(&trap) {
+                self.vm.blocked_traps.push(trap);
+            }
         } else {
             let mut dummy = EventLoopTick::default();
             self.drain_microtasks_or_record(
@@ -658,26 +718,20 @@ impl BrowserTab {
 
     pub fn execute_external_script(&mut self, url: &str, source: &str) -> Result<(), String> {
         let resolved = resolve_script_url(&self.url, url);
+        let script_index = self.doc.script_tags.len();
         let clean = match self.gate_external_script_url(url, &resolved) {
             Ok(c) => c,
             Err(trap) => {
                 let msg = format!("external_script_blocked:{url}:{trap:?}");
-                self.hydration_faults.push(msg.clone());
                 self.vm.blocked_traps.push(trap);
+                self.record_script_fault(script_index, url, msg.clone());
                 return Err(msg);
             }
         };
-        let res = self.vm.eval_ts_with_doc(source, Some(&mut self.doc));
+        let res = self.eval_page_script_checked(script_index, &clean, source);
         self.relayout_if_dirty();
         self.invalidate_state_hash();
-        match res {
-            Ok(_) => Ok(()),
-            Err(trap) => {
-                let msg = format!("external_script_trap:{clean}:{trap:?}");
-                self.hydration_faults.push(msg.clone());
-                Err(msg)
-            }
-        }
+        res.map_err(|trap| format!("external_script_trap:{clean}:{trap:?}"))
     }
 
     fn ensure_cached_css(&mut self, env: &MediaEnv) {
@@ -692,12 +746,14 @@ impl BrowserTab {
         h = fnv1a_extend(h, &env.viewport_h.to_le_bytes());
         h = fnv1a_extend(h, &[u8::from(env.dark_mode)]);
         h = fnv1a_extend(h, &self.doc.style_gen.to_le_bytes());
+        h = fnv1a_extend(h, &self.doc.adopted_style_gen.to_le_bytes());
         let hit = self.cached_css.as_ref().is_some_and(|c| {
             c.key_hash == h
                 && c.viewport_w == env.viewport_w
                 && c.viewport_h == env.viewport_h
                 && c.dark_mode == env.dark_mode
                 && c.style_gen == self.doc.style_gen
+                && c.adopted_style_gen == self.doc.adopted_style_gen
         });
         if !hit {
             let (rules, index) = parse_doc_rules_and_index(&self.doc, &self.stylesheet, env);
@@ -707,6 +763,7 @@ impl BrowserTab {
                 viewport_h: env.viewport_h,
                 dark_mode: env.dark_mode,
                 style_gen: self.doc.style_gen,
+                adopted_style_gen: self.doc.adopted_style_gen,
                 rules,
                 index,
             });
@@ -1012,6 +1069,53 @@ impl BrowserTab {
         self.invalidate_state_hash();
     }
 
+    fn load_external_script_tag(
+        &mut self,
+        script_index: usize,
+        base_url: &str,
+        src_url: &str,
+        data_scripts_seen: &mut usize,
+    ) -> bool {
+        let resolved = resolve_script_url(base_url, src_url);
+        if resolved.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+            match decode_data_js_url(&resolved) {
+                Ok(Some(js)) => {
+                    if self.max_data_scripts.is_some_and(|cap| *data_scripts_seen >= cap) {
+                        return false;
+                    }
+                    *data_scripts_seen = data_scripts_seen.saturating_add(1);
+                    return self.eval_page_script_checked(script_index, &resolved, &js).is_ok();
+                }
+                Ok(None) => return false,
+                Err(trap) => {
+                    let err = format!("{trap:?}");
+                    self.vm.blocked_traps.push(trap);
+                    self.record_script_fault(script_index, &resolved, err);
+                    return false;
+                }
+            }
+        }
+        let Some(loader) = self.script_loader.as_ref().or(self.fetch_hook.as_ref()).cloned() else {
+            return false;
+        };
+        let clean = match self.gate_external_script_url(src_url, &resolved) {
+            Ok(clean) => clean,
+            Err(trap) => {
+                let err = format!("{trap:?}");
+                self.vm.blocked_traps.push(trap);
+                self.record_script_fault(script_index, &resolved, err);
+                return false;
+            }
+        };
+        match (loader.0)(&clean) {
+            Ok(js) => self.eval_page_script_checked(script_index, &clean, &js).is_ok(),
+            Err(err) => {
+                self.record_script_fault(script_index, &clean, format!("script_fetch_failed:{err}"));
+                false
+            }
+        }
+    }
+
     pub fn load_page(
         &mut self,
         url: &str,
@@ -1037,7 +1141,9 @@ impl BrowserTab {
         self.window_load_fired = false;
         self.pending_script_waiters.clear();
         self.hydration_faults.clear();
+        self.load_page_faults.clear();
         self.vm = RegVm::new(policy);
+        self.vm.doc_ready_state = "loading";
         self.vm.set_page_url(url);
         self.sync_vm_runtime_flags();
         self.vm.set_fetch_hook(self.fetch_hook.clone());
@@ -1048,52 +1154,26 @@ impl BrowserTab {
         let tags = self.doc.script_tags.clone();
         let mut scripts_executed: usize = 0;
         let mut data_scripts_seen: usize = 0;
-        for tag in &tags {
-            match tag {
-                ScriptTag::Inline(src) => {
-                    if self.vm.eval_ts_with_doc(src, Some(&mut self.doc)).is_ok() {
-                        scripts_executed = scripts_executed.saturating_add(1);
-                    }
-                }
-                ScriptTag::External(src_url) => {
-                    let resolved = resolve_script_url(url, src_url);
-                    if resolved.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
-                        match decode_data_js_url(&resolved) {
-                            Ok(Some(js)) => {
-                                if self.max_data_scripts.is_some_and(|cap| data_scripts_seen >= cap) {
-                                    continue;
-                                }
-                                data_scripts_seen = data_scripts_seen.saturating_add(1);
-                                if self.vm.eval_ts_with_doc(&js, Some(&mut self.doc)).is_ok() {
-                                    scripts_executed = scripts_executed.saturating_add(1);
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(trap) => {
-                                self.vm.blocked_traps.push(trap);
-                            }
-                        }
-                        continue;
-                    }
-                    let Some(loader) = self.script_loader.as_ref().or(self.fetch_hook.as_ref()).cloned() else {
-                        continue;
-                    };
-                    match self.gate_external_script_url(src_url, &resolved) {
-                        Ok(clean) => {
-                            if let Ok(js) = (loader.0)(&clean) {
-                                if self.vm.eval_ts_with_doc(&js, Some(&mut self.doc)).is_ok() {
-                                    scripts_executed = scripts_executed.saturating_add(1);
-                                }
-                            }
-                        }
-                        Err(trap) => {
-                            self.vm.blocked_traps.push(trap);
-                        }
-                    }
-                }
+        for (script_index, tag) in tags.iter().enumerate() {
+            let ran = match tag {
+                ScriptTag::Inline(src) => self
+                    .eval_page_script_checked(script_index, "<inline>", src)
+                    .is_ok(),
+                ScriptTag::External(src_url) => self.load_external_script_tag(
+                    script_index,
+                    url,
+                    src_url,
+                    &mut data_scripts_seen,
+                ),
+            };
+            if ran {
+                scripts_executed = scripts_executed.saturating_add(1);
             }
         }
 
+        if !self.cooperative_event_loop {
+            self.vm.doc_ready_state = "complete";
+        }
         self.sync_timer_deadlines(self.last_tick_now_ms);
         self.relayout();
         self.invalidate_state_hash();
@@ -1340,6 +1420,13 @@ impl BrowserTab {
         self.drain_microtasks_or_record("tick_microtask_trap", &mut tick);
         if !self.dom_content_loaded_fired {
             self.dom_content_loaded_fired = true;
+            self.vm.doc_ready_state = "interactive";
+            self.fire_document_lifecycle_event(
+                "readystatechange",
+                HostBuiltin::Document,
+                Some("onreadystatechange"),
+                &mut tick,
+            );
             self.fire_document_lifecycle_event(
                 "DOMContentLoaded",
                 HostBuiltin::Document,
@@ -1383,6 +1470,13 @@ impl BrowserTab {
 
         if !self.window_load_fired && self.pending_script_waiters.is_empty() {
             self.window_load_fired = true;
+            self.vm.doc_ready_state = "complete";
+            self.fire_document_lifecycle_event(
+                "readystatechange",
+                HostBuiltin::Document,
+                Some("onreadystatechange"),
+                &mut tick,
+            );
             self.fire_document_lifecycle_event(
                 "load",
                 HostBuiltin::Window,

@@ -112,7 +112,7 @@ const domOk = Object.getPrototypeOf(box) === HTMLElement.prototype
   && firstN.ownerDocument === document
   && firstN.isConnected === true
   && txtN.data === "hello" && txtN.nodeValue === "hello"
-  && box.nodeValue === null && box.data === null
+  && box.nodeValue === null && box.data === undefined
   && endN.previousSibling === txtN
   && box.lastChild === endN
   && boxTog1 && boxTog2 && !boxTog3
@@ -156,7 +156,7 @@ const encOk = atob(btoa("ZeroJS!")) === "ZeroJS!"
 [ceOk, domOk, urlOk, cryptoOk, dateOk, hdrOk, encOk].join("|")
 "#;
         let out = vm.eval_ts_with_doc(src, Some(&mut doc)).expect("webidl hierarchy & pareto");
-        let expected = vec!["true"; 7].join("|");
+        let expected = ["true"; 7].join("|");
         assert_eq!(vm.word_to_jsval(out), JsVal::Str(expected));
     }
 

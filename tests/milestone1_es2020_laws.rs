@@ -1,6 +1,6 @@
 //! Counterfactual Milestone-1 ES2020 + Browser Globals + External Script & Fetch Laws.
 
-use blindbrowser::{BrowserTab, FetchHook, JsPolicy, JsTrap, JsVal, PaintCmd, RegVm};
+use blindbrowser::{BrowserTab, FetchHook, JsPolicy, JsTrap, JsVal, JsWord, PaintCmd, RegVm};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -101,8 +101,16 @@ trace
     assert_eq!(proto_res, Err(JsTrap::PrototypePollutionBlocked));
 
     let mut vm_eval = RegVm::new(JsPolicy::default());
-    let eval_res = vm_eval.eval_ts(r#"try { window["eval"] = 1; } catch (e) { "escaped"; }"#);
-    assert_eq!(eval_res, Err(JsTrap::DynamicCodeForbidden));
+    assert_eq!(vm_eval.eval_ts(r#"window["eval"] = 1;"#), Err(JsTrap::DynamicCodeForbidden));
+    assert_eq!(
+        vm_eval.eval_ts(r#"try { window["eval"] = 1; } finally { 1; }"#),
+        Err(JsTrap::DynamicCodeForbidden)
+    );
+    assert_eq!(
+        vm_eval.eval_ts(r#"let caught = false; try { window["eval"] = 1; } catch (e) { caught = e instanceof EvalError; } caught;"#),
+        Ok(JsWord::TRUE)
+    );
+    assert_eq!(vm_eval.eval_ts("eval('1+1')"), Err(JsTrap::DynamicCodeForbidden));
 }
 
 #[test]

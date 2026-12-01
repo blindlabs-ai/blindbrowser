@@ -165,6 +165,14 @@ pub(crate) fn prepend_stmts(mut prefix: Vec<RStmt>, body: Vec<RStmt>) -> Vec<RSt
 }
 
 pub(crate) fn parse_pattern_rich(p: &mut RParser) -> Result<RichPat, JsTrap> {
+    parse_pattern_rich_mode(p, false)
+}
+
+pub(crate) fn parse_assign_pattern_rich(p: &mut RParser) -> Result<RichPat, JsTrap> {
+    parse_pattern_rich_mode(p, true)
+}
+
+fn parse_pattern_rich_mode(p: &mut RParser, allow_targets: bool) -> Result<RichPat, JsTrap> {
     if p.eat(&RegTok::LBracket) {
         let mut elems = Vec::new();
         let mut rest = None;
@@ -174,11 +182,11 @@ pub(crate) fn parse_pattern_rich(p: &mut RParser) -> Result<RichPat, JsTrap> {
                 continue;
             }
             if p.eat(&RegTok::Spread) {
-                rest = Some(Box::new(parse_pattern_rich(p)?));
+                rest = Some(Box::new(parse_pattern_rich_mode(p, allow_targets)?));
                 let _ = p.eat(&RegTok::Comma);
                 break;
             }
-            let sub = parse_pattern_rich(p)?;
+            let sub = parse_pattern_rich_mode(p, allow_targets)?;
             let def = if p.eat(&RegTok::Eq) { Some(parse_assign_expr(p)?) } else { None };
             elems.push((sub, def));
             if !p.eat(&RegTok::Comma) {
@@ -193,7 +201,7 @@ pub(crate) fn parse_pattern_rich(p: &mut RParser) -> Result<RichPat, JsTrap> {
         let mut rest = None;
         while !matches!(p.peek(), RegTok::RBrace | RegTok::Eof) {
             if p.eat(&RegTok::Spread) {
-                rest = Some(Box::new(parse_pattern_rich(p)?));
+                rest = Some(Box::new(parse_pattern_rich_mode(p, allow_targets)?));
                 let _ = p.eat(&RegTok::Comma);
                 break;
             }
@@ -220,7 +228,7 @@ pub(crate) fn parse_pattern_rich(p: &mut RParser) -> Result<RichPat, JsTrap> {
                 }
             };
             let sub = if p.eat(&RegTok::Colon) {
-                parse_pattern_rich(p)?
+                parse_pattern_rich_mode(p, allow_targets)?
             } else if let Some(ident) = shorthand {
                 RichPat::Ident(ident)
             } else {
@@ -234,6 +242,13 @@ pub(crate) fn parse_pattern_rich(p: &mut RParser) -> Result<RichPat, JsTrap> {
         }
         p.req_tok(&RegTok::RBrace)?;
         return Ok(RichPat::Object { props, rest });
+    }
+    if allow_targets {
+        let lhs = crate::reg_parse_expr::parse_postfix(p)?;
+        return match to_target(lhs)? {
+            RTarget::Var(name) => Ok(RichPat::Ident(name)),
+            target => Ok(RichPat::Target(target)),
+        };
     }
     Ok(RichPat::Ident(p.expect_ident()?))
 }
@@ -312,6 +327,12 @@ fn lower_pat_scoped(
                     value: Box::new(init),
                 }));
             }
+        }
+        RichPat::Target(target) => {
+            out.push(RStmt::Expr(RExpr::Assign {
+                target,
+                value: Box::new(init),
+            }));
         }
         RichPat::Hole => {
             if !matches!(init, RExpr::Ident(_) | RExpr::Undefined) {
@@ -648,9 +669,9 @@ fn desugar_for_in(
     }
 }
 
-fn assign_for_lhs(lhs: RExpr, val: RExpr) -> Result<RStmt, JsTrap> {
+fn assign_for_lhs(p: &mut RParser, lhs: RExpr, val: RExpr) -> Result<RStmt, JsTrap> {
     if matches!(lhs, RExpr::Array(_) | RExpr::Object(_)) {
-        Ok(RStmt::Expr(desugar_destr_assign(lhs, val)?))
+        Ok(RStmt::Expr(desugar_destr_assign(p, lhs, val)?))
     } else {
         Ok(RStmt::Expr(RExpr::Assign { target: to_target(lhs)?, value: Box::new(val) }))
     }
@@ -667,7 +688,7 @@ fn desugar_for_lhs(
         (v, false, body)
     } else {
         let tmp = p.next_tmp("__for_lhs");
-        let assign = assign_for_lhs(lhs, RExpr::Ident(tmp.clone()))?;
+        let assign = assign_for_lhs(p, lhs, RExpr::Ident(tmp.clone()))?;
         (tmp, true, prepend_stmts(vec![assign], body))
     };
     if is_of {
@@ -726,6 +747,21 @@ fn parse_for(p: &mut RParser) -> Result<RStmt, JsTrap> {
         };
         Some(Box::new(stmt))
     } else {
+        if matches!(p.peek(), RegTok::LBracket | RegTok::LBrace) {
+            let saved = p.pos;
+            if let Ok(pat) = parse_assign_pattern_rich(p) {
+                if p.eat(&RegTok::Of) {
+                    let iter = parse_reg_expr(p)?;
+                    p.req_tok(&RegTok::RParen)?;
+                    let body = parse_stmt_or_block(p)?;
+                    let tmp = p.next_tmp("__for_lhs");
+                    let mut pre = Vec::new();
+                    lower_pat(p, pat, false, false, RExpr::Ident(tmp.clone()), &mut pre);
+                    return Ok(RStmt::ForOf { var: tmp, iter, body: prepend_stmts(pre, body) });
+                }
+            }
+            p.pos = saved;
+        }
         let prev_in = p.allow_in;
         p.allow_in = false;
         let lhs_res = parse_reg_expr(p);
@@ -757,7 +793,7 @@ fn parse_for(p: &mut RParser) -> Result<RStmt, JsTrap> {
 fn parse_try(p: &mut RParser) -> Result<RStmt, JsTrap> {
     p.req_tok(&RegTok::Try)?;
     let try_b = p.parse_block()?;
-    let (catch_var, catch_b) = if p.eat(&RegTok::Catch) {
+    let (has_catch, catch_var, catch_b) = if p.eat(&RegTok::Catch) {
         let (var, catch_pat) = if p.eat(&RegTok::LParen) {
             let pat = parse_pattern_rich(p)?;
             p.req_tok(&RegTok::RParen)?;
@@ -774,12 +810,12 @@ fn parse_try(p: &mut RParser) -> Result<RStmt, JsTrap> {
             lower_pat(p, pat, true, false, RExpr::Ident(ev.clone()), &mut pre);
             blk = prepend_stmts(pre, blk);
         }
-        (var, blk)
+        (true, var, blk)
     } else {
-        (None, Vec::new())
+        (false, None, Vec::new())
     };
     let finally_b = if p.eat(&RegTok::Finally) { p.parse_block()? } else { Vec::new() };
-    Ok(RStmt::Try { try_b, catch_var, catch_b, finally_b })
+    Ok(RStmt::Try { try_b, has_catch, catch_var, catch_b, finally_b })
 }
 
 fn parse_stmt_or_block(p: &mut RParser) -> Result<Vec<RStmt>, JsTrap> {

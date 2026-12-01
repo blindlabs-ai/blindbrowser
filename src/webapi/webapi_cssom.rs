@@ -15,6 +15,74 @@ use crate::zero_js_ast::JsTrap;
 const KEY_ST_DIRTY_ARR: &str = "\x01st_dirty";
 const KEY_ST_DIRTY_FLAG: &str = "\x01st_d";
 const KEY_EMPTY_STR_WORD: &str = "\x01st_empty";
+pub(crate) const KEY_DOC_ADOPTED_SHEETS: &str = "\x01doc_adopted_sheets";
+
+fn extract_css_sheet_text(vm: &RegVm, sheet: JsWord) -> Option<String> {
+    let oid = sheet.as_obj_id()?;
+    if get_obj_str_prop(vm, oid, crate::constants::webapi::KEY_KIND).as_deref() != Some("CSSStyleSheet") {
+        return None;
+    }
+    let base = get_obj_str_prop(vm, oid, KEY_CSS_SHEET_TEXT).unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    if !base.trim().is_empty() {
+        parts.push(base);
+    }
+    if let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_CSS_RULES).and_then(|w| w.as_arr_id()) {
+        if let Some(arr) = vm.arrays.get(aid as usize) {
+            for &rule in arr {
+                if let Some(roid) = rule.as_obj_id() {
+                    if let Some(txt) = get_obj_str_prop(vm, roid, "cssText") {
+                        if !txt.trim().is_empty() {
+                            parts.push(txt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(parts.join("\n"))
+}
+
+pub(crate) fn extract_adopted_sheet_texts(vm: &RegVm, val: JsWord) -> Result<Vec<String>, JsTrap> {
+    let Some(aid) = val.as_arr_id() else {
+        return Err(JsTrap::TypeError("adoptedStyleSheets must be an Array of CSSStyleSheet".to_string()));
+    };
+    let items = vm.arrays.get(aid as usize).cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(text) = extract_css_sheet_text(vm, item) else {
+            return Err(JsTrap::TypeError("adoptedStyleSheets entry must be CSSStyleSheet".to_string()));
+        };
+        out.push(text);
+    }
+    Ok(out)
+}
+
+fn resync_adopted_stylesheets(vm: &RegVm, doc: Option<&mut Document>) {
+    let Some(d) = doc else {
+        return;
+    };
+    if let Some(arr_w) = vm
+        .syms
+        .get(KEY_DOC_ADOPTED_SHEETS)
+        .and_then(|s| vm.globals.get(&s))
+        .copied()
+    {
+        if let Ok(texts) = extract_adopted_sheet_texts(vm, arr_w) {
+            d.set_doc_adopted_stylesheets(texts);
+        }
+    }
+    if let Some(adopted_sym) = vm.syms.get("adoptedStyleSheets") {
+        let sr_ids: Vec<usize> = d.shadow_adopted_stylesheets.keys().copied().collect();
+        for sr_id in sr_ids {
+            if let Some(arr_w) = vm.get_elem_expando(sr_id as u32, adopted_sym) {
+                if let Ok(texts) = extract_adopted_sheet_texts(vm, arr_w) {
+                    d.set_shadow_adopted_stylesheets(sr_id, texts);
+                }
+            }
+        }
+    }
+}
 
 pub(crate) fn make_or_get_font_face_set(vm: &mut RegVm) -> Result<JsWord, JsTrap> {
     let sym = vm.syms.intern(KEY_DOC_FONTS);
@@ -626,19 +694,31 @@ pub(super) fn call_css_style_sheet_method(
     oid: u32,
     name: &str,
     args: &[JsWord],
-    _doc: Option<&mut Document>,
+    doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     match name {
         "replaceSync" => {
             let text = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
             let tw = vm.alloc_str(text);
             vm.set_obj_prop_name(recv, KEY_CSS_SHEET_TEXT, tw)?;
+            if let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_CSS_RULES).and_then(|w| w.as_arr_id()) {
+                if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+                    arr.clear();
+                }
+            }
+            resync_adopted_stylesheets(vm, doc);
             Ok(JsWord::UNDEFINED)
         }
         "replace" => {
             let text = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
             let tw = vm.alloc_str(text);
             vm.set_obj_prop_name(recv, KEY_CSS_SHEET_TEXT, tw)?;
+            if let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_CSS_RULES).and_then(|w| w.as_arr_id()) {
+                if let Some(arr) = vm.arrays.get_mut(aid as usize) {
+                    arr.clear();
+                }
+            }
+            resync_adopted_stylesheets(vm, doc);
             vm.make_resolved_promise(recv)
         }
         "insertRule" => {
@@ -659,6 +739,7 @@ pub(super) fn call_css_style_sheet_method(
             } else {
                 0
             };
+            resync_adopted_stylesheets(vm, doc);
             Ok(JsWord::from_int(inserted))
         }
         "deleteRule" => {
@@ -670,6 +751,7 @@ pub(super) fn call_css_style_sheet_method(
                     }
                 }
             }
+            resync_adopted_stylesheets(vm, doc);
             Ok(JsWord::UNDEFINED)
         }
         _ => Err(JsTrap::TypeError(format!("unknown CSSStyleSheet.{name}"))),

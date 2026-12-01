@@ -226,6 +226,13 @@ fn handle_raw_block(
     }
 }
 
+fn is_module_script_attrs(attrs: &[(String, String)]) -> bool {
+    attrs.iter().find(|(k, _)| k == "type").is_some_and(|(_, raw_ty)| {
+        let decoded = decode_html_entities(raw_ty);
+        decoded.trim().eq_ignore_ascii_case("module")
+    })
+}
+
 fn handle_html5_script_block(
     doc: &mut Document,
     active_parent: NodeId,
@@ -245,7 +252,8 @@ fn handle_html5_script_block(
         let _ = doc.set_attr(sid, k, val);
     }
     let _ = doc.append_child(active_parent, sid);
-    if !is_allowed_script_attrs(attrs) || in_template {
+    let is_module = is_module_script_attrs(attrs);
+    if (!is_allowed_script_attrs(attrs) && !is_module) || in_template {
         if !raw_body.is_empty() {
             let tid = doc.create_text(&raw_body);
             let _ = doc.append_child(sid, tid);
@@ -253,7 +261,14 @@ fn handle_html5_script_block(
         return;
     }
     let has_src = attrs.iter().any(|(k, _)| k == "src");
-    let exec_mode = if has_src && attrs.iter().any(|(k, _)| k == "async") {
+    let has_async = attrs.iter().any(|(k, _)| k == "async");
+    let exec_mode = if is_module {
+        if has_async {
+            ScriptExecMode::Async
+        } else {
+            ScriptExecMode::Defer
+        }
+    } else if has_src && has_async {
         ScriptExecMode::Async
     } else if has_src && attrs.iter().any(|(k, _)| k == "defer") {
         ScriptExecMode::Defer

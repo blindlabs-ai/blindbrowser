@@ -4,7 +4,7 @@ use crate::reg_ast::{RBinOp, RExpr, RTarget};
 use crate::reg_bytecode::{Inst, RegOp};
 use crate::reg_compile_ctx::{Compiler, LocalSlot, UpvalAccess};
 use crate::reg_compile_expr::{compile_expr, compile_expr_into, dst_or_alloc};
-use crate::zero_js_ast::{is_forbidden_global, JsTrap};
+use crate::zero_js_ast::JsTrap;
 
 pub(crate) const CALL_SPILL_THRESHOLD: usize = 96;
 
@@ -175,9 +175,6 @@ pub(crate) fn compile_assign(
 ) -> Result<u8, JsTrap> {
     match target {
         RTarget::Var(name) => {
-            if is_forbidden_global(name) {
-                return Err(JsTrap::DynamicCodeForbidden);
-            }
             let fi = c.stack.len().saturating_sub(1);
             if let Some((slot, is_const)) = c.resolve_local_slot(fi, name) {
                 if is_const {
@@ -308,9 +305,6 @@ pub(crate) fn compile_update(
 ) -> Result<u8, JsTrap> {
     match target {
         RTarget::Var(name) => {
-            if is_forbidden_global(name) {
-                return Err(JsTrap::DynamicCodeForbidden);
-            }
             let fi = c.stack.len().saturating_sub(1);
             if let Some((slot, is_const)) = c.resolve_local_slot(fi, name) {
                 if is_const {
@@ -529,8 +523,11 @@ fn compile_opt_steps(
                 if args.len() >= 200 || args.iter().any(|a| matches!(a, RExpr::Spread(_))) {
                     let args_r = c.alloc_reg()?;
                     crate::reg_compile_expr::compile_array_items(c, args, args_r)?;
-                    c.emit(Inst::abc(RegOp::CallSpread, cur_r, cur_r, args_r));
+                    let csite = c.add_call_site(prop, 0, false)?;
+                    c.emit(Inst::abc(RegOp::CallMethodSpread, cur_r, cur_r, args_r));
+                    c.emit(Inst(u32::from(csite)));
                     c.cur()?.next_reg = cur_r.saturating_add(1);
+                    skip_next = true;
                     continue;
                 }
                 let Ok(argc) = u8::try_from(args.len()) else {
@@ -707,9 +704,6 @@ pub(crate) fn compile_call(
     optional: bool,
     hint: Option<u8>,
 ) -> Result<u8, JsTrap> {
-    if matches!(callee, RExpr::Ident(s) if s == "import") {
-        return Err(JsTrap::DynamicCodeForbidden);
-    }
     if optional {
         let synth = RExpr::Call {
             callee: Box::new(callee.clone()),

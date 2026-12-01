@@ -96,10 +96,12 @@ pub enum RegOp {
     NewCallSpread = 86,
     DefineClassMethod = 87,
     CloseUpval = 88,
+    SuperCallSpread = 89,
+    SuperMethodSpread = 90,
 }
 
 impl RegOp {
-    const LUT: [Self; 89] = [
+    const LUT: [Self; 91] = [
         Self::LoadConst, Self::LoadInt, Self::LoadSpec, Self::Move,
         Self::LoadGlobal, Self::StoreGlobal, Self::LoadUpval, Self::StoreUpval,
         Self::Add, Self::AddInt, Self::AddNum, Self::Sub,
@@ -122,7 +124,7 @@ impl RegOp {
         Self::Instanceof, Self::ArrayPush, Self::IterInit, Self::IterStep,
         Self::IterVal, Self::NewTarget, Self::ObjectSpread, Self::ArraySpread,
         Self::CallSpread, Self::CallMethodSpread, Self::NewCallSpread, Self::DefineClassMethod,
-        Self::CloseUpval,
+        Self::CloseUpval, Self::SuperCallSpread, Self::SuperMethodSpread,
     ];
 
     #[inline]
@@ -140,6 +142,7 @@ impl RegOp {
                 | Self::CallMethodWide
                 | Self::SuperMethodWide
                 | Self::CallMethodSpread
+                | Self::SuperMethodSpread
                 | Self::DefineClassMethod
         )
     }

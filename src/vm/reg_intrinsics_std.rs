@@ -2,11 +2,11 @@
 //! Promise microtasks, console, Zero.parseHtml, DOM, and fetch/blindFetch.
 
 use crate::constants::vm_sentinels::{
-    BIGINT_HASH_SEED, KEY_CANCEL_RAF, KEY_ITER_DONE, KEY_KIND, KEY_PRNG_STATE, KEY_RIC,
-    KEY_SET_INTERVAL, KEY_TA_ARR, SENTINEL_CHAR, SPLITMIX_GAMMA, SPLITMIX_MUL1, SPLITMIX_MUL2,
-    STR_HASH_SEED,
+    BIGINT_HASH_SEED, KEY_CANCEL_RAF, KEY_EV_IMM_STOP, KEY_ITER_DONE, KEY_KIND, KEY_PRNG_STATE,
+    KEY_RIC, KEY_SET_INTERVAL, KEY_TA_ARR, SENTINEL_CHAR, SPLITMIX_GAMMA, SPLITMIX_MUL1,
+    SPLITMIX_MUL2, STR_HASH_SEED,
 };
-use crate::html_dom::{parse_html_sanitized, Document};
+use crate::html_dom::{parse_html_sanitized, Document, NodeId};
 use crate::html_sanitize::is_blocked_tag;
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_intrinsics::{alloc_builtin_iter, normalize_builtin_method_name};
@@ -185,20 +185,16 @@ pub(crate) fn elems_to_arr(vm: &mut RegVm, ids: Vec<usize>) -> Result<JsWord, Js
     vm.alloc_arr(ids.into_iter().map(|id| JsWord::from_elem_id(id as u32)).collect())
 }
 
-pub(crate) fn doc_create_element_checked(
+pub(crate) fn doc_create_and_upgrade_element(
+    vm: &mut RegVm,
     d: &mut Document,
     raw: &str,
     strip_ns_prefix: bool,
+    allow_base: bool,
 ) -> Result<JsWord, JsTrap> {
-    doc_create_element_checked_opts(d, raw, strip_ns_prefix, false)
-}
-
-pub(crate) fn doc_create_element_checked_inert(
-    d: &mut Document,
-    raw: &str,
-    strip_ns_prefix: bool,
-) -> Result<JsWord, JsTrap> {
-    doc_create_element_checked_opts(d, raw, strip_ns_prefix, true)
+    let elem_w = doc_create_element_checked_opts(d, raw, strip_ns_prefix, allow_base)?;
+    let _ = crate::reg_intrinsics::reg_webapi::flush_ce_reactions(vm, d)?;
+    Ok(elem_w)
 }
 
 fn doc_create_element_checked_opts(
@@ -262,7 +258,7 @@ pub(crate) fn validate_create_tag_with_policy(
     let tag = local.trim().to_ascii_lowercase();
     let blocked = is_blocked_tag(&tag) && tag != "iframe" && !(allow_base && tag == "base");
     if tag.is_empty()
-        || tag.len() > 32
+        || tag.len() > 128
         || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         || blocked
         || (tag == "script" && !allow_script)
@@ -513,7 +509,7 @@ pub(crate) fn call_host_fn_method(
                 bound_args,
             })?))
         }
-        "toString" => Ok(Some(vm.alloc_str("function () { [native code] }".to_string()))),
+        "toString" => Ok(Some(vm.alloc_str(vm.format_fn_to_string(this_w)))),
         _ => Ok(None),
     }
 }
@@ -806,21 +802,22 @@ pub(crate) fn call_host_method(
         },
         HostBuiltin::Window => {
             let arg = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            let root = doc.as_deref().map_or(0, |d| d.root);
             match name {
                 "addEventListener" => {
                     let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                    register_listener(vm, 0, &arg, handler);
-                    Ok(JsWord::TRUE)
+                    register_listener(vm, root, &arg, handler, args.get(2).copied());
+                    Ok(JsWord::UNDEFINED)
                 }
                 "removeEventListener" => {
                     let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                    remove_listener(vm, 0, &arg, handler);
+                    remove_listener(vm, root, &arg, handler, args.get(2).copied());
                     Ok(JsWord::UNDEFINED)
                 }
                 "dispatchEvent" => {
                     let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-                    dispatch_dom_event(vm, 0, JsWord::from_host(HostBuiltin::Window), ev, doc)?;
-                    Ok(JsWord::TRUE)
+                    let ok = dispatch_dom_event(vm, root, JsWord::from_host(HostBuiltin::Window), ev, doc)?;
+                    Ok(JsWord::from_bool(ok))
                 }
                 "matchMedia" => make_media_query_list(vm, args.first().copied()),
                 "getComputedStyle" => {
@@ -863,12 +860,33 @@ pub(crate) fn call_host_method(
                     let _ = validate_create_tag(&qname, true)?;
                     return Ok(JsWord::NULL);
                 };
-                return doc_create_element_checked(d, &qname, true);
+                return doc_create_and_upgrade_element(vm, d, &qname, true, false);
             }
             if is_object_proto_method(name) {
                 return call_object_proto_method(vm, JsWord::from_host(host), name, args, doc);
             }
             let arg = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            match name {
+                "addEventListener" => {
+                    let root = doc.as_deref().map_or(0, |d| d.root);
+                    let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+                    register_listener(vm, root, &arg, handler, args.get(2).copied());
+                    return Ok(JsWord::UNDEFINED);
+                }
+                "removeEventListener" => {
+                    let root = doc.as_deref().map_or(0, |d| d.root);
+                    let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+                    remove_listener(vm, root, &arg, handler, args.get(2).copied());
+                    return Ok(JsWord::UNDEFINED);
+                }
+                "dispatchEvent" => {
+                    let root = doc.as_deref().map_or(0, |d| d.root);
+                    let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                    let ok = dispatch_dom_event(vm, root, JsWord::from_host(HostBuiltin::Document), ev, doc)?;
+                    return Ok(JsWord::from_bool(ok));
+                }
+                _ => {}
+            }
             let Some(d) = doc else {
                 if name == "createElement" {
                     let _ = validate_create_tag(&arg, false)?;
@@ -878,8 +896,7 @@ pub(crate) fn call_host_method(
                     "getSelection" => Ok(JsWord::NULL),
                     "getElementsByName" => vm.alloc_arr(Vec::new()),
                     "importNode" | "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
-                    "write" | "writeln" | "removeEventListener" => Ok(JsWord::UNDEFINED),
-                    "dispatchEvent" => Ok(JsWord::TRUE),
+                    "write" | "writeln" => Ok(JsWord::UNDEFINED),
                     _ => Ok(JsWord::NULL),
                 };
             };
@@ -890,8 +907,15 @@ pub(crate) fn call_host_method(
                 "getElementsByTagName" => elems_to_arr(vm, d.get_elements_by_tag_name(&arg)),
                 "getElementsByClassName" => elems_to_arr(vm, d.get_elements_by_class_name(&arg)),
                 "getElementsByName" => elems_to_arr(vm, collect_elements_by_name(d, d.root, &arg)),
-                "importNode" | "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
-                "createElement" => doc_create_element_checked(d, &arg, false),
+                "importNode" => {
+                    let deep = args.get(1).is_some_and(|&w| vm.is_truthy(w));
+                    if let Some(eid) = args.first().and_then(|&w| w.as_elem_id()) {
+                        return crate::reg_intrinsics::reg_webapi::clone_node_and_upgrade(vm, d, eid as usize, deep);
+                    }
+                    Ok(args.first().copied().unwrap_or(JsWord::NULL))
+                }
+                "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
+                "createElement" => doc_create_and_upgrade_element(vm, d, &arg, false, false),
                 "createTextNode" => {
                     if d.nodes.len() >= 8_192 {
                         return Err(JsTrap::HeapLimitExceeded);
@@ -909,22 +933,6 @@ pub(crate) fn call_host_method(
                         return Err(JsTrap::HeapLimitExceeded);
                     }
                     Ok(JsWord::from_elem_id(d.create_comment(&arg) as u32))
-                }
-                "addEventListener" => {
-                    let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                    register_listener(vm, d.root, &arg, handler);
-                    Ok(JsWord::TRUE)
-                }
-                "removeEventListener" => {
-                    let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                    remove_listener(vm, d.root, &arg, handler);
-                    Ok(JsWord::UNDEFINED)
-                }
-                "dispatchEvent" => {
-                    let root = d.root;
-                    let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-                    dispatch_dom_event(vm, root, JsWord::from_host(HostBuiltin::Document), ev, Some(d))?;
-                    Ok(JsWord::TRUE)
                 }
                 "hasFocus" => Ok(JsWord::TRUE),
                 "getSelection" => Ok(JsWord::NULL),
@@ -1332,10 +1340,16 @@ pub(crate) fn call_std_obj_method(
                 "getRootNode" => Ok(doc_root_node(d, eid as usize)),
                 "append" | "prepend" => {
                     elem_append_prepend(vm, d, eid as usize, args, name == "prepend");
+                    if !d.custom_elements.is_empty() {
+                        let _ = crate::reg_intrinsics::reg_webapi::flush_ce_reactions(vm, d)?;
+                    }
                     Ok(JsWord::UNDEFINED)
                 }
                 "before" | "after" | "replaceWith" => {
                     elem_sibling_mutate(vm, d, eid as usize, args, name);
+                    if !d.custom_elements.is_empty() {
+                        let _ = crate::reg_intrinsics::reg_webapi::flush_ce_reactions(vm, d)?;
+                    }
                     Ok(JsWord::UNDEFINED)
                 }
                 "insertAdjacentHTML" | "insertAdjacentText" => Ok(JsWord::UNDEFINED),
@@ -1368,8 +1382,7 @@ pub(crate) fn call_std_obj_method(
                 }
                 "cloneNode" => {
                     let deep = args.first().is_some_and(|&w| vm.is_truthy(w));
-                    let cloned = d.clone_node(eid as usize, deep)?;
-                    Ok(JsWord::from_elem_id(cloned as u32))
+                    crate::reg_intrinsics::reg_webapi::clone_node_and_upgrade(vm, d, eid as usize, deep)
                 }
                 "contains" => {
                     let Some(target) = args.first().and_then(|w| w.as_elem_id()).map(|x| x as usize) else {
@@ -1450,18 +1463,18 @@ pub(crate) fn call_std_obj_method(
                 }
                 "addEventListener" => {
                     let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                    register_listener(vm, eid as usize, &a0, handler);
-                    Ok(JsWord::TRUE)
+                    register_listener(vm, eid as usize, &a0, handler, args.get(2).copied());
+                    Ok(JsWord::UNDEFINED)
                 }
                 "removeEventListener" => {
                     let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                    remove_listener(vm, eid as usize, &a0, handler);
+                    remove_listener(vm, eid as usize, &a0, handler, args.get(2).copied());
                     Ok(JsWord::UNDEFINED)
                 }
                 "dispatchEvent" => {
                     let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-                    dispatch_dom_event(vm, eid as usize, recv, ev, Some(d))?;
-                    Ok(JsWord::TRUE)
+                    let ok = dispatch_dom_event(vm, eid as usize, recv, ev, Some(d))?;
+                    Ok(JsWord::from_bool(ok))
                 }
                 _ => Err(JsTrap::TypeError(format!("unknown Element.{name}"))),
             };
@@ -1493,36 +1506,197 @@ pub(crate) fn call_std_obj_method(
     Err(JsTrap::TypeError(format!("unknown method {name} on {short}")))
 }
 
-fn register_listener(vm: &mut RegVm, node_id: usize, event: &str, handler: JsWord) {
+pub(crate) const KEY_EV_PATH: &str = "\x01ev_path";
+
+fn parse_listener_opts(vm: &RegVm, opts: Option<JsWord>) -> (bool, bool) {
+    let Some(w) = opts else {
+        return (false, false);
+    };
+    if let Some(oid) = w.as_obj_id() {
+        let capture = vm
+            .get_obj_prop_by_name(oid, "capture")
+            .is_some_and(|v| vm.is_truthy(v));
+        let once = vm
+            .get_obj_prop_by_name(oid, "once")
+            .is_some_and(|v| vm.is_truthy(v));
+        (capture, once)
+    } else {
+        (vm.is_truthy(w), false)
+    }
+}
+
+fn register_listener(
+    vm: &mut RegVm,
+    node_id: usize,
+    event: &str,
+    handler: JsWord,
+    opts: Option<JsWord>,
+) {
     let ev = event.trim().to_ascii_lowercase();
     if ev.is_empty() {
         return;
     }
-    if handler.as_func_id().is_some() || handler.as_nat_id().is_some() {
-        vm.listeners.push(RegEventBinding {
-            node_id,
-            event: ev,
-            handler,
-        });
+    let resolved = if handler.as_func_id().is_some()
+        || handler.as_nat_id().is_some()
+        || handler.as_obj_id().is_some()
+    {
+        Some(handler)
     } else if let Some(sid) = handler.as_str_id() {
         let name = vm.strings.get(sid as usize).cloned().unwrap_or_default();
         let sym = vm.syms.intern(&name);
-        if let Some(&fn_word) = vm.globals.get(&sym) {
-            if fn_word.as_func_id().is_some() || fn_word.as_nat_id().is_some() {
-                vm.listeners.push(RegEventBinding {
-                    node_id,
-                    event: ev,
-                    handler: fn_word,
-                });
-            }
-        }
+        vm.globals
+            .get(&sym)
+            .copied()
+            .filter(|w| w.as_func_id().is_some() || w.as_nat_id().is_some())
+    } else {
+        None
+    };
+    let Some(fn_word) = resolved else {
+        return;
+    };
+    let (capture, once) = parse_listener_opts(vm, opts);
+    if !vm.listeners.iter().any(|b| {
+        b.node_id == node_id && b.event == ev && b.handler == fn_word && b.capture == capture
+    }) {
+        vm.listeners.push(RegEventBinding {
+            node_id,
+            event: ev,
+            handler: fn_word,
+            capture,
+            once,
+        });
     }
 }
 
-fn remove_listener(vm: &mut RegVm, node_id: usize, event: &str, handler: JsWord) {
+fn remove_listener(
+    vm: &mut RegVm,
+    node_id: usize,
+    event: &str,
+    handler: JsWord,
+    opts: Option<JsWord>,
+) {
     let ev = event.trim().to_ascii_lowercase();
-    vm.listeners
-        .retain(|b| !(b.node_id == node_id && b.event == ev && b.handler == handler));
+    let (capture, _) = parse_listener_opts(vm, opts);
+    vm.listeners.retain(|b| {
+        !(b.node_id == node_id && b.event == ev && b.handler == handler && b.capture == capture)
+    });
+}
+
+pub(crate) fn build_dom_event_path(
+    doc: Option<&Document>,
+    node_id: NodeId,
+    composed: bool,
+) -> Vec<(NodeId, NodeId)> {
+    let Some(d) = doc else {
+        return vec![(node_id, node_id)];
+    };
+    let mut path = Vec::new();
+    let mut cur = Some(node_id);
+    let mut retarget = node_id;
+    let mut hops: usize = 0;
+    while let Some(nid) = cur {
+        if hops >= 512 || path.iter().any(|&(seen, _)| seen == nid) {
+            break;
+        }
+        let Some(node) = d.node(nid) else {
+            break;
+        };
+        path.push((nid, retarget));
+        hops = hops.saturating_add(1);
+        if let Some(parent) = node.parent {
+            cur = Some(parent);
+        } else if d.is_shadow_root(nid) {
+            if composed {
+                if let Some(host) = crate::html_dom::dom_shadow::shadow_host_of_node(d, nid) {
+                    retarget = host;
+                    cur = Some(host);
+                } else {
+                    cur = None;
+                }
+            } else {
+                cur = None;
+            }
+        } else {
+            cur = None;
+        }
+    }
+    if path.is_empty() {
+        path.push((node_id, node_id));
+    }
+    path
+}
+
+fn is_ev_prop_truthy(vm: &RegVm, ev: JsWord, prop: &str) -> bool {
+    ev.as_obj_id()
+        .and_then(|oid| vm.get_obj_prop_by_name(oid, prop))
+        .is_some_and(|w| vm.is_truthy(w))
+}
+
+fn hop_event_word(nid: NodeId, target_id: NodeId, root_id: NodeId, target_w: JsWord) -> JsWord {
+    if nid == target_id {
+        target_w
+    } else if nid == root_id {
+        JsWord::from_host(HostBuiltin::Document)
+    } else {
+        JsWord::from_elem_id(nid as u32)
+    }
+}
+
+fn invoke_event_hop(
+    vm: &mut RegVm,
+    hop_id: NodeId,
+    target_id: NodeId,
+    retarget_id: NodeId,
+    root_id: NodeId,
+    target_w: JsWord,
+    ev: JsWord,
+    ev_lower: &str,
+    phase: i32,
+    want_capture: Option<bool>,
+    mut doc: Option<&mut Document>,
+) -> Result<bool, JsTrap> {
+    if ev.as_obj_id().is_some() {
+        let hop_target = hop_event_word(retarget_id, target_id, root_id, target_w);
+        let hop_current = hop_event_word(hop_id, target_id, root_id, target_w);
+        let _ = vm.set_obj_prop_name(ev, "target", hop_target);
+        let _ = vm.set_obj_prop_name(ev, "currentTarget", hop_current);
+        let _ = vm.set_obj_prop_name(ev, "eventPhase", JsWord::from_int(phase));
+    }
+    let hop_current = hop_event_word(hop_id, target_id, root_id, target_w);
+    let bindings: Vec<(JsWord, bool, bool)> = vm
+        .listeners
+        .iter()
+        .filter(|b| {
+            b.node_id == hop_id
+                && b.event == ev_lower
+                && want_capture.is_none_or(|c| b.capture == c)
+        })
+        .map(|b| (b.handler, b.capture, b.once))
+        .collect();
+    for (h, cap, once) in bindings {
+        if is_ev_prop_truthy(vm, ev, KEY_EV_IMM_STOP) {
+            return Ok(false);
+        }
+        if once {
+            if let Some(pos) = vm.listeners.iter().position(|b| {
+                b.node_id == hop_id && b.event == ev_lower && b.handler == h && b.capture == cap
+            }) {
+                vm.listeners.remove(pos);
+            }
+        }
+        if h.as_obj_id().is_some() {
+            let m = vm.get_prop_by_name_val(h, "handleEvent", doc.as_deref_mut())?;
+            if m != JsWord::UNDEFINED {
+                let _ = vm.call_word(m, h, &[ev], doc.as_deref_mut())?;
+            }
+        } else {
+            let _ = vm.call_word(h, hop_current, &[ev], doc.as_deref_mut())?;
+        }
+        if is_ev_prop_truthy(vm, ev, KEY_EV_IMM_STOP) {
+            return Ok(false);
+        }
+    }
+    Ok(!is_ev_prop_truthy(vm, ev, "cancelBubble"))
 }
 
 fn dispatch_dom_event(
@@ -1531,27 +1705,103 @@ fn dispatch_dom_event(
     target: JsWord,
     ev: JsWord,
     mut doc: Option<&mut Document>,
-) -> Result<(), JsTrap> {
-    let ev_type = if let Some(oid) = ev.as_obj_id() {
-        let _ = vm.set_obj_prop_name(ev, "target", target);
-        let _ = vm.set_obj_prop_name(ev, "currentTarget", target);
-        vm.get_obj_prop_by_name(oid, "type")
+) -> Result<bool, JsTrap> {
+    let (ev_type, bubbles, composed) = if let Some(oid) = ev.as_obj_id() {
+        let ty = vm
+            .get_obj_prop_by_name(oid, "type")
             .map(|w| vm.format_word(w))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let b = vm
+            .get_obj_prop_by_name(oid, "bubbles")
+            .is_some_and(|w| vm.is_truthy(w));
+        let c = vm
+            .get_obj_prop_by_name(oid, "composed")
+            .is_some_and(|w| vm.is_truthy(w));
+        (ty, b, c)
     } else {
-        vm.format_word(ev)
+        (vm.format_word(ev), false, false)
     };
     let ev_lower = ev_type.trim().to_ascii_lowercase();
-    let handlers: Vec<JsWord> = vm
-        .listeners
-        .iter()
-        .filter(|b| b.node_id == node_id && b.event == ev_lower)
-        .map(|b| b.handler)
-        .collect();
-    for h in handlers {
-        let _ = vm.call_word(h, target, &[ev], doc.as_deref_mut())?;
+    let root_id = doc.as_deref().map_or(0, |d| d.root);
+    let path = build_dom_event_path(doc.as_deref(), node_id, composed);
+    if ev.as_obj_id().is_some() {
+        let path_words: Vec<JsWord> = path
+            .iter()
+            .map(|&(nid, _)| hop_event_word(nid, node_id, root_id, target))
+            .collect();
+        if let Ok(pw) = vm.alloc_arr(path_words) {
+            let _ = vm.set_obj_prop_name(ev, KEY_EV_PATH, pw);
+        }
     }
-    Ok(())
+    let mut run = || -> Result<(), JsTrap> {
+        let mut keep_going = !is_ev_prop_truthy(vm, ev, "cancelBubble")
+            && !is_ev_prop_truthy(vm, ev, KEY_EV_IMM_STOP);
+        for &(hop_id, retarget_id) in path.iter().skip(1).rev() {
+            if !keep_going {
+                break;
+            }
+            keep_going = invoke_event_hop(
+                vm,
+                hop_id,
+                node_id,
+                retarget_id,
+                root_id,
+                target,
+                ev,
+                &ev_lower,
+                1,
+                Some(true),
+                doc.as_deref_mut(),
+            )?;
+        }
+        if keep_going {
+            let (t_id, t_retarget) = path[0];
+            keep_going = invoke_event_hop(
+                vm,
+                t_id,
+                node_id,
+                t_retarget,
+                root_id,
+                target,
+                ev,
+                &ev_lower,
+                2,
+                None,
+                doc.as_deref_mut(),
+            )?;
+        }
+        if bubbles && keep_going {
+            for &(hop_id, retarget_id) in path.iter().skip(1) {
+                if !keep_going {
+                    break;
+                }
+                keep_going = invoke_event_hop(
+                    vm,
+                    hop_id,
+                    node_id,
+                    retarget_id,
+                    root_id,
+                    target,
+                    ev,
+                    &ev_lower,
+                    3,
+                    Some(false),
+                    doc.as_deref_mut(),
+                )?;
+            }
+        }
+        Ok(())
+    };
+    let res = run();
+    if ev.as_obj_id().is_some() {
+        let _ = vm.set_obj_prop_name(ev, "currentTarget", JsWord::NULL);
+        let _ = vm.set_obj_prop_name(ev, "eventPhase", JsWord::from_int(0));
+        if let Ok(empty_path) = vm.alloc_arr(Vec::new()) {
+            let _ = vm.set_obj_prop_name(ev, KEY_EV_PATH, empty_path);
+        }
+    }
+    res?;
+    Ok(!is_ev_prop_truthy(vm, ev, "defaultPrevented"))
 }
 
 pub(crate) fn check_url_hygiene(url: &str) -> Result<String, JsTrap> {
@@ -1619,7 +1869,13 @@ pub(crate) fn eval_reg_fetch(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, 
 }
 
 pub(crate) fn eval_reg_fetch_async(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, JsTrap> {
-    if let Some(reason) = check_fetch_signal_aborted(vm, args.get(1).copied()) {
+    let has_init_sig = args
+        .get(1)
+        .and_then(|w| w.as_obj_id())
+        .and_then(|o| vm.get_obj_prop_by_name(o, "signal"))
+        .is_some_and(|w| !w.is_nullish());
+    let sig_holder = if has_init_sig { args.get(1).copied() } else { args.first().copied() };
+    if let Some(reason) = check_fetch_signal_aborted(vm, sig_holder) {
         let rej = if reason == JsWord::UNDEFINED {
             vm.alloc_str("AbortError".to_string())
         } else {
@@ -1627,7 +1883,11 @@ pub(crate) fn eval_reg_fetch_async(vm: &mut RegVm, args: &[JsWord]) -> Result<Js
         };
         return vm.make_rejected_promise(rej);
     }
-    let raw = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+    let raw = args
+        .first()
+        .copied()
+        .and_then(|w| crate::reg_intrinsics::reg_webapi::extract_fetch_request_url(vm, w))
+        .unwrap_or_else(|| args.first().map(|&w| vm.format_word(w)).unwrap_or_default());
     let resolved = resolve_page_url(&vm.page_url, &raw);
     vm.egress_attempts.push(resolved.clone());
     if crate::zero_js_dom::url_has_path_smuggling(&raw) {
@@ -1657,7 +1917,12 @@ pub(crate) fn eval_reg_fetch_async(vm: &mut RegVm, args: &[JsWord]) -> Result<Js
             }
         }
     } else if crate::reg_intrinsics::reg_webapi::is_async_fetch_mode(vm) {
-        return crate::reg_intrinsics::reg_webapi::queue_async_fetch_promise(vm, &clean, args.get(1).copied());
+        return crate::reg_intrinsics::reg_webapi::queue_async_fetch_promise(
+            vm,
+            &clean,
+            args.first().copied(),
+            args.get(1).copied(),
+        );
     } else {
         "OK".to_string()
     };

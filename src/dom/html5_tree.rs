@@ -137,7 +137,6 @@ mod tests {
             "<script type=\"application/json\">{\"a\":1}</script>",
             "<script type=\"application/ld+json\">{\"@type\":\"Thing\"}</script>",
             "<script type=\"importmap\">{\"imports\":{}}</script>",
-            "<script type=\"module\">export const x = 1;</script>",
             "<script type=\"&#x61;pplication/json\">{\"obf\":1}</script>",
             "<script type=\"text/plain\">not js</script>",
             "<script language=\"vbscript\">MsgBox 1</script>",
@@ -149,6 +148,7 @@ mod tests {
             "<script type=\"text/zerojs\">let c = 3;</script>",
             "<script>let d = 4;</script>",
         );
+        let mod_html = "<script type=\"module\">export const x = 1;</script>";
 
         let blocked_5 = parse_html5(non_js_html);
         let blocked_san = parse_html_sanitized(non_js_html);
@@ -163,6 +163,12 @@ mod tests {
         assert_eq!(allowed_san.scripts.len(), 4);
         assert_ne!(blocked_5.scripts.len(), allowed_5.scripts.len());
         assert_ne!(blocked_san.scripts.len(), allowed_san.scripts.len());
+
+        let mod_5 = parse_html5(mod_html);
+        let mod_san = parse_html_sanitized(mod_html);
+        assert_eq!(mod_5.scripts.len(), 1);
+        assert!(mod_san.scripts.is_empty());
+        assert!(mod_san.script_tags.is_empty());
     }
 
     #[test]

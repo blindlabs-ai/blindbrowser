@@ -1,9 +1,9 @@
 //! Expression parser for ZeroJS/ZeroTS V2 (precedence climbing, arrows, ?., ??, ternary, comma).
 
-use crate::reg_ast::{RBinOp, RExpr, RParser, RStmt, RTarget, RUnOp};
+use crate::reg_ast::{PatKey, Pattern, RBinOp, RExpr, RParser, RStmt, RTarget, RUnOp, RichPat};
 use crate::reg_lex::RegTok;
 use crate::reg_parse_prim::{parse_args, parse_primary, split_tagged_template};
-use crate::reg_parse_stmt::{lower_pat, parse_pattern_rich, prepend_stmts};
+use crate::reg_parse_stmt::{lower_pat, parse_assign_pattern_rich, prepend_stmts};
 use crate::zero_js_ast::JsTrap;
 
 pub fn parse_assign_expr(p: &mut RParser) -> Result<RExpr, JsTrap> {
@@ -57,52 +57,73 @@ fn compound_bin_op(tok: &RegTok) -> Option<RBinOp> {
     }
 }
 
-pub(crate) fn desugar_destr_assign(left: RExpr, val: RExpr) -> Result<RExpr, JsTrap> {
-    let mut body = Vec::new();
-    let mut push_bind = |item: RExpr, rhs: RExpr| {
-        let tgt = match item {
-            RExpr::Assign { target, .. } => Ok(target),
-            other => to_target(other),
-        };
-        if let Ok(target) = tgt {
-            body.push(RStmt::Expr(RExpr::Assign { target, value: Box::new(rhs) }));
-        }
-    };
-    match left {
+fn target_to_rich_pat(target: RTarget) -> RichPat {
+    match target {
+        RTarget::Var(name) => RichPat::Ident(name),
+        other => RichPat::Target(other),
+    }
+}
+
+fn expr_to_rich_pat(expr: RExpr) -> Result<RichPat, JsTrap> {
+    match expr {
         RExpr::Array(items) => {
-            for (i, item) in items.into_iter().enumerate() {
-                let rhs = RExpr::Index {
-                    obj: Box::new(RExpr::Ident("__da".to_string())),
-                    idx: Box::new(RExpr::Num(i as f64)),
-                    optional: false,
-                };
-                push_bind(item, rhs);
+            let mut elems = Vec::new();
+            let mut rest = None;
+            let len = items.len();
+            for (idx, item) in items.into_iter().enumerate() {
+                match item {
+                    RExpr::Spread(inner) => {
+                        if idx + 1 != len {
+                            return Err(JsTrap::ParseError("rest element must be last".to_string()));
+                        }
+                        rest = Some(Box::new(expr_to_rich_pat(*inner)?));
+                    }
+                    RExpr::Undefined => elems.push((RichPat::Hole, None)),
+                    RExpr::Assign { target, value } => {
+                        elems.push((target_to_rich_pat(target), Some(*value)));
+                    }
+                    other => elems.push((expr_to_rich_pat(other)?, None)),
+                }
             }
+            Ok(RichPat::Array { elems, rest })
         }
         RExpr::Object(entries) => {
+            let mut props = Vec::new();
+            let mut rest = None;
             for (prop, item) in entries {
-                let rhs = RExpr::Prop {
-                    obj: Box::new(RExpr::Ident("__da".to_string())),
-                    prop,
-                    optional: false,
-                };
-                push_bind(item, rhs);
+                if prop == "__spread__" {
+                    rest = Some(Box::new(expr_to_rich_pat(item)?));
+                } else {
+                    let (sub, def) = match item {
+                        RExpr::Assign { target, value } => (target_to_rich_pat(target), Some(*value)),
+                        other => (expr_to_rich_pat(other)?, None),
+                    };
+                    props.push((PatKey::Static(prop), sub, def));
+                }
             }
+            Ok(RichPat::Object { props, rest })
         }
-        _ => return Err(JsTrap::ParseError("invalid assignment target".to_string())),
+        other => Ok(target_to_rich_pat(to_target(other)?)),
     }
-    body.push(RStmt::Return(Some(RExpr::Ident("__da".to_string()))));
-    Ok(RExpr::Call {
-        callee: Box::new(RExpr::Func {
-            name: None,
-            params: vec!["__da".to_string()],
-            body,
-            is_async: false,
-            is_arrow: false,
-        }),
-        args: vec![val],
-        optional: false,
-    })
+}
+
+pub(crate) fn lower_destr_assign(p: &mut RParser, pat: RichPat, val: RExpr) -> RExpr {
+    let da = p.next_tmp("__da");
+    let mut stmts = vec![RStmt::VarDecl {
+        pat: Pattern::Ident(da.clone()),
+        is_const: false,
+        init: val,
+    }];
+    lower_pat(p, pat, false, false, RExpr::Ident(da.clone()), &mut stmts);
+    RExpr::Block { stmts, value: Box::new(RExpr::Ident(da)) }
+}
+
+pub(crate) fn desugar_destr_assign(p: &mut RParser, left: RExpr, val: RExpr) -> Result<RExpr, JsTrap> {
+    if !matches!(left, RExpr::Array(_) | RExpr::Object(_)) {
+        return Err(JsTrap::ParseError("invalid assignment target".to_string()));
+    }
+    let pat = expr_to_rich_pat(left)?;
+    Ok(lower_destr_assign(p, pat, val))
 }
 
 fn try_parse_destr_assign(p: &mut RParser) -> Result<Option<RExpr>, JsTrap> {
@@ -110,24 +131,10 @@ fn try_parse_destr_assign(p: &mut RParser) -> Result<Option<RExpr>, JsTrap> {
         return Ok(None);
     }
     let saved = p.pos;
-    if let Ok(pat) = parse_pattern_rich(p) {
+    if let Ok(pat) = parse_assign_pattern_rich(p) {
         if p.eat(&RegTok::Eq) {
             let val = parse_assign(p)?;
-            let da = p.next_tmp("__da");
-            let mut body = Vec::new();
-            lower_pat(p, pat, false, false, RExpr::Ident(da.clone()), &mut body);
-            body.push(RStmt::Return(Some(RExpr::Ident(da.clone()))));
-            return Ok(Some(RExpr::Call {
-                callee: Box::new(RExpr::Func {
-                    name: None,
-                    params: vec![da],
-                    body,
-                    is_async: false,
-                    is_arrow: false,
-                }),
-                args: vec![val],
-                optional: false,
-            }));
+            return Ok(Some(lower_destr_assign(p, pat, val)));
         }
     }
     p.pos = saved;
@@ -162,7 +169,7 @@ fn parse_assign(p: &mut RParser) -> Result<RExpr, JsTrap> {
         rhs = match kind {
             AssignKind::Plain => {
                 if matches!(left, RExpr::Array(_) | RExpr::Object(_)) {
-                    desugar_destr_assign(left, rhs)?
+                    desugar_destr_assign(p, left, rhs)?
                 } else {
                     RExpr::Assign { target: to_target(left)?, value: Box::new(rhs) }
                 }
@@ -249,7 +256,7 @@ fn parse_ternary(p: &mut RParser) -> Result<RExpr, JsTrap> {
             let _ = p.bump();
             let val = parse_assign(p)?;
             if matches!(next_cond, RExpr::Array(_) | RExpr::Object(_)) {
-                break desugar_destr_assign(next_cond, val)?;
+                break desugar_destr_assign(p, next_cond, val)?;
             }
             break RExpr::Assign { target: to_target(next_cond)?, value: Box::new(val) };
         }
@@ -399,7 +406,7 @@ fn parse_new_expr(p: &mut RParser) -> Result<RExpr, JsTrap> {
     Ok(RExpr::New { callee: Box::new(callee), args })
 }
 
-fn parse_postfix(p: &mut RParser) -> Result<RExpr, JsTrap> {
+pub(crate) fn parse_postfix(p: &mut RParser) -> Result<RExpr, JsTrap> {
     let mut expr = if p.eat(&RegTok::New) {
         parse_new_expr(p)?
     } else {
@@ -679,7 +686,8 @@ mod tests {
         assert!(matches!(vm.eval_ts("eval('1+1');"), Err(JsTrap::DynamicCodeForbidden)));
         assert!(matches!(vm.eval_ts("Function('return 1');"), Err(JsTrap::DynamicCodeForbidden)));
         assert!(matches!(vm.eval_ts("import('/mod.js');"), Err(JsTrap::DynamicCodeForbidden)));
-        assert!(matches!(vm.eval_ts("if (false) import('/mod.js');"), Err(JsTrap::DynamicCodeForbidden)));
+        assert!(vm.eval_ts("if (false) import('/mod.js'); 7;").is_ok());
+        assert!(matches!(vm.eval_ts("(0, eval)('1+1');"), Err(JsTrap::DynamicCodeForbidden)));
     }
 
     #[test]

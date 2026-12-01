@@ -94,9 +94,6 @@ pub(crate) fn compile_expr(
         RExpr::NewTarget => emit_spec(c, hint, 4),
         RExpr::Spread(inner) => compile_expr(c, inner, hint),
         RExpr::Ident(name) => {
-            if name == "eval" {
-                return Err(JsTrap::DynamicCodeForbidden);
-            }
             let fi = c.stack.len().saturating_sub(1);
             if let Some((slot, _)) = c.resolve_local_slot(fi, name) {
                 return c.load_local_slot(&slot, hint);
@@ -234,6 +231,33 @@ pub(crate) fn compile_expr(
                 emit_spec(c, hint, 0)
             }
         }
+        RExpr::Block { stmts, value } => {
+            let orig_floor = c.cur()?.reg_floor;
+            let saved = c.cur()?.next_reg;
+            let block_floor = orig_floor.max(saved);
+            let prev_locals = c.cur()?.locals.len();
+            c.cur()?.reg_floor = block_floor;
+            c.cur()?.scope_depth = c.cur()?.scope_depth.saturating_add(1);
+            crate::reg_compiler::compile_block_body(c, stmts, prev_locals)?;
+            let dst = dst_or_alloc(c, hint)?;
+            compile_expr_into(c, value, dst)?;
+            c.cur()?.scope_depth = c.cur()?.scope_depth.saturating_sub(1);
+            c.release_scope(prev_locals, block_floor)?;
+            let fb = c.cur()?;
+            let post_floor = fb.reg_floor;
+            fb.reg_floor = if post_floor > block_floor {
+                post_floor.max(fb.captured_reg_floor)
+            } else {
+                orig_floor.max(fb.captured_reg_floor)
+            };
+            if hint.is_none() {
+                let after = dst.saturating_add(1);
+                c.cur()?.next_reg = after.max(c.cur()?.reg_floor);
+            } else {
+                c.cur()?.next_reg = saved.max(c.cur()?.reg_floor);
+            }
+            Ok(dst)
+        }
         RExpr::Ternary { cond, then_e, else_e } => {
             let dst = dst_or_alloc(c, hint)?;
             let saved = c.cur()?.next_reg;
@@ -313,6 +337,14 @@ pub(crate) fn compile_expr(
         }
         RExpr::SuperCall(args) => {
             let base = c.cur()?.next_reg;
+            if args.len() >= 200 || args.iter().any(|a| matches!(a, RExpr::Spread(_))) {
+                let args_r = c.alloc_reg()?;
+                compile_array_items(c, args, args_r)?;
+                let dst = hint.unwrap_or(base);
+                c.emit(Inst::abc(RegOp::SuperCallSpread, dst, args_r, 0));
+                c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
+                return Ok(dst);
+            }
             let Ok(argc) = u8::try_from(args.len()) else {
                 return Err(JsTrap::RuntimeError("too many call args".to_string()));
             };
@@ -324,6 +356,16 @@ pub(crate) fn compile_expr(
         }
         RExpr::SuperMethod { method, args } => {
             let base = c.cur()?.next_reg;
+            if args.len() >= 200 || args.iter().any(|a| matches!(a, RExpr::Spread(_))) {
+                let args_r = c.alloc_reg()?;
+                compile_array_items(c, args, args_r)?;
+                let dst = hint.unwrap_or(base);
+                let site = c.add_call_site(method, 0, false)?;
+                c.emit(Inst::abc(RegOp::SuperMethodSpread, dst, args_r, 0));
+                c.emit(Inst(u32::from(site)));
+                c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
+                return Ok(dst);
+            }
             let Ok(argc) = u8::try_from(args.len()) else {
                 return Err(JsTrap::RuntimeError("too many call args".to_string()));
             };
@@ -371,7 +413,8 @@ pub(crate) fn compile_expr_into(
     slot: u8,
 ) -> Result<(), JsTrap> {
     let temp_base = c.cur()?.next_reg;
-    let r = compile_expr(c, expr, Some(slot))?;
+    let hint = (slot >= c.cur()?.reg_floor).then_some(slot);
+    let r = compile_expr(c, expr, hint)?;
     if r != slot {
         c.emit(Inst::abc(RegOp::Move, slot, r, 0));
     }

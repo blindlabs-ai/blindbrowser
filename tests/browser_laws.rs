@@ -147,8 +147,12 @@ fn zerojs_fail_closed_security_traps_and_allowlisted_fetch() {
         Err(JsTrap::PrototypePollutionBlocked)
     );
     assert_eq!(
-        vm_proto.eval_ts_with_doc("let o = {}; let k = 'constructor'; o[k];", Some(&mut doc)),
+        vm_proto.eval_ts_with_doc("let o = {}; let k = 'constructor'; o[k]['prototype']['pwn'] = 1;", Some(&mut doc)),
         Err(JsTrap::PrototypePollutionBlocked)
+    );
+    assert_eq!(
+        vm_proto.eval_ts_with_doc("let o = {}; let k = 'constructor'; o[k][k]('return 1')();", Some(&mut doc)),
+        Err(JsTrap::DynamicCodeForbidden)
     );
 
     let mut vm_fuel = RegVm::new(JsPolicy { max_fuel: 250, ..JsPolicy::default() });

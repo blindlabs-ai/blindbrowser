@@ -3,6 +3,12 @@
 const DEFAULT_MAX_FUEL: u64 = 20_000;
 const DEFAULT_MAX_HEAP_OBJECTS: usize = 2_048;
 const DEFAULT_MAX_CALL_DEPTH: usize = 64;
+const DEFAULT_MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
+
+const BROWSER_MAX_FUEL: u64 = 20_000_000;
+const BROWSER_MAX_HEAP_OBJECTS: usize = 262_144;
+const BROWSER_MAX_CALL_DEPTH: usize = 1024;
+const BROWSER_MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsTrap {
@@ -35,6 +41,7 @@ pub struct JsPolicy {
     pub max_fuel: u64,
     pub max_heap_objects: usize,
     pub max_call_depth: usize,
+    pub max_script_bytes: usize,
     pub net: NetCapability,
 }
 
@@ -44,6 +51,21 @@ impl Default for JsPolicy {
             max_fuel: DEFAULT_MAX_FUEL,
             max_heap_objects: DEFAULT_MAX_HEAP_OBJECTS,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            max_script_bytes: DEFAULT_MAX_SCRIPT_BYTES,
+            net: NetCapability::default(),
+        }
+    }
+}
+
+impl JsPolicy {
+    /// Production browser execution policy for multi-megabyte SPAs while
+    /// preserving all W^X, SSRF, and prototype-pollution guards from `default()`.
+    pub fn browser_default() -> Self {
+        Self {
+            max_fuel: BROWSER_MAX_FUEL,
+            max_heap_objects: BROWSER_MAX_HEAP_OBJECTS,
+            max_call_depth: BROWSER_MAX_CALL_DEPTH,
+            max_script_bytes: BROWSER_MAX_SCRIPT_BYTES,
             net: NetCapability::default(),
         }
     }

@@ -1,5 +1,6 @@
 //! CSS3 selector specificity, combinators (descendant/child/adjacent), attributes, and pseudos.
 
+use crate::css_values::split_top_level;
 use crate::html_dom::{shadow_root_ancestor, Document, DomNodeRole, NodeId};
 
 pub type Specificity = (u16, u16, u16);
@@ -30,8 +31,16 @@ impl MediaEnv {
 }
 
 pub fn selector_specificity(sel: &str) -> Specificity {
+    selector_specificity_depth(sel, 0)
+}
+
+fn selector_specificity_depth(sel: &str, depth: usize) -> Specificity {
+    if depth > 8 {
+        return (0, 0, 0);
+    }
+    let compiled = CompiledSelector::parse(sel);
     let (mut ids, mut cls, mut tags) = (0u16, 0u16, 0u16);
-    for raw in sel.split_whitespace().filter(|t| !matches!(*t, ">" | "+" | "~")) {
+    for (_, raw) in &compiled.parts {
         let (bytes, mut i) = (raw.as_bytes(), 0usize);
         while i < bytes.len() {
             match bytes.get(i).copied() {
@@ -49,15 +58,32 @@ pub fn selector_specificity(sel: &str) -> Specificity {
                     } else {
                         i.saturating_add(1)
                     };
+                    let e = skip_ident(bytes, start);
+                    let token = raw.get(start..e).unwrap_or("");
+                    if let Some((name, inner)) = split_pseudo_fn(token) {
+                        if name.eq_ignore_ascii_case("where") {
+                            i = e;
+                            continue;
+                        }
+                        if matches!(name.to_ascii_lowercase().as_str(), "is" | "not" | "has") {
+                            let best = split_top_level(inner, b',')
+                                .into_iter()
+                                .map(|sub| selector_specificity_depth(sub, depth.saturating_add(1)))
+                                .max()
+                                .unwrap_or((0, 0, 0));
+                            ids = ids.saturating_add(best.0);
+                            cls = cls.saturating_add(best.1);
+                            tags = tags.saturating_add(best.2);
+                            i = e;
+                            continue;
+                        }
+                    }
                     cls = cls.saturating_add(1);
-                    i = skip_ident(bytes, start);
+                    i = e;
                 }
                 Some(b'[') => {
                     cls = cls.saturating_add(1);
-                    while i < bytes.len() && bytes.get(i).copied() != Some(b']') {
-                        i = i.saturating_add(1);
-                    }
-                    i = i.saturating_add(1);
+                    i = skip_bracket(bytes, i.saturating_add(1));
                 }
                 Some(b'*') => i = i.saturating_add(1),
                 _ => {
@@ -70,16 +96,53 @@ pub fn selector_specificity(sel: &str) -> Specificity {
     (ids, cls, tags)
 }
 
+fn split_pseudo_fn(token: &str) -> Option<(&str, &str)> {
+    let open = token.find('(')?;
+    let inner = token.get(open.saturating_add(1)..token.len().checked_sub(1)?)?;
+    if !token.ends_with(')') {
+        return None;
+    }
+    Some((token.get(..open)?, inner))
+}
+
+fn skip_bracket(bytes: &[u8], mut i: usize) -> usize {
+    let (mut quote, mut esc) = (0u8, false);
+    while let Some(&b) = bytes.get(i) {
+        if esc {
+            esc = false;
+        } else if quote != 0 {
+            if b == b'\\' { esc = true; }
+            else if b == quote { quote = 0; }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b']' {
+            return i.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    i
+}
+
 fn skip_ident(bytes: &[u8], mut i: usize) -> usize {
-    let mut paren: usize = 0;
-    while i < bytes.len() {
-        let b = bytes.get(i).copied().unwrap_or(0);
-        if b == b'(' {
-            paren = paren.saturating_add(1);
-        } else if b == b')' {
-            paren = paren.saturating_sub(1);
-        } else if paren == 0 && matches!(b, b'#' | b'.' | b':' | b'[') {
-            break;
+    let (mut paren, mut bracket, mut quote, mut esc) = (0usize, 0usize, 0u8, false);
+    while let Some(&b) = bytes.get(i) {
+        if esc {
+            esc = false;
+        } else if quote != 0 {
+            if b == b'\\' { esc = true; }
+            else if b == quote { quote = 0; }
+        } else {
+            if paren == 0 && bracket == 0 && matches!(b, b'#' | b'.' | b':' | b'[') {
+                break;
+            }
+            match b {
+                b'"' | b'\'' if paren > 0 || bracket > 0 => quote = b,
+                b'(' => paren = paren.saturating_add(1),
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket = bracket.saturating_add(1),
+                b']' => bracket = bracket.saturating_sub(1),
+                _ => {}
+            }
         }
         i = i.saturating_add(1);
     }
@@ -100,18 +163,69 @@ pub(crate) enum BucketKey<'a> {
 
 impl CompiledSelector {
     pub(crate) fn parse(sel: &str) -> Self {
+        let bytes = sel.as_bytes();
         let (mut parts, mut comb) = (Vec::new(), ' ');
-        let spaced = sel.replace('>', " > ").replace('+', " + ").replace('~', " ~ ");
-        for tok in spaced.split_whitespace() {
-            if tok == ">" {
-                comb = '>';
-            } else if tok == "+" {
-                comb = '+';
-            } else if tok == "~" {
-                comb = '~';
-            } else {
+        let (mut paren, mut bracket, mut quote, mut esc) = (0usize, 0usize, 0u8, false);
+        let (mut i, mut start) = (0usize, None::<usize>);
+        while let Some(&b) = bytes.get(i) {
+            if esc {
+                esc = false;
+                i = i.saturating_add(1);
+                continue;
+            }
+            if quote != 0 {
+                if b == b'\\' { esc = true; }
+                else if b == quote { quote = 0; }
+                i = i.saturating_add(1);
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                if start.is_none() { start = Some(i); }
+                quote = b;
+                i = i.saturating_add(1);
+                continue;
+            }
+            if b == b'(' {
+                if start.is_none() { start = Some(i); }
+                paren = paren.saturating_add(1);
+                i = i.saturating_add(1);
+                continue;
+            }
+            if b == b')' {
+                paren = paren.saturating_sub(1);
+                i = i.saturating_add(1);
+                continue;
+            }
+            if b == b'[' {
+                if start.is_none() { start = Some(i); }
+                bracket = bracket.saturating_add(1);
+                i = i.saturating_add(1);
+                continue;
+            }
+            if b == b']' {
+                bracket = bracket.saturating_sub(1);
+                i = i.saturating_add(1);
+                continue;
+            }
+            if paren == 0 && bracket == 0 && (b.is_ascii_whitespace() || matches!(b, b'>' | b'+' | b'~')) {
+                if let Some(st) = start.take() {
+                    if let Some(tok) = sel.get(st..i) {
+                        parts.push((comb, tok.to_string()));
+                        comb = ' ';
+                    }
+                }
+                if !b.is_ascii_whitespace() {
+                    comb = b as char;
+                }
+                i = i.saturating_add(1);
+                continue;
+            }
+            if start.is_none() { start = Some(i); }
+            i = i.saturating_add(1);
+        }
+        if let Some(st) = start {
+            if let Some(tok) = sel.get(st..) {
                 parts.push((comb, tok.to_string()));
-                comb = ' ';
             }
         }
         Self { parts }
@@ -183,8 +297,20 @@ pub(crate) fn selector_matches_compiled(
     env: &MediaEnv,
     scope_root: Option<NodeId>,
 ) -> bool {
-    !sel.parts.is_empty()
-        && match_chain(doc, id, &sel.parts, sel.parts.len().saturating_sub(1), env, scope_root)
+    selector_matches_compiled_depth(doc, id, sel, env, scope_root, 0)
+}
+
+fn selector_matches_compiled_depth(
+    doc: &Document,
+    id: NodeId,
+    sel: &CompiledSelector,
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+    depth: usize,
+) -> bool {
+    depth <= 8
+        && !sel.parts.is_empty()
+        && match_chain(doc, id, &sel.parts, sel.parts.len().saturating_sub(1), env, scope_root, depth)
 }
 
 pub fn selector_matches_v2(doc: &Document, id: NodeId, sel: &str, env: &MediaEnv) -> bool {
@@ -198,8 +324,19 @@ pub fn selector_matches_in_scope(
     env: &MediaEnv,
     scope_root: Option<NodeId>,
 ) -> bool {
+    selector_matches_in_scope_depth(doc, id, sel, env, scope_root, 0)
+}
+
+fn selector_matches_in_scope_depth(
+    doc: &Document,
+    id: NodeId,
+    sel: &str,
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+    depth: usize,
+) -> bool {
     let compiled = CompiledSelector::parse(sel);
-    selector_matches_compiled(doc, id, &compiled, env, scope_root)
+    selector_matches_compiled_depth(doc, id, &compiled, env, scope_root, depth)
 }
 
 fn is_host_compound(s: &str) -> bool {
@@ -251,9 +388,11 @@ fn match_chain(
     idx: usize,
     env: &MediaEnv,
     scope_root: Option<NodeId>,
+    depth: usize,
 ) -> bool {
+    if depth > 8 { return false; }
     let Some((comb, compound)) = parts.get(idx) else { return false };
-    if !match_compound(doc, id, compound, env, scope_root) {
+    if !match_compound_depth(doc, id, compound, env, scope_root, depth) {
         return false;
     }
     if idx == 0 {
@@ -267,9 +406,9 @@ fn match_chain(
             let Some(p) = parent_for_chain(doc, id, compound, scope_root) else { return false };
             if scope_root == Some(p) && prev == 0 && is_host_compound(prev_compound) {
                 return shadow_host_for_scope(doc, p)
-                    .is_some_and(|host| match_compound(doc, host, prev_compound, env, Some(host)));
+                    .is_some_and(|host| match_compound_depth(doc, host, prev_compound, env, Some(host), depth));
             }
-            match_chain(doc, p, parts, prev, env, scope_root)
+            match_chain(doc, p, parts, prev, env, scope_root, depth)
         }
         '+' => {
             let mut sib = None;
@@ -279,13 +418,13 @@ fn match_chain(
                     if doc.element(c).is_some() { sib = Some(c); }
                 }
             }
-            sib.is_some_and(|s| match_chain(doc, s, parts, prev, env, scope_root))
+            sib.is_some_and(|s| match_chain(doc, s, parts, prev, env, scope_root, depth))
         }
         '~' => {
             if let Some(p) = doc.node(id).and_then(|n| n.parent).and_then(|pid| doc.node(pid)) {
                 for &c in &p.children {
                     if c == id { break; }
-                    if doc.element(c).is_some() && match_chain(doc, c, parts, prev, env, scope_root) {
+                    if doc.element(c).is_some() && match_chain(doc, c, parts, prev, env, scope_root, depth) {
                         return true;
                     }
                 }
@@ -298,12 +437,12 @@ fn match_chain(
             while let Some(p) = cur {
                 if scope_root == Some(p) && prev == 0 && is_host_compound(prev_compound) {
                     if shadow_host_for_scope(doc, p)
-                        .is_some_and(|host| match_compound(doc, host, prev_compound, env, Some(host)))
+                        .is_some_and(|host| match_compound_depth(doc, host, prev_compound, env, Some(host), depth))
                     {
                         return true;
                     }
                 }
-                if match_chain(doc, p, parts, prev, env, scope_root) { return true; }
+                if match_chain(doc, p, parts, prev, env, scope_root, depth) { return true; }
                 if scope_root == Some(p) { break; }
                 cur = doc.node(p).and_then(|n| n.parent);
             }
@@ -312,12 +451,35 @@ fn match_chain(
     }
 }
 
-fn match_compound(
+fn match_attr_expr(doc: &Document, id: NodeId, inside: &str) -> bool {
+    let Some((raw_k, raw_v)) = inside.split_once('=') else {
+        return doc.get_attr(id, inside).is_some();
+    };
+    let val = raw_v.trim().trim_matches('"').trim_matches('\'');
+    let (op, key) = match raw_k.as_bytes().last().copied() {
+        Some(c @ (b'~' | b'|' | b'^' | b'$' | b'*')) => {
+            (c, raw_k.get(..raw_k.len().saturating_sub(1)).unwrap_or("").trim())
+        }
+        _ => (b'=', raw_k.trim()),
+    };
+    let Some(actual) = doc.get_attr(id, key) else { return false };
+    match op {
+        b'~' => !val.is_empty() && actual.split_ascii_whitespace().any(|w| w == val),
+        b'|' => actual == val || (actual.starts_with(val) && actual.as_bytes().get(val.len()) == Some(&b'-')),
+        b'^' => !val.is_empty() && actual.starts_with(val),
+        b'$' => !val.is_empty() && actual.ends_with(val),
+        b'*' => !val.is_empty() && actual.contains(val),
+        _ => actual == val,
+    }
+}
+
+fn match_compound_depth(
     doc: &Document,
     id: NodeId,
     raw: &str,
     env: &MediaEnv,
     scope_root: Option<NodeId>,
+    depth: usize,
 ) -> bool {
     let Some(el) = doc.element(id) else { return false };
     let (bytes, mut i) = (raw.as_bytes(), 0usize);
@@ -336,24 +498,18 @@ fn match_compound(
                 i = e;
             }
             Some(b'[') => {
-                let mut e = i.saturating_add(1);
-                while e < bytes.len() && bytes.get(e).copied() != Some(b']') {
-                    e = e.saturating_add(1);
-                }
-                let inside = raw.get(i.saturating_add(1)..e).unwrap_or("").trim();
-                let ok = inside.split_once('=').map_or_else(
-                    || doc.get_attr(id, inside).is_some(),
-                    |(k, v)| doc.get_attr(id, k.trim()) == Some(v.trim().trim_matches('"').trim_matches('\'')),
-                );
-                if !ok { return false; }
-                i = e.saturating_add(1);
+                let e = skip_bracket(bytes, i.saturating_add(1));
+                let end_in = e.saturating_sub(usize::from(bytes.get(e.saturating_sub(1)) == Some(&b']')));
+                let inside = raw.get(i.saturating_add(1)..end_in).unwrap_or("").trim();
+                if !match_attr_expr(doc, id, inside) { return false; }
+                i = e;
             }
             Some(b':') => {
                 let is_double = bytes.get(i.saturating_add(1)) == Some(&b':');
                 let start = i.saturating_add(if is_double { 2 } else { 1 });
                 let e = skip_ident(bytes, start);
-                let p = raw.get(start..e).unwrap_or("").to_ascii_lowercase();
-                if !match_pseudo(doc, id, &p, env, scope_root, is_double) { return false; }
+                let p = raw.get(start..e).unwrap_or("");
+                if !match_pseudo(doc, id, p, env, scope_root, is_double, depth) { return false; }
                 i = e;
             }
             _ => {
@@ -366,40 +522,135 @@ fn match_compound(
     true
 }
 
+fn match_has_arg(
+    doc: &Document,
+    id: NodeId,
+    arg: &str,
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+    depth: usize,
+) -> bool {
+    for raw_sub in split_top_level(arg, b',') {
+        let sub = raw_sub.trim();
+        if sub.is_empty() { continue; }
+        if let Some(rest) = sub.strip_prefix('>') {
+            let sel = rest.trim();
+            if let Some(node) = doc.node(id) {
+                if node.children.iter().any(|&c| {
+                    doc.element(c).is_some()
+                        && selector_matches_in_scope_depth(doc, c, sel, env, scope_root, depth.saturating_add(1))
+                }) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = sub.strip_prefix('+').or_else(|| sub.strip_prefix('~')) {
+            let only_next = sub.starts_with('+');
+            let sel = rest.trim();
+            if let Some(p) = doc.node(id).and_then(|n| n.parent).and_then(|pid| doc.node(pid)) {
+                let mut after = false;
+                for &c in &p.children {
+                    if c == id { after = true; continue; }
+                    if after && doc.element(c).is_some() {
+                        if selector_matches_in_scope_depth(doc, c, sel, env, scope_root, depth.saturating_add(1)) {
+                            return true;
+                        }
+                        if only_next { break; }
+                    }
+                }
+            }
+            continue;
+        }
+        let mut stack: Vec<NodeId> = doc.node(id).map(|n| n.children.clone()).unwrap_or_default();
+        let mut visited: usize = 0;
+        while let Some(cid) = stack.pop() {
+            visited = visited.saturating_add(1);
+            if visited > 2048 { break; }
+            if doc.element(cid).is_some()
+                && selector_matches_in_scope_depth(doc, cid, sub, env, scope_root, depth.saturating_add(1))
+            {
+                return true;
+            }
+            if let Some(cn) = doc.node(cid) {
+                stack.extend(cn.children.iter().copied());
+            }
+        }
+    }
+    false
+}
+
 fn match_pseudo(
     doc: &Document,
     id: NodeId,
-    pseudo: &str,
+    pseudo_raw: &str,
     env: &MediaEnv,
     scope_root: Option<NodeId>,
     is_double: bool,
+    depth: usize,
 ) -> bool {
     if is_double {
-        if let Some(arg) = pseudo.strip_prefix("slotted(").and_then(|s| s.strip_suffix(')')) {
-            let Some(slot_id) = doc.node(id).and_then(|n| n.assigned_slot) else {
-                return false;
-            };
-            if let Some(sr) = scope_root {
-                if shadow_root_ancestor(doc, slot_id) != Some(sr) {
+        if let Some((name, arg)) = split_pseudo_fn(pseudo_raw) {
+            if name.eq_ignore_ascii_case("slotted") {
+                let Some(slot_id) = doc.node(id).and_then(|n| n.assigned_slot) else {
                     return false;
+                };
+                if let Some(sr) = scope_root {
+                    if shadow_root_ancestor(doc, slot_id) != Some(sr) {
+                        return false;
+                    }
                 }
+                return match_compound_depth(doc, id, arg.trim(), env, None, depth.saturating_add(1));
             }
-            return match_compound(doc, id, arg.trim(), env, None);
         }
         return false;
+    }
+    if let Some((name, arg)) = split_pseudo_fn(pseudo_raw) {
+        let low_name = name.to_ascii_lowercase();
+        match low_name.as_str() {
+            "host" => {
+                if scope_root != Some(id) { return false; }
+                return match_compound_depth(doc, id, arg.trim(), env, None, depth.saturating_add(1));
+            }
+            "is" | "where" => {
+                if depth >= 8 { return false; }
+                return split_top_level(arg, b',').into_iter().any(|sub| {
+                    selector_matches_in_scope_depth(doc, id, sub, env, scope_root, depth.saturating_add(1))
+                });
+            }
+            "not" => {
+                if depth >= 8 { return false; }
+                return !split_top_level(arg, b',').into_iter().any(|sub| {
+                    selector_matches_in_scope_depth(doc, id, sub, env, scope_root, depth.saturating_add(1))
+                });
+            }
+            "has" => {
+                if depth >= 8 { return false; }
+                return match_has_arg(doc, id, arg, env, scope_root, depth);
+            }
+            "nth-child" => {
+                let p = doc.node(id).and_then(|n| n.parent).and_then(|pid| doc.node(pid));
+                let Some(p) = p else { return false };
+                let elems: Vec<NodeId> = p.children.iter().copied().filter(|&c| doc.element(c).is_some()).collect();
+                let Some(pos) = elems.iter().position(|&c| c == id) else { return false };
+                let idx = pos.saturating_add(1);
+                let trimmed = arg.trim().to_ascii_lowercase();
+                return match trimmed.as_str() {
+                    "odd" => idx % 2 == 1,
+                    "even" => idx % 2 == 0,
+                    n => n.parse::<usize>().ok() == Some(idx),
+                };
+            }
+            _ => return false,
+        }
     }
     let elem_idx = || -> Option<(usize, usize)> {
         let p = doc.node(doc.node(id)?.parent?)?;
         let elems: Vec<NodeId> = p.children.iter().copied().filter(|&c| doc.element(c).is_some()).collect();
         elems.iter().position(|&c| c == id).map(|pos| (pos.saturating_add(1), elems.len()))
     };
-    if let Some(arg) = pseudo.strip_prefix("host(").and_then(|s| s.strip_suffix(')')) {
-        if scope_root != Some(id) { return false; }
-        let inner = arg.trim();
-        if match_compound(doc, id, inner, env, None) { return true; }
-        return doc.node(id).and_then(|n| n.parent).is_some_and(|hp| match_compound(doc, hp, inner, env, None));
-    }
-    match pseudo {
+    let low = pseudo_raw.to_ascii_lowercase();
+    match low.as_str() {
         "host" => scope_root == Some(id),
         "root" => doc.node(id).and_then(|n| n.parent) == Some(doc.root),
         "hover" => env.hovered == Some(id),
@@ -407,12 +658,6 @@ fn match_pseudo(
         "checked" => doc.element(id).is_some_and(|e| e.attrs.iter().any(|a| a.name == "checked")),
         "first-child" => elem_idx().is_some_and(|(i, _)| i == 1),
         "last-child" => elem_idx().is_some_and(|(i, t)| i == t),
-        _ => pseudo.strip_prefix("nth-child(").and_then(|s| s.strip_suffix(')')).is_some_and(|arg| {
-            elem_idx().is_some_and(|(i, _)| match arg.trim() {
-                "odd" => i % 2 == 1,
-                "even" => i % 2 == 0,
-                n => n.parse::<usize>().ok() == Some(i),
-            })
-        }),
+        _ => false,
     }
 }

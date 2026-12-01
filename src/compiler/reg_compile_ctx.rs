@@ -34,10 +34,35 @@ pub(crate) enum UpvalAccess {
     EnvProp { env_up: u8, key: String },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct FinallyExit {
+    pub loop_id: usize,
+    pub is_continue: bool,
+    pub kind_code: i16,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FinallyCtx {
+    pub kind_slot: LocalSlot,
+    pub val_slot: LocalSlot,
+    pub to_finally_jumps: Vec<usize>,
+    pub has_return: bool,
+    pub exits: Vec<FinallyExit>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TryScopeCtx {
+    pub has_try_handler: bool,
+    pub finally_ctx: Option<FinallyCtx>,
+}
+
 #[derive(Default)]
 pub(crate) struct LoopCtx {
+    pub loop_id: usize,
+    pub try_scope_len: usize,
     pub labels: Vec<String>,
     pub is_block: bool,
+    pub is_switch: bool,
     pub breaks: Vec<usize>,
     pub continues: Vec<usize>,
 }
@@ -58,11 +83,14 @@ pub(crate) struct FuncBuilder {
     pub local_head: HashMap<String, usize>,
     pub scope_depth: usize,
     pub reg_floor: u8,
+    pub captured_reg_floor: u8,
     pub next_reg: u8,
     pub env_reg: Option<u8>,
     pub spill_seq: u32,
     pub temp_top: u32,
     pub loops: Vec<LoopCtx>,
+    pub next_loop_id: usize,
+    pub try_scopes: Vec<TryScopeCtx>,
     pub pending_labels: Vec<String>,
     pub param_count: u8,
     pub is_async: bool,
@@ -114,8 +142,8 @@ impl Compiler<'_> {
             prop_site_map: HashMap::new(), call_sites: Vec::new(), call_site_map: HashMap::new(),
             upvals: Vec::new(), locals: Vec::new(), local_prev: Vec::new(),
             local_head: HashMap::new(), scope_depth: 0,
-            reg_floor: 0, next_reg: 0, env_reg: None, spill_seq: 0, temp_top: 0,
-            loops: Vec::new(), pending_labels: Vec::new(), param_count, is_async, is_arrow: false, is_strict: false, owner_class: None,
+            reg_floor: 0, captured_reg_floor: 0, next_reg: 0, env_reg: None, spill_seq: 0, temp_top: 0,
+            loops: Vec::new(), next_loop_id: 0, try_scopes: Vec::new(), pending_labels: Vec::new(), param_count, is_async, is_arrow: false, is_strict: false, owner_class: None,
             wide_jumps: Vec::new(),
             pre_upvals: HashMap::new(),
         };
@@ -287,8 +315,15 @@ impl Compiler<'_> {
     }
 
     pub fn pin_temp(&mut self, val_r: u8) -> Result<LocalSlot, JsTrap> {
-        if self.cur()?.reg_floor < SPILL_REG_FLOOR {
-            Ok(LocalSlot::Reg(self.pin_reg(val_r)?))
+        let floor = self.cur()?.reg_floor;
+        if floor < SPILL_REG_FLOOR {
+            if val_r >= floor {
+                Ok(LocalSlot::Reg(self.pin_reg(val_r)?))
+            } else {
+                let r = self.alloc_pinned_reg()?;
+                self.emit(Inst::abc(RegOp::Move, r, val_r, 0));
+                Ok(LocalSlot::Reg(r))
+            }
         } else {
             let slot = self.alloc_env_temp_slot()?;
             self.store_local_slot(&slot, val_r)?;
@@ -410,7 +445,8 @@ impl Compiler<'_> {
         while fb.locals.len() > prev_locals {
             let _ = Self::pop_local_in(fb);
         }
-        let next_floor = prev_floor.max(max_cap_floor);
+        fb.captured_reg_floor = fb.captured_reg_floor.max(max_cap_floor);
+        let next_floor = prev_floor.max(fb.captured_reg_floor);
         fb.reg_floor = next_floor;
         fb.next_reg = next_floor;
         Ok(())
@@ -735,11 +771,35 @@ where
 }
 
 impl Compiler<'_> {
-    pub(crate) fn push_loop_ctx(&mut self) -> Result<(), JsTrap> {
+    fn push_loop_entry(&mut self, labels: Vec<String>, is_block: bool, is_switch: bool) -> Result<(), JsTrap> {
         let fb = self.cur()?;
-        let labels = std::mem::take(&mut fb.pending_labels);
-        fb.loops.push(LoopCtx { labels, is_block: false, breaks: Vec::new(), continues: Vec::new() });
+        let loop_id = fb.next_loop_id;
+        fb.next_loop_id = loop_id.saturating_add(1);
+        let try_scope_len = fb.try_scopes.len();
+        fb.loops.push(LoopCtx {
+            loop_id,
+            try_scope_len,
+            labels,
+            is_block,
+            is_switch,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
         Ok(())
+    }
+
+    pub(crate) fn push_loop_ctx(&mut self) -> Result<(), JsTrap> {
+        let labels = std::mem::take(&mut self.cur()?.pending_labels);
+        self.push_loop_entry(labels, false, false)
+    }
+
+    pub(crate) fn push_switch_ctx(&mut self) -> Result<(), JsTrap> {
+        let labels = std::mem::take(&mut self.cur()?.pending_labels);
+        self.push_loop_entry(labels, false, true)
+    }
+
+    pub(crate) fn push_labeled_block_ctx(&mut self, labels: Vec<String>) -> Result<(), JsTrap> {
+        self.push_loop_entry(labels, true, false)
     }
 }
 

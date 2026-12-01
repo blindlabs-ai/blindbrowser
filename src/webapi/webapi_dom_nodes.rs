@@ -107,6 +107,45 @@ fn init_char_data_common(
     )
 }
 
+pub(super) fn init_audio_obj(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
+    let _ = init_web_kind(vm, inst, "HTMLElement")?;
+    let raw_src = args
+        .first()
+        .copied()
+        .filter(|&w| !w.is_nullish())
+        .map(|w| vm.format_word(w))
+        .unwrap_or_default();
+    let resolved_src = if raw_src.trim().is_empty() {
+        String::new()
+    } else {
+        crate::reg_intrinsics_std::resolve_page_url(&vm.page_url, &raw_src)
+    };
+    let audio_tag = vm.alloc_str("AUDIO".to_string());
+    let src_w = vm.alloc_str(resolved_src);
+    let auto_w = vm.alloc_str("auto".to_string());
+    init_tagged_props(
+        vm,
+        inst,
+        "HTMLAudioElement",
+        &[
+            ("tagName", audio_tag),
+            ("nodeName", audio_tag),
+            ("src", src_w),
+            ("currentSrc", src_w),
+            ("paused", JsWord::TRUE),
+            ("ended", JsWord::FALSE),
+            ("currentTime", JsWord::from_int(0)),
+            ("duration", JsWord::from_f64(f64::NAN)),
+            ("readyState", JsWord::from_int(0)),
+            ("volume", JsWord::from_int(1)),
+            ("muted", JsWord::FALSE),
+            ("loop", JsWord::FALSE),
+            ("autoplay", JsWord::FALSE),
+            ("preload", auto_w),
+        ],
+    )
+}
+
 pub(super) fn init_char_data_text(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
     init_char_data_common(vm, inst, "Text", "#text", 3, args)
 }
@@ -372,14 +411,36 @@ pub(super) fn call_web_node_elem_method(
         "remove" | "prepend" | "append" | "before" | "after" | "replaceWith"
         | "insertAdjacentHTML" | "insertAdjacentElement" | "insertAdjacentText"
         | "scrollIntoView" | "scrollTo" | "scroll" | "focus" | "blur" | "click"
-        | "load" | "pause" | "setText" | "setValue" | "setStyle" => Ok(JsWord::UNDEFINED),
-        "play" => vm.make_resolved_promise(JsWord::UNDEFINED),
+        | "load" | "setText" | "setValue" | "setStyle" => Ok(JsWord::UNDEFINED),
+        "pause" => {
+            if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() == Some("HTMLAudioElement") {
+                vm.set_obj_prop_name(recv, "paused", JsWord::TRUE)?;
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        "play" => {
+            if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() == Some("HTMLAudioElement") {
+                vm.set_obj_prop_name(recv, "paused", JsWord::FALSE)?;
+            }
+            vm.make_resolved_promise(JsWord::UNDEFINED)
+        }
         "closest" | "querySelector" => Ok(JsWord::NULL),
         "matches" => Ok(JsWord::FALSE),
         "querySelectorAll" | "getElementsByTagName" | "getElementsByClassName" | "getClientRects" => {
             vm.alloc_arr(Vec::new())
         }
-        "getText" | "getValue" | "canPlayType" => Ok(vm.alloc_str(String::new())),
+        "getText" | "getValue" => Ok(vm.alloc_str(String::new())),
+        "canPlayType" => {
+            let m = args.first().map(|&w| vm.format_word(w)).unwrap_or_default().to_ascii_lowercase();
+            let r = if m.contains("mp4") || m.contains("avc1") {
+                "probably"
+            } else if m.starts_with("video/") || m.starts_with("audio/") {
+                "maybe"
+            } else {
+                ""
+            };
+            Ok(vm.alloc_str(r.to_string()))
+        }
         "getBoundingClientRect" => {
             let r = vm.alloc_obj(None)?;
             set_uniform_prop(vm, r, RECT_KEYS, JsWord::from_int(0))?;

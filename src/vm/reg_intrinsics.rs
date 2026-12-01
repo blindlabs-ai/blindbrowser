@@ -4,8 +4,9 @@
 pub use crate::webapi::{reg_storage, reg_webapi};
 
 use crate::constants::vm_sentinels::{
-    KEY_ITER_DONE, KEY_ITER_IDX, KEY_ITER_ITEMS, PREFIX_SYM, PREFIX_SYM_FOR, REGEX_MAX_STEPS,
-    SENTINEL_CHAR, SENTINEL_PROTO, SLOT_HIGH_BIT, SLOT_LEN_MASK, SLOT_TAG_MASK, U31_MAX,
+    KEY_ITER_DONE, KEY_ITER_IDX, KEY_ITER_ITEMS, PREFIX_GET, PREFIX_SET, PREFIX_SYM,
+    PREFIX_SYM_FOR, REGEX_MAX_STEPS, SENTINEL_CHAR, SENTINEL_PROTO, SLOT_HIGH_BIT, SLOT_LEN_MASK,
+    SLOT_TAG_MASK, U31_MAX,
 };
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, SymId};
@@ -25,13 +26,25 @@ pub fn set_non_obj_prop(
     obj: JsWord,
     sym: SymId,
     val: JsWord,
+    doc: Option<&mut Document>,
 ) -> Result<bool, JsTrap> {
     let name = vm.syms.resolve(sym).to_string();
     vm.check_prop_write_guard(obj, &name)?;
-    if obj.as_host() == Some(HostBuiltin::Document) && name == "cookie" {
-        let raw = vm.format_word(val);
-        reg_storage::set_document_cookie_str(vm, &raw, false)?;
-        return Ok(true);
+    if obj.as_host() == Some(HostBuiltin::Document) {
+        if name == "cookie" {
+            let raw = vm.format_word(val);
+            reg_storage::set_document_cookie_str(vm, &raw, false)?;
+            return Ok(true);
+        }
+        if name == "adoptedStyleSheets" {
+            let sheets = reg_webapi::extract_adopted_sheet_texts(vm, val)?;
+            let ksym = vm.syms.intern(reg_webapi::KEY_DOC_ADOPTED_SHEETS);
+            vm.globals.insert(ksym, val);
+            if let Some(d) = doc {
+                d.set_doc_adopted_stylesheets(sheets);
+            }
+            return Ok(true);
+        }
     }
     if let Some(pid) = obj.as_prom_id() {
         let k = SLOT_TAG_MASK | (pid & SLOT_LEN_MASK);
@@ -148,7 +161,7 @@ pub(crate) fn call_method_builtin(
             if is_object_proto_method(name) {
                 return call_object_proto_method(vm, recv, name, args, doc);
             }
-            return call_object_static(vm, name, args);
+            return call_object_static(vm, name, args, doc.as_deref());
         }
         return call_host_method(vm, host, name, args, doc);
     }
@@ -294,8 +307,24 @@ fn call_array_method(
             let sub = if s <= e { items.get(s..e).unwrap_or(&[]).to_vec() } else { Vec::new() };
             vm.alloc_arr(sub)
         }
-        "includes" => Ok(JsWord::from_bool(items.iter().any(|&v| vm.strict_eq(v, cb)))),
-        "indexOf" => Ok(JsWord::from_int(items.iter().position(|&v| vm.strict_eq(v, cb)).map_or(-1, |i| i as i32))),
+        "includes" => {
+            let start = arr_from_index(vm, args.get(1), items.len());
+            let cb_nan = cb.as_f64().is_some_and(f64::is_nan);
+            let hit = items.iter().skip(start).any(|&v| {
+                (cb_nan && v.as_f64().is_some_and(f64::is_nan)) || vm.strict_eq(v, cb)
+            });
+            Ok(JsWord::from_bool(hit))
+        }
+        "indexOf" => {
+            let start = arr_from_index(vm, args.get(1), items.len());
+            let idx = items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .find(|(_, &v)| vm.strict_eq(v, cb))
+                .map_or(-1, |(i, _)| i as i32);
+            Ok(JsWord::from_int(idx))
+        }
         "map" => {
             let mut out = Vec::with_capacity(items.len());
             for (i, &v) in items.iter().enumerate() {
@@ -646,19 +675,91 @@ fn call_string_replace(
     Ok(vm.alloc_str(out))
 }
 
+fn arr_from_index(vm: &RegVm, arg: Option<&JsWord>, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let Some(&w) = arg else { return 0; };
+    let n = vm.to_num(w);
+    if n.is_nan() {
+        return 0;
+    }
+    if n >= len as f64 {
+        return len;
+    }
+    let i = n.trunc();
+    if i < 0.0 {
+        let off = (len as f64) + i;
+        if off <= 0.0 { 0 } else { off as usize }
+    } else {
+        i as usize
+    }
+}
+
+fn str_char_byte_idx(s: &str, char_pos: usize) -> usize {
+    if char_pos == 0 {
+        return 0;
+    }
+    s.char_indices().nth(char_pos).map_or(s.len(), |(b, _)| b)
+}
+
+fn str_pos_arg(
+    vm: &RegVm,
+    arg: Option<&JsWord>,
+    undef_pos: usize,
+    nan_pos: usize,
+    char_len: usize,
+) -> usize {
+    let Some(&w) = arg else { return undef_pos; };
+    if w == JsWord::UNDEFINED {
+        return undef_pos;
+    }
+    let n = vm.to_num(w);
+    if n.is_nan() {
+        return nan_pos;
+    }
+    if n <= 0.0 {
+        0
+    } else if n >= char_len as f64 {
+        char_len
+    } else {
+        n as usize
+    }
+}
+
 fn call_string_method(
     vm: &mut RegVm, sid: u32, name: &str, args: &[JsWord], doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     let s = vm.strings.get(sid as usize).cloned().unwrap_or_default();
     let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+    let char_len = s.chars().count();
     match name {
         "trim" => Ok(vm.alloc_str(s.trim().to_string())),
         "toLowerCase" => Ok(vm.alloc_str(s.to_ascii_lowercase())),
         "toUpperCase" => Ok(vm.alloc_str(s.to_ascii_uppercase())),
-        "includes" => Ok(JsWord::from_bool(s.contains(&a0))),
-        "startsWith" => Ok(JsWord::from_bool(s.starts_with(&a0))),
-        "endsWith" => Ok(JsWord::from_bool(s.ends_with(&a0))),
-        "indexOf" => Ok(JsWord::from_int(s.find(&a0).map_or(-1, |i| i as i32))),
+        "includes" => {
+            let pos = str_pos_arg(vm, args.get(1), 0, 0, char_len);
+            let start_b = str_char_byte_idx(&s, pos);
+            Ok(JsWord::from_bool(s[start_b..].contains(&a0)))
+        }
+        "startsWith" => {
+            let pos = str_pos_arg(vm, args.get(1), 0, 0, char_len);
+            let start_b = str_char_byte_idx(&s, pos);
+            Ok(JsWord::from_bool(s[start_b..].starts_with(&a0)))
+        }
+        "endsWith" => {
+            let end_pos = str_pos_arg(vm, args.get(1), char_len, 0, char_len);
+            let end_b = str_char_byte_idx(&s, end_pos);
+            Ok(JsWord::from_bool(s[..end_b].ends_with(&a0)))
+        }
+        "indexOf" => {
+            let pos = str_pos_arg(vm, args.get(1), 0, 0, char_len);
+            let start_b = str_char_byte_idx(&s, pos);
+            let idx = s[start_b..]
+                .find(&a0)
+                .map_or(-1, |rel| s[..start_b + rel].chars().count() as i32);
+            Ok(JsWord::from_int(idx))
+        }
         "search" => {
             let (pat, flg) = match args.first().copied().filter(|&w| w != JsWord::UNDEFINED) {
                 Some(w) => extract_regexp(vm, w).unwrap_or_else(|| (vm.format_word(w), String::new())),
@@ -794,11 +895,16 @@ fn call_string_method(
             Ok(vm.alloc_str(chars.get(st..en).unwrap_or(&[]).iter().collect()))
         }
         "lastIndexOf" => {
+            let pos = str_pos_arg(vm, args.get(1), char_len, char_len, char_len);
             if a0.is_empty() {
-                return Ok(JsWord::from_int(s.chars().count() as i32));
+                return Ok(JsWord::from_int(pos as i32));
             }
-            let pos = s.rfind(&a0).map(|b| s.get(..b).map_or(0, |p| p.chars().count()) as i32);
-            Ok(JsWord::from_int(pos.unwrap_or(-1)))
+            let end_chars = pos.saturating_add(a0.chars().count()).min(char_len);
+            let end_b = str_char_byte_idx(&s, end_chars);
+            let idx = s[..end_b]
+                .rfind(&a0)
+                .map_or(-1, |b| s[..b].chars().count() as i32);
+            Ok(JsWord::from_int(idx))
         }
         "repeat" => {
             let n = args.first().map_or(0, |&w| vm.to_num(w).max(0.0).min(65536.0) as usize);
@@ -876,7 +982,24 @@ fn apply_prop_descriptor(
     if prop.starts_with(SENTINEL_CHAR) {
         return Ok(());
     }
-    vm.check_prop_write_guard(target, prop)?;
+    let val_sym = vm.syms.intern("value");
+    let get_sym = vm.syms.intern("get");
+    let set_sym = vm.syms.intern("set");
+    let (has_val, val_w, has_get, get_w, has_set, set_w) = desc_w
+        .as_obj_id()
+        .and_then(|doid| vm.objects.get(doid as usize))
+        .map(|o| {
+            let v = vm.shapes.lookup(o.shape, val_sym).and_then(|sl| o.slots.get(usize::from(sl)).copied());
+            let g = vm.shapes.lookup(o.shape, get_sym).and_then(|sl| o.slots.get(usize::from(sl)).copied());
+            let s = vm.shapes.lookup(o.shape, set_sym).and_then(|sl| o.slots.get(usize::from(sl)).copied());
+            (v.is_some(), v.unwrap_or(JsWord::UNDEFINED), g.is_some(), g.unwrap_or(JsWord::UNDEFINED), s.is_some(), s.unwrap_or(JsWord::UNDEFINED))
+        })
+        .unwrap_or((false, JsWord::UNDEFINED, false, JsWord::UNDEFINED, false, JsWord::UNDEFINED));
+    if has_val {
+        vm.check_prop_write_guard_val(target, prop, val_w)?;
+    } else {
+        vm.check_prop_write_guard(target, prop)?;
+    }
     if target.as_host() == Some(HostBuiltin::Window) && is_forbidden_global(prop) {
         return Err(JsTrap::DynamicCodeForbidden);
     }
@@ -899,19 +1022,6 @@ fn apply_prop_descriptor(
             }
         }
     }
-    let val_sym = vm.syms.intern("value");
-    let get_sym = vm.syms.intern("get");
-    let set_sym = vm.syms.intern("set");
-    let (has_val, val_w, has_get, get_w, has_set, set_w) = desc_w
-        .as_obj_id()
-        .and_then(|doid| vm.objects.get(doid as usize))
-        .map(|o| {
-            let v = vm.shapes.lookup(o.shape, val_sym).and_then(|sl| o.slots.get(usize::from(sl)).copied());
-            let g = vm.shapes.lookup(o.shape, get_sym).and_then(|sl| o.slots.get(usize::from(sl)).copied());
-            let s = vm.shapes.lookup(o.shape, set_sym).and_then(|sl| o.slots.get(usize::from(sl)).copied());
-            (v.is_some(), v.unwrap_or(JsWord::UNDEFINED), g.is_some(), g.unwrap_or(JsWord::UNDEFINED), s.is_some(), s.unwrap_or(JsWord::UNDEFINED))
-        })
-        .unwrap_or((false, JsWord::UNDEFINED, false, JsWord::UNDEFINED, false, JsWord::UNDEFINED));
     let wr_opt = desc_bool_flag(vm, desc_w, "writable");
     let en_opt = desc_bool_flag(vm, desc_w, "enumerable");
     let cf_opt = desc_bool_flag(vm, desc_w, "configurable");
@@ -1096,7 +1206,12 @@ pub(crate) fn read_obj_enumerable_pairs(
     Ok(out)
 }
 
-fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsWord, JsTrap> {
+fn call_object_static(
+    vm: &mut RegVm,
+    name: &str,
+    args: &[JsWord],
+    doc: Option<&Document>,
+) -> Result<JsWord, JsTrap> {
     let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
     let first_oid = args.first().and_then(|&w| w.as_obj_id().or_else(|| vm.get_callable_props_oid(w)));
     match name {
@@ -1119,7 +1234,7 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
                                 return vm.alloc_arr(filtered);
                             }
                         }
-                        return call_object_static(vm, name, &[ptarget]);
+                        return call_object_static(vm, name, &[ptarget], doc);
                     }
                 }
             }
@@ -1133,30 +1248,34 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
                     keys.push(vm.alloc_str("length".to_string()));
                 }
             }
-            let Some(oid) = first_oid else { return vm.alloc_arr(keys); };
-            let syms = vm.objects.get(oid as usize).map(|o| vm.shapes.prop_syms(o.shape).to_vec()).unwrap_or_default();
-            for s in syms {
-                if name == "keys" && !vm.is_prop_enumerable(oid, s) {
-                    continue;
+            let mut seen = std::collections::HashSet::new();
+            if let Some(oid) = first_oid {
+                let syms = vm.objects.get(oid as usize).map(|o| vm.shapes.prop_syms(o.shape).to_vec()).unwrap_or_default();
+                for s in syms {
+                    if name == "keys" && !vm.is_prop_enumerable(oid, s) {
+                        continue;
+                    }
+                    let n = vm.syms.resolve(s).to_string();
+                    if !n.starts_with(SENTINEL_CHAR) && !n.starts_with(PREFIX_SYM) && !n.starts_with(PREFIX_SYM_FOR)
+                        && (name != "getOwnPropertyNames" || seen.insert(n.clone()))
+                    {
+                        keys.push(vm.alloc_str(n));
+                    }
                 }
-                let n = vm.syms.resolve(s).to_string();
-                if !n.starts_with(SENTINEL_CHAR) && !n.starts_with(PREFIX_SYM) && !n.starts_with(PREFIX_SYM_FOR) {
-                    keys.push(vm.alloc_str(n));
-                }
-            }
-            if name == "getOwnPropertyNames" {
-                if let Some(&key) = vm.user_proto_owner.get(&oid) {
-                    if (key & SLOT_HIGH_BIT) != 0 {
-                        let cid = key & U31_MAX;
-                        let msyms: Vec<_> = vm.classes.get(cid as usize)
-                            .map(|cs| cs.methods.iter().map(|(s, _)| *s).collect())
-                            .unwrap_or_default();
-                        for ms in msyms {
-                            let n = vm.syms.resolve(ms).to_string();
-                            if !n.starts_with(SENTINEL_CHAR) && !n.starts_with(PREFIX_SYM) && !n.starts_with(PREFIX_SYM_FOR) {
+                if name == "getOwnPropertyNames" {
+                    if let Some(&key) = vm.user_proto_owner.get(&oid) {
+                        if (key & SLOT_HIGH_BIT) != 0 {
+                            for n in vm.collect_class_own_prop_names(key & U31_MAX, false, &mut seen) {
                                 keys.push(vm.alloc_str(n));
                             }
                         }
+                    }
+                }
+            }
+            if name == "getOwnPropertyNames" {
+                if let Some(cid) = target.as_class_id() {
+                    for n in vm.collect_class_own_prop_names(cid, true, &mut seen) {
+                        keys.push(vm.alloc_str(n));
                     }
                 }
             }
@@ -1271,7 +1390,7 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
                     }
                 }
             }
-            vm.resolve_dunder_proto_read(cur_target)
+            vm.resolve_dunder_proto_read(cur_target, doc)
         }
         "setPrototypeOf" => call_object_set_prototype_of(vm, args),
         "defineProperties" => {
@@ -1369,6 +1488,7 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
                 vm.set_obj_prop_name(out, "length", len_desc)?;
             }
             let src_oid = first_oid.or_else(|| target.as_elem_id().and_then(|eid| vm.elem_expandos.get(&eid).copied()));
+            let mut seen_descs = std::collections::HashSet::new();
             if let Some(oid) = src_oid {
                 let (syms, slots, frozen, sealed) = vm.objects.get(oid as usize)
                     .map(|o| (vm.shapes.prop_syms(o.shape).to_vec(), o.slots.clone(), o.frozen, o.sealed))
@@ -1387,8 +1507,17 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
                         };
                         let desc = vm.build_prop_desc_word(kind, enum_f, conf_f)?;
                         vm.set_obj_prop_name(out, &k, desc)?;
+                        seen_descs.insert(k);
                     }
                 }
+                if let Some(&key) = vm.user_proto_owner.get(&oid) {
+                    if (key & SLOT_HIGH_BIT) != 0 {
+                        append_class_own_descs(vm, target, out, key & U31_MAX, false, &mut seen_descs)?;
+                    }
+                }
+            }
+            if let Some(cid) = target.as_class_id() {
+                append_class_own_descs(vm, target, out, cid, true, &mut seen_descs)?;
             }
             Ok(out)
         }
@@ -1448,6 +1577,59 @@ fn call_object_static(vm: &mut RegVm, name: &str, args: &[JsWord]) -> Result<JsW
     }
 }
 
+impl RegVm {
+    pub(crate) fn collect_class_own_prop_names(
+        &self,
+        cid: u32,
+        is_static: bool,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        let syms: Vec<SymId> = self
+            .classes
+            .get(cid as usize)
+            .map(|cs| {
+                let entries = if is_static { &cs.static_methods } else { &cs.methods };
+                entries.iter().map(|(s, _)| *s).collect()
+            })
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for ms in syms {
+            let raw = self.syms.resolve(ms);
+            let prop_name = raw
+                .strip_prefix(PREFIX_GET)
+                .or_else(|| raw.strip_prefix(PREFIX_SET))
+                .unwrap_or(raw)
+                .to_string();
+            if !prop_name.starts_with(SENTINEL_CHAR)
+                && !prop_name.starts_with(PREFIX_SYM)
+                && !prop_name.starts_with(PREFIX_SYM_FOR)
+                && prop_name != "__proto__"
+                && seen.insert(prop_name.clone())
+            {
+                out.push(prop_name);
+            }
+        }
+        out
+    }
+}
+
+fn append_class_own_descs(
+    vm: &mut RegVm,
+    target: JsWord,
+    out: JsWord,
+    cid: u32,
+    is_static: bool,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<(), JsTrap> {
+    for prop_name in vm.collect_class_own_prop_names(cid, is_static, seen) {
+        let desc = vm.get_own_prop_desc_word(target, &prop_name)?;
+        if desc != JsWord::UNDEFINED {
+            vm.set_obj_prop_name(out, &prop_name, desc)?;
+        }
+    }
+    Ok(())
+}
+
 fn is_builtin_proto_host(h: HostBuiltin) -> bool {
     matches!(
         h,
@@ -1470,9 +1652,32 @@ fn call_object_set_prototype_of(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWor
         return Err(JsTrap::PrototypePollutionBlocked);
     }
     let is_target_user_ctor = vm.user_ctor_key(target).is_some();
+    if let Some(eid) = target.as_elem_id() {
+        let is_user_ctor_proto = proto.as_obj_id().is_some_and(|poid| {
+            vm.objects
+                .get(poid as usize)
+                .is_some_and(|o| o.proto_tier == crate::nanbox::ProtoTier::UserCtor)
+        });
+        if !vm.can_write_user_proto(target, proto) || !is_user_ctor_proto {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        if let Some(exp_oid) = vm.elem_expandos.get(&eid).copied() {
+            let mut cur = proto.as_obj_id();
+            for _ in 0..64 {
+                let Some(coid) = cur else { break; };
+                if coid == exp_oid {
+                    return Err(JsTrap::TypeError("Cyclic __proto__ value".to_string()));
+                }
+                cur = vm.objects.get(coid as usize).and_then(|o| o.proto);
+            }
+        }
+        let sym = vm.syms.intern(SENTINEL_PROTO);
+        let oid = vm.ensure_elem_expando_oid(eid)?;
+        vm.write_obj_slot_sym_raw(oid, sym, proto)?;
+        return Ok(target);
+    }
     let is_target_forbidden = target.as_host().is_some()
         || target.as_nat_id().is_some()
-        || target.as_elem_id().is_some()
         || (target.as_func_id().is_some() && !is_target_user_ctor)
         || (target.as_class_id().is_some() && !is_target_user_ctor)
         || target.as_arr_id().is_some()

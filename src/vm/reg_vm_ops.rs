@@ -15,7 +15,7 @@ pub(crate) struct FrameExec<'a> {
     pub call_args: &'a [JsWord],
     pub open_upvals: &'a mut Vec<(u8, u32)>,
     pub pc: &'a mut usize,
-    pub try_stack: &'a mut Vec<usize>,
+    pub try_stack: &'a mut Vec<(usize, bool)>,
 }
 
 impl RegVm {
@@ -232,6 +232,59 @@ impl RegVm {
         self.alloc_str(s)
     }
 
+    fn exec_super_call_op(
+        &mut self,
+        fx: &mut FrameExec<'_>,
+        dst: usize,
+        args: &[JsWord],
+        doc: Option<&mut Document>,
+    ) -> Result<(), JsTrap> {
+        let owner_cid = self
+            .proto_owner_class
+            .get(&fx.proto_id)
+            .copied()
+            .or(fx.code.owner_class)
+            .ok_or_else(|| JsTrap::TypeError("super() outside class".to_string()))?;
+        let this_val = fx.regs.first().copied().unwrap_or(JsWord::UNDEFINED);
+        if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
+        let super_this = self.call_super_ctor(owner_cid, this_val, args, doc)?;
+        if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
+        set_r(fx.regs, 0, super_this);
+        if super_this != this_val {
+            for &(reg, uid) in fx.open_upvals.iter() {
+                if reg == 0 {
+                    if let Some(slot) = self.upvals.get_mut(uid as usize) {
+                        *slot = super_this;
+                    }
+                }
+            }
+        }
+        set_r(fx.regs, dst, super_this);
+        Ok(())
+    }
+
+    fn exec_super_method_op(
+        &mut self,
+        fx: &mut FrameExec<'_>,
+        dst: usize,
+        sym: SymId,
+        args: &[JsWord],
+        doc: Option<&mut Document>,
+    ) -> Result<(), JsTrap> {
+        let owner_cid = self
+            .proto_owner_class
+            .get(&fx.proto_id)
+            .copied()
+            .or(fx.code.owner_class)
+            .ok_or_else(|| JsTrap::TypeError("super outside class".to_string()))?;
+        let this_val = fx.regs.first().copied().unwrap_or(JsWord::UNDEFINED);
+        if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
+        let out = self.call_super_method(owner_cid, sym, this_val, args, doc)?;
+        if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
+        set_r(fx.regs, dst, out);
+        Ok(())
+    }
+
     pub(crate) fn exec_slow_op(
         &mut self,
         inst: Inst,
@@ -377,7 +430,7 @@ impl RegVm {
                 set_r(fx.regs, a, JsWord::from_bool(res));
             }
             RegOp::InOp => {
-                let found = self.eval_in_op(rb, rc)?;
+                let found = self.eval_in_op(rb, rc, doc)?;
                 set_r(fx.regs, a, JsWord::from_bool(found));
             }
             RegOp::Neg => {
@@ -487,48 +540,30 @@ impl RegVm {
                 set_r(fx.regs, a, out);
             }
             RegOp::SuperCall => {
-                let owner_cid = self
-                    .proto_owner_class
-                    .get(&fx.proto_id)
-                    .copied()
-                    .or(fx.code.owner_class)
-                    .ok_or_else(|| JsTrap::TypeError("super() outside class".to_string()))?;
                 let mut args = Vec::with_capacity(c);
                 for i in 0..c { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
-                let this_val = fx.regs.first().copied().unwrap_or(JsWord::UNDEFINED);
-                if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
-                let super_this = self.call_super_ctor(owner_cid, this_val, &args, doc)?;
-                if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
-                set_r(fx.regs, 0, super_this);
-                if super_this != this_val {
-                    for &(reg, uid) in fx.open_upvals.iter() {
-                        if reg == 0 {
-                            if let Some(slot) = self.upvals.get_mut(uid as usize) {
-                                *slot = super_this;
-                            }
-                        }
-                    }
-                }
-                set_r(fx.regs, a, super_this);
+                self.exec_super_call_op(fx, a, &args, doc)?;
             }
             RegOp::SuperMethod => {
-                let owner_cid = self
-                    .proto_owner_class
-                    .get(&fx.proto_id)
-                    .copied()
-                    .or(fx.code.owner_class)
-                    .ok_or_else(|| JsTrap::TypeError("super outside class".to_string()))?;
                 let site = fx.code.call_sites.get(c).copied().ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
                 let mut args = Vec::with_capacity(usize::from(site.argc));
                 for i in 0..usize::from(site.argc) { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
-                let this_val = fx.regs.first().copied().unwrap_or(JsWord::UNDEFINED);
-                if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
-                let out = self.call_super_method(owner_cid, site.sym, this_val, &args, doc)?;
-                if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
-                set_r(fx.regs, a, out);
+                self.exec_super_method_op(fx, a, site.sym, &args, doc)?;
             }
-            RegOp::TryPush => fx.try_stack.push(((*fx.pc as i32) + inst.sbx()) as usize),
-            RegOp::TryPop => { let _ = fx.try_stack.pop(); }
+            RegOp::TryPush => {
+                let is_catch = a != 0;
+                fx.try_stack.push((((*fx.pc as i32) + inst.sbx()) as usize, is_catch));
+                if is_catch {
+                    self.catch_depth = self.catch_depth.saturating_add(1);
+                }
+            }
+            RegOp::TryPop => {
+                if let Some((_, is_catch)) = fx.try_stack.pop() {
+                    if is_catch {
+                        self.catch_depth = self.catch_depth.saturating_sub(1);
+                    }
+                }
+            }
             RegOp::Throw => {
                 let exc = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
                 self.last_exc = exc;
@@ -606,23 +641,13 @@ impl RegVm {
             RegOp::SuperMethodWide => {
                 let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
                 *fx.pc = fx.pc.saturating_add(1);
-                let owner_cid = self
-                    .proto_owner_class
-                    .get(&fx.proto_id)
-                    .copied()
-                    .or(fx.code.owner_class)
-                    .ok_or_else(|| JsTrap::TypeError("super outside class".to_string()))?;
                 let site = fx.code.call_sites.get(site_idx).copied()
                     .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
                 let mut args = Vec::with_capacity(usize::from(site.argc));
                 for i in 0..usize::from(site.argc) {
                     args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED));
                 }
-                let this_val = fx.regs.first().copied().unwrap_or(JsWord::UNDEFINED);
-                if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
-                let out = self.call_super_method(owner_cid, site.sym, this_val, &args, doc)?;
-                if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
-                set_r(fx.regs, a, out);
+                self.exec_super_method_op(fx, a, site.sym, &args, doc)?;
             }
             RegOp::LoadArgs => {
                 let arr = self.alloc_arr(fx.call_args.to_vec())?;
@@ -661,7 +686,7 @@ impl RegVm {
                 set_r(fx.regs, a, iter);
             }
             RegOp::IterStep => {
-                let has_next = self.eval_iter_step(rb, rc, doc)?;
+                let has_next = self.eval_iter_step(rb, rc, doc).map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
                 set_r(fx.regs, a, JsWord::from_bool(has_next));
             }
             RegOp::IterVal => set_r(fx.regs, a, self.iter_cur_val),
@@ -703,6 +728,18 @@ impl RegVm {
                 let out = self.new_call(rb, &args, doc)?;
                 if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
                 set_r(fx.regs, a, out);
+            }
+            RegOp::SuperCallSpread => {
+                let args = rb.as_arr_id().and_then(|aid| self.arrays.get(aid as usize).cloned()).unwrap_or_default();
+                self.exec_super_call_op(fx, a, &args, doc)?;
+            }
+            RegOp::SuperMethodSpread => {
+                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let site = fx.code.call_sites.get(site_idx).copied()
+                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
+                let args = rb.as_arr_id().and_then(|aid| self.arrays.get(aid as usize).cloned()).unwrap_or_default();
+                self.exec_super_method_op(fx, a, site.sym, &args, doc)?;
             }
             RegOp::DefineClassMethod => {
                 let pid = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0);
@@ -761,7 +798,7 @@ impl RegVm {
         code: &crate::reg_bytecode::RegProtoCode,
         cur_pc: usize,
     ) -> JsTrap {
-        if target != JsWord::UNDEFINED {
+        if !target.is_nullish() {
             return trap;
         }
         let JsTrap::TypeError(mut msg) = trap else {
@@ -1029,6 +1066,17 @@ impl RegVm {
         }
         let lhs = cur_lhs;
         if let Some(eid) = lhs.as_elem_id() {
+            if let Some(pw) = self
+                .syms
+                .get(SENTINEL_PROTO)
+                .and_then(|ps| self.get_elem_expando(eid, ps))
+            {
+                if let Some(target_pid) = self.get_user_fn_proto_oid_ro(rhs) {
+                    if pw.as_obj_id() == Some(target_pid) || self.proto_chain_matches(pw, target_pid) {
+                        return true;
+                    }
+                }
+            }
             if let Some(ce_ctor) = self.ce_ctor_for_elem(eid, doc) {
                 if ce_ctor == rhs {
                     return true;
@@ -1054,7 +1102,7 @@ impl RegVm {
                     return true;
                 }
             }
-            if crate::reg_intrinsics::reg_webapi::webapi_instanceof(self, lhs, target_cid) {
+            if crate::reg_intrinsics::reg_webapi::webapi_instanceof(self, lhs, target_cid, doc) {
                 return true;
             }
             return self.class_chain_matches(lhs, target_cid);
@@ -1128,35 +1176,112 @@ impl RegVm {
         oid: u32,
         key: &str,
         key_w: JsWord,
+        mut doc: Option<&mut Document>,
         depth: usize,
     ) -> Result<bool, JsTrap> {
         use crate::reg_vm_ic::ProxyTrapLookup;
-        match self.resolve_proxy_trap(oid, "has", Some((key, false)), None, depth)? {
+        match self.resolve_proxy_trap(oid, "has", Some((key, false)), doc.as_deref_mut(), depth)? {
             ProxyTrapLookup::NotProxy => Ok(false),
             ProxyTrapLookup::Trap { target, handler, trap } => {
-                let res = self.call_word(trap, handler, &[target, key_w], None)?;
+                let res = self.call_word(trap, handler, &[target, key_w], doc)?;
                 Ok(self.is_truthy(res))
             }
             ProxyTrapLookup::Forward(target) => {
                 if let Some(t_oid) = target.as_obj_id() {
                     if self.proxy_targets.contains_key(&t_oid) {
-                        return self.proxy_has_prop_depth(t_oid, key, key_w, depth.saturating_add(1));
+                        return self.proxy_has_prop_depth(t_oid, key, key_w, doc, depth.saturating_add(1));
                     }
                 }
-                self.eval_in_op(key_w, target)
+                self.eval_in_op(key_w, target, doc)
             }
         }
     }
 
-    pub(crate) fn eval_in_op(&mut self, key_w: JsWord, obj_w: JsWord) -> Result<bool, JsTrap> {
-        let key = self.format_word(key_w);
-        if key != "constructor" || obj_w.as_host() == Some(HostBuiltin::Window) {
-            self.check_prop_read_guard(obj_w, &key)?;
+    fn obj_chain_has_prop(
+        &mut self,
+        oid: u32,
+        key: &str,
+        key_w: JsWord,
+        sym: SymId,
+        mut doc: Option<&mut Document>,
+    ) -> Result<bool, JsTrap> {
+        use crate::constants::vm_sentinels::{PREFIX_GET, PREFIX_SET};
+        let proto_sym = self.syms.get(SENTINEL_PROTO);
+        let gsym = self.syms.get(&format!("{PREFIX_GET}{key}"));
+        let ssym = self.syms.get(&format!("{PREFIX_SET}{key}"));
+        let acc_empty = self.accessors.is_empty();
+        let mut cur_oid = Some(oid);
+        let mut null_proto = false;
+        for _ in 0..16 {
+            let Some(id) = cur_oid else { break; };
+            if !self.proxy_targets.is_empty() && self.proxy_targets.contains_key(&id) {
+                return self.proxy_has_prop_depth(id, key, key_w, doc.as_deref_mut(), 0);
+            }
+            if let Some(ps) = proto_sym {
+                if self.objects.get(id as usize).is_some_and(|o| {
+                    self.shapes.lookup(o.shape, ps).and_then(|sl| o.slots.get(usize::from(sl)).copied())
+                        == Some(JsWord::NULL)
+                }) {
+                    null_proto = true;
+                }
+            }
+            if !acc_empty && self.get_accessor(id, sym).is_some() {
+                return Ok(true);
+            }
+            let (has_own, cid, is_sealed, next_proto) = match self.objects.get(id as usize) {
+                Some(o) => (
+                    self.shapes.lookup(o.shape, sym).is_some(),
+                    o.class_id,
+                    o.sealed_proto,
+                    o.proto,
+                ),
+                None => break,
+            };
+            if has_own {
+                return Ok(true);
+            }
+            if let Some(c) = cid {
+                if (key == "constructor" && next_proto.is_none())
+                    || self.lookup_class_method(c, sym).is_some()
+                    || gsym.is_some_and(|s| self.lookup_class_method(c, s).is_some())
+                    || ssym.is_some_and(|s| self.lookup_class_method(c, s).is_some())
+                {
+                    return Ok(true);
+                }
+            }
+            if self.user_proto_method_pid(id, sym).is_some()
+                || gsym.is_some_and(|s| self.user_proto_method_pid(id, s).is_some())
+                || ssym.is_some_and(|s| self.user_proto_method_pid(id, s).is_some())
+            {
+                return Ok(true);
+            }
+            if is_sealed && self.get_builtin_proto_method_mut(id, key)?.is_some() {
+                return Ok(true);
+            }
+            cur_oid = next_proto;
         }
+        if !null_proto
+            && (key == "constructor"
+                || crate::reg_intrinsics_std::is_object_proto_method(key)
+                || key == "toLocaleString")
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn eval_in_op(
+        &mut self,
+        key_w: JsWord,
+        obj_w: JsWord,
+        mut doc: Option<&mut Document>,
+    ) -> Result<bool, JsTrap> {
+        let key = self.format_word(key_w);
+        self.check_prop_read_guard(obj_w, &key)?;
         if !self.proxy_targets.is_empty() {
             if let Some(oid) = obj_w.as_obj_id() {
                 if self.proxy_targets.contains_key(&oid) {
-                    return self.proxy_has_prop_depth(oid, &key, key_w, 0);
+                    return self.proxy_has_prop_depth(oid, &key, key_w, doc, 0);
                 }
             }
         }
@@ -1176,56 +1301,78 @@ impl RegVm {
             }
         }
         if let Some(cid) = obj_w.as_class_id() {
+            use crate::constants::vm_sentinels::{PREFIX_GET, PREFIX_SET};
             let sym = self.syms.intern(&key);
             if self.lookup_class_static_prop(cid, sym).is_some() {
                 return Ok(true);
             }
-        }
-        if let Some(oid) = obj_w.as_obj_id().or_else(|| self.get_callable_props_oid(obj_w)) {
-            let sym = self.syms.intern(&key);
-            let proto_sym = self.syms.get(SENTINEL_PROTO);
-            let mut cur_oid = Some(oid);
-            let mut null_proto = false;
-            for _ in 0..16 {
-                let Some(id) = cur_oid else { break; };
-                if let Some(ps) = proto_sym {
-                    if self.objects.get(id as usize).is_some_and(|o| {
-                        self.shapes.lookup(o.shape, ps).and_then(|sl| o.slots.get(usize::from(sl)).copied())
-                            == Some(JsWord::NULL)
-                    }) {
-                        null_proto = true;
-                    }
-                }
-                let (has_own, cid, is_sealed, next_proto) = match self.objects.get(id as usize) {
-                    Some(o) => (
-                        self.shapes.lookup(o.shape, sym).is_some(),
-                        o.class_id,
-                        o.sealed_proto,
-                        o.proto,
-                    ),
-                    None => break,
-                };
-                if has_own {
-                    return Ok(true);
-                }
-                if let Some(c) = cid {
-                    if (key == "constructor" && next_proto.is_none()) || self.lookup_class_method(c, sym).is_some() {
-                        return Ok(true);
-                    }
-                }
-                if is_sealed && self.get_builtin_proto_method_mut(id, &key)?.is_some() {
-                    return Ok(true);
-                }
-                cur_oid = next_proto;
-            }
-            if !null_proto
-                && (key == "constructor"
-                    || crate::reg_intrinsics_std::is_object_proto_method(&key)
-                    || key == "toLocaleString")
+            let gsym = self.syms.get(&format!("{PREFIX_GET}{key}"));
+            let ssym = self.syms.get(&format!("{PREFIX_SET}{key}"));
+            if gsym.is_some_and(|s| self.lookup_class_static_prop(cid, s).is_some())
+                || ssym.is_some_and(|s| self.lookup_class_static_prop(cid, s).is_some())
             {
                 return Ok(true);
             }
-            return Ok(false);
+            if !self.accessors.is_empty() {
+                let mut cur = Some(obj_w);
+                for _ in 0..64 {
+                    let Some(w) = cur else { break; };
+                    if let Some(oid) = self.get_callable_props_oid(w) {
+                        if self.get_accessor(oid, sym).is_some() {
+                            return Ok(true);
+                        }
+                    }
+                    let Some(c) = w.as_class_id() else { break; };
+                    cur = self.resolve_parent_word(c).map(|pw| self.unwrap_bound_target_ro(pw));
+                }
+            }
+        }
+        if let Some(eid) = obj_w.as_elem_id() {
+            let sym = self.syms.intern(&key);
+            if self.get_elem_expando(eid, sym).is_some() {
+                return Ok(true);
+            }
+            if let Some(exp_oid) = self.elem_expandos.get(&eid).copied() {
+                if self.obj_chain_has_prop(exp_oid, &key, key_w, sym, doc.as_deref_mut())? {
+                    return Ok(true);
+                }
+            }
+            if let Some(ce_ctor) = self.ce_ctor_for_elem(eid, doc.as_deref()) {
+                if let Some(poid) = self.get_user_fn_proto_oid_ro(ce_ctor) {
+                    if self.obj_chain_has_prop(poid, &key, key_w, sym, doc.as_deref_mut())? {
+                        return Ok(true);
+                    }
+                }
+                if let Some(cid) = ce_ctor.as_class_id() {
+                    if self.lookup_class_method(cid, sym).is_some() {
+                        return Ok(true);
+                    }
+                    let gsym = self.syms.intern(&format!("{}{key}", crate::constants::vm_sentinels::PREFIX_GET));
+                    let ssym = self.syms.intern(&format!("{}{key}", crate::constants::vm_sentinels::PREFIX_SET));
+                    if self.lookup_class_method(cid, gsym).is_some() || self.lookup_class_method(cid, ssym).is_some() {
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(matches!(
+                key.as_str(),
+                "tagName" | "nodeType" | "nodeName" | "className" | "id" | "children" | "childNodes"
+                    | "firstChild" | "lastChild" | "parentNode" | "parentElement" | "nextSibling"
+                    | "previousSibling" | "ownerDocument" | "shadowRoot" | "attachShadow"
+                    | "setAttribute" | "getAttribute" | "removeAttribute" | "hasAttribute"
+                    | "addEventListener" | "removeEventListener" | "dispatchEvent"
+                    | "querySelector" | "querySelectorAll" | "appendChild" | "removeChild"
+                    | "insertBefore" | "replaceChild" | "cloneNode" | "contains" | "matches"
+                    | "closest" | "style" | "classList" | "dataset" | "innerHTML" | "outerHTML"
+                    | "textContent" | "isConnected" | "slot" | "assignedSlot" | "focus" | "blur"
+                    | "click" | "getBoundingClientRect" | "animate" | "scrollIntoView"
+                    | "attributes" | "getAttributeNames" | "toggleAttribute"
+                    | "hasOwnProperty" | "toString" | "valueOf"
+            ));
+        }
+        if let Some(oid) = obj_w.as_obj_id().or_else(|| self.get_callable_props_oid(obj_w)) {
+            let sym = self.syms.intern(&key);
+            return self.obj_chain_has_prop(oid, &key, key_w, sym, doc);
         }
         Ok(false)
     }

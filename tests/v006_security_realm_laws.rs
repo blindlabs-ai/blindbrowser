@@ -105,8 +105,10 @@ fn true_prototype_pollution_dunder_proto_and_json_attacks_remain_blocked() {
         "HTMLElement.prototype.__proto__ = {};",
         "Object.constructor = 1;",
         "window.constructor = 1;",
-        "const o = {}; o.constructor;",
-        "const o = {}; const k = 'constructor'; o[k];",
+        "const o = {}; o.constructor.prototype.pwn = 1;",
+        "const o = {}; const k = 'constructor'; o[k]['prototype']['pwn'] = 1;",
+        "const o = {}; o.constructor.defineProperty(Object.prototype, 'pwn', { value: 1 });",
+        "const o = {}; o.__proto__.pwn = 1;",
         "'__proto__' in window;",
         "'constructor' in window;",
         "JSON.parse('{\"__proto__\":{\"pwn\":1}}');",
@@ -130,6 +132,7 @@ fn wx_dynamic_code_and_ssrf_egress_boundaries_remain_fail_closed() {
         "Function('return 1')();",
         "new Function('a', 'return a')(1);",
         "(function(){}).constructor('return 42')();",
+        "const o = {}; o.constructor.constructor('return 1')();",
         "setTimeout('1 + 1', 0);",
     ] {
         let res = vm.eval_ts(wx_attack);

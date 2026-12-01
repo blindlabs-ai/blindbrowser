@@ -56,7 +56,15 @@ fn find_color_token(low: &str) -> Option<crate::css_layout::ColorRgba> {
     None
 }
 
-pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u32, env: &MediaEnv) {
+pub(crate) fn apply_decl_v2(
+    st: &mut StyleV2,
+    k: &str,
+    raw: &str,
+    pw: u32,
+    ph: u32,
+    parent_fs: u32,
+    env: &MediaEnv,
+) {
     let low = raw.trim().to_ascii_lowercase();
     let px_w = |v: &str| eval_length_px(v, pw, st.font_size, env).map(|n| n.max(0) as u32);
     let px_h = |v: &str| eval_length_px(v, ph, st.font_size, env).map(|n| n.max(0) as u32);
@@ -254,13 +262,28 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
             if let Some(c) = find_color_token(&low) { st.border_color = Some(c); }
         }
         "border-radius" => if let Some(r) = px_w(&low) { st.border_radius = r; },
-        "font-size" => if let Some(fs) = px_w(&low) {
-            st.font_size = fs.max(8);
-            st.line_height = match st.line_height_mult {
-                Some(m) => (st.font_size.saturating_mul(u32::from(m)).saturating_add(50) / 100).max(st.font_size),
-                None => ((st.font_size as f32 * 1.32).round() as u32).max(st.font_size.saturating_add(4)),
+        "font-size" => {
+            let fs_opt = match low.as_str() {
+                "inherit" => Some(parent_fs),
+                "smaller" => Some(parent_fs.saturating_mul(5) / 6),
+                "larger" => Some(parent_fs.saturating_mul(6) / 5),
+                "xx-small" => Some(9),
+                "x-small" => Some(10),
+                "small" => Some(13),
+                "medium" => Some(16),
+                "large" => Some(18),
+                "x-large" => Some(24),
+                "xx-large" => Some(32),
+                _ => eval_length_px(&low, parent_fs, parent_fs, env).map(|n| n.max(0) as u32),
             };
-        },
+            if let Some(fs) = fs_opt {
+                st.font_size = fs.max(8);
+                st.line_height = match st.line_height_mult {
+                    Some(m) => (st.font_size.saturating_mul(u32::from(m)).saturating_add(50) / 100).max(st.font_size),
+                    None => ((st.font_size as f32 * 1.32).round() as u32).max(st.font_size.saturating_add(4)),
+                };
+            }
+        }
         "line-height" => {
             if let Ok(mult) = low.parse::<f32>() {
                 if mult <= 4.0 {
@@ -270,7 +293,7 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
                     st.line_height_mult = None;
                     st.line_height = (mult.round() as u32).max(st.font_size);
                 }
-            } else if let Some(lh) = px_w(&low) {
+            } else if let Some(lh) = eval_length_px(&low, st.font_size, st.font_size, env).map(|n| n.max(0) as u32) {
                 st.line_height_mult = None;
                 st.line_height = lh.max(st.font_size);
             }

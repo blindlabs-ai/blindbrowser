@@ -107,7 +107,8 @@ fn hidden_class_inline_cache_hits_and_blocks_prototype_pollution() {
     assert!(hits > misses, "IC hits must dominate misses");
     assert_ne!(out.as_int(), Some(0));
     assert_eq!(vm.eval_ts("const o = {}; o.__proto__ = 1;"), Err(JsTrap::PrototypePollutionBlocked));
-    assert_eq!(vm.eval_ts("const o = {}; const k = 'constructor'; o[k];"), Err(JsTrap::PrototypePollutionBlocked));
+    assert_eq!(vm.eval_ts("const o = {}; const k = 'constructor'; o[k]['prototype']['pwn'] = 1;"), Err(JsTrap::PrototypePollutionBlocked));
+    assert_eq!(vm.eval_ts("const o = {}; const k = 'constructor'; o[k][k]('return 1')();"), Err(JsTrap::DynamicCodeForbidden));
     assert_eq!(vm.eval_ts("JSON.parse('{\"__proto__\": 1}')"), Err(JsTrap::PrototypePollutionBlocked));
 }
 

@@ -27,15 +27,18 @@ pub(super) fn try_invoke_ce_method(
         }
     }
     let mut cur = vm.resolve_proto_prop_mut(ctor)?.and_then(|w| w.as_obj_id());
-    for _ in 0..8 {
+    for _ in 0..32 {
         let Some(oid) = cur else { break };
         let Some(o) = vm.objects.get(oid as usize) else { break };
-        if o.sealed_proto {
+        if o.proto_tier == crate::nanbox::ProtoTier::PrimordialCore {
             break;
         }
         let next_proto = o.proto;
         if let Some(m) = vm.get_obj_prop_by_name(oid, name) {
-            if m.as_func_id().is_some() {
+            let is_tearoff = m.as_nat_id().is_some_and(|nid| {
+                matches!(vm.native_fns.get(nid as usize), Some(crate::reg_vm::NativeFn::ProtoTearOff { .. }))
+            });
+            if !is_tearoff && is_callable_word(m) {
                 return Ok(Some(vm.call_word(m, recv, args, Some(doc))?));
             }
         }
@@ -44,7 +47,7 @@ pub(super) fn try_invoke_ce_method(
     Ok(None)
 }
 
-pub(super) fn flush_ce_reactions(vm: &mut RegVm, doc: &mut Document) -> Result<usize, JsTrap> {
+pub(crate) fn flush_ce_reactions(vm: &mut RegVm, doc: &mut Document) -> Result<usize, JsTrap> {
     let mut total: usize = 0;
     for _ in 0..32 {
         let events = doc.custom_elements.take_events();
@@ -60,13 +63,7 @@ pub(super) fn flush_ce_reactions(vm: &mut RegVm, doc: &mut Document) -> Result<u
             match ev.kind {
                 crate::html_dom::dom_shadow::CustomElementEventKind::Upgraded => {
                     total = total.saturating_add(1);
-                    if let Some(cid) = ctor.as_class_id() {
-                        if let Some(ctor_pid) = vm.classes.get(cid as usize).and_then(|c| c.ctor_proto) {
-                            let _ = vm.exec_class_frame(ctor_pid, elem_w, &[], Some(doc))?;
-                        }
-                    } else if is_callable_word(ctor) {
-                        let _ = vm.call_word(ctor, elem_w, &[], Some(doc))?;
-                    }
+                    let _ = vm.construct_custom_element(ctor, elem_w, doc)?;
                     if let Some(obs_attrs) = doc.custom_elements.get(&ev.tag).map(|d| d.observed_attrs.clone()) {
                         for attr_name in obs_attrs {
                             if let Some(cur_val) = doc.get_attr(ev.node_id, &attr_name).map(str::to_string) {

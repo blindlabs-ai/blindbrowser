@@ -143,6 +143,13 @@ impl EventLoopTick {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptFault {
+    pub script_index: usize,
+    pub src: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingFetchReq {
     pub id: u64,
     pub url: String,

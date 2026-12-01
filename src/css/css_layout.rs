@@ -119,6 +119,12 @@ pub fn compute_layout(
         combined_css.push('\n');
     }
     combined_css.push_str(stylesheet);
+    for s in doc.doc_adopted_stylesheets() {
+        if !combined_css.is_empty() && !combined_css.ends_with('\n') {
+            combined_css.push('\n');
+        }
+        combined_css.push_str(s);
+    }
     let rules = parse_stylesheet(&combined_css);
 
     let mut scene = LayoutScene {

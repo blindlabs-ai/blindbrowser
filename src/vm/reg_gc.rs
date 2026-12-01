@@ -13,16 +13,12 @@ const M_NAT: usize = 8; const M_STR: usize = 9; const M_UPV: usize = 10; const M
 #[derive(Clone, Copy, Debug)]
 enum GcRef { Word(JsWord), Obj(u32), Prom(u32), Upval(u32), Str(u32), Comb(u32) }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GcFrameSlot {
-    pub(crate) regs: [JsWord; 256],
+    pub(crate) regs: Vec<JsWord>,
     pub(crate) args: Vec<JsWord>,
     pub(crate) upvals: Vec<u32>,
     pub(crate) open_upvals: Vec<(u8, u32)>,
-}
-
-impl Default for GcFrameSlot {
-    fn default() -> Self { Self { regs: [JsWord::UNDEFINED; 256], args: Vec::new(), upvals: Vec::new(), open_upvals: Vec::new() } }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -121,22 +117,25 @@ impl RegVm {
             || (hooks && matches!(op_u8, 4 | 5 | 41..=46 | 66..=68 | 74..=75))
     }
 
+    #[inline(never)]
     pub(crate) fn push_gc_frame(&mut self, regs: &[JsWord; 256], args: &[JsWord], upvals: &[u32], open_upvals: &[(u8, u32)]) {
         let mut slot = self.gc.frame_pool.pop().unwrap_or_default();
-        slot.regs.copy_from_slice(regs);
+        slot.regs.clear(); slot.regs.extend_from_slice(regs);
         slot.args.clear(); slot.args.extend_from_slice(args);
         slot.upvals.clear(); slot.upvals.extend_from_slice(upvals);
         slot.open_upvals.clear(); slot.open_upvals.extend_from_slice(open_upvals);
         self.gc.frames.push(slot);
     }
 
+    #[inline(never)]
     pub(crate) fn pop_gc_frame(&mut self) {
         if let Some(mut slot) = self.gc.frames.pop() {
-            slot.args.clear(); slot.upvals.clear(); slot.open_upvals.clear();
+            slot.regs.clear(); slot.args.clear(); slot.upvals.clear(); slot.open_upvals.clear();
             self.gc.frame_pool.push(slot);
         }
     }
 
+    #[inline(never)]
     pub(crate) fn maybe_collect_garbage_in_frame(&mut self, regs: &[JsWord; 256], args: &[JsWord], upvals: &[u32], open_upvals: &[(u8, u32)]) {
         let max_heap = self.policy.max_heap_objects;
         if max_heap == 0 || self.heap_len() < self.gc.effective_threshold(max_heap) { return; }

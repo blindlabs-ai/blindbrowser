@@ -1,5 +1,7 @@
 //! K3 CSS3 stacking contexts, shadow <style> scoping, overflow clipping, sticky & aspect-ratio.
 
+use std::collections::HashSet;
+
 use crate::css_cascade::{parse_stylesheet_v2, CssRuleV2, MediaEnv, PositionV2, StyleV2};
 use crate::css_layout::{rect_intersect, HitRegion, PaintCmd, RectU32};
 use crate::css_text::{clip_text_to_width, text_width_px, truncate_text_ellipsis};
@@ -137,13 +139,52 @@ fn collect_scoped_style_walk(
     }
 }
 
-pub(crate) fn collect_scoped_rules(
-    doc: &Document,
-    scope_id: NodeId,
-    env: &MediaEnv,
-) -> Vec<CssRuleV2> {
+pub(crate) fn collect_scoped_style_owners(doc: &Document) -> HashSet<NodeId> {
+    let mut owners = HashSet::new();
+    for (sr_id, _) in &doc.shadow_styles {
+        owners.insert(*sr_id);
+    }
+    for (sr_id, sheets) in &doc.shadow_adopted_stylesheets {
+        if !sheets.is_empty() {
+            owners.insert(*sr_id);
+        }
+    }
+    for node in &doc.nodes {
+        let NodeKind::Element(el) = &node.kind else { continue };
+        if el.tag != "style" || doc.is_in_inert_template(node.id) {
+            continue;
+        }
+        let is_scoped = doc.get_attr(node.id, "scoped").is_some();
+        let mut cur = node.parent;
+        let mut hops: usize = 0;
+        while let Some(pid) = cur {
+            if hops >= MAX_DOM_DEPTH {
+                break;
+            }
+            if is_shadow_boundary(doc, pid)
+                || doc.element(pid).is_some_and(|e| e.tag.contains('-'))
+            {
+                owners.insert(pid);
+                break;
+            }
+            if doc.is_template_fragment(pid)
+                || doc.element(pid).is_some_and(|e| e.tag == "template")
+            {
+                break;
+            }
+            if is_scoped {
+                owners.insert(pid);
+            }
+            cur = doc.node(pid).and_then(|n| n.parent);
+            hops = hops.saturating_add(1);
+        }
+    }
+    owners
+}
+
+pub(crate) fn collect_scoped_css(doc: &Document, scope_id: NodeId) -> String {
     if doc.node(scope_id).is_none() {
-        return Vec::new();
+        return String::new();
     }
     let is_shadow = is_shadow_boundary(doc, scope_id);
     let is_custom = doc.element(scope_id).is_some_and(|e| e.tag.contains('-'));
@@ -155,6 +196,19 @@ pub(crate) fn collect_scoped_rules(
         }
     }
     collect_scoped_style_walk(doc, scope_id, is_shadow || is_custom, 0, &mut css);
+    for raw_css in doc.shadow_adopted_stylesheets(scope_id) {
+        css.push_str(raw_css);
+        css.push('\n');
+    }
+    css
+}
+
+pub(crate) fn collect_scoped_rules(
+    doc: &Document,
+    scope_id: NodeId,
+    env: &MediaEnv,
+) -> Vec<CssRuleV2> {
+    let css = collect_scoped_css(doc, scope_id);
     if css.trim().is_empty() {
         Vec::new()
     } else {

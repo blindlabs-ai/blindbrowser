@@ -383,7 +383,17 @@ pub(crate) fn compute_style_v2_full_indexed(
         }
     }
     for d in &ordered {
-        if !d.prop.starts_with("--") {
+        if d.prop == "font-size" {
+            let val: Cow<'_, str> = if d.val.contains("var(") {
+                Cow::Owned(resolve_var_expr(&d.val, &st.custom_vars, 0))
+            } else {
+                Cow::Borrowed(d.val.as_str())
+            };
+            apply_decl_v2(&mut st, &d.prop, &val, pw, ph, parent.font_size, env);
+        }
+    }
+    for d in &ordered {
+        if !d.prop.starts_with("--") && d.prop != "font-size" {
             if d.important {
                 if matches!(d.prop.as_str(), "color" | "-webkit-text-fill-color") {
                     st.has_important_color = true;
@@ -396,13 +406,10 @@ pub(crate) fn compute_style_v2_full_indexed(
             } else {
                 Cow::Borrowed(d.val.as_str())
             };
-            apply_decl_v2(&mut st, &d.prop, &val, pw, ph, env);
+            apply_decl_v2(&mut st, &d.prop, &val, pw, ph, parent.font_size, env);
         }
     }
-    if doc.get_attr(id, "hidden").is_some()
-        || doc.is_in_inert_template(id)
-        || (st.width == Some(1) && st.height == Some(1))
-    {
+    if doc.is_in_inert_template(id) || (st.width == Some(1) && st.height == Some(1)) {
         st.display = DisplayV2::None;
     }
     st
@@ -419,16 +426,13 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
     if matches!(tag, "pre" | "code" | "kbd" | "samp") {
         st.font_mono = true;
     }
-    if doc.get_attr(id, "hidden").is_some() || doc.is_in_inert_template(id) {
-        st.display = DisplayV2::None;
-        return st;
-    }
+    let ua_hidden = doc.get_attr(id, "hidden").is_some() || doc.is_in_inert_template(id);
     if NON_VISUAL_HTML_TAGS.contains(&tag) {
         st.display = DisplayV2::None;
         return st;
     }
     if INLINE_HTML_TAGS.contains(&tag) {
-        st.display = DisplayV2::Inline;
+        st.display = if ua_hidden { DisplayV2::None } else { DisplayV2::Inline };
         return st;
     }
     match tag {
@@ -471,6 +475,9 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
             st.border_color = Some(ColorRgba { r: 148, g: 163, b: 184, a: 255 });
         }
         _ => {}
+    }
+    if ua_hidden {
+        st.display = DisplayV2::None;
     }
     st
 }

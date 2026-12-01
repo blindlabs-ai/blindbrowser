@@ -7,7 +7,7 @@ use crate::nanbox::{HostBuiltin, JsWord, SymId};
 use crate::reg_intrinsics::reg_storage::get_document_cookie_str;
 use crate::reg_intrinsics::reg_webapi::{
     format_webapi_obj, get_class_singleton_prop, get_typed_array_index, is_singleton_class,
-    make_dom_token_list, make_or_get_css_style, make_or_get_current_script_stub,
+    make_dom_token_list, make_named_node_map, make_or_get_css_style, make_or_get_current_script_stub,
     make_or_get_dom_implementation, make_or_get_dom_string_map, make_or_get_font_face_set,
     node_type_const, set_typed_array_index, webapi_u8a_ctor_prop, webapi_u8a_prop,
 };
@@ -77,7 +77,7 @@ impl RegVm {
                     return Ok(self.alloc_str("zerorun-v2".to_string()));
                 }
                 HostBuiltin::Window => {
-                    if name == "eval" {
+                    if name == "eval" || name == "import" {
                         return Err(JsTrap::DynamicCodeForbidden);
                     }
                     if name.starts_with(SENTINEL_CHAR) {
@@ -148,7 +148,7 @@ impl RegVm {
                         "implementation" => return make_or_get_dom_implementation(self),
                         "defaultView" => return Ok(JsWord::from_host(HostBuiltin::Window)),
                         "location" => return Ok(JsWord::from_host(HostBuiltin::Location)),
-                        "readyState" => return Ok(self.alloc_str("complete".to_string())),
+                        "readyState" => return Ok(self.alloc_str(self.doc_ready_state.to_string())),
                         "visibilityState" => return Ok(self.alloc_str("visible".to_string())),
                         "hidden" | "prerendering" => return Ok(JsWord::FALSE),
                         "fullscreenElement" => return Ok(JsWord::NULL),
@@ -160,6 +160,17 @@ impl RegVm {
                         }
                         "scripts" | "styleSheets" | "anchors" | "links" | "embeds"
                         | "plugins" => return self.alloc_arr(Vec::new()),
+                        "adoptedStyleSheets" => {
+                            if let Some(w) = self
+                                .syms
+                                .get(crate::reg_intrinsics::reg_webapi::KEY_DOC_ADOPTED_SHEETS)
+                                .and_then(|s| self.globals.get(&s))
+                                .copied()
+                            {
+                                return Ok(w);
+                            }
+                            return self.alloc_arr(Vec::new());
+                        }
                         "doctype" => return Ok(JsWord::NULL),
                         "compatMode" => return Ok(self.alloc_str("CSS1Compat".to_string())),
                         "characterSet" | "charset" | "inputEncoding" => {
@@ -255,6 +266,17 @@ impl RegVm {
                 "classList" => return make_dom_token_list(self, eid, doc),
                 "dataset" => return make_or_get_dom_string_map(self, eid, doc),
                 "style" => return make_or_get_css_style(self, eid, doc),
+                "attributes" => {
+                    if doc.is_some_and(|d| d.element(eid as usize).is_none()) {
+                        return Ok(JsWord::UNDEFINED);
+                    }
+                    return make_named_node_map(self, eid, doc);
+                }
+                "adoptedStyleSheets" => {
+                    if doc.as_deref().is_some_and(|d| d.is_shadow_root(eid as usize)) {
+                        return self.alloc_arr(Vec::new());
+                    }
+                }
                 _ => {}
             }
             if let Some(d) = doc {
@@ -292,7 +314,7 @@ impl RegVm {
                         };
                         Some(Ok(self.alloc_str(out)))
                     }
-                    "nodeValue" | "data" => {
+                    "nodeValue" => {
                         let v = if let Some(c) = d.comment_data(id) {
                             self.alloc_str(c.to_string())
                         } else if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
@@ -301,6 +323,15 @@ impl RegVm {
                             JsWord::NULL
                         };
                         Some(Ok(v))
+                    }
+                    "data" => {
+                        if let Some(c) = d.comment_data(id) {
+                            Some(Ok(self.alloc_str(c.to_string())))
+                        } else if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+                            Some(Ok(self.alloc_str(d.text_content(id))))
+                        } else {
+                            None
+                        }
                     }
                     "length" => {
                         if let Some(c) = d.comment_data(id) {
@@ -329,7 +360,25 @@ impl RegVm {
                         };
                         Some(Ok(self.alloc_str(out)))
                     }
-                    "href" => Some(Ok(self.alloc_str(d.get_attr(id, "href").unwrap_or("").to_string()))),
+                    "href" => {
+                        let out = match d.get_attr(id, "href") {
+                            Some(raw) if d.element(id).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area")) => {
+                                resolve_page_url(&self.page_url, raw)
+                            }
+                            Some(raw) => raw.to_string(),
+                            None => String::new(),
+                        };
+                        Some(Ok(self.alloc_str(out)))
+                    }
+                    "pathname" | "protocol" | "host" | "hostname" | "port" | "origin" | "search" | "hash"
+                        if d.element(id).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area")) =>
+                    {
+                        let out = match d.get_attr(id, "href") {
+                            None => String::new(),
+                            Some(raw) => anchor_url_part(&self.page_url, raw, &name),
+                        };
+                        Some(Ok(self.alloc_str(out)))
+                    }
                     "tagName" | "nodeName" => {
                         if let Some(e) = d.element(id) {
                             Some(Ok(self.alloc_str(e.tag.to_ascii_uppercase())))
@@ -592,9 +641,29 @@ impl RegVm {
                     obj,
                 )?));
             }
+            if name == "constructor" && Self::callable_host_fn_method(host, "toString").is_some() {
+                if let Some(fw) = self.find_nat_ctor_word("Function", |f| matches!(f, NativeFn::FunctionCtor)) {
+                    return Ok(Some(fw));
+                }
+            }
             if let Some(m) = Self::callable_host_fn_method(host, name) {
                 return Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
                     kind: BuiltInProtoKind::Function,
+                    method: m,
+                })?));
+            }
+            if let Some(&m) = [
+                "hasOwnProperty",
+                "valueOf",
+                "isPrototypeOf",
+                "propertyIsEnumerable",
+                "toString",
+            ]
+            .iter()
+            .find(|&&m| m == name)
+            {
+                return Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
+                    kind: BuiltInProtoKind::Object,
                     method: m,
                 })?));
             }
@@ -675,6 +744,7 @@ impl RegVm {
                 "insertAdjacentHTML", "insertAdjacentElement", "insertAdjacentText",
                 "matches", "closest",
                 "querySelector", "querySelectorAll", "getElementsByTagName", "getElementsByClassName",
+                "attachShadow",
                 "load", "pause", "focus", "blur", "click", "scrollIntoView", "scrollTo", "scroll",
                 "play", "getBoundingClientRect", "getClientRects", "canPlayType", "appendChild",
                 "addEventListener", "removeEventListener", "dispatchEvent",
@@ -863,7 +933,9 @@ impl RegVm {
                         self.shapes
                             .lookup(o.shape, sym)
                             .and_then(|slot| o.slots.get(usize::from(slot)).copied()),
-                        o.class_id.and_then(|cid| self.lookup_class_method(cid, sym)),
+                        o.class_id
+                            .and_then(|cid| self.lookup_class_method(cid, sym))
+                            .or_else(|| self.user_proto_method_pid(id, sym)),
                         o.sealed_proto,
                         o.proto,
                     ),
@@ -882,25 +954,7 @@ impl RegVm {
                 }
                 cur = next_proto;
             }
-            if key == "constructor" {
-                if let Some(o) = self.objects.get(oid as usize) {
-                    if o.proto.is_none() {
-                        if let Some(cid) = o.class_id {
-                            return Ok(JsWord::from_class_id(cid));
-                        }
-                    }
-                }
-            } else {
-                if let Some(obj_proto_oid) = self
-                    .resolve_proto_prop_mut(JsWord::from_host(HostBuiltin::Object))?
-                    .and_then(|w| w.as_obj_id())
-                {
-                    if let Some(mw) = self.get_builtin_proto_method_mut(obj_proto_oid, &key)? {
-                        return Ok(mw);
-                    }
-                }
-            }
-            return Ok(JsWord::UNDEFINED);
+            return self.fallback_obj_proto_prop(oid, &key);
         }
         self.get_non_obj_prop_unified(obj, sym, &key, doc)
     }
@@ -910,7 +964,7 @@ impl RegVm {
         obj: JsWord,
         idx: JsWord,
         val: JsWord,
-        doc: Option<&mut Document>,
+        mut doc: Option<&mut Document>,
     ) -> Result<(), JsTrap> {
         if let Some(aid) = obj.as_arr_id() {
             if let Some(i) = self.parse_elem_index(idx) {
@@ -963,7 +1017,7 @@ impl RegVm {
         }
         if obj.as_obj_id().is_none() {
             let sym = self.syms.intern(&key);
-            if set_non_obj_prop(self, obj, sym, val)? {
+            if set_non_obj_prop(self, obj, sym, val, doc.as_deref_mut())? {
                 return Ok(());
             }
         }
@@ -1227,4 +1281,51 @@ fn parse_location_parts(url: &str) -> (String, String, String, String, String) {
         ),
     };
     (protocol, hostname, origin, pathname, search)
+}
+
+fn anchor_url_part(page_url: &str, raw: &str, prop: &str) -> String {
+    if let Ok(p) = crate::reg_intrinsics::reg_webapi::parse_url_components(raw, Some(page_url)) {
+        return match prop {
+            "pathname" => p.pathname,
+            "protocol" => p.protocol,
+            "host" => p.host,
+            "hostname" => p.hostname,
+            "port" => p.port,
+            "origin" => p.origin,
+            "search" => p.search,
+            _ => p.hash,
+        };
+    }
+    let resolved = resolve_page_url(page_url, raw);
+    let trimmed = resolved.trim();
+    let (protocol, hostname, origin, pathname, search) = parse_location_parts(trimmed);
+    let port = trimmed
+        .find("://")
+        .and_then(|pos| {
+            let rest = trimmed.get(pos.saturating_add(3)..)?;
+            let auth_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let auth = rest.get(..auth_len)?;
+            let host_port = auth.split('@').next_back()?;
+            host_port.strip_prefix(&hostname)?.strip_prefix(':')
+        })
+        .unwrap_or("")
+        .to_string();
+    let host = if port.is_empty() {
+        hostname.clone()
+    } else {
+        format!("{hostname}:{port}")
+    };
+    let hash = trimmed
+        .find('#')
+        .map_or_else(String::new, |h| trimmed.get(h..).unwrap_or("").to_string());
+    match prop {
+        "pathname" => pathname,
+        "protocol" => protocol,
+        "host" => host,
+        "hostname" => hostname,
+        "port" => port,
+        "origin" => origin,
+        "search" => search,
+        _ => hash,
+    }
 }

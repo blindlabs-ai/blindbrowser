@@ -13,9 +13,11 @@ use super::webidl_table;
 pub(crate) use super::webapi_abort_ws::check_fetch_signal_aborted;
 pub(crate) use super::webapi_crypto_text::{fill_crypto_random_values, make_random_uuid};
 pub(crate) use super::webapi_cssom::{
-    make_media_query_list, make_or_get_css_style, make_or_get_dom_string_map,
-    make_or_get_font_face_set, sync_dirty_css_styles,
+    extract_adopted_sheet_texts, make_media_query_list, make_or_get_css_style,
+    make_or_get_dom_string_map, make_or_get_font_face_set, sync_dirty_css_styles,
+    KEY_DOC_ADOPTED_SHEETS,
 };
+pub(crate) use super::webapi_custom_elements::flush_ce_reactions;
 pub(super) use super::webapi_custom_elements::is_callable_word;
 pub(crate) use super::webapi_dispatch::{dispatch_sys_call_pub, get_class_singleton_prop};
 pub(crate) use super::webapi_doc::{
@@ -23,13 +25,14 @@ pub(crate) use super::webapi_doc::{
     make_or_get_dom_implementation,
 };
 pub(super) use super::webapi_dom_nodes::{init_char_data_text, init_web_kind, web_elem_event_op};
-pub(crate) use super::webapi_elem::make_dom_token_list;
+pub(crate) use super::webapi_elem::{clone_node_and_upgrade, make_dom_token_list, make_named_node_map};
 pub(super) use super::webapi_events::{
     alloc_web_obj, alloc_web_obj_props, dispatch_web_event_with_prop,
     fire_web_event_with_prop, get_obj_str_prop, has_web_event_handlers, init_event_obj,
 };
 pub(crate) use super::webapi_fetch::{
-    is_async_fetch_mode, queue_async_fetch_promise, resolve_fetch_vm, take_pending_fetches_vm,
+    extract_fetch_request_url, is_async_fetch_mode, queue_async_fetch_promise, resolve_fetch_vm,
+    take_pending_fetches_vm,
 };
 pub(super) use super::webapi_fetch::{
     alloc_u8a_word, consume_body_method, ensure_global_arr_id, word_to_body_bytes,
@@ -266,13 +269,13 @@ pub(crate) fn webapi_class_method_name(vm: &RegVm, cid: u32, name: &str) -> Opti
     desc.proto_methods.iter().find(|&&m| m == norm).copied()
 }
 
-pub(crate) fn webapi_instanceof(vm: &RegVm, lhs: JsWord, target_cid: u32) -> bool {
+pub(crate) fn webapi_instanceof(vm: &RegVm, lhs: JsWord, target_cid: u32, doc: Option<&Document>) -> bool {
     let Some(target_tag) = vm.classes.get(target_cid as usize).map(|c| vm.syms.resolve(c.name)) else {
         return false;
     };
     let target_name = target_tag.strip_prefix('\x01').unwrap_or(target_tag);
-    if lhs.as_elem_id().is_some() {
-        return webidl_table::dag_inherits("HTMLElement", target_name);
+    if let Some(eid) = lhs.as_elem_id() {
+        return webidl_table::dag_inherits(vm.elem_webidl_iface_name(eid, doc), target_name);
     }
     if lhs.as_host() == Some(HostBuiltin::Document) {
         return webidl_table::dag_inherits("HTMLDocument", target_name);
@@ -283,9 +286,13 @@ pub(crate) fn webapi_instanceof(vm: &RegVm, lhs: JsWord, target_cid: u32) -> boo
     false
 }
 
-pub(crate) fn webapi_proto_for_non_obj(vm: &mut RegVm, target: JsWord) -> Result<Option<JsWord>, JsTrap> {
-    let gname = if target.as_elem_id().is_some() {
-        Some("HTMLElement")
+pub(crate) fn webapi_proto_for_non_obj(
+    vm: &mut RegVm,
+    target: JsWord,
+    doc: Option<&Document>,
+) -> Result<Option<JsWord>, JsTrap> {
+    let gname = if let Some(eid) = target.as_elem_id() {
+        Some(vm.elem_webidl_iface_name(eid, doc))
     } else if target.as_host() == Some(HostBuiltin::Document) {
         Some("HTMLDocument")
     } else if target.as_host() == Some(HostBuiltin::Window) {

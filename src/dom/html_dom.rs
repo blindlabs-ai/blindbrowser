@@ -1,5 +1,7 @@
 //! Zero-panic arena DOM data model and query/mutation operations.
 
+use std::collections::HashMap;
+
 pub use super::dom_shadow;
 
 pub use crate::html_dom::dom_shadow::{
@@ -94,6 +96,9 @@ pub struct Document {
     pub styles: Vec<String>,
     pub stats: SanitizeStats,
     pub shadow_styles: Vec<(NodeId, String)>,
+    pub doc_adopted_stylesheets: Vec<String>,
+    pub shadow_adopted_stylesheets: HashMap<NodeId, Vec<String>>,
+    pub adopted_style_gen: u64,
     pub template_contents: Vec<(NodeId, NodeId)>,
     pub custom_elements: CustomElementRegistry,
     pub mutation_observers: MutationObserverHub,
@@ -134,6 +139,9 @@ impl Document {
             styles: Vec::new(),
             stats: SanitizeStats::default(),
             shadow_styles: Vec::new(),
+            doc_adopted_stylesheets: Vec::new(),
+            shadow_adopted_stylesheets: HashMap::new(),
+            adopted_style_gen: 0,
             template_contents: Vec::new(),
             custom_elements: CustomElementRegistry::default(),
             mutation_observers: MutationObserverHub::default(),
@@ -393,6 +401,55 @@ impl Document {
 
     pub fn raw_shadow_root_of(&self, host: NodeId) -> Option<NodeId> {
         self.node(host)?.shadow_root
+    }
+
+    pub fn resolve_shadow_root_id(&self, host_or_root: NodeId) -> Option<NodeId> {
+        if self.is_shadow_root(host_or_root) {
+            Some(host_or_root)
+        } else {
+            self.raw_shadow_root_of(host_or_root)
+        }
+    }
+
+    pub fn set_doc_adopted_stylesheets(&mut self, sheets: Vec<String>) {
+        if self.doc_adopted_stylesheets == sheets {
+            return;
+        }
+        self.doc_adopted_stylesheets = sheets;
+        self.adopted_style_gen = self.adopted_style_gen.saturating_add(1);
+        self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
+    }
+
+    pub fn doc_adopted_stylesheets(&self) -> &[String] {
+        &self.doc_adopted_stylesheets
+    }
+
+    pub fn set_shadow_adopted_stylesheets(&mut self, host_or_root: NodeId, sheets: Vec<String>) {
+        let Some(sr_id) = self.resolve_shadow_root_id(host_or_root) else {
+            return;
+        };
+        if sheets.is_empty() {
+            if self.shadow_adopted_stylesheets.remove(&sr_id).is_none() {
+                return;
+            }
+        } else {
+            if self.shadow_adopted_stylesheets.get(&sr_id) == Some(&sheets) {
+                return;
+            }
+            self.shadow_adopted_stylesheets.insert(sr_id, sheets);
+        }
+        self.adopted_style_gen = self.adopted_style_gen.saturating_add(1);
+        self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
+    }
+
+    pub fn shadow_adopted_stylesheets(&self, host_or_root: NodeId) -> &[String] {
+        let Some(sr_id) = self.resolve_shadow_root_id(host_or_root) else {
+            return &[];
+        };
+        self.shadow_adopted_stylesheets
+            .get(&sr_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn composed_tree(&self, root: NodeId) -> ComposedTreeIter<'_> {

@@ -1,14 +1,20 @@
-# BlindBrowser + ZeroRun V2 (`v0.0.7` Alpha)
+# BlindBrowser + ZeroRun V2 (`v0.0.2.1` Alpha)
 
-**Release `0.0.7` (Alpha):** Active pre-`v0.1.0` alpha milestone delivering instant `< 25 ms` interactive browser startup with `0` synchronous network fetches before frame 0, an origin-keyed HTTP/1.1 + HTTP/2 + TLS 1.3 connection pool with concurrent subresource prefetching, indexed CSS `RuleIndex` cascade + `Arc` copy-on-write custom properties + `<pre>` inline formatting fixes, `< 0.5 ms` paint-only incremental `TextRun` patching with `DirtyRegion::SubRect` 60 Hz X11 presentation, and zero-allocation DOM/CSSOM inline-cache fast paths. `v0.1.0` remains explicitly reserved for full Top-100 SPA causal hydration and headless Chromium visual parity.
+**Release `v0.0.2.1` (Cargo package `0.0.2-rev.1`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
 
-Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
+Live demo running inside the isolated BlindOS desktop: **https://blindlabs.ai/os/**
 
-Live demo running inside the air-gapped BlindOS desktop: **https://blindlabs.ai/os/**
+## Honest Versioning Reset (`v0.0.7 -> v0.0.2.1`)
+
+We are explicitly resetting the public version sequence from `v0.0.7` back to **`v0.0.2.1`** (`Cargo.toml` package version `0.0.2-rev.1`, strictly below `v0.0.3`). Earlier pre-alpha tags moved too quickly up the minor-patch ladder before flagship multi-megabyte single-page applications (SPAs) rendered end-to-end. Under this honest versioning covenant:
+
+- **`v0.0.2.x` (Current):** Core HTML5/CSS2.1/CSS3/ES2022 engine, W^X memory & dynamic-code isolation, `< 25 ms` startup, and real multi-site hydration progress with transparent known gaps.
+- **`v0.0.3` Gate:** Earned **only** when flagship mega-SPAs all render `100%` cleanly without missing async bundles or bundler runtime faults.
+- **`v0.1.0` Gate:** Reserved separately for full interactive web-application usability (such as Gmail or full YouTube search-and-watch workflows) and headless Chromium visual parity.
 
 ## Quick Install (Linux `x86_64` / `aarch64`)
 
-Prebuilt statically linked zero-dependency ELF binaries (`0 PT_INTERP`, `0 DT_NEEDED`, `< 2 MiB` compressed) are published on [GitHub Releases](https://github.com/blindlabs-ai/blindbrowser/releases):
+Prebuilt statically linked zero-dependency ELF binaries (`0 PT_INTERP`, `0 DT_NEEDED`, `< 2.5 MiB` compressed) are published on [GitHub Releases](https://github.com/blindlabs-ai/blindbrowser/releases):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/blindlabs-ai/blindbrowser/main/scripts/install.sh | bash
@@ -30,37 +36,56 @@ zerorun eval "const o = {}; Object.defineProperty(o, 'x', { get: () => 42 }); o.
 zerorun bench
 ```
 
-## What's New in `v0.0.7`
+## What's New in `v0.0.2.1`
 
-- **Instant `< 25 ms` Startup & Connection-Pooled Network Airlock:**
-  - Interactive cold startup in `< 25 ms` to frame 0 with `0` synchronous network fetches before initial paint (`AsyncJob::LoadPage` + non-blocking socket polling).
-  - Origin-keyed persistent HTTP/1.1 keep-alive + HTTP/2 + TLS 1.3 connection pool (`accept_count == 1` across repeated same-origin requests vs `4` cold TLS handshakes) and concurrent subresource prefetching (`4 x 60 ms` parallel overlap) with fail-closed SSRF / path-traversal / token-smuggling filters.
-- **Indexed CSS `RuleIndex`, `Arc` CoW Vars & `<pre>` Inline Formatting:**
-  - Replaced linear selector scanning with an indexed `RuleIndex` (`#id`, `.class`, tag, universal buckets) with bit-exact cascade parity (`!important`, `:hover`, `:host`, `::slotted`, Shadow DOM) and `Arc` copy-on-write custom property maps (`--var`), speeding full `layout_document_v2` on `6,397`-node pages from `245.11 ms` to `36.03 ms` (`6.8x`) and `load_page` from `273.22 ms` to `72.05 ms` (`3.8x`).
-  - Fixed `<pre>` / `white-space: pre` inline layout (`28,092 px -> 402 px` measured box on `6,397`-node live `blindlabs.ai` hero ASCII canvas).
-- **`< 0.5 ms` Paint-Only `rAF` Patching & 60 Hz X11 `DirtyRegion::SubRect`:**
-  - Incremental `patch_paint_only()` + `patch_text_run()` updates text and inline color/background changes in place (`p50 = 0.124 ms`, `p99 = 0.244 ms` on `6,549` nodes / `258` rules) with fail-closed fallback to full relayout on structural, width, newline, or `!important` changes and bit-exact `PaintCmd` parity.
-  - X11 `DirtyRegion::SubRect` damage presentation (`< 30%` wire bytes, `p99 < 8 ms`, bit-exact pixel parity vs full-frame upload); `120`-frame `60 Hz` `requestAnimationFrame` benchmark averages `1.114 ms/frame` (`6.7%` of one core, `0` full relayouts, `8.7%` viewport dirty rect).
-- **Zero-Allocation DOM/CSSOM Inline-Cache Fast Paths:**
-  - Added fast-path DOM/CSSOM property/method dispatch (`PropIc`) keeping `60`-frame `textContent` / `style` setter loops at `p50 = 2.61 ms`, `p99 = 3.94 ms` with `0` heap growth (`heap_init == heap_60`) and `0` string-intern pool growth, while preserving all `Signal-2` prototype-pollution and W^X guards.
+- **CSP3 / W^X Policy Alignment & Lazy Branch Tolerance:**
+  - Assignment to immutable `window["eval"]` inside `try/catch` now throws a catchable `EvalError` per CSP3/ECMA-262 expectations while uncaught `eval`/`Function`/`new Function`/`import(...)`/string `setTimeout` and prototype pollution (`__proto__`, `constructor.prototype`, `Reflect.setPrototypeOf`) still trap fail-closed (`JsTrap::DynamicCodeForbidden` / `JsTrap::PrototypePollutionBlocked`).
+  - Lazy inner-function compilation defers dead/uncalled `eval`/`import` branches so production SPA bundles load cleanly while still trapping immediately if those branches are ever invoked.
+- **O(N) Cyclic CSS `var()` Guard & CSS 2.1 Layout Fixes:**
+  - Bounded `resolve_var_expr` with a forward cursor so cyclic CSS custom property chains (`var(--a) -> var(--b) -> var(--a)`) terminate in O(N) (`< 1 ms`) instead of exponential expansion.
+  - Applied CSS 2.1 Sections 10.3.2/10.6.2 intrinsic `300x150` sizing for unsized replaced elements (`<img>`/`<video>`), percentage-height containment, and `<pre>` / `white-space: pre` inline layout fixes (eliminating `33.38M px` vertical runaway on Wikipedia and `3.72M px` runaway on GitHub).
+- **ES2022 & WebIDL / Custom Elements / `<script type="module">` Hydration:**
+  - Broadened `ZeroRun V2` ES2022 standard library parity (`Array`, `TypedArray`, `Promise`, class/private-field semantics, `WeakRef`), HTML5 custom elements / Shadow DOM (`adoptedStyleSheets`), and `<script type="module">` execution, enabling real YouTube search card hydration (`9` live video cards with `0` faults) and `3.1x` faster `blindlabs.ai` page load (`69.2 ms -> 22.0 ms`).
+
+## Verified 9-Site Before (`v0.0.7`) vs After (`v0.0.2.1`) Scorecard
+
+Measured under `JsPolicy::browser_default()` with `12` cooperative event-loop ticks on real saved multi-site captures (zero site-specific hacks):
+
+| Site | BEFORE (`v0.0.7`) | AFTER (`v0.0.2.1`) | Delta / Verified Evidence |
+| :--- | :--- | :--- | :--- |
+| `yt_search` | `257` nodes, `0` imgs, `0` vids, `0` text_runs, `0` vis_chars, `720px`, `1` fault | `5,979` nodes, `36` imgs, `9` vids, `43` text_runs, `9` img_cmds, `534` vis_chars, `7,188px`, `0` faults | `23.3x` DOM hydration, `9` live video cards + thumbnails rendered |
+| `yt_home` | `474` nodes, `0` imgs, `0` text_runs, `0` vis_chars, `3,010px`, `1` fault | `3,587` nodes, `4` imgs, `0` vids, `3` text_runs, `28` vis_chars, `720px`, `0` faults | `7.6x` DOM hydration, navigation shell (`"Search Skip navigation Sign in"`) clean |
+| `wikipedia` | `33,383,310px` height, `21,734` fragmented runs, `14` img_cmds, `67,209` chars, `1` fault (`DynamicCodeForbidden`) | `104,966px` height, `6,113` clean runs, `19` img_cmds, `74,812` chars, `0` faults | `318x` height fix, zero fragmented letters, `+7,603` chars, `0` faults |
+| `github` | `3,718,991px` height, `3,466` runs, `9` img_cmds, `10,379` chars, `0` exec, `0` faults | `18,601px` height, `708` runs, `9` img_cmds, `10,451` chars, `1` exec, `5` faults | `200x` height fix; `<script type="module">` now runs instead of skipping |
+| `google_acct` | `704` nodes, `15` runs, `238` chars, `900px`, `524` fuel, `1` fault (`DynamicCodeForbidden`) | `718` nodes, `15` runs, `238` chars, `988px`, `24,751` fuel, `0` faults | `47x` deeper JS execution, `DynamicCodeForbidden` cleared cleanly |
+| `reddit_old` | `189` nodes, `11` exec, `20` chars, `6` faults (`2x DynamicCodeForbidden` + `SML`) | `197` nodes, `18` exec, `20` chars, `2` faults (`0 DynamicCodeForbidden`) | All W^X false-positives cleared; `+7` scripts executed |
+| `reddit_new` | `70` nodes, `0` chars, `720px`, `0` faults | `70` nodes, `0` chars, `720px`, `0` faults | Capture is an anti-bot interstitial shell (`0` CSS bytes) |
+| `hn` | `6.6ms`, `1,147` nodes, `378` runs, `3,691` chars, `7,884px`, `0` faults | `5.9ms`, `1,147` nodes, `372` runs, `3,697` chars, `5,407px`, `0` faults | Faster load + tighter CSS 2.1 replaced-element layout |
+| `blindlabs` | `69.2ms`, `6,397` nodes, `2,869` runs, `21,753` chars, `12,263px`, `0` faults | `22.0ms`, `6,056` nodes, `2,869` runs, `21,753` chars, `12,263px`, `0` faults | `3.1x` faster load; 60 FPS layout laws `4/4` PASS (`0.07s`) |
+
+## Honest Remaining Gaps Before `v0.0.3`
+
+1. **`yt_home` Home Feed:** Hydrates the Polymer/Kevlar navigation shell (`3,587` nodes, `0` faults) but still requires `4` missing async script chunks to populate `ytd-rich-grid-renderer` home feed video cards (`vids = 0`).
+2. **`yt_search` Frame Budget:** Renders `9` live video cards with `0` faults, but takes `25.5 s` (`3.38M` fuel across `38` scripts + `3.3 MB` CSS) -- `v0.0.3` requires bytecode and CSS selector hot-path optimization for interactive frame-budget hydration.
+3. **`github` ES Module / Webpack Interop:** Executing `<script type="module">` instead of skipping it exposes `5` webpack `TypeError`s (`unknown method C on undefined/[object]`) requiring deeper ES module and bundler runtime compatibility before `v0.0.3`.
+4. **`reddit_old` / `reddit_new` & Web Platform Scope:** `reddit_old` still hits `2` `ALL_ELEMENTS.set` `TypeError`s on its interstitial and `reddit_new` serves an anti-bot shell; CSS subgrid, WebGL/WebGPU, WebRTC, and ServiceWorker/IndexedDB remain post-`v0.0.2.1` milestones.
 
 ## Security & Architecture Invariants
 
-- **Zero External Dependencies & Clean Module Layout:** `Cargo.lock` contains `0` third-party crates (`"source =" == 0`). `src/` is organized into `8` semantic domains (`constants/`, `compiler/`, `vm/`, `webapi/` across `34` modules, `dom/`, `css/`, `render/`, `browser/`) plus `js_policy.rs`, with `0` `#[path]` overrides and `0` Type-2 code clones (`ripwire --lint` `findings=0`).
+- **Zero External Dependencies & Clean Module Layout:** `Cargo.lock` contains `0` third-party crates (`"source =" == 0`). `src/` is organized into `8` semantic domains (`constants/`, `compiler/`, `vm/`, `webapi/` across `34` modules, `dom/`, `css/`, `render/`, `browser/`) plus `js_policy.rs`, with `0` `#[path]` overrides.
 - **Memory & W^X Safety:** `#![forbid(unsafe_code)]` crate-wide; `ZeroRun V2` (`vm/`) compiles scripts to pure-data register bytecode with zero JIT executable memory generation, eliminating JIT-spray and type-confusion RCE classes.
 - **Fail-Closed Capability Airlocks:**
   - Dynamic code execution (`eval`, `Function`, `new Function`, dynamic `import(...)`, string `setTimeout`/`setInterval`) traps deterministically with `JsTrap::DynamicCodeForbidden`.
   - Prototype pollution (`__proto__`, `Object`/`Array`/`Element`/`Node`/`Comment`/`WebSocket` `.prototype` writes, `Reflect.setPrototypeOf`) traps with `JsTrap::PrototypePollutionBlocked`.
-  - Per-script fuel isolation (`200,000` ticks default with zero-overhead cold-path `FuelExhaustTrace`), bounded mark-sweep GC (`HeapLimitExceeded = 0` across Top-100), DOM node caps (`8,192`), SSRF airlocks, and egress policy guards (`JsTrap::EgressBlocked`).
+  - Per-script fuel isolation (`200,000` ticks default with zero-overhead cold-path `FuelExhaustTrace`), bounded mark-sweep GC (`HeapLimitExceeded = 0`), DOM node caps (`8,192`), SSRF airlocks, and egress policy guards (`JsTrap::EgressBlocked`).
 - **HTML5 Tree Builder, Comments, Inert Scripts, Forms, SVG & Canvas2D (`src/dom/`, `src/render/`):**
   - Spec-aligned HTML5 entity decoding, `NodeKind::Comment(String)` (`nodeType === 8`) for streaming SSR hydration, inert `<script>` elements with isolated data-block `.textContent` (`application/json`, `application/ld+json`, `importmap`), 7-operator CSS attribute selectors (`[attr]`, `=`, `*=`, `^=`, `$=`, `~=`, `|=`), sandboxed inert `HTMLIFrameElement` via DOM APIs (while static HTML `<iframe>`, `<object>`, `<embed>`, `<applet>`, `<base>`, `<script>`, `on*`, `srcdoc`, and unsafe URL schemes remain stripped on `innerHTML`/HTML sanitization), plus pure-integer SVG and `Canvas2dContext` 2D drawing.
 - **CSS Selectors, Cascade, Flexbox, Grid & Tables (`src/css/`):**
-  - Combinator & pseudo-class selector matching, specificity cascade, `MediaEnv` media queries, custom properties, Shadow DOM flat-tree layout, intrinsic sizing, flexbox, CSS grid, and table layout emitting deterministic `PaintCmd` and `HitRegion` output (`layout_document_v2`).
+  - Indexed `RuleIndex` selector matching, specificity cascade, `MediaEnv` media queries, `Arc` copy-on-write custom properties, Shadow DOM flat-tree layout, intrinsic sizing, flexbox, CSS grid, and table layout emitting deterministic `PaintCmd` and `HitRegion` output (`layout_document_v2`).
 - **ZeroRun V2 Engine (`src/compiler/`, `src/vm/`, `src/webapi/`, `src/bin/zerorun.rs`):**
   - 64-bit IEEE-754 NaN-boxed `JsWord` values, hidden-class `ShapeTable`, inline caches (`PropIc`), bounded mark-sweep garbage collector (`reg_gc.rs`), lazy inner-function compilation + `O(1)` compiler string/identifier pools (`reg_lazy.rs`), `ForLoopRange` fused loops, lexical strict-mode `this` (`RegProtoCode.is_strict`), canonical `Object.getPrototypeOf({}) === Object.prototype`, own-slot-first host-method dispatch + 13-method `Reflect` allowlist, host-boundary `appendChild(script) -> onload` commutativity, unified WebIDL prototype chain (`181` constructors), zero-heap startup (`vm.heap_len() == 0`), and single-pass TypeScript type erasure (`strip_typescript`).
-- **Verified Quality & Counterfactual Top-100 Hydration Scorecard:**
-  - **Tests & Parity:** `172/172` `blindbrowser` + `82/82` `cosmic_bridge` = `254/254` release tests (`0` warnings), `258/258` strict live V8 parity (`Node v22`) + `12/12` Signal-2 security locks, `zero-check 1000/1000/0`, `zero-cc blockers=0`, `ripwire --lint findings=0`.
-  - **Two-Column Counterfactual Top-100 Sweep (`JS=OFF` vs `JS=ON`):** `SSR_Readable = 76/100`, `JS_Causally_Mutated = 30/100`, `dom_nodes = +917`, `HeapLimitExceeded = 0`; external Chromium canary `median_text_recall = 0.9828` across `10` sites.
+- **Verified Test & Parity Scorecard:**
+  - `190/190` `blindbrowser` (`71` lib unit + `119` integration across `25` test binaries) + `88/88` `cosmic_bridge` = **`278/278` release tests** (`0` warnings), and **`258/258` live Node/V8 ES2022 differential parity**.
 - **Multi-Tab CoW Agent DOM (`src/browser/`):**
   - Scoped `localStorage`/`sessionStorage`, capture/bubble DOM event dispatch, multi-tab `BrowserWorkspace`, compact `BrowserTab::agent_snapshot()` trees with SHA-256 `state_sha256` digests, and speculative `BrowserTab::fork_cow()` CoW branching.
 

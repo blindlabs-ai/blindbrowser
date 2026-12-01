@@ -51,7 +51,7 @@ fn inline_script_dom_mutations_change_layout_scene_counterfactually() {
     assert!(texts_on.iter().any(|t| t.contains("JS_DOM_READY")), "missing appended badge: {texts_on:?}");
     assert!(texts_on.iter().any(|t| t.contains("BODY_APPENDED")), "missing body child: {texts_on:?}");
 
-    // Verify DrawImage emitted with 16:9 default dimensions and rounded radius
+    // Verify DrawImage emitted with CSS 2.1 Sections 10.3.2/10.6.2 intrinsic default 300x150 and rounded radius
     let img_cmd = tab_enabled.layout().paint_cmds.iter().find_map(|c| match c {
         PaintCmd::DrawImage { rect, src, alt, radius } => Some((rect, src, alt, *radius)),
         _ => None,
@@ -60,8 +60,8 @@ fn inline_script_dom_mutations_change_layout_scene_counterfactually() {
     assert_eq!(src, "https://i.ytimg.com/vi/5C_HPTJg5ek/hqdefault.jpg");
     assert_eq!(alt, "Rust");
     assert_eq!(radius, 12);
-    assert_eq!(rect.w, 800);
-    assert_eq!(rect.h, 450);
+    assert_eq!(rect.w, 300);
+    assert_eq!(rect.h, 150);
 
     // Counterfactual baseline: zero fuel traps script before mutating DOM
     let no_js_policy = JsPolicy { max_fuel: 0, ..Default::default() };

@@ -8,10 +8,10 @@ use crate::constants::vm_sentinels::{
 use crate::nanbox::SymbolTable;
 use crate::reg_ast::{ClassMethodKind, Pattern, RExpr, RProgram, RStmt, RTarget, SwitchCase};
 use crate::reg_bytecode::{ClassSpec, CompiledUnit, Inst, RegOp};
-use crate::reg_compile_ctx::{Compiler, LocalSlot, LoopCtx};
+use crate::reg_compile_ctx::{Compiler, FinallyCtx, FinallyExit, LocalSlot, TryScopeCtx};
 use crate::reg_compile_ctrl::{compile_cond_loop, compile_for, compile_for_iter, ForIterKind};
 use crate::reg_compile_expr::compile_expr;
-use crate::zero_js_ast::{is_forbidden_global, JsTrap};
+use crate::zero_js_ast::JsTrap;
 
 pub(crate) use super::reg_lazy;
 pub(crate) use reg_lazy::{ensure_proto_compiled, LazyFnBody};
@@ -273,9 +273,6 @@ pub(crate) fn compile_body_hoisted(c: &mut Compiler<'_>, body: &[RStmt]) -> Resu
 }
 
 pub(crate) fn emit_global_store(c: &mut Compiler<'_>, name: &str, src_r: u8, is_const: bool) -> Result<(), JsTrap> {
-    if is_forbidden_global(name) {
-        return Err(JsTrap::DynamicCodeForbidden);
-    }
     let sym = c.add_sym(name)?;
     let op = if is_const { RegOp::StoreGlobalConst } else { RegOp::StoreGlobal };
     c.emit(Inst::abx(op, src_r, sym));
@@ -357,7 +354,8 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                         sl.iter().any(|l| matches!(l.slot, LocalSlot::Reg(_)))
                     });
                     if top_level || !reg_pinned_after {
-                        c.cur()?.reg_floor = base_floor;
+                        let floor = base_floor.max(c.cur()?.captured_reg_floor);
+                        c.cur()?.reg_floor = floor;
                         c.rewind_scratch();
                     }
                 }
@@ -396,7 +394,8 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                         sl.iter().any(|l| matches!(l.slot, LocalSlot::Reg(_)))
                     });
                     if top_level || !reg_pinned_after {
-                        c.cur()?.reg_floor = base_floor;
+                        let floor = base_floor.max(c.cur()?.captured_reg_floor);
+                        c.cur()?.reg_floor = floor;
                         c.rewind_scratch();
                     }
                 }
@@ -545,7 +544,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                 c.emit(Inst::abc(RegOp::LoadSpec, u, 0, 0));
                 u
             };
-            c.emit(Inst::abc(RegOp::Return, r, 0, 0));
+            emit_return_with_finally(c, r)?;
             c.rewind_scratch();
             Ok(0)
         }
@@ -577,8 +576,8 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             compile_for_iter(c, var, ForIterKind::In { is_decl: *is_decl, is_const: *is_const }, obj, body)
         }
         RStmt::Switch { disc, cases } => compile_switch(c, disc, cases),
-        RStmt::Try { try_b, catch_var, catch_b, finally_b } => {
-            compile_try(c, try_b, catch_var.as_deref(), catch_b, finally_b)
+        RStmt::Try { try_b, has_catch, catch_var, catch_b, finally_b } => {
+            compile_try(c, try_b, *has_catch, catch_var.as_deref(), catch_b, finally_b)
         }
         RStmt::Throw(expr) => {
             let r = compile_expr(c, expr, None)?;
@@ -587,28 +586,32 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             Ok(0)
         }
         RStmt::Break(label) => {
-            let j = c.emit_jump(RegOp::Jump, 0)?;
-            let loops = &mut c.cur()?.loops;
-            let target = if let Some(lbl) = label {
-                loops.iter_mut().rev().find(|lp| lp.labels.iter().any(|l| l == lbl))
-            } else {
-                loops.iter_mut().rev().find(|lp| !lp.is_block)
+            let target_id = {
+                let loops = &c.cur()?.loops;
+                let lp = if let Some(lbl) = label {
+                    loops.iter().rev().find(|lp| lp.labels.iter().any(|l| l == lbl))
+                } else {
+                    loops.iter().rev().find(|lp| !lp.is_block)
+                };
+                lp.map(|l| l.loop_id)
             };
-            if let Some(lp) = target {
-                lp.breaks.push(j);
+            if let Some(lid) = target_id {
+                emit_loop_jump_by_id(c, lid, false)?;
             }
             Ok(0)
         }
         RStmt::Continue(label) => {
-            let j = c.emit_jump(RegOp::Jump, 0)?;
-            let loops = &mut c.cur()?.loops;
-            let target = if let Some(lbl) = label {
-                loops.iter_mut().rev().find(|lp| !lp.is_block && lp.labels.iter().any(|l| l == lbl))
-            } else {
-                loops.iter_mut().rev().find(|lp| !lp.is_block)
+            let target_id = {
+                let loops = &c.cur()?.loops;
+                let lp = if let Some(lbl) = label {
+                    loops.iter().rev().find(|lp| !lp.is_block && !lp.is_switch && lp.labels.iter().any(|l| l == lbl))
+                } else {
+                    loops.iter().rev().find(|lp| !lp.is_block && !lp.is_switch)
+                };
+                lp.map(|l| l.loop_id)
             };
-            if let Some(lp) = target {
-                lp.continues.push(j);
+            if let Some(lid) = target_id {
+                emit_loop_jump_by_id(c, lid, true)?;
             }
             Ok(0)
         }
@@ -630,7 +633,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             } else {
                 let mut labels = std::mem::take(&mut c.cur()?.pending_labels);
                 labels.push(label.clone());
-                c.cur()?.loops.push(LoopCtx { labels, is_block: true, breaks: Vec::new(), continues: Vec::new() });
+                c.push_labeled_block_ctx(labels)?;
                 let res = compile_stmt(c, stmt);
                 let lp = c.cur()?.loops.pop().unwrap_or_default();
                 for brk in lp.breaks {
@@ -654,15 +657,24 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
     }
 }
 
-pub(crate) fn compile_block_scoped(c: &mut Compiler<'_>, stmts: &[RStmt]) -> Result<(), JsTrap> {
-    let prev_locals = c.cur()?.locals.len();
-    let prev_floor = c.cur()?.reg_floor;
-    c.cur()?.scope_depth = c.cur()?.scope_depth.saturating_add(1);
+pub(crate) fn compile_block_body(
+    c: &mut Compiler<'_>,
+    stmts: &[RStmt],
+    prev_locals: usize,
+) -> Result<(), JsTrap> {
     predeclare_class_slots(c, stmts, prev_locals)?;
     for s in stmts {
         let _ = compile_stmt(c, s)?;
         c.rewind_scratch();
     }
+    Ok(())
+}
+
+pub(crate) fn compile_block_scoped(c: &mut Compiler<'_>, stmts: &[RStmt]) -> Result<(), JsTrap> {
+    let prev_locals = c.cur()?.locals.len();
+    let prev_floor = c.cur()?.reg_floor;
+    c.cur()?.scope_depth = c.cur()?.scope_depth.saturating_add(1);
+    compile_block_body(c, stmts, prev_locals)?;
     c.cur()?.scope_depth = c.cur()?.scope_depth.saturating_sub(1);
     c.release_scope(prev_locals, prev_floor)?;
     Ok(())
@@ -674,7 +686,7 @@ fn compile_switch(c: &mut Compiler<'_>, disc: &RExpr, cases: &[SwitchCase]) -> R
     let disc_raw = compile_expr(c, disc, None)?;
     let disc_slot = c.pin_temp(disc_raw)?;
     c.rewind_scratch();
-    c.push_loop_ctx()?;
+    c.push_switch_ctx()?;
     let mut j_bodies = Vec::new();
     let mut def_idx = None;
     for (idx, cs) in cases.iter().enumerate() {
@@ -689,7 +701,8 @@ fn compile_switch(c: &mut Compiler<'_>, disc: &RExpr, cases: &[SwitchCase]) -> R
             def_idx = Some(idx);
         }
     }
-    c.cur()?.reg_floor = prev_floor;
+    let floor = prev_floor.max(c.cur()?.captured_reg_floor);
+    c.cur()?.reg_floor = floor;
     c.rewind_scratch();
     let j_def = c.emit_jump(RegOp::Jump, 0)?;
     let mut body_pos = Vec::new();
@@ -741,95 +754,270 @@ fn emit_computed_class_methods(
     Ok(())
 }
 
+fn emit_try_pops(c: &mut Compiler<'_>, from_idx: usize) -> Result<(), JsTrap> {
+    let pops = c.cur()?.try_scopes.get(from_idx..).map_or(0, |sl| {
+        sl.iter().filter(|s| s.has_try_handler).count()
+    });
+    for _ in 0..pops {
+        c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
+    }
+    Ok(())
+}
+
+fn emit_return_with_finally(c: &mut Compiler<'_>, val_r: u8) -> Result<(), JsTrap> {
+    let fin_info = c.cur()?.try_scopes.iter().enumerate().rev().find_map(|(i, s)| {
+        s.finally_ctx.as_ref().map(|f| (i, f.kind_slot.clone(), f.val_slot.clone()))
+    });
+    let Some((fin_idx, kind_slot, val_slot)) = fin_info else {
+        c.emit(Inst::abc(RegOp::Return, val_r, 0, 0));
+        return Ok(());
+    };
+    c.store_local_slot(&val_slot, val_r)?;
+    emit_try_pops(c, fin_idx)?;
+    let k_r = c.alloc_reg()?;
+    c.emit(Inst::asbx(RegOp::LoadInt, k_r, 2));
+    c.store_local_slot(&kind_slot, k_r)?;
+    c.rewind_scratch();
+    let j = c.emit_jump(RegOp::Jump, 0)?;
+    if let Some(fin) = c.cur()?.try_scopes.get_mut(fin_idx).and_then(|s| s.finally_ctx.as_mut()) {
+        fin.has_return = true;
+        fin.to_finally_jumps.push(j);
+    }
+    Ok(())
+}
+
+fn emit_loop_jump_by_id(c: &mut Compiler<'_>, target_loop_id: usize, is_continue: bool) -> Result<(), JsTrap> {
+    let Some((target_idx, target_try_len)) = c
+        .cur()?
+        .loops
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, lp)| lp.loop_id == target_loop_id)
+        .map(|(i, lp)| (i, lp.try_scope_len))
+    else {
+        return Ok(());
+    };
+    let fin_idx = c
+        .cur()?
+        .try_scopes
+        .get(target_try_len..)
+        .and_then(|sl| sl.iter().rposition(|s| s.finally_ctx.is_some()))
+        .map(|rel| target_try_len + rel);
+    let Some(fidx) = fin_idx else {
+        emit_try_pops(c, target_try_len)?;
+        let j = c.emit_jump(RegOp::Jump, 0)?;
+        if let Some(lp) = c.cur()?.loops.get_mut(target_idx) {
+            if is_continue {
+                lp.continues.push(j);
+            } else {
+                lp.breaks.push(j);
+            }
+        }
+        return Ok(());
+    };
+    emit_try_pops(c, fidx)?;
+    let (kind_slot, kind_code) = {
+        let fin = c.cur()?.try_scopes[fidx]
+            .finally_ctx
+            .as_mut()
+            .ok_or_else(|| JsTrap::RuntimeError("missing finally ctx".to_string()))?;
+        let code = if let Some(existing) = fin.exits.iter().find(|e| e.loop_id == target_loop_id && e.is_continue == is_continue) {
+            existing.kind_code
+        } else {
+            let code = i16::try_from(fin.exits.len().saturating_add(3))
+                .map_err(|_| JsTrap::RuntimeError("too many finally exits".to_string()))?;
+            fin.exits.push(FinallyExit { loop_id: target_loop_id, is_continue, kind_code: code });
+            code
+        };
+        (fin.kind_slot.clone(), code)
+    };
+    let k_r = c.alloc_reg()?;
+    c.emit(Inst::asbx(RegOp::LoadInt, k_r, kind_code));
+    c.store_local_slot(&kind_slot, k_r)?;
+    c.rewind_scratch();
+    let j = c.emit_jump(RegOp::Jump, 0)?;
+    if let Some(fin) = c.cur()?.try_scopes.get_mut(fidx).and_then(|s| s.finally_ctx.as_mut()) {
+        fin.to_finally_jumps.push(j);
+    }
+    Ok(())
+}
+
+fn bind_catch_var(c: &mut Compiler<'_>, catch_var: Option<&str>) -> Result<(), JsTrap> {
+    if let Some(cv) = catch_var {
+        c.ensure_env_if_at_limit()?;
+        let slot = c.alloc_local_slot(cv, false)?;
+        match &slot {
+            LocalSlot::Reg(er) => {
+                c.emit(Inst::abc(RegOp::LoadExc, *er, 0, 0));
+            }
+            LocalSlot::Env(_) => {
+                let tmp = c.alloc_reg()?;
+                c.emit(Inst::abc(RegOp::LoadExc, tmp, 0, 0));
+                c.store_local_slot(&slot, tmp)?;
+                c.rewind_scratch();
+            }
+        }
+    } else {
+        let tmp = c.alloc_reg()?;
+        c.emit(Inst::abc(RegOp::LoadExc, tmp, 0, 0));
+        c.rewind_scratch();
+    }
+    Ok(())
+}
+
+fn emit_finally_postlude(c: &mut Compiler<'_>, fin_ctx: FinallyCtx) -> Result<(), JsTrap> {
+    let kind_r = c.load_local_slot(&fin_ctx.kind_slot, None)?;
+    let j_normal = c.emit_jump(RegOp::JumpIfFalse, kind_r)?;
+    c.rewind_scratch();
+
+    let emit_code_cmp = |c: &mut Compiler<'_>, code: i16| -> Result<usize, JsTrap> {
+        let kr = c.load_local_slot(&fin_ctx.kind_slot, None)?;
+        let cr = c.alloc_reg()?;
+        c.emit(Inst::asbx(RegOp::LoadInt, cr, code));
+        let cmp = c.alloc_reg()?;
+        c.emit(Inst::abc(RegOp::StrictEq, cmp, kr, cr));
+        c.emit_jump(RegOp::JumpIfFalse, cmp)
+    };
+
+    let j_not_throw = emit_code_cmp(c, 1)?;
+    let exc_r = c.load_local_slot(&fin_ctx.val_slot, None)?;
+    c.emit(Inst::abc(RegOp::Throw, exc_r, 0, 0));
+    c.patch_jump(j_not_throw)?;
+    c.rewind_scratch();
+
+    if fin_ctx.has_return {
+        let j_not_ret = emit_code_cmp(c, 2)?;
+        let ret_r = c.load_local_slot(&fin_ctx.val_slot, None)?;
+        emit_return_with_finally(c, ret_r)?;
+        c.patch_jump(j_not_ret)?;
+        c.rewind_scratch();
+    }
+
+    for exit in fin_ctx.exits {
+        let j_not_exit = emit_code_cmp(c, exit.kind_code)?;
+        emit_loop_jump_by_id(c, exit.loop_id, exit.is_continue)?;
+        c.patch_jump(j_not_exit)?;
+        c.rewind_scratch();
+    }
+
+    c.patch_jump(j_normal)?;
+    Ok(())
+}
+
 fn compile_try(
     c: &mut Compiler<'_>,
     try_b: &[RStmt],
+    has_catch: bool,
     catch_var: Option<&str>,
     catch_b: &[RStmt],
     finally_b: &[RStmt],
 ) -> Result<u8, JsTrap> {
     if finally_b.is_empty() {
-        let j_push = c.emit_jump(RegOp::TryPush, 0)?;
+        let j_push = c.emit_jump(RegOp::TryPush, 1)?;
+        c.cur()?.try_scopes.push(TryScopeCtx { has_try_handler: true, finally_ctx: None });
         compile_block_scoped(c, try_b)?;
+        let _ = c.cur()?.try_scopes.pop();
         c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
         let j_after_catch = c.emit_jump(RegOp::Jump, 0)?;
         c.patch_jump(j_push)?;
         let prev_locals = c.cur()?.locals.len();
         let prev_floor = c.cur()?.reg_floor;
-        if let Some(cv) = catch_var {
-            c.ensure_env_if_at_limit()?;
-            let slot = c.alloc_local_slot(cv, false)?;
-            match &slot {
-                LocalSlot::Reg(er) => { c.emit(Inst::abc(RegOp::LoadExc, *er, 0, 0)); }
-                LocalSlot::Env(_) => {
-                    let tmp = c.alloc_reg()?;
-                    c.emit(Inst::abc(RegOp::LoadExc, tmp, 0, 0));
-                    c.store_local_slot(&slot, tmp)?;
-                    c.rewind_scratch();
-                }
-            }
-        } else {
-            let tmp = c.alloc_reg()?;
-            c.emit(Inst::abc(RegOp::LoadExc, tmp, 0, 0));
-            c.rewind_scratch();
-        }
+        bind_catch_var(c, catch_var)?;
         compile_block_scoped(c, catch_b)?;
         c.release_scope(prev_locals, prev_floor)?;
         c.patch_jump(j_after_catch)?;
         return Ok(0);
     }
-    let has_exc_r = c.alloc_pinned_reg()?;
-    let exc_r = c.alloc_pinned_reg()?;
-    c.emit(Inst::abc(RegOp::LoadSpec, has_exc_r, 2, 0));
-    c.emit(Inst::abc(RegOp::LoadSpec, exc_r, 0, 0));
-    let j_push = c.emit_jump(RegOp::TryPush, 0)?;
+
+    let outer_floor = c.cur()?.reg_floor;
+    c.ensure_env_if_at_limit()?;
+    let kind_slot = c.alloc_pinned_temp()?;
+    let val_slot = c.alloc_pinned_temp()?;
+    let floor_after_alloc = c.cur()?.reg_floor;
+
+    let z_r = c.alloc_reg()?;
+    c.emit(Inst::asbx(RegOp::LoadInt, z_r, 0));
+    c.store_local_slot(&kind_slot, z_r)?;
+    let u_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::LoadSpec, u_r, 0, 0));
+    c.store_local_slot(&val_slot, u_r)?;
+    c.rewind_scratch();
+
+    let j_push = c.emit_jump(RegOp::TryPush, u8::from(has_catch))?;
+    c.cur()?.try_scopes.push(TryScopeCtx {
+        has_try_handler: true,
+        finally_ctx: Some(FinallyCtx {
+            kind_slot: kind_slot.clone(),
+            val_slot: val_slot.clone(),
+            to_finally_jumps: Vec::new(),
+            has_return: false,
+            exits: Vec::new(),
+        }),
+    });
     compile_block_scoped(c, try_b)?;
+    let mut fin_ctx = c
+        .cur()?
+        .try_scopes
+        .pop()
+        .and_then(|s| s.finally_ctx)
+        .ok_or_else(|| JsTrap::RuntimeError("missing try_b finally ctx".to_string()))?;
     c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
     let j_try_ok = c.emit_jump(RegOp::Jump, 0)?;
     c.patch_jump(j_push)?;
-    let has_catch = catch_var.is_some() || !catch_b.is_empty();
     let j_catch_ok = if has_catch {
         let j_push_catch = c.emit_jump(RegOp::TryPush, 0)?;
         let prev_locals = c.cur()?.locals.len();
         let prev_floor = c.cur()?.reg_floor;
-        if let Some(cv) = catch_var {
-            c.ensure_env_if_at_limit()?;
-            let slot = c.alloc_local_slot(cv, false)?;
-            match &slot {
-                LocalSlot::Reg(er) => { c.emit(Inst::abc(RegOp::LoadExc, *er, 0, 0)); }
-                LocalSlot::Env(_) => {
-                    let tmp = c.alloc_reg()?;
-                    c.emit(Inst::abc(RegOp::LoadExc, tmp, 0, 0));
-                    c.store_local_slot(&slot, tmp)?;
-                    c.rewind_scratch();
-                }
-            }
-        } else {
-            let tmp = c.alloc_reg()?;
-            c.emit(Inst::abc(RegOp::LoadExc, tmp, 0, 0));
-            c.rewind_scratch();
-        }
+        bind_catch_var(c, catch_var)?;
+        c.cur()?.try_scopes.push(TryScopeCtx {
+            has_try_handler: true,
+            finally_ctx: Some(fin_ctx),
+        });
         compile_block_scoped(c, catch_b)?;
+        fin_ctx = c
+            .cur()?
+            .try_scopes
+            .pop()
+            .and_then(|s| s.finally_ctx)
+            .ok_or_else(|| JsTrap::RuntimeError("missing catch_b finally ctx".to_string()))?;
         c.release_scope(prev_locals, prev_floor)?;
         c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
         let j_ok = c.emit_jump(RegOp::Jump, 0)?;
         c.patch_jump(j_push_catch)?;
-        c.emit(Inst::abc(RegOp::LoadExc, exc_r, 0, 0));
-        c.emit(Inst::abc(RegOp::LoadSpec, has_exc_r, 3, 0));
+        let e_r = c.alloc_reg()?;
+        c.emit(Inst::abc(RegOp::LoadExc, e_r, 0, 0));
+        c.store_local_slot(&val_slot, e_r)?;
+        let k_r = c.alloc_reg()?;
+        c.emit(Inst::asbx(RegOp::LoadInt, k_r, 1));
+        c.store_local_slot(&kind_slot, k_r)?;
+        c.rewind_scratch();
         Some(j_ok)
     } else {
-        c.emit(Inst::abc(RegOp::LoadExc, exc_r, 0, 0));
-        c.emit(Inst::abc(RegOp::LoadSpec, has_exc_r, 3, 0));
+        let e_r = c.alloc_reg()?;
+        c.emit(Inst::abc(RegOp::LoadExc, e_r, 0, 0));
+        c.store_local_slot(&val_slot, e_r)?;
+        let k_r = c.alloc_reg()?;
+        c.emit(Inst::asbx(RegOp::LoadInt, k_r, 1));
+        c.store_local_slot(&kind_slot, k_r)?;
+        c.rewind_scratch();
         None
     };
     c.patch_jump(j_try_ok)?;
     if let Some(j_ok) = j_catch_ok {
         c.patch_jump(j_ok)?;
     }
+    for j in &fin_ctx.to_finally_jumps {
+        c.patch_jump(*j)?;
+    }
     compile_block_scoped(c, finally_b)?;
-    let j_done = c.emit_jump(RegOp::JumpIfFalse, has_exc_r)?;
-    c.emit(Inst::abc(RegOp::Throw, exc_r, 0, 0));
-    c.patch_jump(j_done)?;
+    emit_finally_postlude(c, fin_ctx)?;
+    if c.cur()?.reg_floor == floor_after_alloc {
+        let fb = c.cur()?;
+        let next = outer_floor.max(fb.captured_reg_floor);
+        fb.reg_floor = next;
+        fb.next_reg = next;
+    }
     Ok(0)
 }
 
