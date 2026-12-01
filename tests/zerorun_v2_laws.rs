@@ -184,7 +184,8 @@ fn reg_vm_security_traps_and_for_loop_range_superinstruction() {
     assert_eq!(vm_sec.eval_ts("while (true) {}"), Err(JsTrap::FuelExhausted));
 
     let mut vm_heap = RegVm::new(JsPolicy { max_heap_objects: 5, ..JsPolicy::default() });
-    assert_eq!(vm_heap.eval_ts("for (let i = 0; i < 20; i++) { const o = { a: i }; }"), Err(JsTrap::HeapLimitExceeded));
+    assert!(vm_heap.eval_ts("for (let i = 0; i < 20; i++) { const o = { a: i }; }").is_ok());
+    assert_eq!(vm_heap.eval_ts("const keep = []; for (let i = 0; i < 20; i++) { keep.push({ a: i }); }"), Err(JsTrap::HeapLimitExceeded));
 
     let mut vm_net = RegVm::new(JsPolicy {
         net: NetCapability { allowed_hosts: vec!["api.safe.test".to_string()] },

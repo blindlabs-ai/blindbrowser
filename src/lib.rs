@@ -4,69 +4,46 @@
 
 #![forbid(unsafe_code)]
 
-pub mod agent_dom;
-mod agent_types;
-pub mod browser_chrome;
-pub mod browser_events;
-pub mod browser_storage;
-mod css_apply_v2;
-pub mod css_cascade;
-mod css_flex;
-pub mod css_flex_table;
-pub mod css_grid_table;
-pub mod css_layout;
-pub mod css_measure;
-mod css_parse;
-mod css_props;
-pub mod css_selectors;
-pub mod css_text;
-pub mod css_values;
-pub mod html5_entities;
-pub mod html5_forms;
-pub mod html5_tree;
-pub mod html_dom;
-mod html_parse;
-mod html_query;
-mod html_sanitize;
-pub mod nanbox;
-mod nanbox_shape;
-mod reg_ast;
-pub mod reg_bytecode;
-mod reg_compile_ctx;
-mod reg_compile_ctrl;
-mod reg_compile_expr;
-mod reg_compile_ops;
-pub mod reg_compiler;
-pub mod reg_intrinsics;
-mod reg_intrinsics_std;
-mod reg_intrinsics_val;
-mod reg_json;
-mod reg_lex;
-mod reg_mop;
-mod reg_parse_expr;
-mod reg_parse_prim;
-mod reg_parse_stmt;
-pub mod reg_vm;
-mod reg_vm_call;
-mod reg_vm_ic;
-mod reg_vm_ops;
-mod sha256;
-pub mod svg_canvas;
-pub mod svg_parse;
-pub mod svg_raster;
-pub mod ts_strip;
-mod ts_strip_scan;
-pub mod zero_js_ast;
-mod zero_js_bytecode;
-mod zero_js_dom;
-mod zero_js_elem;
-mod zero_js_emit;
-mod zero_js_expr;
-mod zero_js_lex;
-mod zero_js_primary;
-mod zero_js_stmt;
-pub mod zero_js_vm;
-mod zero_js_vm_ops;
+pub mod browser;
+pub mod compiler;
+pub mod constants;
+pub mod css;
+pub mod dom;
+pub mod legacy_vm;
+pub mod render;
+pub mod vm;
+pub mod webapi;
+
+pub use browser::{agent_dom, browser_chrome, browser_events, browser_storage};
+pub(crate) use browser::{agent_types, sha256};
+
+pub use compiler::{reg_compiler, ts_strip};
+pub(crate) use compiler::{
+    reg_ast, reg_compile_ctx, reg_compile_ctrl, reg_compile_expr, reg_compile_ops, reg_lex,
+    reg_parse_expr, reg_parse_prim, reg_parse_stmt, ts_strip_scan,
+};
+
+pub use css::{
+    css_cascade, css_flex_table, css_grid_table, css_layout, css_measure, css_selectors, css_text,
+    css_values,
+};
+pub(crate) use css::{css_apply_v2, css_flex, css_parse, css_props};
+
+pub use dom::{html5_entities, html5_forms, html5_tree, html_dom};
+pub(crate) use dom::{html_parse, html_query, html_sanitize};
+
+pub use legacy_vm::{zero_js_ast, zero_js_vm};
+pub(crate) use legacy_vm::{
+    zero_js_bytecode, zero_js_dom, zero_js_emit, zero_js_expr, zero_js_lex, zero_js_primary,
+    zero_js_stmt,
+};
+
+pub use render::{svg_canvas, svg_parse, svg_raster};
+
+pub use vm::{nanbox, reg_bytecode, reg_intrinsics, reg_vm};
+pub(crate) use vm::{
+    nanbox_shape, reg_intrinsics_std, reg_json, reg_mop, reg_vm_call, reg_vm_ic, reg_vm_ops,
+};
 
 pub use agent_dom::{
     ActionReceipt, AgentAction, AgentNode, AgentRole, AgentSnapshot, BrowserError, BrowserTab,

@@ -5,8 +5,8 @@
 set -euo pipefail
 
 REPO="${BLINDBROWSER_REPO:-blindlabs-ai/blindbrowser}"
-VERSION="${BLINDBROWSER_VERSION:-v0.0.4}"
-TAR_VER="${BLINDBROWSER_TAR_VER:-v0.0.4}"
+VERSION="${BLINDBROWSER_VERSION:-v0.0.5}"
+TAR_VER="${BLINDBROWSER_TAR_VER:-v0.0.5}"
 PREFIX="${BLINDBROWSER_PREFIX:-$HOME/.local/bin}"
 
 OS="$(uname -s)"

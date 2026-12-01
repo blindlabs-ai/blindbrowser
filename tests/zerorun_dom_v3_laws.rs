@@ -101,8 +101,10 @@ fn hostile_infinite_loop_traps_fuel_and_dom_guards_reject_cycles_and_script_tags
     // Fresh tab for Danger-Model security guards
     let mut tab2 = BrowserTab::new(800, 600);
     let _ = tab2.load_page("https://example.test/", "<body><div id=\"a\"></div></body>", "", JsPolicy::default());
+    let obj_tag = tab2.eval_zerojs("document.createElement(\"object\")");
+    assert!(matches!(obj_tag, Err(JsTrap::TypeError(_))), "object tag must be blocked: {obj_tag:?}");
     let iframe_tag = tab2.eval_zerojs("document.createElement(\"iframe\")");
-    assert!(matches!(iframe_tag, Err(JsTrap::TypeError(_))), "iframe tag must be blocked: {iframe_tag:?}");
+    assert!(matches!(iframe_tag, Ok(blindbrowser::JsVal::Element(_))), "inert iframe element must be allowed: {iframe_tag:?}");
     let inline_script = tab2.eval_zerojs(
         "const s = document.createElement(\"script\"); s.textContent = \"document.getElementById('a').textContent = 'PWNED'\"; document.body.appendChild(s); document.getElementById('a').textContent",
     );

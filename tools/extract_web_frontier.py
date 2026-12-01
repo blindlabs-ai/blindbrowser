@@ -3,8 +3,8 @@
 
 Scans cached Top-20/Top-100 and YouTube JS bundles, diffs extracted WebIDL
 constructors and ES2022 builtins against blindbrowser's live Rust VM tables
-(`src/reg_webapi.rs`, `src/reg_vm.rs`, `src/reg_intrinsics*.rs`,
-`src/reg_vm_ic.rs`, `src/reg_vm_call.rs`), writes `/tmp/web_frontier_diff.json`,
+(`src/webapi/reg_webapi.rs`, `src/vm/reg_vm.rs`, `src/vm/reg_intrinsics*.rs`,
+`src/vm/reg_vm_ic.rs`, `src/vm/reg_vm_call.rs`), writes `/tmp/web_frontier_diff.json`,
 and prints ranked missing Top-30 tables.
 """
 
@@ -83,22 +83,27 @@ def extract_str_literals(block: str) -> Set[str]:
 
 
 def parse_rust_inventory() -> Dict[str, Set[str]]:
-    webapi_parts = [read_text(SRC_DIR / "reg_webapi.rs")]
-    for sub_p in sorted(SRC_DIR.glob("webapi_*.rs")):
+    webapi_dir = SRC_DIR / "webapi"
+    vm_dir = SRC_DIR / "vm"
+    const_webapi_p = SRC_DIR / "constants" / "webapi.rs"
+    webapi_parts = [read_text(webapi_dir / "reg_webapi.rs")]
+    for sub_p in sorted(webapi_dir.glob("webapi_*.rs")):
         webapi_parts.append(read_text(sub_p))
+    if const_webapi_p.is_file():
+        webapi_parts.append(read_text(const_webapi_p))
     webapi_rs = "\n".join(webapi_parts)
-    vm_rs = read_text(SRC_DIR / "reg_vm.rs")
-    intr_rs = read_text(SRC_DIR / "reg_intrinsics.rs")
-    intr_std_rs = read_text(SRC_DIR / "reg_intrinsics_std.rs")
-    intr_val_rs = read_text(SRC_DIR / "reg_intrinsics_val.rs")
-    vm_ic_rs = read_text(SRC_DIR / "reg_vm_ic.rs")
-    vm_call_rs = read_text(SRC_DIR / "reg_vm_call.rs")
+    vm_rs = read_text(vm_dir / "reg_vm.rs")
+    intr_rs = read_text(vm_dir / "reg_intrinsics.rs")
+    intr_std_rs = read_text(vm_dir / "reg_intrinsics_std.rs")
+    intr_val_rs = read_text(vm_dir / "reg_intrinsics_val.rs")
+    vm_ic_rs = read_text(vm_dir / "reg_vm_ic.rs")
+    vm_call_rs = read_text(vm_dir / "reg_vm_call.rs")
 
     webapi_ctors: Set[str] = set()
     ctors_block = extract_between(webapi_rs, "const WEBAPI_CTORS:", "];\n")
     for m in re.finditer(r'global_name:\s*"([^"]+)"', ctors_block):
         webapi_ctors.add(m.group(1))
-    webidl_table_path = SRC_DIR / "webidl_table.rs"
+    webidl_table_path = webapi_dir / "webidl_table.rs"
     if webidl_table_path.is_file() and "WEBIDL_DAG" in webapi_rs:
         dag_block = extract_between(read_text(webidl_table_path), "const WEBIDL_DAG:", "];\n")
         for m in re.finditer(r'\("([^"]+)",\s*(?:None|Some\("[^"]+"\))\)', dag_block):

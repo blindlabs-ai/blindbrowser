@@ -410,7 +410,7 @@ fn kevlar_ecma_accessors_ce_proto_and_signal2_counterfactual_laws() {
             // 4. Stale last_exc clear across parameterless try/catch
             function tryFallback() {
                 try {
-                    document.createElement("iframe");
+                    document.createElement("object");
                 } catch {
                     return "ok";
                 }
@@ -546,6 +546,147 @@ fn make_class_dynamic_factory_isolation_counterfactual_laws() {
     let s = vm.format_word(out);
     assert_eq!(s, "true|true|x-a|x-b|kind-a|kind-b|true|false|true|false|c1:base1|c2:base2|true|false");
     assert_ne!(s, "false|false|x-b|x-b|kind-b|kind-b|true|true|true|true|c2:base2|c2:base2|false|true");
+}
+
+#[test]
+fn ce_three_level_mixin_super_and_reflect_construct_laws() {
+    assert_eq!(RegVm::new(JsPolicy::default()).heap_len(), 0);
+    let mut vm = RegVm::new(JsPolicy::default());
+    vm.install_web_apis();
+    let mut doc = parse_html_sanitized("<!doctype html><html><body></body></html>");
+    let out = vm
+        .eval_ts_with_doc(
+            r#"
+            const log = [];
+            const MixB = (Base) => class extends Base {
+                connectedCallback() {
+                    if (super.connectedCallback) super.connectedCallback();
+                    super.connectedCallback && super.connectedCallback();
+                    log.push("B:conn");
+                }
+                disconnectedCallback() {
+                    super.disconnectedCallback();
+                    log.push("B:disc");
+                }
+                attributeChangedCallback(n, o, v) {
+                    super.attributeChangedCallback(n, o, v);
+                    log.push("B:attr:" + n + "=" + v);
+                }
+            };
+            const MixA = (Base) => class extends Base {
+                connectedCallback() {
+                    super.connectedCallback();
+                    log.push("A:conn");
+                }
+                adoptedCallback() {
+                    super.adoptedCallback();
+                    log.push("A:adopt");
+                }
+            };
+            class MyEl extends MixA(MixB(HTMLElement)) {
+                static get observedAttributes() { return ["data-k"]; }
+                connectedCallback() {
+                    super.connectedCallback();
+                    log.push("MyEl:conn");
+                }
+            }
+            customElements.define("my-ce", MyEl);
+            const el = document.createElement("my-ce");
+            document.body.appendChild(el);
+            el.setAttribute("data-k", "42");
+            el.adoptedCallback();
+            document.body.removeChild(el);
+
+            class PlainEl extends HTMLElement {
+                hasSuperConn() { return typeof super.connectedCallback; }
+                callSuperConn() { super.connectedCallback(); return "ok"; }
+            }
+            customElements.define("plain-ce", PlainEl);
+            const pel = document.createElement("plain-ce");
+
+            function classCallCheck(inst, ctor) {
+                if (!(inst instanceof ctor)) throw new TypeError("Cannot call a class as a function");
+            }
+            function SuperCtor(v) {
+                classCallCheck(this, SuperCtor);
+                this.v = v;
+            }
+            SuperCtor.prototype.tag = function() { return "S:" + this.v; };
+            function SubCtor(v) {
+                classCallCheck(this, SubCtor);
+                const self = Reflect.construct(SuperCtor, [v], SubCtor);
+                return self;
+            }
+            SubCtor.prototype = Object.create(SuperCtor.prototype);
+            SubCtor.prototype.constructor = SubCtor;
+            const sub = new SubCtor(7);
+            const boolCheck = !Boolean.prototype.valueOf.call(Reflect.construct(Boolean, [], function() {}));
+            [
+                log.join(","),
+                pel.hasSuperConn(),
+                pel.callSuperConn(),
+                sub instanceof SubCtor,
+                sub instanceof SuperCtor,
+                sub.tag(),
+                boolCheck
+            ].join("|")
+            "#,
+            Some(&mut doc),
+        )
+        .expect("3-level CE mixin super + Reflect.construct");
+    let s = vm.format_word(out);
+    assert_eq!(
+        s,
+        "B:conn,A:conn,MyEl:conn,B:attr:data-k=42,A:adopt,B:disc|undefined|ok|true|true|S:7|true"
+    );
+    assert_ne!(s, "B:conn,A:conn,MyEl:conn|function|err|false|true|S:7|false");
+}
+
+#[test]
+fn wide_call_args_and_deep_chained_expr_laws() {
+    assert_eq!(RegVm::new(JsPolicy::default()).heap_len(), 0);
+    let args_src: String = (1..=320).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let expected_sum: i64 = (1..=320).sum();
+    let mut elseif_src = String::from("let hit = -1; if (x === 0) { hit = 0; }");
+    for i in 1..120 {
+        elseif_src.push_str(&format!(" else if (x === {i}) {{ hit = {i}; }}"));
+    }
+    let or_chain: String = (0..120).map(|i| if i == 119 { "42" } else { "0" }).collect::<Vec<_>>().join(" || ");
+    let and_chain: String = (0..120).map(|i| if i == 119 { "9" } else { "1" }).collect::<Vec<_>>().join(" && ");
+    let add_chain: String = (0..120).map(|_| "1").collect::<Vec<_>>().join(" + ");
+    let tern_chain: String = (0..100).map(|_| "false ? 0 : ").collect::<String>() + "77";
+    let src = format!(
+        r#"
+        function sumAll() {{
+            let s = 0;
+            for (let i = 0; i < arguments.length; i++) s += arguments[i];
+            return s;
+        }}
+        const box = {{ sumAll }};
+        class Acc {{
+            constructor() {{
+                let s = 0;
+                for (let i = 0; i < arguments.length; i++) s += arguments[i];
+                this.s = s;
+            }}
+        }}
+        const s1 = sumAll({args_src});
+        const s2 = box.sumAll({args_src});
+        const s3 = new Acc({args_src}).s;
+        const x = 115;
+        {elseif_src}
+        const o = {or_chain};
+        const a = {and_chain};
+        const p = {add_chain};
+        const t = {tern_chain};
+        [s1, s2, s3, hit, o, a, p, t].join("|")
+        "#
+    );
+    let mut vm = RegVm::new(JsPolicy::default());
+    let out = vm.eval_ts(&src).expect("wide call args + deep chains");
+    let s = vm.format_word(out);
+    assert_eq!(s, format!("{expected_sum}|{expected_sum}|{expected_sum}|115|42|9|120|77"));
+    assert_ne!(s, "0|0|0|-1|0|0|0|0");
 }
 
 #[test]

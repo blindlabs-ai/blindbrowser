@@ -847,6 +847,40 @@ const ES2022_CASES: &[DiffCase] = &[
     ok("WI10_blob_and_formdata_basic", "webidl",
         "const b = new Blob(['abc'], { type: 'text/plain' }); const fd = new FormData(); fd.append('k', 'v'); [b.size, b.type, fd.get('k')].join('|')",
         "3|text/plain|v", "0||"),
+
+    // =========================================================================
+    // 14. Strict Mode `this`, Reflect Allowlist & Host Polyfills (10 cases -> 258!)
+    // =========================================================================
+    ok("SM01_strict_unbound_this_undefined", "strict_mode",
+        "(function(){ 'use strict'; return (function(){ return this === undefined; })(); })()",
+        "true", "false"),
+    ok("SM02_sloppy_unbound_this_globalthis", "strict_mode",
+        "(function(){ return this === globalThis; })()",
+        "true", "false"),
+    ok("SM03_script_strict_nested_fn_this_undefined", "strict_mode",
+        "'use strict'; function f() { return function g() { return this === undefined; }(); } const arr = () => this === globalThis; [this === globalThis, f(), arr()].join('|')",
+        "true|true|true", "true|false|false"),
+    ok("SM04_class_method_detached_this_undefined", "strict_mode",
+        "class C { m() { return this === undefined; } } const D = class { n() { return function() { return this === undefined; }(); } }; [(0, C.prototype.m)(), (0, D.prototype.n)()].join('|')",
+        "true|true", "false|false"),
+    ok("SM05_strict_call_spread_and_explicit_null", "strict_mode",
+        "function sl() { return this === globalThis; } function st() { 'use strict'; return this === null; } function stU() { 'use strict'; return this === undefined; } const a = [1]; [sl(...a), stU(...a), st.call(null), sl.call(null)].join('|')",
+        "true|true|true|true", "false|false|false|false"),
+    ok("RF01_reflect_allowlist_and_unknown_undef", "proxy_reflect",
+        "[typeof Reflect, typeof Reflect.get, typeof Reflect.metadata, typeof Reflect.call, typeof Reflect.hasOwnProperty].join('|')",
+        "object|function|undefined|undefined|function", "object|function|function|function|function"),
+    ok("RF02_reflect_unknown_call_throws_not_a_function", "proxy_reflect",
+        "let msg = ''; try { Reflect.metadata({}); } catch (e) { msg = String(e.message || e); } [!msg.includes('called on non-object'), msg.length > 0].join('|')",
+        "true|true", "false|true"),
+    ok("RF03_reflect_metadata_polyfill_commutes", "proxy_reflect",
+        "Reflect.metadata = (a, b) => a + ':' + b; const direct = Reflect.metadata('x', 'y'); const detached = (0, Reflect.metadata)('x', 'y'); [typeof Reflect.metadata, direct === detached, direct].join('|')",
+        "function|true|x:y", "undefined|false|"),
+    ok("HM01_object_polyfill_commutes", "host_polyfill",
+        "Object.poly = (a, b) => a + b; const direct = Object.poly(2, 3); const detached = (0, Object.poly)(2, 3); [typeof Object.poly, direct === detached, direct].join('|')",
+        "function|true|5", "undefined|false|"),
+    ok("HM02_math_polyfill_commutes", "host_polyfill",
+        "Math.poly = (a, b) => a + b; const direct = Math.poly(2, 3); const detached = (0, Math.poly)(2, 3); [typeof Math.poly, direct === detached, direct].join('|')",
+        "function|true|5", "undefined|false|"),
 ];
 
 const SIGNAL2_SECURITY_CASES: &[SecCase] = &[

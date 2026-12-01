@@ -1,0 +1,520 @@
+//! Intrinsic box measurement, grid track resolution, and style tree builder.
+
+pub use crate::css_text::{
+    char_advance_v2, text_width_px, wrap_text_lines, wrap_text_lines_pre, wrap_text_lines_styled,
+};
+
+use std::collections::BTreeMap;
+
+use crate::css_cascade::{
+    compute_style_v2_full, parse_stylesheet_v2, AlignV2, CssRuleV2, DisplayV2, FlexDirV2,
+    GridTrack, MediaEnv, PositionV2, StyleV2,
+};
+use crate::css_grid_table::css_stack::{
+    apply_aspect_ratio, collect_doc_style_nodes, collect_host_rules, collect_scoped_rules,
+    collect_slotted_rules, is_shadow_boundary,
+};
+use crate::css_grid_table::Ctx;
+use crate::html_dom::{composed_children, Document, NodeId, NodeKind};
+
+pub fn resolve_grid_tracks_into(tracks: &[GridTrack], avail_w: u32, col_gap: u32, widths: &mut Vec<u32>) {
+    widths.clear();
+    if tracks.is_empty() {
+        widths.push(avail_w);
+        return;
+    }
+    let gaps = col_gap.saturating_mul((tracks.len().saturating_sub(1)) as u32);
+    let usable = avail_w.saturating_sub(gaps);
+    widths.resize(tracks.len(), 0);
+    let (mut fixed_sum, mut fr_sum) = (0u32, 0u32);
+    for (idx, tr) in tracks.iter().enumerate() {
+        match *tr {
+            GridTrack::Px(px) => {
+                if let Some(s) = widths.get_mut(idx) { *s = px; }
+                fixed_sum = fixed_sum.saturating_add(px);
+            }
+            GridTrack::Pct(p) => {
+                let px = usable.saturating_mul(p) / 100;
+                if let Some(s) = widths.get_mut(idx) { *s = px; }
+                fixed_sum = fixed_sum.saturating_add(px);
+            }
+            GridTrack::Fr(f) => fr_sum = fr_sum.saturating_add(f.max(1)),
+        }
+    }
+    let rem = usable.saturating_sub(fixed_sum);
+    if fr_sum > 0 {
+        for (idx, tr) in tracks.iter().enumerate() {
+            if let GridTrack::Fr(f) = *tr {
+                if let Some(s) = widths.get_mut(idx) {
+                    *s = rem.saturating_mul(f.max(1)).checked_div(fr_sum).unwrap_or(0);
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_grid_tracks(tracks: &[GridTrack], avail_w: u32, col_gap: u32) -> Vec<u32> {
+    let mut widths = Vec::new();
+    resolve_grid_tracks_into(tracks, avail_w, col_gap, &mut widths);
+    widths
+}
+
+pub(crate) fn span_track_width(tracks: &[u32], col: usize, span: usize, col_gap: u32) -> u32 {
+    let mut sw = col_gap.saturating_mul((span.saturating_sub(1)) as u32);
+    for t in tracks.iter().skip(col).take(span) { sw = sw.saturating_add(*t); }
+    sw
+}
+
+struct StyleWalk<'a> {
+    doc: &'a Document,
+    env: &'a MediaEnv,
+    out: &'a mut [StyleV2],
+    slot_parents: BTreeMap<NodeId, (StyleV2, (u32, u32))>,
+}
+
+fn inherit_non_element(parent_st: &StyleV2) -> StyleV2 {
+    StyleV2 {
+        color: parent_st.color,
+        font_size: parent_st.font_size,
+        line_height: parent_st.line_height,
+        line_height_mult: parent_st.line_height_mult,
+        font_bold: parent_st.font_bold,
+        text_align: parent_st.text_align,
+        preserve_newlines: parent_st.preserve_newlines,
+        nowrap: parent_st.nowrap,
+        overflow_hidden: parent_st.overflow_hidden,
+        text_ellipsis: parent_st.text_ellipsis,
+        custom_vars: parent_st.custom_vars.clone(),
+        ..StyleV2::default()
+    }
+}
+
+fn next_inner_size(st: &StyleV2, sz: (u32, u32)) -> (u32, u32) {
+    let mut eff_w = st.width.unwrap_or(sz.0);
+    if let Some(mx) = st.max_width { eff_w = eff_w.min(mx); }
+    (
+        eff_w.saturating_sub(st.padding[1]).saturating_sub(st.padding[3]),
+        st.height.unwrap_or(sz.1).saturating_sub(st.padding[0]).saturating_sub(st.padding[2]),
+    )
+}
+
+pub fn compute_box_styles(doc: &Document, stylesheet: &str, env: &MediaEnv) -> Vec<StyleV2> {
+    let mut all = String::new();
+    for s in &doc.styles { all.push_str(s); all.push('\n'); }
+    let extra = collect_doc_style_nodes(doc);
+    if !extra.is_empty() { all.push_str(&extra); all.push('\n'); }
+    all.push_str(stylesheet);
+    let rules = parse_stylesheet_v2(&all, env);
+    let mut styles = vec![StyleV2::default(); doc.nodes.len()];
+    let root_parent = StyleV2::default();
+    let mut walk = StyleWalk { doc, env, out: &mut styles, slot_parents: BTreeMap::new() };
+    fill_styles(
+        &mut walk,
+        doc.root,
+        &root_parent,
+        &rules,
+        None,
+        None,
+        ((env.viewport_w, env.viewport_h), 0),
+    );
+    styles
+}
+
+fn fill_styles(
+    w: &mut StyleWalk<'_>,
+    id: NodeId,
+    parent_st: &StyleV2,
+    rules: &[CssRuleV2],
+    scope_root: Option<NodeId>,
+    slotted: Option<(&[CssRuleV2], NodeId)>,
+    sz_d: ((u32, u32), usize),
+) {
+    let (sz, d) = sz_d;
+    if d > 48 { return; }
+    let nd = d.saturating_add(1);
+    if is_shadow_boundary(w.doc, id) {
+        let sr_rules = collect_scoped_rules(w.doc, id, w.env);
+        let st = if w.doc.element(id).is_some() {
+            compute_style_v2_full(w.doc, id, parent_st, &sr_rules, &[], slotted, sz, w.env, Some(id))
+        } else {
+            inherit_non_element(parent_st)
+        };
+        let next_sz = next_inner_size(&st, sz);
+        if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
+        if let Some(node) = w.doc.node(id) {
+            for &cid in &node.children {
+                fill_styles(w, cid, &st, &sr_rules, Some(id), None, (next_sz, nd));
+            }
+        }
+        return;
+    }
+    if let Some(sr_id) = w.doc.node(id).and_then(|node| {
+        node.shadow_root
+            .or_else(|| node.children.iter().copied().find(|&c| is_shadow_boundary(w.doc, c)))
+    }) {
+        let sr_rules = collect_scoped_rules(w.doc, sr_id, w.env);
+        let host_rules = collect_host_rules(&sr_rules);
+        let slotted_rules = collect_slotted_rules(&sr_rules);
+        let st = if w.doc.element(id).is_some() {
+            compute_style_v2_full(
+                w.doc, id, parent_st, rules, &host_rules, slotted, sz, w.env, scope_root,
+            )
+        } else {
+            inherit_non_element(parent_st)
+        };
+        let next_sz = next_inner_size(&st, sz);
+        if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
+        let sr_st = inherit_non_element(&st);
+        if let Some(slot) = w.out.get_mut(sr_id) { *slot = sr_st.clone(); }
+        if let Some(sr_node) = w.doc.node(sr_id) {
+            for &cid in &sr_node.children {
+                fill_styles(w, cid, &sr_st, &sr_rules, Some(sr_id), None, (next_sz, nd));
+            }
+        }
+        if let Some(node) = w.doc.node(id) {
+            for &cid in &node.children {
+                if cid == sr_id { continue; }
+                let (c_parent_st, c_sz, c_slotted) = match w.doc.node(cid).and_then(|n| n.assigned_slot) {
+                    Some(slot_id) => {
+                        let (s_st, s_sz) = w
+                            .slot_parents
+                            .get(&slot_id)
+                            .map(|(a, b)| (a.clone(), *b))
+                            .unwrap_or_else(|| (st.clone(), next_sz));
+                        let sl = if slotted_rules.is_empty() {
+                            None
+                        } else {
+                            Some((slotted_rules.as_slice(), sr_id))
+                        };
+                        (Some(s_st), s_sz, sl)
+                    }
+                    None => (None, next_sz, None),
+                };
+                let p_ref = c_parent_st.as_ref().unwrap_or(&st);
+                fill_styles(w, cid, p_ref, rules, scope_root, c_slotted, (c_sz, nd));
+            }
+        }
+        return;
+    }
+    let scoped = collect_scoped_rules(w.doc, id, w.env);
+    let merged: Vec<CssRuleV2>;
+    let active_rules: &[CssRuleV2] = if scoped.is_empty() {
+        rules
+    } else {
+        let mut combined = rules.to_vec();
+        combined.extend(scoped);
+        merged = combined;
+        &merged
+    };
+    let st = if w.doc.element(id).is_some() {
+        compute_style_v2_full(w.doc, id, parent_st, active_rules, &[], slotted, sz, w.env, scope_root)
+    } else {
+        inherit_non_element(parent_st)
+    };
+    let next_sz = next_inner_size(&st, sz);
+    if w.doc.element(id).is_some_and(|e| e.tag == "slot") {
+        w.slot_parents.insert(id, (st.clone(), next_sz));
+    }
+    if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
+    if let Some(node) = w.doc.node(id) {
+        for &cid in &node.children {
+            fill_styles(w, cid, &st, active_rules, scope_root, None, (next_sz, nd));
+        }
+    }
+}
+
+pub(crate) fn measure_v2(ctx: &Ctx<'_>, id: NodeId, aw: u32, d: usize) -> (u32, u32) {
+    measure_v2_ex(ctx, id, aw, d, false)
+}
+
+enum MeasureMode {
+    Grid { tracks: Vec<u32>, cols: usize, col: usize, rh: u32, row_gap: u32, col_gap: u32 },
+    Table { rows: Vec<NodeId>, row_idx: usize, cells: Vec<NodeId>, cell_idx: usize, cell_w: u32, rh: u32 },
+    FlexRow { lw: u32, lh: u32, flex_wrap: bool, col_gap: u32, row_gap: u32 },
+    BlockCol { is_col_flex: bool, kid_shrink: bool, vis: u32, row_gap: u32 },
+}
+
+struct MeasureFrame {
+    id: NodeId,
+    aw: u32,
+    d: usize,
+    bw: u32,
+    hp: u32,
+    vp: u32,
+    iw: u32,
+    kids: Vec<NodeId>,
+    kid_idx: usize,
+    cw: u32,
+    ch: u32,
+    mode: MeasureMode,
+}
+
+fn measure_img(ctx: &Ctx<'_>, id: NodeId, st: &StyleV2, aw: u32) -> (u32, u32) {
+    let aw_attr = ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
+    let ah_attr = ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
+    let cap_w = st.max_width.map_or(aw, |mx| aw.min(mx));
+    let fw = st.width.or(aw_attr).unwrap_or(cap_w).min(cap_w);
+    let fh = match (st.height, aw_attr, ah_attr) {
+        (Some(eh), _, _) => eh,
+        (None, Some(aw0), Some(ah0)) if aw0 > 0 => fw.saturating_mul(ah0) / aw0,
+        (None, _, Some(ah0)) => ah0,
+        _ => fw.saturating_mul(9) / 16,
+    };
+    let (rw, rh) = apply_aspect_ratio(st, fw, fh, 0, cap_w, cap_w);
+    (rw, rh.max(st.min_height.unwrap_or(0)))
+}
+
+fn measure_leaf_or_frame(
+    ctx: &Ctx<'_>,
+    id: NodeId,
+    aw: u32,
+    d: usize,
+    shrink: bool,
+) -> Result<(u32, u32), MeasureFrame> {
+    if d > 48 { return Ok((0, 0)); }
+    let Some(node) = ctx.doc.node(id) else { return Ok((0, 0)); };
+    let st = ctx.style(id);
+    let el = match &node.kind {
+        NodeKind::Document => return Ok((aw, 0)),
+        NodeKind::Comment(_) => return Ok((0, 0)),
+        NodeKind::Text(t) => {
+            let lines = wrap_text_lines_styled(t, st.font_size, st.font_bold, aw, st.preserve_newlines, st.nowrap);
+            let mw = lines.iter().map(|l| text_width_px(l, st.font_size, st.font_bold)).max().unwrap_or(0);
+            return Ok((mw.min(aw), (lines.len() as u32).saturating_mul(st.line_height)));
+        }
+        NodeKind::Element(el) => el,
+    };
+    if st.display == DisplayV2::None { return Ok((0, 0)); }
+    if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
+        return Ok((st.width.unwrap_or(220).min(aw), st.height.unwrap_or(30)));
+    }
+    if el.tag == "img" {
+        return Ok(measure_img(ctx, id, st, aw));
+    }
+    if el.tag == "svg" || el.tag == "canvas" {
+        let aw_attr = st.width.or_else(|| ctx.doc.get_attr(id, "width").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
+        let ah_attr = st.height.or_else(|| ctx.doc.get_attr(id, "height").and_then(|v| v.trim_end_matches("px").parse::<u32>().ok()));
+        if el.tag == "svg" && aw_attr.is_none() && ah_attr.is_none()
+            && st.aspect_ratio.is_none() && ctx.doc.get_attr(id, "viewbox").is_none()
+        {
+            return Ok((0, 0));
+        }
+        let fw = aw_attr.unwrap_or(200).min(aw);
+        let fh = ah_attr.unwrap_or(120);
+        return Ok(apply_aspect_ratio(st, fw, fh, 0, aw, aw));
+    }
+    let (hp, vp) = (st.padding[1].saturating_add(st.padding[3]), st.padding[0].saturating_add(st.padding[2]));
+    let mut bw = st.width.unwrap_or_else(|| aw.saturating_sub(st.margin[1]).saturating_sub(st.margin[3]));
+    if let Some(mx) = st.max_width { bw = bw.min(mx); }
+    if let Some(mn) = st.min_width { bw = bw.max(mn).min(aw); }
+    let iw = bw.saturating_sub(hp);
+    let mode = if st.display == DisplayV2::Grid {
+        let tracks = resolve_grid_tracks(&st.grid_cols, iw, st.col_gap);
+        let cols = tracks.len().max(1);
+        MeasureMode::Grid { tracks, cols, col: 0, rh: 0, row_gap: st.row_gap, col_gap: st.col_gap }
+    } else if st.display == DisplayV2::Table {
+        let rows = collect_table_rows(ctx.doc, id);
+        let (cells, cell_w) = if let Some(&r0) = rows.first() {
+            let cs = collect_row_cells(ctx.doc, r0);
+            let cw0 = iw.checked_div(cs.len().max(1) as u32).unwrap_or(iw).max(40);
+            (cs, cw0)
+        } else {
+            (Vec::new(), iw.max(40))
+        };
+        MeasureMode::Table { rows, row_idx: 0, cells, cell_idx: 0, cell_w, rh: 24 }
+    } else if st.display == DisplayV2::Flex && st.flex_dir == FlexDirV2::Row {
+        MeasureMode::FlexRow { lw: 0, lh: 0, flex_wrap: st.flex_wrap, col_gap: st.col_gap, row_gap: st.row_gap }
+    } else {
+        let is_col_flex = st.display == DisplayV2::Flex && st.flex_dir == FlexDirV2::Column;
+        let kid_shrink = shrink || (is_col_flex && st.align != AlignV2::Stretch);
+        MeasureMode::BlockCol { is_col_flex, kid_shrink, vis: 0, row_gap: st.row_gap }
+    };
+    let kids = if st.display == DisplayV2::Table {
+        Vec::new()
+    } else {
+        composed_children(ctx.doc, id).into_iter().filter(|&cid| {
+            let cst = ctx.style(cid);
+            cst.display != DisplayV2::None && !matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed)
+        }).collect()
+    };
+    Err(MeasureFrame { id, aw, d, bw, hp, vp, iw, kids, kid_idx: 0, cw: 0, ch: 0, mode })
+}
+
+fn apply_child_measurement(ctx: &Ctx<'_>, frame: &mut MeasureFrame, w: u32, h: u32) {
+    match &mut frame.mode {
+        MeasureMode::Grid { cols, col, rh, .. } => {
+            if let Some(&cid) = frame.kids.get(frame.kid_idx) {
+                let span = (ctx.style(cid).grid_col_span as usize).max(1).min(*cols);
+                *rh = (*rh).max(h);
+                *col = col.saturating_add(span);
+            }
+            frame.kid_idx = frame.kid_idx.saturating_add(1);
+        }
+        MeasureMode::Table { cell_idx, rh, .. } => {
+            *rh = (*rh).max(h);
+            *cell_idx = cell_idx.saturating_add(1);
+        }
+        MeasureMode::FlexRow { lw, lh, flex_wrap, col_gap, row_gap } => {
+            if let Some(&cid) = frame.kids.get(frame.kid_idx) {
+                let cst = ctx.style(cid);
+                let wm = w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
+                let hm = h.saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
+                let add = wm.saturating_add(if *lw > 0 { *col_gap } else { 0 });
+                if *flex_wrap && *lw > 0 && lw.saturating_add(add) > frame.iw {
+                    frame.cw = frame.cw.max(*lw);
+                    frame.ch = frame.ch.saturating_add(*lh).saturating_add(*row_gap);
+                    *lw = wm;
+                    *lh = hm;
+                } else {
+                    *lw = lw.saturating_add(add);
+                    *lh = (*lh).max(hm);
+                }
+            }
+            frame.kid_idx = frame.kid_idx.saturating_add(1);
+        }
+        MeasureMode::BlockCol { is_col_flex, vis, row_gap, .. } => {
+            if let Some(&cid) = frame.kids.get(frame.kid_idx) {
+                let cst = ctx.style(cid);
+                if *is_col_flex && *vis > 0 { frame.ch = frame.ch.saturating_add(*row_gap); }
+                *vis = vis.saturating_add(1);
+                frame.cw = frame.cw.max(w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]));
+                frame.ch = frame.ch.saturating_add(h).saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
+            }
+            frame.kid_idx = frame.kid_idx.saturating_add(1);
+        }
+    }
+}
+
+fn next_child_call(ctx: &Ctx<'_>, frame: &mut MeasureFrame) -> Option<(NodeId, u32, usize, bool)> {
+    let next_d = frame.d.saturating_add(1);
+    match &mut frame.mode {
+        MeasureMode::Grid { tracks, cols, col, rh, row_gap, col_gap } => {
+            let Some(&cid) = frame.kids.get(frame.kid_idx) else {
+                frame.ch = frame.ch.saturating_add(*rh);
+                frame.cw = frame.iw;
+                return None;
+            };
+            let span = (ctx.style(cid).grid_col_span as usize).max(1).min(*cols);
+            if col.saturating_add(span) > *cols {
+                frame.ch = frame.ch.saturating_add(*rh).saturating_add(*row_gap);
+                *col = 0;
+                *rh = 0;
+            }
+            let sw = span_track_width(tracks, *col, span, *col_gap);
+            Some((cid, sw, next_d, false))
+        }
+        MeasureMode::Table { rows, row_idx, cells, cell_idx, cell_w, rh } => {
+            let n_rows = rows.len();
+            loop {
+                if *row_idx >= n_rows || *cell_idx < cells.len() {
+                    break;
+                }
+                frame.ch = frame.ch.saturating_add(*rh);
+                *row_idx = row_idx.saturating_add(1);
+                if let Some(&rid) = rows.get(*row_idx) {
+                    *cells = collect_row_cells(ctx.doc, rid);
+                    *cell_w = frame.iw.checked_div(cells.len().max(1) as u32).unwrap_or(frame.iw).max(40);
+                    *rh = 24;
+                    *cell_idx = 0;
+                }
+            }
+            if *row_idx >= rows.len() {
+                frame.cw = frame.iw;
+                return None;
+            }
+            cells.get(*cell_idx).copied().map(|cid| (cid, *cell_w, next_d, false))
+        }
+        MeasureMode::FlexRow { lw, lh, .. } => {
+            if let Some(&cid) = frame.kids.get(frame.kid_idx) {
+                Some((cid, frame.iw, next_d, true))
+            } else {
+                frame.cw = frame.cw.max(*lw);
+                frame.ch = frame.ch.saturating_add(*lh);
+                None
+            }
+        }
+        MeasureMode::BlockCol { kid_shrink, .. } => {
+            frame.kids.get(frame.kid_idx).copied().map(|cid| (cid, frame.iw, next_d, *kid_shrink))
+        }
+    }
+}
+
+fn finish_container_frame(ctx: &Ctx<'_>, frame: MeasureFrame, shrink: bool) -> (u32, u32) {
+    let st = ctx.style(frame.id);
+    let mut fw = if let Some(ew) = st.width { ew.min(frame.bw) }
+        else if shrink || st.fit_content || matches!(st.display, DisplayV2::Inline | DisplayV2::InlineBlock) || st.inline_flex {
+            frame.cw.saturating_add(frame.hp).min(frame.bw)
+        } else { frame.bw };
+    if let Some(mn) = st.min_width { fw = fw.max(mn).min(frame.bw); }
+    let ch_vp = frame.ch.saturating_add(frame.vp);
+    let fh = st.height.unwrap_or(ch_vp).max(st.min_height.unwrap_or(0));
+    apply_aspect_ratio(st, fw, fh, ch_vp, frame.aw, frame.bw)
+}
+
+pub(crate) fn run_iterative_measure<Call, Frame, Res: Clone>(
+    initial: Call,
+    fallback: Res,
+    mut step_in: impl FnMut(Call) -> Result<Res, Frame>,
+    mut apply_child: impl FnMut(&mut Frame, Res),
+    mut next_child: impl FnMut(&mut Frame) -> Option<Call>,
+    mut finish: impl FnMut(Frame) -> Res,
+) -> Res {
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut pending: Option<Call> = Some(initial);
+    let mut child_res: Option<Res> = None;
+    loop {
+        if let Some(call) = pending.take() {
+            match step_in(call) {
+                Ok(res) => child_res = Some(res),
+                Err(frame) => stack.push(frame),
+            }
+            continue;
+        }
+        let Some(frame) = stack.last_mut() else {
+            return child_res.unwrap_or(fallback);
+        };
+        if let Some(res) = child_res.take() {
+            apply_child(frame, res);
+        }
+        if let Some(call) = next_child(frame) {
+            pending = Some(call);
+            continue;
+        }
+        let Some(done) = stack.pop() else {
+            return fallback;
+        };
+        child_res = Some(finish(done));
+    }
+}
+
+pub(crate) fn measure_v2_ex(ctx: &Ctx<'_>, id: NodeId, aw: u32, d: usize, shrink: bool) -> (u32, u32) {
+    run_iterative_measure(
+        (id, aw, d, shrink),
+        (0, 0),
+        |(nid, naw, nd, nshrink)| {
+            measure_leaf_or_frame(ctx, nid, naw, nd, nshrink).map_err(|frame| (frame, nshrink))
+        },
+        |(frame, _), (w, h)| apply_child_measurement(ctx, frame, w, h),
+        |(frame, _)| next_child_call(ctx, frame),
+        |(done_frame, f_shrink)| finish_container_frame(ctx, done_frame, f_shrink),
+    )
+}
+
+pub(crate) fn collect_table_rows(doc: &Document, tid: NodeId) -> Vec<NodeId> {
+    let mut rows = Vec::new();
+    let Some(node) = doc.node(tid) else { return rows };
+    for &cid in &node.children {
+        let Some(el) = doc.element(cid) else { continue };
+        if el.tag == "tr" { rows.push(cid); }
+        else if matches!(el.tag.as_str(), "thead" | "tbody" | "tfoot") {
+            if let Some(s) = doc.node(cid) {
+                for &rid in &s.children { if doc.element(rid).is_some_and(|e| e.tag == "tr") { rows.push(rid); } }
+            }
+        }
+    }
+    rows
+}
+
+pub(crate) fn collect_row_cells(doc: &Document, rid: NodeId) -> Vec<NodeId> {
+    doc.node(rid).map(|n| n.children.iter().copied().filter(|&c| doc.element(c).is_some_and(|e| e.tag == "td" || e.tag == "th")).collect()).unwrap_or_default()
+}
