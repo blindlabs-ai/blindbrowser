@@ -276,6 +276,18 @@ pub(crate) fn apply_decl_v2(st: &mut StyleV2, k: &str, raw: &str, pw: u32, ph: u
             }
         }
         "font-weight" => st.font_bold = low == "bold" || low.parse::<u32>().is_ok_and(|n| n >= 600),
+        "font-family" => {
+            if low.contains("mono")
+                || low.contains("courier")
+                || low.contains("consolas")
+                || low.contains("menlo")
+                || low.contains("jetbrains")
+            {
+                st.font_mono = true;
+            } else if !low.is_empty() {
+                st.font_mono = false;
+            }
+        }
         "text-align" => st.text_align = match low.as_str() {
             "center" => TextAlign::Center, "right" => TextAlign::Right, _ => TextAlign::Left,
         },

@@ -101,6 +101,11 @@ pub struct Document {
     pub dirty_mask: DirtyMask,
     pub dom_epoch: u64,
     pub dirty_gen: u64,
+    pub layout_dirty_gen: u64,
+    pub paint_dirty_gen: u64,
+    pub style_gen: u64,
+    pub paint_only_eligible: bool,
+    pub paint_dirty_nodes: Vec<NodeId>,
     pub allow_dynamic_style: bool,
     pub allow_airlocked_script_src: bool,
     js_created_scripts: Vec<NodeId>,
@@ -136,6 +141,11 @@ impl Document {
             dirty_mask: DirtyMask::NONE,
             dom_epoch: 0,
             dirty_gen: 0,
+            layout_dirty_gen: 0,
+            paint_dirty_gen: 0,
+            style_gen: 0,
+            paint_only_eligible: false,
+            paint_dirty_nodes: Vec::new(),
             allow_dynamic_style: false,
             allow_airlocked_script_src: false,
             js_created_scripts: Vec::new(),
@@ -151,6 +161,10 @@ impl Document {
             self.dirty_mask = self.dirty_mask.union(mask);
             self.dom_epoch = self.dom_epoch.saturating_add(1);
             self.dirty_gen = self.dirty_gen.saturating_add(1);
+            self.layout_dirty_gen = self.layout_dirty_gen.saturating_add(1);
+            if mask.contains(DirtyMask::STYLE) {
+                self.style_gen = self.style_gen.saturating_add(1);
+            }
         }
     }
 
@@ -724,6 +738,162 @@ impl Document {
         ok
     }
 
+    pub fn set_text_content_fast(&mut self, id: NodeId, text: &str) -> bool {
+        if id >= self.nodes.len() {
+            return false;
+        }
+        let is_style = self.is_style_node_or_parent(id);
+        match &self.nodes[id].kind {
+            NodeKind::Text(old) => {
+                if old == text {
+                    return false;
+                }
+                if self.paint_only_eligible
+                    && !is_style
+                    && !old.contains('\n')
+                    && !text.contains('\n')
+                    && old.chars().count() == text.chars().count()
+                {
+                    let old_obs = (!self.mutation_observers.is_empty()).then(|| old.clone());
+                    if let NodeKind::Text(slot) = &mut self.nodes[id].kind {
+                        slot.clear();
+                        slot.push_str(text);
+                    }
+                    if let Some(old_val) = old_obs {
+                        let rec = MutationRecord {
+                            op: MutationOpKind::SetText,
+                            record_type: "characterData".to_string(),
+                            target: id,
+                            added_nodes: Vec::new(),
+                            removed_nodes: Vec::new(),
+                            attribute_name: None,
+                            old_value: Some(old_val),
+                        };
+                        let nodes = &self.nodes;
+                        self.mutation_observers.record_mutation(nodes, rec);
+                    }
+                    self.record_paint_dirty(id, DirtyMask::TEXT);
+                    return true;
+                }
+            }
+            NodeKind::Comment(old) => {
+                if old == text {
+                    return false;
+                }
+            }
+            NodeKind::Element(_) => {
+                let kids = &self.nodes[id].children;
+                if kids.is_empty() && text.is_empty() {
+                    return false;
+                }
+                if kids.len() == 1 {
+                    let cid = kids[0];
+                    if let Some(NodeKind::Text(old)) = self.nodes.get(cid).map(|n| &n.kind) {
+                        if old == text {
+                            return false;
+                        }
+                        if self.paint_only_eligible
+                            && !is_style
+                            && !old.contains('\n')
+                            && !text.contains('\n')
+                            && old.chars().count() == text.chars().count()
+                        {
+                            let old_obs =
+                                (!self.mutation_observers.is_empty()).then(|| old.clone());
+                            if let Some(NodeKind::Text(slot)) =
+                                self.nodes.get_mut(cid).map(|n| &mut n.kind)
+                            {
+                                slot.clear();
+                                slot.push_str(text);
+                            }
+                            if let Some(old_val) = old_obs {
+                                self.record_elem_text_mutation(id, cid, old_val);
+                            }
+                            self.record_paint_dirty(id, DirtyMask::TEXT);
+                            return true;
+                        }
+                    }
+                }
+            }
+            NodeKind::Document => {}
+        }
+        self.set_text_content(id, text)
+    }
+
+    pub fn set_inline_color_fast(&mut self, id: NodeId, prop: &str, val: &str) -> bool {
+        let canon = if prop.eq_ignore_ascii_case("color") {
+            "color"
+        } else if prop.eq_ignore_ascii_case("background-color")
+            || prop.eq_ignore_ascii_case("backgroundcolor")
+        {
+            "background-color"
+        } else {
+            return false;
+        };
+        let has_obs = !self.mutation_observers.is_empty();
+        let Some(el) = self.element_mut(id) else {
+            return false;
+        };
+        let old_style = has_obs.then(|| el.inline_style.clone());
+        if !update_inline_decl_in_place(&mut el.inline_style, canon, val) {
+            return false;
+        }
+        if let Some(old_val) = old_style {
+            let rec = MutationRecord {
+                op: MutationOpKind::SetAttr,
+                record_type: "attributes".to_string(),
+                target: id,
+                added_nodes: Vec::new(),
+                removed_nodes: Vec::new(),
+                attribute_name: Some("style".to_string()),
+                old_value: Some(old_val),
+            };
+            let nodes = &self.nodes;
+            self.mutation_observers.record_mutation(nodes, rec);
+        }
+        if self.paint_only_eligible {
+            self.record_paint_dirty(id, DirtyMask::STYLE);
+        } else {
+            self.dirty_mask = self.dirty_mask.union(DirtyMask::STYLE);
+            self.dom_epoch = self.dom_epoch.saturating_add(1);
+            self.dirty_gen = self.dirty_gen.saturating_add(1);
+            self.layout_dirty_gen = self.layout_dirty_gen.saturating_add(1);
+        }
+        true
+    }
+
+    fn record_paint_dirty(&mut self, id: NodeId, mask: DirtyMask) {
+        self.dirty_mask = self.dirty_mask.union(mask);
+        self.dom_epoch = self.dom_epoch.saturating_add(1);
+        self.dirty_gen = self.dirty_gen.saturating_add(1);
+        self.paint_dirty_gen = self.paint_dirty_gen.saturating_add(1);
+        self.paint_dirty_nodes.push(id);
+    }
+
+    fn record_elem_text_mutation(&mut self, target: NodeId, text_id: NodeId, old_val: String) {
+        let rec_text = MutationRecord {
+            op: MutationOpKind::SetText,
+            record_type: "characterData".to_string(),
+            target,
+            added_nodes: vec![text_id],
+            removed_nodes: vec![text_id],
+            attribute_name: None,
+            old_value: Some(old_val),
+        };
+        let rec_child = MutationRecord {
+            op: MutationOpKind::SetText,
+            record_type: "childList".to_string(),
+            target,
+            added_nodes: vec![text_id],
+            removed_nodes: vec![text_id],
+            attribute_name: None,
+            old_value: None,
+        };
+        let nodes = &self.nodes;
+        self.mutation_observers.record_mutation(nodes, rec_text);
+        self.mutation_observers.record_mutation(nodes, rec_child);
+    }
+
     pub fn get_attr(&self, id: NodeId, name: &str) -> Option<&str> {
         let low = name.to_ascii_lowercase();
         let el = self.element(id)?;
@@ -1201,4 +1371,118 @@ impl Document {
         result.propagation_stopped = event.propagation_stopped;
         result
     }
+}
+
+pub(crate) fn find_inline_decl_span(style: &str, canon_prop: &str) -> Option<(usize, usize, usize, usize)> {
+    let bytes = style.as_bytes();
+    let len = bytes.len();
+    let mut i: usize = 0;
+    let mut seg_start: usize = 0;
+    let mut paren: usize = 0;
+    let mut quote: u8 = 0;
+    let mut last_match: Option<(usize, usize, usize, usize)> = None;
+    while i <= len {
+        let at_end = i == len;
+        let b = if at_end { b';' } else { bytes[i] };
+        if !at_end {
+            if quote != 0 {
+                if b == quote && bytes.get(i.saturating_sub(1)) != Some(&b'\\') {
+                    quote = 0;
+                }
+                i = i.saturating_add(1);
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                quote = b;
+                i = i.saturating_add(1);
+                continue;
+            }
+            if b == b'(' {
+                paren = paren.saturating_add(1);
+                i = i.saturating_add(1);
+                continue;
+            }
+            if b == b')' {
+                paren = paren.saturating_sub(1);
+                i = i.saturating_add(1);
+                continue;
+            }
+        }
+        if (at_end || (b == b';' && paren == 0)) && i >= seg_start {
+            let seg_end_no_semi = i;
+            let seg_end_with_semi = if at_end { len } else { i.saturating_add(1) };
+            let mut ts = seg_start;
+            while ts < seg_end_no_semi && bytes[ts].is_ascii_whitespace() {
+                ts = ts.saturating_add(1);
+            }
+            let mut te = seg_end_no_semi;
+            while te > ts && bytes[te.saturating_sub(1)].is_ascii_whitespace() {
+                te = te.saturating_sub(1);
+            }
+            if ts < te {
+                if let Some(colon_rel) = bytes.get(ts..te).and_then(|s| s.iter().position(|&c| c == b':')) {
+                    let colon = ts.saturating_add(colon_rel);
+                    let mut ks = ts;
+                    while ks < colon && bytes[ks].is_ascii_whitespace() {
+                        ks = ks.saturating_add(1);
+                    }
+                    let mut ke = colon;
+                    while ke > ks && bytes[ke.saturating_sub(1)].is_ascii_whitespace() {
+                        ke = ke.saturating_sub(1);
+                    }
+                    if let Some(k) = style.get(ks..ke) {
+                        if k.eq_ignore_ascii_case(canon_prop) {
+                            let mut vs = colon.saturating_add(1);
+                            while vs < te && bytes[vs].is_ascii_whitespace() {
+                                vs = vs.saturating_add(1);
+                            }
+                            last_match = Some((seg_start, seg_end_with_semi, vs, te));
+                        }
+                    }
+                }
+            }
+            seg_start = seg_end_with_semi;
+        }
+        i = i.saturating_add(1);
+    }
+    last_match
+}
+
+fn update_inline_decl_in_place(style: &mut String, canon_prop: &str, val: &str) -> bool {
+    let val_t = val.trim();
+    if let Some((seg_start, seg_end_with_semi, vs, ve)) = find_inline_decl_span(style, canon_prop) {
+        if let Some(existing) = style.get(vs..ve) {
+            if !val_t.is_empty() && existing == val_t {
+                return false;
+            }
+        }
+        if val_t.is_empty() {
+            style.replace_range(seg_start..seg_end_with_semi, "");
+            let trimmed = style.trim();
+            if trimmed.len() != style.len() {
+                let owned = trimmed.to_string();
+                *style = owned;
+            }
+            return true;
+        }
+        style.replace_range(vs..ve, val_t);
+        return true;
+    }
+    if val_t.is_empty() {
+        return false;
+    }
+    let trimmed_len = style.trim_end().len();
+    if trimmed_len == 0 {
+        style.clear();
+    } else {
+        style.truncate(trimmed_len);
+        if !style.ends_with(';') {
+            style.push(';');
+        }
+        style.push(' ');
+    }
+    style.push_str(canon_prop);
+    style.push_str(": ");
+    style.push_str(val_t);
+    true
 }

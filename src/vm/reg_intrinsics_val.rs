@@ -843,6 +843,9 @@ impl RegVm {
         }
         let sym = self.syms.intern(&key);
         if let Some(oid) = obj.as_obj_id() {
+            if key == "cssText" && crate::webapi::webapi_cssom::is_css_style_obj(self, oid) {
+                return Ok(crate::webapi::webapi_cssom::read_css_style_text(self, oid));
+            }
             let mut cur = Some(oid);
             let mut hops = 0u8;
             while let Some(id) = cur {
@@ -964,7 +967,7 @@ impl RegVm {
                 return Ok(());
             }
         }
-        self.set_obj_prop_name(obj, &key, val)
+        self.set_obj_prop_name_doc(obj, &key, val, doc)
     }
 
     pub fn format_word(&self, w: JsWord) -> String {

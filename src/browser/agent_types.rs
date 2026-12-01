@@ -114,16 +114,32 @@ pub struct ActionReceipt {
 #[repr(C, align(64))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EventLoopTick {
-    pub dom_dirty: bool,
+    pub next_timer_ms: Option<u64>,
     pub tasks_ran: usize,
     pub timers_pending: usize,
-    pub next_timer_ms: Option<u64>,
     pub microtasks_run: usize,
     pub raf_run: usize,
     pub mutations_delivered: usize,
     pub intersections_delivered: usize,
     pub resizes_delivered: usize,
     pub custom_element_reactions: usize,
+    pub dirty_rect_x: i32,
+    pub dirty_rect_y: i32,
+    pub dirty_rect_w: i32,
+    pub dirty_rect_h: i32,
+    pub dom_dirty: bool,
+}
+
+impl EventLoopTick {
+    /// Returns the document-space dirty bounding box `[x, y, w, h]` when bounded.
+    pub fn dirty_rect(&self) -> Option<[i32; 4]> {
+        (self.dirty_rect_w > 0 && self.dirty_rect_h > 0).then_some([
+            self.dirty_rect_x,
+            self.dirty_rect_y,
+            self.dirty_rect_w,
+            self.dirty_rect_h,
+        ])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

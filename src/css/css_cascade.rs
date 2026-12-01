@@ -10,9 +10,17 @@ pub use crate::css_values::{
 use crate::constants::dom_css::{INLINE_HTML_TAGS, NON_VISUAL_HTML_TAGS};
 use crate::css_apply_v2::apply_decl_v2;
 use crate::css_layout::ColorRgba;
+use crate::css_selectors::{selector_matches_compiled, BucketKey, CompiledSelector};
 use crate::css_values::parse_decls_v2;
-use crate::html_dom::{Document, NodeId};
-use std::collections::BTreeMap;
+use crate::html_dom::{Document, ElementData, NodeId};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock};
+
+fn empty_custom_vars() -> Arc<BTreeMap<String, String>> {
+    static EMPTY: OnceLock<Arc<BTreeMap<String, String>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(BTreeMap::new())))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayV2 { Block, Inline, InlineBlock, Flex, Grid, Table, TableRow, TableCell, None }
@@ -85,10 +93,13 @@ pub struct StyleV2 {
     pub line_height: u32,
     pub line_height_mult: Option<u16>,
     pub font_bold: bool,
+    pub font_mono: bool,
+    pub has_important_color: bool,
+    pub has_important_bg: bool,
     pub text_align: TextAlign,
     pub preserve_newlines: bool,
     pub nowrap: bool,
-    pub custom_vars: BTreeMap<String, String>,
+    pub custom_vars: Arc<BTreeMap<String, String>>,
 }
 
 impl Default for StyleV2 {
@@ -106,9 +117,90 @@ impl Default for StyleV2 {
             transform_ty_pct: 0, has_transform: false, background: ColorRgba::TRANSPARENT,
             bg_clip_text: false, color: ColorRgba::BLACK, border_color: None, border_radius: 0,
             font_size: 16, line_height: 22, line_height_mult: None, font_bold: false,
+            font_mono: false, has_important_color: false, has_important_bg: false,
             text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
-            custom_vars: BTreeMap::new(),
+            custom_vars: empty_custom_vars(),
         }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RuleIndex {
+    compiled: Vec<CompiledSelector>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+}
+
+impl RuleIndex {
+    pub fn build(rules: &[CssRuleV2]) -> Self {
+        let mut idx = Self {
+            compiled: Vec::with_capacity(rules.len()),
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            universal: Vec::new(),
+        };
+        for (ord, r) in rules.iter().enumerate() {
+            let cs = CompiledSelector::parse(&r.selector);
+            match cs.rightmost_bucket() {
+                BucketKey::Id(id) => idx.by_id.entry(id.to_string()).or_default().push(ord),
+                BucketKey::Class(cls) => idx.by_class.entry(cls.to_string()).or_default().push(ord),
+                BucketKey::Tag(tag) => idx.by_tag.entry(tag).or_default().push(ord),
+                BucketKey::Universal => idx.universal.push(ord),
+            }
+            idx.compiled.push(cs);
+        }
+        idx
+    }
+
+    pub fn len(&self) -> usize {
+        self.compiled.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.compiled.is_empty()
+    }
+
+    pub fn collect_candidates(&self, el: &ElementData, out: &mut Vec<usize>) {
+        out.clear();
+        if !el.id.is_empty() {
+            if let Some(v) = self.by_id.get(&el.id) {
+                out.extend_from_slice(v);
+            }
+        }
+        for cls in &el.classes {
+            if let Some(v) = self.by_class.get(cls) {
+                out.extend_from_slice(v);
+            }
+        }
+        if !el.tag.is_empty() {
+            if el.tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                let low = el.tag.to_ascii_lowercase();
+                if let Some(v) = self.by_tag.get(&low) {
+                    out.extend_from_slice(v);
+                }
+            } else if let Some(v) = self.by_tag.get(&el.tag) {
+                out.extend_from_slice(v);
+            }
+        }
+        out.extend_from_slice(&self.universal);
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    pub(crate) fn matches(
+        &self,
+        doc: &Document,
+        id: NodeId,
+        ord: usize,
+        env: &MediaEnv,
+        scope_root: Option<NodeId>,
+    ) -> bool {
+        self.compiled
+            .get(ord)
+            .is_some_and(|cs| selector_matches_compiled(doc, id, cs, env, scope_root))
     }
 }
 
@@ -136,6 +228,32 @@ pub fn compute_style_v2_in_scope(
     compute_style_v2_full(doc, id, parent, rules, &[], None, parent_sz, env, scope_root)
 }
 
+pub fn compute_style_v2_with_index(
+    doc: &Document,
+    id: NodeId,
+    parent: &StyleV2,
+    rules: &[CssRuleV2],
+    index: Option<&RuleIndex>,
+    parent_sz: (u32, u32),
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+    cand_scratch: &mut Vec<usize>,
+) -> StyleV2 {
+    compute_style_v2_full_indexed(
+        doc,
+        id,
+        parent,
+        rules,
+        &[],
+        None,
+        parent_sz,
+        env,
+        scope_root,
+        index,
+        cand_scratch,
+    )
+}
+
 pub(crate) fn compute_style_v2_full(
     doc: &Document,
     id: NodeId,
@@ -147,67 +265,137 @@ pub(crate) fn compute_style_v2_full(
     env: &MediaEnv,
     scope_root: Option<NodeId>,
 ) -> StyleV2 {
+    let mut cand_scratch = Vec::new();
+    compute_style_v2_full_indexed(
+        doc,
+        id,
+        parent,
+        rules,
+        host_rules,
+        slotted,
+        parent_sz,
+        env,
+        scope_root,
+        None,
+        &mut cand_scratch,
+    )
+}
+
+fn push_rule_decls<'a>(
+    norm_orig: u8,
+    imp_orig: u8,
+    ord: usize,
+    r: &'a CssRuleV2,
+    norm: &mut Vec<(u8, Specificity, usize, &'a CssDeclV2)>,
+    imp: &mut Vec<(u8, Specificity, usize, &'a CssDeclV2)>,
+) {
+    for d in &r.decls {
+        if d.important {
+            imp.push((imp_orig, r.specificity, ord, d));
+        } else {
+            norm.push((norm_orig, r.specificity, ord, d));
+        }
+    }
+}
+
+pub(crate) fn compute_style_v2_full_indexed(
+    doc: &Document,
+    id: NodeId,
+    parent: &StyleV2,
+    rules: &[CssRuleV2],
+    host_rules: &[CssRuleV2],
+    slotted: Option<(&[CssRuleV2], NodeId)>,
+    parent_sz: (u32, u32),
+    env: &MediaEnv,
+    scope_root: Option<NodeId>,
+    index: Option<&RuleIndex>,
+    cand_scratch: &mut Vec<usize>,
+) -> StyleV2 {
     let (pw, ph) = parent_sz;
     let tag = doc.element(id).map(|e| e.tag.as_str()).unwrap_or("");
     let mut st = default_style_v2(doc, id, tag, parent);
     let (mut norm, mut imp) = (Vec::new(), Vec::new());
     for (ord, r) in host_rules.iter().enumerate() {
         if selector_matches_in_scope(doc, id, &r.selector, env, Some(id)) {
-            for d in &r.decls {
-                if d.important { imp.push((1u8, r.specificity, ord, d)); }
-                else { norm.push((0u8, r.specificity, ord, d)); }
-            }
+            push_rule_decls(0, 1, ord, r, &mut norm, &mut imp);
         }
     }
     if let Some((slotted_rules, sr_id)) = slotted {
         for (ord, r) in slotted_rules.iter().enumerate() {
             if selector_matches_in_scope(doc, id, &r.selector, env, Some(sr_id)) {
-                for d in &r.decls {
-                    if d.important { imp.push((1u8, r.specificity, ord, d)); }
-                    else { norm.push((0u8, r.specificity, ord, d)); }
-                }
+                push_rule_decls(0, 1, ord, r, &mut norm, &mut imp);
             }
         }
     }
-    for (ord, r) in rules.iter().enumerate() {
-        if selector_matches_in_scope(doc, id, &r.selector, env, scope_root) {
-            for d in &r.decls {
-                if d.important { imp.push((0u8, r.specificity, ord, d)); }
-                else { norm.push((1u8, r.specificity, ord, d)); }
+    if let Some(idx) = index.filter(|ix| ix.len() == rules.len()) {
+        if let Some(el) = doc.element(id) {
+            idx.collect_candidates(el, cand_scratch);
+            for &ord in cand_scratch.iter() {
+                if let Some(r) = rules.get(ord) {
+                    if idx.matches(doc, id, ord, env, scope_root) {
+                        push_rule_decls(1, 0, ord, r, &mut norm, &mut imp);
+                    }
+                }
+            }
+        }
+    } else {
+        for (ord, r) in rules.iter().enumerate() {
+            if selector_matches_in_scope(doc, id, &r.selector, env, scope_root) {
+                push_rule_decls(1, 0, ord, r, &mut norm, &mut imp);
             }
         }
     }
     norm.sort_by_key(|(orig, s, o, _)| (*orig, *s, *o));
     imp.sort_by_key(|(orig, s, o, _)| (*orig, *s, *o));
-    let inline = doc.element(id).map(|e| parse_decls_v2(&e.inline_style)).unwrap_or_default();
-    let mut ordered: Vec<CssDeclV2> = norm.into_iter().map(|(_, _, _, d)| d.clone()).collect();
-    ordered.extend(inline.iter().filter(|d| !d.important).cloned());
-    ordered.extend(imp.into_iter().map(|(_, _, _, d)| d.clone()));
-    ordered.extend(inline.into_iter().filter(|d| d.important));
-    for d in &ordered {
-        if d.prop.starts_with("--") {
-            st.custom_vars.insert(d.prop.clone(), d.val.clone());
-        }
-    }
-    let mut var_snap = st.custom_vars.clone();
-    for d in &ordered {
-        if d.prop.starts_with("--") && d.val.contains("var(") {
-            let saved = match parent.custom_vars.get(&d.prop) {
-                Some(pv) => var_snap.insert(d.prop.clone(), pv.clone()),
-                None => var_snap.remove(&d.prop),
-            };
-            let resolved = resolve_var_expr(&d.val, &var_snap, 0);
-            if let Some(old) = saved {
-                var_snap.insert(d.prop.clone(), old);
-            } else {
-                var_snap.remove(&d.prop);
+    let inline = doc
+        .element(id)
+        .filter(|e| !e.inline_style.is_empty())
+        .map(|e| parse_decls_v2(&e.inline_style))
+        .unwrap_or_default();
+    let mut ordered: Vec<&CssDeclV2> = norm.into_iter().map(|(_, _, _, d)| d).collect();
+    ordered.extend(inline.iter().filter(|d| !d.important));
+    ordered.extend(imp.into_iter().map(|(_, _, _, d)| d));
+    ordered.extend(inline.iter().filter(|d| d.important));
+    if ordered.iter().any(|d| d.prop.starts_with("--")) {
+        let vars_mut = Arc::make_mut(&mut st.custom_vars);
+        for d in &ordered {
+            if d.prop.starts_with("--") {
+                vars_mut.insert(d.prop.clone(), d.val.clone());
             }
-            st.custom_vars.insert(d.prop.clone(), resolved);
+        }
+        if ordered.iter().any(|d| d.prop.starts_with("--") && d.val.contains("var(")) {
+            let mut var_snap = vars_mut.clone();
+            for d in &ordered {
+                if d.prop.starts_with("--") && d.val.contains("var(") {
+                    let saved = match parent.custom_vars.get(&d.prop) {
+                        Some(pv) => var_snap.insert(d.prop.clone(), pv.clone()),
+                        None => var_snap.remove(&d.prop),
+                    };
+                    let resolved = resolve_var_expr(&d.val, &var_snap, 0);
+                    if let Some(old) = saved {
+                        var_snap.insert(d.prop.clone(), old);
+                    } else {
+                        var_snap.remove(&d.prop);
+                    }
+                    vars_mut.insert(d.prop.clone(), resolved);
+                }
+            }
         }
     }
     for d in &ordered {
         if !d.prop.starts_with("--") {
-            let val = resolve_var_expr(&d.val, &st.custom_vars, 0);
+            if d.important {
+                if matches!(d.prop.as_str(), "color" | "-webkit-text-fill-color") {
+                    st.has_important_color = true;
+                } else if matches!(d.prop.as_str(), "background" | "background-color") {
+                    st.has_important_bg = true;
+                }
+            }
+            let val: Cow<'_, str> = if d.val.contains("var(") {
+                Cow::Owned(resolve_var_expr(&d.val, &st.custom_vars, 0))
+            } else {
+                Cow::Borrowed(d.val.as_str())
+            };
             apply_decl_v2(&mut st, &d.prop, &val, pw, ph, env);
         }
     }
@@ -223,11 +411,14 @@ pub(crate) fn compute_style_v2_full(
 fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> StyleV2 {
     let mut st = StyleV2 {
         color: p.color, font_size: p.font_size, line_height: p.line_height,
-        line_height_mult: p.line_height_mult, font_bold: p.font_bold, text_align: p.text_align,
-        preserve_newlines: p.preserve_newlines, nowrap: p.nowrap,
-        custom_vars: p.custom_vars.clone(),
+        line_height_mult: p.line_height_mult, font_bold: p.font_bold, font_mono: p.font_mono,
+        text_align: p.text_align, preserve_newlines: p.preserve_newlines, nowrap: p.nowrap,
+        custom_vars: Arc::clone(&p.custom_vars),
         ..StyleV2::default()
     };
+    if matches!(tag, "pre" | "code" | "kbd" | "samp") {
+        st.font_mono = true;
+    }
     if doc.get_attr(id, "hidden").is_some() || doc.is_in_inert_template(id) {
         st.display = DisplayV2::None;
         return st;

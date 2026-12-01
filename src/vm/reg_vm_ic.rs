@@ -926,14 +926,13 @@ impl RegVm {
         Ok(oid)
     }
 
-    pub(crate) fn set_obj_slot_sym(&mut self, oid: u32, sym: SymId, val: JsWord) -> Result<(), JsTrap> {
-        let prop_name = self.syms.resolve(sym).to_string();
-        self.check_prop_write_guard(JsWord::from_obj_id(oid), &prop_name)?;
-        if let Some(o) = self.objects.get(oid as usize) {
-            if o.frozen { return Ok(()); }
-            if !self.is_prop_writable(oid, sym) { return Ok(()); }
-            if (o.sealed || o.non_extensible) && self.shapes.lookup(o.shape, sym).is_none() {
-                return Ok(());
+    pub(crate) fn write_obj_slot_sym_raw(&mut self, oid: u32, sym: SymId, val: JsWord) -> Result<(), JsTrap> {
+        if let Some(o) = self.objects.get_mut(oid as usize) {
+            if let Some(slot) = self.shapes.lookup(o.shape, sym) {
+                if let Some(s) = o.slots.get_mut(usize::from(slot)) {
+                    *s = val;
+                    return Ok(());
+                }
             }
         }
         let shape = self.objects.get(oid as usize).map_or(self.shapes.empty_shape(), |o| o.shape);
@@ -945,6 +944,19 @@ impl RegVm {
             else if let Some(s) = o.slots.get_mut(idx) { *s = val; }
         }
         Ok(())
+    }
+
+    pub(crate) fn set_obj_slot_sym(&mut self, oid: u32, sym: SymId, val: JsWord) -> Result<(), JsTrap> {
+        let prop_name = self.syms.resolve(sym).to_string();
+        self.check_prop_write_guard(JsWord::from_obj_id(oid), &prop_name)?;
+        if let Some(o) = self.objects.get(oid as usize) {
+            if o.frozen { return Ok(()); }
+            if !self.is_prop_writable(oid, sym) { return Ok(()); }
+            if (o.sealed || o.non_extensible) && self.shapes.lookup(o.shape, sym).is_none() {
+                return Ok(());
+            }
+        }
+        self.write_obj_slot_sym_raw(oid, sym, val)
     }
 
     pub(crate) fn flush_open_upvals(&mut self, regs: &[JsWord; 256], open_upvals: &[(u8, u32)]) {
@@ -1369,6 +1381,54 @@ impl RegVm {
             .and_then(|p| p.prop_sites.get(site_idx))
             .map(|s| (s.sym, s.ic.shape, s.ic.slot))
             .ok_or_else(|| JsTrap::RuntimeError("bad prop site".to_string()))?;
+        if let Some(eid) = obj.as_elem_id() {
+            if self.accessors.is_empty() && self.get_elem_expando(eid, sym).is_none() {
+                match self.syms.resolve(sym) {
+                    "style" => return crate::webapi::webapi_cssom::make_or_get_css_style(self, eid, doc.as_deref()),
+                    "textContent" | "innerText" => {
+                        if let Some(d) = doc.as_deref() {
+                            let id = eid as usize;
+                            let s = d.comment_data(id).map_or_else(|| d.text_content(id), str::to_string);
+                            return Ok(self.alloc_str(s));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(oid) = obj.as_obj_id() {
+            let prop_ref = self.syms.resolve(sym);
+            if prop_ref == "cssText"
+                && self.accessors.is_empty()
+                && (self.proxy_targets.is_empty() || !self.proxy_targets.contains_key(&oid))
+                && crate::webapi::webapi_cssom::is_css_style_obj(self, oid)
+            {
+                return Ok(crate::webapi::webapi_cssom::read_css_style_text(self, oid));
+            }
+            let is_special = matches!(prop_ref, "__proto__" | "constructor" | "prototype" | "cssText");
+            if !is_special && self.proxy_targets.is_empty() && self.accessors.is_empty() {
+                if let Some(o) = self.objects.get(oid as usize) {
+                    if o.shape.0 == ic_shape && ic_shape != 0 {
+                        if let Some(&v) = o.slots.get(usize::from(ic_slot)) {
+                            if let Some(s) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
+                                s.ic.hits = s.ic.hits.saturating_add(1);
+                            }
+                            return Ok(v);
+                        }
+                    }
+                    let shape = o.shape;
+                    if let Some(slot) = self.shapes.lookup(shape, sym) {
+                        let v = o.slots.get(usize::from(slot)).copied().unwrap_or(JsWord::UNDEFINED);
+                        if let Some(s) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
+                            s.ic.shape = shape.0;
+                            s.ic.slot = slot;
+                            s.ic.misses = s.ic.misses.saturating_add(1);
+                        }
+                        return Ok(v);
+                    }
+                }
+            }
+        }
         let prop_name = self.syms.resolve(sym).to_string();
         self.check_prop_read_guard(obj, &prop_name)?;
         if prop_name == "__proto__" {
@@ -1437,6 +1497,25 @@ impl RegVm {
         self.set_window_prop_inner(sym, val, false)
     }
 
+    fn set_elem_text_content_word(
+        &mut self,
+        eid: usize,
+        val: JsWord,
+        doc: Option<&mut Document>,
+    ) -> Result<(), JsTrap> {
+        let Some(d) = doc else {
+            return Ok(());
+        };
+        if let Some(sid) = val.as_str_id() {
+            let s = self.strings.get(sid as usize).map_or("", String::as_str);
+            let _ = d.set_text_content_fast(eid, s);
+        } else {
+            let s = self.format_word(val);
+            let _ = d.set_text_content_fast(eid, &s);
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_elem_prop(
         &mut self,
         eid: usize,
@@ -1500,8 +1579,15 @@ impl RegVm {
                     return Ok(());
                 }
                 if matches!(d.node(eid).map(|n| &n.kind), Some(crate::html_dom::NodeKind::Text(_))) {
-                    let s = if val == JsWord::NULL { String::new() } else { self.format_word(val) };
-                    let _ = d.set_text_content(eid, &s);
+                    if val == JsWord::NULL {
+                        let _ = d.set_text_content_fast(eid, "");
+                    } else if let Some(sid) = val.as_str_id() {
+                        let s = self.strings.get(sid as usize).map_or("", String::as_str);
+                        let _ = d.set_text_content_fast(eid, s);
+                    } else {
+                        let s = self.format_word(val);
+                        let _ = d.set_text_content_fast(eid, &s);
+                    }
                     return Ok(());
                 }
                 if prop == "nodeValue" {
@@ -1524,8 +1610,7 @@ impl RegVm {
         if let Some(&(_, kind)) = DOM_PROP_TABLE.iter().find(|&&(k, _)| k == prop) {
             match kind {
                 ElemPropKind::TextContent => {
-                    let s = self.format_word(val);
-                    if let Some(d) = doc { let _ = d.set_text_content(eid, &s); }
+                    self.set_elem_text_content_word(eid, val, doc)?;
                 }
                 ElemPropKind::InnerHtml => {
                     let s = self.format_word(val);
@@ -1634,6 +1719,47 @@ impl RegVm {
             .and_then(|p| p.prop_sites.get(site_idx))
             .map(|s| (s.sym, s.ic.shape, s.ic.slot))
             .ok_or_else(|| JsTrap::RuntimeError("bad prop site".to_string()))?;
+        if let Some(eid) = obj.as_elem_id() {
+            let prop_ref = self.syms.resolve(sym);
+            if matches!(prop_ref, "__proto__" | "prototype" | "constructor") {
+                return Err(JsTrap::PrototypePollutionBlocked);
+            }
+            if prop_ref == "textContent" {
+                return self.set_elem_text_content_word(eid as usize, val, doc);
+            }
+            let prop = prop_ref.to_string();
+            return self.set_elem_prop(eid as usize, &prop, val, doc);
+        }
+        if let Some(oid) = obj.as_obj_id() {
+            let prop_ref = self.syms.resolve(sym);
+            if !matches!(prop_ref, "__proto__" | "prototype" | "constructor")
+                && (self.proxy_targets.is_empty() || !self.proxy_targets.contains_key(&oid))
+                && self.accessors.is_empty()
+            {
+                let tier_user = self.objects.get(oid as usize).is_some_and(|o| o.proto_tier == ProtoTier::UserCtor);
+                if tier_user {
+                    if crate::webapi::webapi_cssom::is_css_style_obj(self, oid) {
+                        let _ = crate::webapi::webapi_cssom::try_set_css_style_prop(self, oid, sym, val, doc)?;
+                        return Ok(());
+                    }
+                    let writable = self.prop_flags.is_empty() || self.is_prop_writable(oid, sym);
+                    if let Some(o) = self.objects.get_mut(oid as usize) {
+                        if o.frozen || !writable {
+                            return Ok(());
+                        }
+                        if o.shape.0 == ic_shape && ic_shape != 0 && o.class_id.is_none() && o.proto.is_none() {
+                            if let Some(slot) = o.slots.get_mut(usize::from(ic_slot)) {
+                                *slot = val;
+                                if let Some(s) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
+                                    s.ic.hits = s.ic.hits.saturating_add(1);
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let prop = self.syms.resolve(sym).to_string();
         self.check_prop_write_guard_val(obj, &prop, val)?;
         if prop == "__proto__" && self.try_write_user_ctor_super_proto(obj, val)? {
@@ -1644,9 +1770,6 @@ impl RegVm {
         }
         if obj.as_host() == Some(HostBuiltin::Window) {
             return self.set_window_explicit_prop(sym, val);
-        }
-        if let Some(eid) = obj.as_elem_id() {
-            return self.set_elem_prop(eid as usize, &prop, val, doc);
         }
         let Some(oid) = obj.as_obj_id() else {
             if self.handle_container_prop_write(obj, &prop, val)? { return Ok(()); }
@@ -1759,6 +1882,9 @@ impl RegVm {
                 return Ok(());
             }
         }
+        if crate::webapi::webapi_cssom::try_set_css_style_prop(self, oid, sym, val, doc.as_deref_mut())? {
+            return Ok(());
+        }
         if self.try_call_class_setter(obj, oid, name, val, doc)? {
             return Ok(());
         }
@@ -1773,8 +1899,22 @@ impl RegVm {
         val: JsWord,
         doc: Option<&mut Document>,
     ) -> Result<bool, JsTrap> {
-        let Some(ssym) = self.syms.get(&format!("{PREFIX_SET}{name}")) else {
-            return Ok(false);
+        let mut buf = [0u8; 128];
+        let pfx = PREFIX_SET.as_bytes();
+        let nbytes = name.as_bytes();
+        let ssym = if pfx.len() + nbytes.len() <= buf.len() {
+            buf[..pfx.len()].copy_from_slice(pfx);
+            buf[pfx.len()..pfx.len() + nbytes.len()].copy_from_slice(nbytes);
+            let key = std::str::from_utf8(&buf[..pfx.len() + nbytes.len()]).unwrap_or("");
+            let Some(id) = self.syms.get(key) else {
+                return Ok(false);
+            };
+            id
+        } else {
+            let Some(id) = self.syms.get(&format!("{PREFIX_SET}{name}")) else {
+                return Ok(false);
+            };
+            id
         };
         let setter_pid = self.objects.get(oid as usize)
             .and_then(|o| o.class_id)

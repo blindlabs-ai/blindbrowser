@@ -220,6 +220,18 @@ impl RegVm {
         Ok(())
     }
 
+    fn concat_words(&mut self, lhs: JsWord, rhs: JsWord) -> JsWord {
+        let mut s = self.format_word(lhs);
+        if let Some(sid) = rhs.as_str_id() {
+            if let Some(extra) = self.strings.get(sid as usize) {
+                s.push_str(extra);
+            }
+        } else {
+            s.push_str(&self.format_word(rhs));
+        }
+        self.alloc_str(s)
+    }
+
     pub(crate) fn exec_slow_op(
         &mut self,
         inst: Inst,
@@ -269,9 +281,7 @@ impl RegVm {
                     let lc = if Self::is_non_prim(cur) { self.to_primitive_add(cur, doc.as_deref_mut())? } else { cur };
                     let rc_p = if Self::is_non_prim(rb) { self.to_primitive_add(rb, doc)? } else { rb };
                     if lc.as_str_id().is_some() || rc_p.as_str_id().is_some() {
-                        let mut s = self.format_word(lc);
-                        s.push_str(&self.format_word(rc_p));
-                        self.alloc_str(s)
+                        self.concat_words(lc, rc_p)
                     } else if lc.is_bigint() || rc_p.is_bigint() {
                         self.eval_bigint_binop(RegOp::Add, lc, rc_p)?
                     } else {
@@ -297,9 +307,7 @@ impl RegVm {
                 let lb = if Self::is_non_prim(rb) { self.to_primitive_add(rb, doc.as_deref_mut())? } else { rb };
                 let lc = if Self::is_non_prim(rc) { self.to_primitive_add(rc, doc)? } else { rc };
                 let v = if lb.as_str_id().is_some() || lc.as_str_id().is_some() {
-                    let mut s = self.format_word(lb);
-                    s.push_str(&self.format_word(lc));
-                    self.alloc_str(s)
+                    self.concat_words(lb, lc)
                 } else if lb.is_bigint() || lc.is_bigint() {
                     self.eval_bigint_binop(RegOp::Add, lb, lc)?
                 } else {
@@ -549,9 +557,7 @@ impl RegVm {
             }
             RegOp::ToStr => { let s = self.format_word(rb); let w = self.alloc_str(s); set_r(fx.regs, a, w); }
             RegOp::Concat => {
-                let mut s = self.format_word(rb);
-                s.push_str(&self.format_word(rc));
-                let w = self.alloc_str(s);
+                let w = self.concat_words(rb, rc);
                 set_r(fx.regs, a, w);
             }
             RegOp::IterLen => {

@@ -47,6 +47,147 @@ pub fn text_width_px(text: &str, font_size: u32, bold: bool) -> u32 {
     text_width_256(text, font_size, bold).saturating_add(255) / 256
 }
 
+pub fn text_width_px_styled(text: &str, font_size: u32, bold: bool, mono: bool) -> u32 {
+    if mono {
+        (text.chars().count() as u32).saturating_mul(char_advance_v2(font_size))
+    } else {
+        text_width_px(text, font_size, bold)
+    }
+}
+
+pub(crate) fn measure_text_single_line_fast(
+    text: &str,
+    font_size: u32,
+    bold: bool,
+    max_w: u32,
+    preserve_nl: bool,
+    nowrap: bool,
+    mono: bool,
+) -> Option<(u32, usize)> {
+    if text.is_empty() {
+        return Some((0, 0));
+    }
+    let eff_w = max_w.max(font_size.max(8));
+    if preserve_nl {
+        if text.contains('\n') || text.contains('\r') {
+            return None;
+        }
+        let w = text_width_px_styled(text, font_size, bold, mono);
+        return (w <= eff_w).then_some((w.min(max_w), 1));
+    }
+    if nowrap {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_whitespace)
+        || bytes.last().is_some_and(u8::is_ascii_whitespace)
+    {
+        return None;
+    }
+    let mut prev_ws = false;
+    for &b in bytes {
+        if b == b'\n' || b == b'\r' || b == b'\t' || (b.is_ascii_whitespace() && b != b' ') {
+            return None;
+        }
+        if b == b' ' {
+            if prev_ws {
+                return None;
+            }
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+        }
+    }
+    let w = text_width_px_styled(text, font_size, bold, mono);
+    (w <= eff_w).then_some((w.min(max_w), 1))
+}
+
+pub fn wrap_text_lines_v2(
+    text: &str,
+    font_size: u32,
+    bold: bool,
+    max_w: u32,
+    preserve_nl: bool,
+    nowrap: bool,
+    mono: bool,
+) -> Vec<String> {
+    if !mono {
+        return wrap_text_lines_styled(text, font_size, bold, max_w, preserve_nl, nowrap);
+    }
+    let eff_w = max_w.max(font_size.max(8));
+    let adv = char_advance_v2(font_size).max(1);
+    let max_chars = (eff_w / adv).max(1) as usize;
+    let push_mono_wrapped = |s: &str, out: &mut Vec<String>| {
+        let mut cur = String::new();
+        let mut cnt: usize = 0;
+        for ch in s.chars() {
+            if cnt >= max_chars {
+                out.push(core::mem::take(&mut cur));
+                cnt = 0;
+            }
+            cur.push(ch);
+            cnt = cnt.saturating_add(1);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    };
+    if preserve_nl {
+        let mut lines = Vec::new();
+        for raw_line in text.split('\n') {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                continue;
+            }
+            push_mono_wrapped(line, &mut lines);
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        return lines;
+    }
+    if nowrap {
+        let joined: Vec<&str> = text.split_whitespace().collect();
+        return if joined.is_empty() { Vec::new() } else { vec![joined.join(" ")] };
+    }
+    let (mut lines, mut cur, mut cur_chars) = (Vec::new(), String::new(), 0usize);
+    for word in text.split_whitespace() {
+        let wc = word.chars().count();
+        if cur.is_empty() {
+            if wc <= max_chars {
+                cur.push_str(word);
+                cur_chars = wc;
+            } else {
+                push_mono_wrapped(word, &mut lines);
+                if let Some(last) = lines.pop() {
+                    cur_chars = last.chars().count();
+                    cur = last;
+                }
+            }
+        } else if cur_chars.saturating_add(1).saturating_add(wc) <= max_chars {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_chars = cur_chars.saturating_add(1).saturating_add(wc);
+        } else {
+            lines.push(core::mem::take(&mut cur));
+            if wc <= max_chars {
+                cur.push_str(word);
+                cur_chars = wc;
+            } else {
+                push_mono_wrapped(word, &mut lines);
+                cur_chars = 0;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 pub fn wrap_text_lines(text: &str, font_size: u32, max_w: u32) -> Vec<String> {
     wrap_text_lines_styled(text, font_size, false, max_w, false, false)
 }

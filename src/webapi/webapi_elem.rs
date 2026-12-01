@@ -185,11 +185,18 @@ pub(super) fn try_call_elem_webapi_method(
             "setAttribute" => {
                 let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
                 let a1 = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
-                Some(JsWord::from_bool(d.set_attr(id, &a0, &a1)))
+                let changed = d.set_attr(id, &a0, &a1);
+                if a0.eq_ignore_ascii_case("style") {
+                    let _ = super::webapi_cssom::invalidate_css_style_cache(vm, eid, Some(d));
+                }
+                Some(JsWord::from_bool(changed))
             }
             "removeAttribute" => {
                 let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
                 let _ = d.remove_attr(id, &a0);
+                if a0.eq_ignore_ascii_case("style") {
+                    let _ = super::webapi_cssom::invalidate_css_style_cache(vm, eid, Some(d));
+                }
                 Some(JsWord::UNDEFINED)
             }
             "toggleAttribute" => {
@@ -211,8 +218,17 @@ pub(super) fn try_call_elem_webapi_method(
                 Some(JsWord::UNDEFINED)
             }
             "setText" => {
-                let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-                Some(JsWord::from_bool(d.set_text_content(id, &a0)))
+                let w0 = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                let ok = if w0 == JsWord::UNDEFINED {
+                    d.set_text_content_fast(id, "")
+                } else if let Some(sid) = w0.as_str_id() {
+                    let s = vm.strings.get(sid as usize).map_or("", String::as_str);
+                    d.set_text_content_fast(id, s)
+                } else {
+                    let a0 = vm.format_word(w0);
+                    d.set_text_content_fast(id, &a0)
+                };
+                Some(JsWord::from_bool(ok))
             }
             _ => None,
         };

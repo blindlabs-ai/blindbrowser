@@ -11,14 +11,18 @@ use crate::constants::vm_sentinels::{
     KEY_ASYNC_FETCH_FLAG, KEY_COOP_LOOP_FLAG, MAX_DATA_JS_BYTES, MAX_DYNAMIC_SCRIPT_CHUNKS,
     MAX_MICROTASK_DRAIN,
 };
-use crate::css_grid_table::layout_document_v2;
-use crate::css_layout::LayoutScene;
-use crate::css_selectors::MediaEnv;
+use crate::css_cascade::{CssRuleV2, MediaEnv, RuleIndex, StyleV2};
+use crate::css_grid_table::css_stack::collect_doc_style_nodes;
+use crate::css_grid_table::layout_document_v2_with_rules;
+use crate::css_layout::{LayoutScene, PaintCmd};
+use crate::css_measure::parse_doc_rules_and_index;
+use crate::css_props::parse_color;
+use crate::css_text::text_width_px_styled;
 use crate::html5_forms::form_submit_url as build_form_submit_url;
 use crate::html5_tree::parse_html5;
 use crate::html_dom::{
-    composed_event_path, Document, DomEvent, EventDispatchResult, MutationObserverInit, NodeId,
-    NodeKind, ObserverId, ScriptTag,
+    composed_event_path, find_inline_decl_span, Document, DomEvent, ElementData,
+    EventDispatchResult, MutationObserverInit, NodeId, NodeKind, ObserverId, ScriptTag,
 };
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_intrinsics::reg_webapi;
@@ -26,6 +30,7 @@ use crate::reg_intrinsics_std::check_url_hygiene;
 use crate::reg_vm::{is_catchable, FetchHook, RegVm};
 use crate::zero_js_ast::JsTrap;
 use crate::zero_js_dom::{check_egress_url, url_has_path_smuggling, JsPolicy, JsVal};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -190,6 +195,41 @@ pub fn decode_data_js_url(raw: &str) -> Result<Option<String>, JsTrap> {
 }
 
 #[derive(Clone, Debug)]
+struct CachedStylesheet {
+    key_hash: u64,
+    viewport_w: u32,
+    viewport_h: u32,
+    dark_mode: bool,
+    style_gen: u64,
+    rules: Vec<CssRuleV2>,
+    index: RuleIndex,
+}
+
+fn fnv1a_extend(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes.iter().copied() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h ^ 0xff
+}
+
+fn union_dirty_rect(acc: &mut Option<[i32; 4]>, r: [i32; 4]) {
+    if r[2] <= 0 || r[3] <= 0 {
+        return;
+    }
+    match acc {
+        None => *acc = Some(r),
+        Some(cur) => {
+            let x0 = cur[0].min(r[0]);
+            let y0 = cur[1].min(r[1]);
+            let x1 = cur[0].saturating_add(cur[2]).max(r[0].saturating_add(r[2]));
+            let y1 = cur[1].saturating_add(cur[3]).max(r[1].saturating_add(r[3]));
+            *cur = [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)];
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct BrowserTab {
     url: String,
     epoch: u64,
@@ -199,7 +239,15 @@ pub struct BrowserTab {
     doc: Document,
     vm: RegVm,
     layout: LayoutScene,
+    cached_css: Option<CachedStylesheet>,
+    layout_styles: Vec<StyleV2>,
+    node_to_paint_cmd: Vec<Vec<usize>>,
+    inline_color_mask: Vec<u8>,
     last_layout_dirty_gen: u64,
+    last_layout_gen: u64,
+    last_paint_gen: u64,
+    last_dirty_rect: Option<[i32; 4]>,
+    tick_full_relayout: bool,
     mutation_callbacks: BTreeMap<ObserverId, JsWord>,
     fixtures: BTreeMap<String, String>,
     fetch_hook: Option<FetchHook>,
@@ -213,7 +261,8 @@ pub struct BrowserTab {
     window_load_fired: bool,
     pending_script_waiters: BTreeMap<u64, (NodeId, String)>,
     hydration_faults: Vec<String>,
-    state_sha256: [u8; 32],
+    state_sha256: Cell<[u8; 32]>,
+    state_hash_dirty: Cell<bool>,
 }
 
 impl BrowserTab {
@@ -221,8 +270,6 @@ impl BrowserTab {
         let mut doc = Document::empty();
         doc.allow_dynamic_style = true;
         doc.allow_airlocked_script_src = true;
-        let layout = layout_document_v2(&doc, "", &MediaEnv::new(viewport_w, viewport_h));
-        let last_layout_dirty_gen = doc.dirty_gen;
         let vm = RegVm::new(JsPolicy::default());
         let mut tab = Self {
             url: "about:blank".to_string(),
@@ -232,8 +279,23 @@ impl BrowserTab {
             stylesheet: String::new(),
             doc,
             vm,
-            layout,
-            last_layout_dirty_gen,
+            layout: LayoutScene {
+                viewport_w,
+                viewport_h,
+                content_h: viewport_h,
+                paint_cmds: Vec::new(),
+                hit_regions: Vec::new(),
+                clip_bounds: Vec::new(),
+            },
+            cached_css: None,
+            layout_styles: Vec::new(),
+            node_to_paint_cmd: Vec::new(),
+            inline_color_mask: Vec::new(),
+            last_layout_dirty_gen: 0,
+            last_layout_gen: 0,
+            last_paint_gen: 0,
+            last_dirty_rect: None,
+            tick_full_relayout: false,
             mutation_callbacks: BTreeMap::new(),
             fixtures: BTreeMap::new(),
             fetch_hook: None,
@@ -247,9 +309,11 @@ impl BrowserTab {
             window_load_fired: false,
             pending_script_waiters: BTreeMap::new(),
             hydration_faults: Vec::new(),
-            state_sha256: [0u8; 32],
+            state_sha256: Cell::new([0u8; 32]),
+            state_hash_dirty: Cell::new(true),
         };
-        tab.recompute_state_hash();
+        tab.relayout();
+        tab.invalidate_state_hash();
         tab
     }
 
@@ -311,7 +375,7 @@ impl BrowserTab {
         }
         self.sync_timer_deadlines(self.last_tick_now_ms);
         self.relayout_if_dirty();
-        self.recompute_state_hash();
+        self.invalidate_state_hash();
     }
 
     pub fn take_media_append_chunks(&mut self) -> Vec<MediaChunk> {
@@ -589,7 +653,7 @@ impl BrowserTab {
         }
         self.sync_timer_deadlines(self.last_tick_now_ms);
         self.relayout_if_dirty();
-        self.recompute_state_hash();
+        self.invalidate_state_hash();
     }
 
     pub fn execute_external_script(&mut self, url: &str, source: &str) -> Result<(), String> {
@@ -605,7 +669,7 @@ impl BrowserTab {
         };
         let res = self.vm.eval_ts_with_doc(source, Some(&mut self.doc));
         self.relayout_if_dirty();
-        self.recompute_state_hash();
+        self.invalidate_state_hash();
         match res {
             Ok(_) => Ok(()),
             Err(trap) => {
@@ -616,15 +680,298 @@ impl BrowserTab {
         }
     }
 
+    fn ensure_cached_css(&mut self, env: &MediaEnv) {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        h = fnv1a_extend(h, self.stylesheet.as_bytes());
+        for s in &self.doc.styles {
+            h = fnv1a_extend(h, s.as_bytes());
+        }
+        let style_nodes = collect_doc_style_nodes(&self.doc);
+        h = fnv1a_extend(h, style_nodes.as_bytes());
+        h = fnv1a_extend(h, &env.viewport_w.to_le_bytes());
+        h = fnv1a_extend(h, &env.viewport_h.to_le_bytes());
+        h = fnv1a_extend(h, &[u8::from(env.dark_mode)]);
+        h = fnv1a_extend(h, &self.doc.style_gen.to_le_bytes());
+        let hit = self.cached_css.as_ref().is_some_and(|c| {
+            c.key_hash == h
+                && c.viewport_w == env.viewport_w
+                && c.viewport_h == env.viewport_h
+                && c.dark_mode == env.dark_mode
+                && c.style_gen == self.doc.style_gen
+        });
+        if !hit {
+            let (rules, index) = parse_doc_rules_and_index(&self.doc, &self.stylesheet, env);
+            self.cached_css = Some(CachedStylesheet {
+                key_hash: h,
+                viewport_w: env.viewport_w,
+                viewport_h: env.viewport_h,
+                dark_mode: env.dark_mode,
+                style_gen: self.doc.style_gen,
+                rules,
+                index,
+            });
+        }
+    }
+
     fn relayout(&mut self) {
         let env = MediaEnv::new(self.viewport_w, self.viewport_h);
-        self.layout = layout_document_v2(&self.doc, &self.stylesheet, &env);
+        self.ensure_cached_css(&env);
+        let Some(cached) = self.cached_css.as_ref() else {
+            return;
+        };
+        let (scene, styles, node_to_paint_cmd) =
+            layout_document_v2_with_rules(&self.doc, &cached.rules, Some(&cached.index), &env);
+        self.layout = scene;
+        self.layout_styles = styles;
+        self.node_to_paint_cmd = node_to_paint_cmd;
+        self.inline_color_mask = self
+            .doc
+            .nodes
+            .iter()
+            .map(|n| match &n.kind {
+                NodeKind::Element(el) if !el.inline_style.is_empty() => {
+                    let mut mask = 0u8;
+                    if find_inline_decl_span(&el.inline_style, "color").is_some() {
+                        mask |= 1;
+                    }
+                    if find_inline_decl_span(&el.inline_style, "background-color").is_some() {
+                        mask |= 2;
+                    }
+                    mask
+                }
+                _ => 0,
+            })
+            .collect();
+        self.doc.paint_only_eligible = true;
+        self.doc.paint_dirty_nodes.clear();
         self.last_layout_dirty_gen = self.doc.dirty_gen;
+        self.last_layout_gen = self.doc.layout_dirty_gen;
+        self.last_paint_gen = self.doc.paint_dirty_gen;
+        self.last_dirty_rect = None;
+        self.tick_full_relayout = true;
+    }
+
+    fn patch_element_inline_color(
+        doc: &Document,
+        paint_cmds: &mut [PaintCmd],
+        layout_styles: &mut [StyleV2],
+        last_dirty_rect: &mut Option<[i32; 4]>,
+        nid: NodeId,
+        el: &ElementData,
+        children: &[NodeId],
+        cmds: &[usize],
+        prev_mask: u8,
+        text_count: usize,
+    ) -> bool {
+        let parsed = match parse_inline_simple_color(&el.inline_style, "color") {
+            Ok(Some(c)) => c,
+            Ok(None) => return (prev_mask & 1) == 0,
+            Err(()) => return false,
+        };
+        let st = &layout_styles[nid];
+        if st.has_important_color
+            || st.bg_clip_text
+            || find_inline_decl_span(&el.inline_style, "-webkit-text-fill-color").is_some()
+        {
+            return false;
+        }
+        if parsed == st.color {
+            return true;
+        }
+        let has_elem_child = children.iter().any(|&cid| {
+            doc.nodes
+                .get(cid)
+                .is_some_and(|n| matches!(n.kind, NodeKind::Element(_)))
+        });
+        if has_elem_child || text_count == 0 {
+            return false;
+        }
+        let st_font_mono = st.font_mono;
+        let st_line_height = st.line_height;
+        for &cmd_idx in cmds {
+            if let Some(PaintCmd::TextRun { x, y, text, color, font_size, bold }) =
+                paint_cmds.get_mut(cmd_idx)
+            {
+                *color = parsed;
+                let w = text_width_px_styled(text, *font_size, *bold, st_font_mono);
+                union_dirty_rect(
+                    last_dirty_rect,
+                    [*x as i32, *y as i32, w.max(1) as i32, st_line_height.max(*font_size).max(1) as i32],
+                );
+            }
+        }
+        layout_styles[nid].color = parsed;
+        if children.len() == 1 {
+            if let Some(cst) = layout_styles.get_mut(children[0]) {
+                cst.color = parsed;
+            }
+        }
+        true
+    }
+
+    fn patch_element_inline_bg(
+        paint_cmds: &mut [PaintCmd],
+        layout_styles: &mut [StyleV2],
+        last_dirty_rect: &mut Option<[i32; 4]>,
+        nid: NodeId,
+        el: &ElementData,
+        prev_mask: u8,
+        fill_count: usize,
+        first_fill: usize,
+    ) -> bool {
+        let parsed = match parse_inline_simple_color(&el.inline_style, "background-color") {
+            Ok(Some(bg)) => bg,
+            Ok(None) => return (prev_mask & 2) == 0,
+            Err(()) => return false,
+        };
+        let st = &layout_styles[nid];
+        if st.has_important_bg
+            || st.bg_clip_text
+            || parsed.a == 0
+            || find_inline_decl_span(&el.inline_style, "background").is_some()
+            || fill_count != 1
+        {
+            return false;
+        }
+        if parsed == st.background {
+            return true;
+        }
+        let Some(PaintCmd::FillRect { rect, color, .. }) = paint_cmds.get_mut(first_fill) else {
+            return false;
+        };
+        *color = parsed;
+        union_dirty_rect(
+            last_dirty_rect,
+            [rect.x as i32, rect.y as i32, rect.w as i32, rect.h as i32],
+        );
+        layout_styles[nid].background = parsed;
+        true
+    }
+
+    fn patch_element_paint_only(
+        doc: &Document,
+        paint_cmds: &mut [PaintCmd],
+        layout_styles: &mut [StyleV2],
+        inline_color_mask: &[u8],
+        last_dirty_rect: &mut Option<[i32; 4]>,
+        nid: NodeId,
+        el: &ElementData,
+        children: &[NodeId],
+        cmds: &[usize],
+    ) -> bool {
+        let mut text_count = 0usize;
+        let mut first_text = 0usize;
+        let mut fill_count = 0usize;
+        let mut first_fill = 0usize;
+        for &cmd_idx in cmds {
+            match paint_cmds.get(cmd_idx) {
+                Some(PaintCmd::TextRun { .. }) => {
+                    if text_count == 0 {
+                        first_text = cmd_idx;
+                    }
+                    text_count = text_count.saturating_add(1);
+                }
+                Some(PaintCmd::FillRect { .. }) => {
+                    if fill_count == 0 {
+                        first_fill = cmd_idx;
+                    }
+                    fill_count = fill_count.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        if children.len() == 1 {
+            if let Some(NodeKind::Text(new_text)) = doc.nodes.get(children[0]).map(|n| &n.kind) {
+                let ok_text = if new_text.is_empty() {
+                    text_count == 0
+                } else {
+                    text_count == 1
+                        && layout_styles.get(children[0]).is_some_and(|st_child| {
+                            patch_text_run(paint_cmds, first_text, new_text, st_child, last_dirty_rect)
+                        })
+                };
+                if !ok_text {
+                    return false;
+                }
+            }
+        }
+        let prev_mask = inline_color_mask[nid];
+        Self::patch_element_inline_color(
+            doc, paint_cmds, layout_styles, last_dirty_rect, nid, el, children, cmds, prev_mask, text_count,
+        ) && Self::patch_element_inline_bg(
+            paint_cmds, layout_styles, last_dirty_rect, nid, el, prev_mask, fill_count, first_fill,
+        )
+    }
+
+    fn patch_paint_only(&mut self) -> bool {
+        let mut dirty = std::mem::take(&mut self.doc.paint_dirty_nodes);
+        if !self.doc.paint_only_eligible
+            || dirty.is_empty()
+            || self.layout_styles.len() != self.doc.nodes.len()
+            || self.node_to_paint_cmd.len() != self.doc.nodes.len()
+            || self.inline_color_mask.len() != self.doc.nodes.len()
+        {
+            return false;
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        for nid in dirty {
+            let Some(node) = self.doc.nodes.get(nid) else {
+                return false;
+            };
+            let Some(cmds) = self.node_to_paint_cmd.get(nid) else {
+                return false;
+            };
+            match &node.kind {
+                NodeKind::Text(new_text) => {
+                    if cmds.len() != 1 {
+                        return false;
+                    }
+                    let Some(st) = self.layout_styles.get(nid) else {
+                        return false;
+                    };
+                    if !patch_text_run(
+                        &mut self.layout.paint_cmds,
+                        cmds[0],
+                        new_text,
+                        st,
+                        &mut self.last_dirty_rect,
+                    ) {
+                        return false;
+                    }
+                }
+                NodeKind::Element(el) => {
+                    if !Self::patch_element_paint_only(
+                        &self.doc,
+                        &mut self.layout.paint_cmds,
+                        &mut self.layout_styles,
+                        &self.inline_color_mask,
+                        &mut self.last_dirty_rect,
+                        nid,
+                        el,
+                        &node.children,
+                        cmds,
+                    ) {
+                        return false;
+                    }
+                }
+                NodeKind::Document | NodeKind::Comment(_) => return false,
+            }
+        }
+        self.last_layout_dirty_gen = self.doc.dirty_gen;
+        self.last_paint_gen = self.doc.paint_dirty_gen;
+        true
     }
 
     fn relayout_if_dirty(&mut self) {
         let _ = reg_webapi::sync_dirty_css_styles(&mut self.vm, &mut self.doc);
-        if self.doc.dirty_gen != self.last_layout_dirty_gen {
+        if self.doc.layout_dirty_gen != self.last_layout_gen {
+            self.relayout();
+        } else if self.doc.paint_dirty_gen != self.last_paint_gen {
+            if !self.patch_paint_only() {
+                self.relayout();
+            }
+        } else if self.doc.dirty_gen != self.last_layout_dirty_gen {
             self.relayout();
         }
     }
@@ -662,7 +1009,7 @@ impl BrowserTab {
         self.viewport_w = viewport_w;
         self.viewport_h = viewport_h;
         self.relayout();
-        self.recompute_state_hash();
+        self.invalidate_state_hash();
     }
 
     pub fn load_page(
@@ -678,6 +1025,11 @@ impl BrowserTab {
         self.doc = parse_html5(html);
         self.doc.allow_dynamic_style = true;
         self.doc.allow_airlocked_script_src = true;
+        self.cached_css = None;
+        self.last_layout_gen = 0;
+        self.last_paint_gen = 0;
+        self.last_dirty_rect = None;
+        self.tick_full_relayout = true;
         self.mutation_callbacks.clear();
         self.timer_due_ms.clear();
         self.last_tick_now_ms = 0;
@@ -744,7 +1096,7 @@ impl BrowserTab {
 
         self.sync_timer_deadlines(self.last_tick_now_ms);
         self.relayout();
-        self.recompute_state_hash();
+        self.invalidate_state_hash();
         let snap = self.agent_snapshot();
 
         Ok(PageLoadReport {
@@ -758,7 +1110,7 @@ impl BrowserTab {
             console_logs: self.vm.console_logs().to_vec(),
             paint_cmd_count: self.layout.paint_cmds.len(),
             agent_node_count: snap.nodes.len(),
-            state_sha256: self.state_sha256,
+            state_sha256: snap.state_sha256,
         })
     }
 
@@ -766,21 +1118,24 @@ impl BrowserTab {
         let res = self.vm.eval_ts_with_doc(script, Some(&mut self.doc)).map(|w| self.vm.word_to_jsval(w));
         self.sync_timer_deadlines(self.last_tick_now_ms);
         self.relayout_if_dirty();
-        self.recompute_state_hash();
+        self.invalidate_state_hash();
         res
     }
 
     pub fn fork_cow(&self) -> Self {
         let mut cloned = self.clone();
         cloned.epoch = cloned.epoch.saturating_add(1);
-        cloned.recompute_state_hash();
+        cloned.invalidate_state_hash();
         cloned
     }
 
     pub fn url(&self) -> &str { &self.url }
     pub fn epoch(&self) -> u64 { self.epoch }
     pub fn document(&self) -> &Document { &self.doc }
-    pub fn document_mut(&mut self) -> &mut Document { &mut self.doc }
+    pub fn document_mut(&mut self) -> &mut Document {
+        self.state_hash_dirty.set(true);
+        &mut self.doc
+    }
     pub fn layout(&self) -> &LayoutScene { &self.layout }
     pub fn console_logs(&self) -> &[String] { self.vm.console_logs() }
     pub fn blocked_traps(&self) -> &[JsTrap] { self.vm.blocked_traps() }
@@ -812,7 +1167,7 @@ impl BrowserTab {
             url: self.url.clone(),
             epoch: self.epoch,
             nodes,
-            state_sha256: self.state_sha256,
+            state_sha256: self.state_sha256(),
         }
     }
 
@@ -821,7 +1176,7 @@ impl BrowserTab {
             return false;
         }
         self.relayout_if_dirty();
-        self.recompute_state_hash();
+        self.invalidate_state_hash();
         true
     }
 
@@ -873,7 +1228,7 @@ impl BrowserTab {
         let mut ev = DomEvent::new(event_type, target_node, bubbles, true, composed);
         let result = self.doc.dispatch_event_with(&mut ev, |_e, _tag| {});
         self.relayout_if_dirty();
-        self.recompute_state_hash();
+        self.invalidate_state_hash();
         Ok(result)
     }
 
@@ -965,6 +1320,8 @@ impl BrowserTab {
         viewport_h: f32,
         budget_us: u64,
     ) -> EventLoopTick {
+        self.last_dirty_rect = None;
+        self.tick_full_relayout = false;
         let now = self.last_tick_now_ms.max(now_ms);
         self.last_tick_now_ms = now;
         if viewport_w > 0.0 && viewport_h > 0.0 {
@@ -1067,8 +1424,16 @@ impl BrowserTab {
             .min()
             .map(|due| due.saturating_sub(now));
         tick.dom_dirty = self.doc.dirty_gen != dirty_before;
-        if tick.dom_dirty {
-            self.recompute_state_hash();
+        if tick.dom_dirty || tick.tasks_ran > 0 || tick.microtasks_run > 0 {
+            self.invalidate_state_hash();
+        }
+        if !self.tick_full_relayout {
+            if let Some([x, y, w, h]) = self.last_dirty_rect {
+                tick.dirty_rect_x = x;
+                tick.dirty_rect_y = y;
+                tick.dirty_rect_w = w;
+                tick.dirty_rect_h = h;
+            }
         }
         tick
     }
@@ -1098,7 +1463,7 @@ impl BrowserTab {
         if !trapped { if let Err(trap) = self.step_turn() { self.vm.microtasks.clear(); self.vm.blocked_traps.push(trap); } }
         else { self.vm.microtasks.clear(); }
         self.relayout_if_dirty();
-        self.recompute_state_hash();
+        self.invalidate_state_hash();
 
         ActionReceipt {
             epoch: self.epoch,
@@ -1107,19 +1472,94 @@ impl BrowserTab {
             console_logs: self.vm.console_logs().to_vec(),
             blocked_traps: self.vm.blocked_traps().to_vec(),
             egress_attempts: self.vm.egress_attempts().to_vec(),
-            state_sha256: self.state_sha256,
+            state_sha256: self.state_sha256(),
         }
     }
 
-    fn recompute_state_hash(&mut self) {
-        self.state_sha256 = hash_tab_state(
-            &self.url,
-            self.epoch,
-            &self.doc,
-            self.vm.console_logs(),
-            self.vm.blocked_traps(),
-        );
+    fn invalidate_state_hash(&self) {
+        self.state_hash_dirty.set(true);
     }
+
+    pub fn state_sha256(&self) -> [u8; 32] {
+        if self.state_hash_dirty.get() {
+            let digest = hash_tab_state(
+                &self.url,
+                self.epoch,
+                &self.doc,
+                self.vm.console_logs(),
+                self.vm.blocked_traps(),
+            );
+            self.state_sha256.set(digest);
+            self.state_hash_dirty.set(false);
+        }
+        self.state_sha256.get()
+    }
+}
+
+fn patch_text_run(
+    paint_cmds: &mut [PaintCmd],
+    cmd_idx: usize,
+    new_text: &str,
+    st: &StyleV2,
+    dirty_rect: &mut Option<[i32; 4]>,
+) -> bool {
+    let Some(PaintCmd::TextRun { x, y, text, font_size, bold, .. }) = paint_cmds.get_mut(cmd_idx)
+    else {
+        return false;
+    };
+    if new_text.contains('\r') || new_text.contains('\t') || new_text.contains('\n') {
+        return false;
+    }
+    if !st.preserve_newlines
+        && (new_text.starts_with(char::is_whitespace)
+            || new_text.ends_with(char::is_whitespace)
+            || new_text.contains("  "))
+    {
+        return false;
+    }
+    if st.overflow_hidden && st.text_ellipsis {
+        return false;
+    }
+    if text.chars().count() != new_text.chars().count() {
+        return false;
+    }
+    let old_w = text_width_px_styled(text, *font_size, *bold, st.font_mono);
+    let new_w = text_width_px_styled(new_text, *font_size, *bold, st.font_mono);
+    if old_w != new_w {
+        return false;
+    }
+    if text != new_text {
+        text.clear();
+        text.push_str(new_text);
+    }
+    union_dirty_rect(
+        dirty_rect,
+        [
+            *x as i32,
+            *y as i32,
+            new_w.max(1) as i32,
+            st.line_height.max(*font_size).max(1) as i32,
+        ],
+    );
+    true
+}
+
+fn parse_inline_simple_color(
+    inline_style: &str,
+    prop: &str,
+) -> Result<Option<crate::css_layout::ColorRgba>, ()> {
+    let Some((_, _, vs, ve)) = find_inline_decl_span(inline_style, prop) else {
+        return Ok(None);
+    };
+    let raw = inline_style.get(vs..ve).unwrap_or("").trim();
+    if raw.is_empty() {
+        return Err(());
+    }
+    let low = raw.to_ascii_lowercase();
+    if low.ends_with("!important") || low.contains("var(") {
+        return Err(());
+    }
+    parse_color(&low).map(Some).ok_or(())
 }
 
 #[cfg(test)]

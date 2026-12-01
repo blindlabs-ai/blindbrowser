@@ -3,11 +3,14 @@
 pub(crate) use super::css_stack;
 
 pub use crate::css_measure::{
-    char_advance_v2, compute_box_styles, resolve_grid_tracks, wrap_text_lines, wrap_text_lines_pre,
+    char_advance_v2, compute_box_styles, compute_box_styles_with_rules, resolve_grid_tracks,
+    wrap_text_lines, wrap_text_lines_pre,
 };
 
+use std::sync::OnceLock;
+
 use crate::css_cascade::{
-    AlignV2, DisplayV2, FlexDirV2, JustifyV2, MediaEnv, PositionV2, StyleV2, TextAlign,
+    CssRuleV2, DisplayV2, MediaEnv, PositionV2, RuleIndex, StyleV2, TextAlign,
 };
 use crate::css_flex_table::{layout_flex, layout_grid, layout_table};
 use crate::css_grid_table::css_stack::{
@@ -15,8 +18,11 @@ use crate::css_grid_table::css_stack::{
     establishes_stacking_context, resolve_sticky_pos, FrameCtx, StackPath,
 };
 use crate::css_layout::{rect_intersect, ColorRgba, HitRegion, LayoutScene, PaintCmd, RectU32};
-use crate::css_measure::{measure_v2, measure_v2_ex, text_width_px, wrap_text_lines_styled};
-use crate::css_text::truncate_text_ellipsis;
+use crate::css_measure::{
+    compute_box_styles_with_rules as build_styles_with_rules, measure_v2, measure_v2_ex,
+    parse_doc_rules_and_index,
+};
+use crate::css_text::{text_width_px_styled, truncate_text_ellipsis, wrap_text_lines_v2};
 use crate::html_dom::{composed_children, Document, NodeId, NodeKind};
 use crate::svg_canvas::compile_svg_element_with_color;
 
@@ -24,7 +30,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
     pub(crate) styles: Vec<StyleV2>,
     pub(crate) env: &'a MediaEnv,
-    paints: Vec<(StackPath, usize, PaintCmd)>,
+    paints: Vec<(StackPath, usize, (NodeId, PaintCmd))>,
     hits: Vec<(StackPath, usize, HitRegion)>,
     clips: Vec<(NodeId, RectU32)>,
     seq: usize,
@@ -33,7 +39,11 @@ pub(crate) struct Ctx<'a> {
 
 impl Ctx<'_> {
     pub(crate) fn style(&self, id: NodeId) -> &StyleV2 {
-        self.styles.get(id).or_else(|| self.styles.first()).unwrap_or(&DEFAULT_STYLE)
+        static DEFAULT_STYLE: OnceLock<StyleV2> = OnceLock::new();
+        self.styles
+            .get(id)
+            .or_else(|| self.styles.first())
+            .unwrap_or_else(|| DEFAULT_STYLE.get_or_init(StyleV2::default))
     }
 
     pub(crate) fn alloc_sc_id(&mut self) -> usize {
@@ -48,8 +58,19 @@ impl Ctx<'_> {
         ellipsis: bool,
         cmd: PaintCmd,
     ) {
-        push_clipped(&mut self.paints, &mut self.seq, path, clip, cmd, |c, cr| {
-            clip_paint_cmd(c, cr, ellipsis)
+        self.push_paint_for(usize::MAX, path, clip, ellipsis, cmd);
+    }
+
+    pub(crate) fn push_paint_for(
+        &mut self,
+        node_id: NodeId,
+        path: &StackPath,
+        clip: Option<RectU32>,
+        ellipsis: bool,
+        cmd: PaintCmd,
+    ) {
+        push_clipped(&mut self.paints, &mut self.seq, path, clip, (node_id, cmd), |(nid, c), cr| {
+            clip_paint_cmd(c, cr, ellipsis).map(|cc| (nid, cc))
         });
     }
 
@@ -81,22 +102,6 @@ fn push_clipped<T>(
     *seq = seq.saturating_add(1);
 }
 
-static DEFAULT_STYLE: StyleV2 = StyleV2 {
-    display: DisplayV2::Block, inline_flex: false, position: PositionV2::Static, top: None,
-    left: None, right: None, bottom: None, z_index: 0, z_index_auto: true,
-    flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0, flex_shrink: 1, flex_basis: None,
-    justify: JustifyV2::Start, align: AlignV2::Stretch, row_gap: 0, col_gap: 0,
-    grid_cols: Vec::new(), grid_col_span: 1, margin: [0; 4], margin_auto_x: false,
-    margin_left_auto: false, margin_right_auto: false, padding: [0; 4], width: None,
-    fit_content: false, height: None, max_width: None, min_width: None, min_height: None,
-    aspect_ratio: None, overflow_hidden: false, text_ellipsis: false, transform_tx: 0,
-    transform_ty: 0, transform_tx_pct: 0, transform_ty_pct: 0, has_transform: false,
-    background: ColorRgba::TRANSPARENT, bg_clip_text: false, color: ColorRgba::BLACK,
-    border_color: None, border_radius: 0, font_size: 16, line_height: 22, line_height_mult: None,
-    font_bold: false, text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
-    custom_vars: std::collections::BTreeMap::new(),
-};
-
 fn find_canvas_bg(ctx: &Ctx<'_>) -> ColorRgba {
     for want in ["body", "html"] {
         for n in &ctx.doc.nodes {
@@ -112,7 +117,18 @@ fn find_canvas_bg(ctx: &Ctx<'_>) -> ColorRgba {
 }
 
 pub fn layout_document_v2(doc: &Document, stylesheet: &str, env: &MediaEnv) -> LayoutScene {
-    let styles = compute_box_styles(doc, stylesheet, env);
+    let (rules, index) = parse_doc_rules_and_index(doc, stylesheet, env);
+    let (scene, _, _) = layout_document_v2_with_rules(doc, &rules, Some(&index), env);
+    scene
+}
+
+pub fn layout_document_v2_with_rules(
+    doc: &Document,
+    rules: &[CssRuleV2],
+    index: Option<&RuleIndex>,
+    env: &MediaEnv,
+) -> (LayoutScene, Vec<StyleV2>, Vec<Vec<usize>>) {
+    let styles = build_styles_with_rules(doc, rules, index, env);
     let mut ctx = Ctx {
         doc,
         styles,
@@ -127,7 +143,7 @@ pub fn layout_document_v2(doc: &Document, stylesheet: &str, env: &MediaEnv) -> L
     let canvas_bg = find_canvas_bg(&ctx);
     let root_frame = FrameCtx::root();
     let total_h = layout_block(&mut ctx, doc.root, vp, vp, &root_frame);
-    let painted_h = ctx.paints.iter().fold(total_h, |acc, (_, _, cmd)| match cmd {
+    let painted_h = ctx.paints.iter().fold(total_h, |acc, (_, _, (_, cmd))| match cmd {
         PaintCmd::FillRect { rect, .. }
         | PaintCmd::StrokeRect { rect, .. }
         | PaintCmd::DrawImage { rect, .. } => {
@@ -140,18 +156,39 @@ pub fn layout_document_v2(doc: &Document, stylesheet: &str, env: &MediaEnv) -> L
     ctx.paints.push((
         vec![(i32::MIN, 0)],
         0,
-        PaintCmd::FillRect { rect: bg_rect, color: canvas_bg, radius: 0 },
+        (usize::MAX, PaintCmd::FillRect { rect: bg_rect, color: canvas_bg, radius: 0 }),
     ));
     ctx.paints.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     ctx.hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    LayoutScene {
+    let node_count = doc.nodes.len();
+    let mut node_to_paint_cmd = vec![Vec::new(); node_count];
+    let mut paint_cmds = Vec::with_capacity(ctx.paints.len());
+    for (cmd_idx, (_, _, (nid, cmd))) in ctx.paints.into_iter().enumerate() {
+        if nid < node_count {
+            if let Some(slot) = node_to_paint_cmd.get_mut(nid) {
+                slot.push(cmd_idx);
+            }
+            if matches!(cmd, PaintCmd::TextRun { .. }) {
+                if let Some(pid) = doc.node(nid).and_then(|n| n.parent) {
+                    if doc.element(pid).is_some() {
+                        if let Some(pslot) = node_to_paint_cmd.get_mut(pid) {
+                            pslot.push(cmd_idx);
+                        }
+                    }
+                }
+            }
+        }
+        paint_cmds.push(cmd);
+    }
+    let scene = LayoutScene {
         viewport_w: env.viewport_w,
         viewport_h: env.viewport_h,
         content_h: full_h,
-        paint_cmds: ctx.paints.into_iter().map(|(_, _, c)| c).collect(),
+        paint_cmds,
         hit_regions: ctx.hits.into_iter().map(|(_, _, h)| h).collect(),
         clip_bounds: ctx.clips,
-    }
+    };
+    (scene, ctx.styles, node_to_paint_cmd)
 }
 
 pub(crate) fn layout_out_of_flow(
@@ -276,22 +313,26 @@ pub(crate) fn layout_node(
             let use_ellipsis = st.nowrap
                 && (st.overflow_hidden || frame.clip.is_some())
                 && (st.text_ellipsis || frame.ellipsis);
-            let lines = wrap_text_lines_styled(t, st.font_size, st.font_bold, area.w, st.preserve_newlines, st.nowrap);
+            let lines = wrap_text_lines_v2(
+                t, st.font_size, st.font_bold, area.w, st.preserve_newlines, st.nowrap, st.font_mono,
+            );
             let lead = st.line_height.saturating_sub(st.font_size) / 2;
             let mut ty = area.y;
             for line in lines {
-                let text = if use_ellipsis && text_width_px(&line, st.font_size, st.font_bold) > area.w {
+                let text = if use_ellipsis
+                    && text_width_px_styled(&line, st.font_size, st.font_bold, st.font_mono) > area.w
+                {
                     truncate_text_ellipsis(&line, st.font_size, st.font_bold, area.w)
                 } else {
                     line
                 };
-                let lw = text_width_px(&text, st.font_size, st.font_bold);
+                let lw = text_width_px_styled(&text, st.font_size, st.font_bold, st.font_mono);
                 let tx = match st.text_align {
                     TextAlign::Center => area.x.saturating_add(area.w.saturating_sub(lw) / 2),
                     TextAlign::Right => area.x.saturating_add(area.w.saturating_sub(lw)),
                     TextAlign::Left => area.x,
                 };
-                ctx.push_paint(&paint_path, frame.clip, use_ellipsis, PaintCmd::TextRun {
+                ctx.push_paint_for(id, &paint_path, frame.clip, use_ellipsis, PaintCmd::TextRun {
                     x: tx, y: ty.saturating_add(lead), text,
                     color: st.color, font_size: st.font_size, bold: st.font_bold,
                 });
@@ -336,7 +377,8 @@ pub(crate) fn layout_node(
             };
             let ncb = if st.position != PositionV2::Static || st.has_transform { rect } else { cb };
             if st.background.a > 0 {
-                ctx.push_paint(
+                ctx.push_paint_for(
+                    id,
                     &own_path,
                     frame.clip,
                     frame.ellipsis,
@@ -344,7 +386,8 @@ pub(crate) fn layout_node(
                 );
             }
             if let Some(bc) = st.border_color {
-                ctx.push_paint(
+                ctx.push_paint_for(
+                    id,
                     &own_path,
                     frame.clip,
                     frame.ellipsis,
@@ -392,7 +435,7 @@ pub(crate) fn layout_node(
                 let src = ctx.doc.get_attr(id, "src").unwrap_or("").to_string();
                 let alt = ctx.doc.get_attr(id, "alt").unwrap_or("").to_string();
                 if inner.w > 0 && inner.h > 0 && !src.is_empty() {
-                    ctx.push_paint(&own_path, child_clip, child_ellipsis, PaintCmd::DrawImage {
+                    ctx.push_paint_for(id, &own_path, child_clip, child_ellipsis, PaintCmd::DrawImage {
                         rect: inner, src, alt, radius: st.border_radius,
                     });
                 }
@@ -400,7 +443,7 @@ pub(crate) fn layout_node(
             } else if el.tag == "svg" {
                 if inner.w > 0 && inner.h > 0 {
                     for cmd in compile_svg_element_with_color(ctx.doc, id, inner, st.color) {
-                        ctx.push_paint(&own_path, child_clip, child_ellipsis, cmd);
+                        ctx.push_paint_for(id, &own_path, child_clip, child_ellipsis, cmd);
                     }
                 }
                 inner.h
@@ -408,7 +451,7 @@ pub(crate) fn layout_node(
                 let txt = if !el.value.is_empty() { el.value.as_str() }
                     else { ctx.doc.get_attr(id, "placeholder").unwrap_or("") };
                 if !txt.is_empty() {
-                    ctx.push_paint(&own_path, child_clip, child_ellipsis, PaintCmd::TextRun {
+                    ctx.push_paint_for(id, &own_path, child_clip, child_ellipsis, PaintCmd::TextRun {
                         x: inner.x, y: inner.y, text: txt.to_string(),
                         color: st.color, font_size: st.font_size, bold: st.font_bold,
                     });
