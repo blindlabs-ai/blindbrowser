@@ -5,6 +5,7 @@ use crate::constants::vm_sentinels::{
     KEY_WEAK_MAP_ID, KEY_WEAK_REF_TARGET, KEY_WEAK_SET_ID, SLOT_LEN_MASK,
 };
 use crate::nanbox::{JsWord, SymId};
+use std::collections::HashMap;
 
 const M_OBJ: usize = 0; const M_ARR: usize = 1; const M_CLS: usize = 2; const M_MAP: usize = 3;
 const M_SET: usize = 4; const M_U8A: usize = 5; const M_PROM: usize = 6; const M_BIG: usize = 7;
@@ -29,7 +30,11 @@ pub(crate) struct GcHeapState {
     weak_sets: Vec<u8>,
     weak_refs: Vec<u32>,
     worklist: Vec<GcRef>,
+    track_newly_marked: bool,
+    newly_marked: Vec<(u8, u32)>,
+    newly_marked_wms: Vec<u32>,
     next_threshold: usize,
+    gc_cooldown: u32,
     pub(crate) frames: Vec<GcFrameSlot>,
     pub(crate) frame_pool: Vec<GcFrameSlot>,
     weak_syms: [Option<SymId>; 3],
@@ -49,11 +54,21 @@ impl GcHeapState {
     }
 
     fn update_threshold(&mut self, live_after: usize, max_heap: usize) {
-        if max_heap == 0 { self.next_threshold = 0; return; }
+        if max_heap == 0 { self.next_threshold = 0; self.gc_cooldown = 0; return; }
         let base = (max_heap.saturating_mul(3) / 4).max(1);
-        self.next_threshold = if live_after < max_heap / 2 { base }
-        else if live_after >= max_heap.saturating_mul(7) / 8 { max_heap }
-        else { live_after.saturating_add((max_heap.saturating_sub(live_after) / 2).max(1)).min(max_heap) };
+        if live_after < max_heap / 2 {
+            self.next_threshold = base;
+            self.gc_cooldown = 0;
+        } else if live_after >= max_heap.saturating_sub(1024) {
+            self.next_threshold = max_heap;
+            self.gc_cooldown = 4096;
+        } else if live_after >= max_heap.saturating_mul(7) / 8 {
+            self.next_threshold = max_heap;
+            self.gc_cooldown = 0;
+        } else {
+            self.next_threshold = live_after.saturating_add((max_heap.saturating_sub(live_after) / 2).max(1)).min(max_heap);
+            self.gc_cooldown = 0;
+        }
     }
 
     #[inline]
@@ -80,6 +95,9 @@ impl GcHeapState {
     fn prepare_marks(&mut self, vm: &RegVm) {
         self.worklist.clear();
         self.weak_refs.clear();
+        self.track_newly_marked = false;
+        self.newly_marked.clear();
+        self.newly_marked_wms.clear();
         self.weak_syms = [
             vm.syms.get(KEY_WEAK_MAP_ID),
             vm.syms.get(KEY_WEAK_SET_ID),
@@ -99,6 +117,9 @@ impl GcHeapState {
         let Some(s) = self.marks[kind].get_mut(idx as usize) else { return false; };
         if *s != 0 { return false; }
         *s = 1;
+        if self.track_newly_marked {
+            self.newly_marked.push((kind as u8, idx));
+        }
         true
     }
 
@@ -113,12 +134,17 @@ impl RegVm {
     #[inline]
     pub(crate) fn op_may_reenter_js(&self, op_u8: u8) -> bool {
         let hooks = !self.accessors.is_empty() || !self.proxy_targets.is_empty();
-        matches!(op_u8, 8 | 11..=15 | 22..=23 | 26..=30 | 48..=51 | 57..=59 | 61..=63 | 65 | 69..=70 | 76 | 78..=79 | 82..=86)
+        matches!(op_u8, 8..=15 | 22..=23 | 26..=30 | 48..=51 | 57..=59 | 61..=63 | 65 | 69..=70 | 76 | 78..=79 | 82..=86)
             || (hooks && matches!(op_u8, 4 | 5 | 41..=46 | 66..=68 | 74..=75))
     }
 
+    #[inline]
+    pub(crate) fn op_can_alloc(op_u8: u8) -> bool {
+        !matches!(op_u8, 0..=3 | 5..=7 | 22..=37 | 52..=56 | 60 | 64 | 74..=77 | 80..=81 | 88)
+    }
+
     #[inline(never)]
-    pub(crate) fn push_gc_frame(&mut self, regs: &[JsWord; 256], args: &[JsWord], upvals: &[u32], open_upvals: &[(u8, u32)]) {
+    pub(crate) fn push_gc_frame(&mut self, regs: &[JsWord], args: &[JsWord], upvals: &[u32], open_upvals: &[(u8, u32)]) {
         let mut slot = self.gc.frame_pool.pop().unwrap_or_default();
         slot.regs.clear(); slot.regs.extend_from_slice(regs);
         slot.args.clear(); slot.args.extend_from_slice(args);
@@ -136,9 +162,14 @@ impl RegVm {
     }
 
     #[inline(never)]
-    pub(crate) fn maybe_collect_garbage_in_frame(&mut self, regs: &[JsWord; 256], args: &[JsWord], upvals: &[u32], open_upvals: &[(u8, u32)]) {
+    pub(crate) fn maybe_collect_garbage_in_frame(&mut self, regs: &[JsWord], args: &[JsWord], upvals: &[u32], open_upvals: &[(u8, u32)]) {
         let max_heap = self.policy.max_heap_objects;
-        if max_heap == 0 || self.heap_len() < self.gc.effective_threshold(max_heap) { return; }
+        if max_heap == 0 { return; }
+        if self.gc.gc_cooldown > 0 {
+            self.gc.gc_cooldown -= 1;
+            return;
+        }
+        if self.heap_len() < self.gc.effective_threshold(max_heap) { return; }
         self.push_gc_frame(regs, args, upvals, open_upvals);
         let _ = self.collect_garbage();
         self.pop_gc_frame();
@@ -146,7 +177,9 @@ impl RegVm {
 
     pub(crate) fn maybe_collect_garbage_quiescent(&mut self) {
         let max_heap = self.policy.max_heap_objects;
-        if max_heap != 0 && self.call_depth == 0 && self.heap_len() >= (max_heap / 2).max(1) { let _ = self.collect_garbage(); }
+        if max_heap != 0 && self.call_depth == 0 && self.gc.gc_cooldown == 0 && self.heap_len() >= self.gc.effective_threshold(max_heap).max((max_heap / 2).max(1)) {
+            let _ = self.collect_garbage();
+        }
     }
 
     pub fn collect_garbage(&mut self) -> usize {
@@ -157,11 +190,7 @@ impl RegVm {
         self.drain_gc_worklist(&mut gc);
         let max_dep = self.accessors.len().saturating_add(self.proxy_targets.len())
             .saturating_add(self.fn_props.len()).saturating_add(self.maps.len()).saturating_add(1);
-        for _ in 0..max_dep {
-            self.seed_dependent_edges(&mut gc);
-            if gc.worklist.is_empty() { break; }
-            self.drain_gc_worklist(&mut gc);
-        }
+        let _ = self.resolve_dependent_edges(&mut gc, max_dep);
         self.prune_weak_collections(&gc);
         self.sweep_gc_arenas(&mut gc);
         self.sweep_gc_tables(&gc);
@@ -183,6 +212,7 @@ impl RegVm {
         for (&k, &oid) in &self.fn_props { if matches!(k >> 28, 0x4 | 0x8..=0xB) { gc.worklist.push(GcRef::Obj(oid)); } }
         for &w in self.globals.values().chain(self.user_protos.values()).chain(self.well_known_syms.values())
             .chain(self.sym_global_reg.values()).chain(self.class_parents.values())
+            .chain(self.module_namespaces.values()).chain(self.current_module_ns.as_ref())
             .chain(self.listeners.iter().map(|b| &b.handler)).chain(self.timers.iter().map(|t| &t.cb))
             .chain([&self.last_exc, &self.current_new_target, &self.iter_cur_val, &self.last_eval_result])
             .chain(self.last_super_override.as_ref()) {
@@ -203,19 +233,103 @@ impl RegVm {
         }
     }
 
-    fn seed_dependent_edges(&self, gc: &mut GcHeapState) {
-        for (&(oid, _), &(g, s)) in &self.accessors { if gc.is_marked(M_OBJ, oid) { GcHeapState::push_words_to(&mut gc.worklist, &[g, s]); } }
-        for (&oid, &(t, h)) in &self.proxy_targets { if gc.is_marked(M_OBJ, oid) { GcHeapState::push_words_to(&mut gc.worklist, &[t, h]); } }
-        for (&k, &oid) in &self.fn_props {
-            if !gc.is_marked(M_OBJ, oid) && Self::is_fn_prop_key_live(k, gc) { gc.worklist.push(GcRef::Obj(oid)); }
+    fn fn_prop_dep_key(k: u32) -> Option<(u8, u32)> {
+        let kind = match k >> 28 {
+            0x0..=0x3 => return Some((M_NAT as u8, k & SLOT_LEN_MASK)),
+            0x4 | 0x8..=0xB => return None,
+            0x5 => M_ARR,
+            0xC => M_PROM,
+            0xD => M_SET,
+            0xE => M_MAP,
+            0xF => M_U8A,
+            _ => return None,
+        };
+        Some((kind as u8, k & 0x0FFF_FFFF))
+    }
+
+    fn push_dep_edge(
+        gc: &mut GcHeapState,
+        dep_map: &mut HashMap<(u8, u32), Vec<JsWord>>,
+        key_kind: u8,
+        key_id: u32,
+        target: JsWord,
+    ) {
+        if gc.is_word_live(target) {
+            return;
         }
-        for (mid, &is_wm) in gc.weak_maps.iter().enumerate() {
-            if is_wm == 0 { continue; }
-            let Some(entries) = self.maps.get(mid) else { continue; };
-            for &(k, v) in entries {
-                if k != COLL_TOMB && gc.is_word_live(k) && !gc.is_word_live(v) { GcHeapState::push_word_to(&mut gc.worklist, v); }
+        if gc.is_marked(key_kind as usize, key_id) {
+            GcHeapState::push_word_to(&mut gc.worklist, target);
+        } else {
+            dep_map.entry((key_kind, key_id)).or_default().push(target);
+        }
+    }
+
+    fn push_weak_map_edges(
+        &self,
+        mid: usize,
+        gc: &mut GcHeapState,
+        dep_map: &mut HashMap<(u8, u32), Vec<JsWord>>,
+    ) {
+        let Some(entries) = self.maps.get(mid) else { return; };
+        for &(k, v) in entries {
+            if k == COLL_TOMB || gc.is_word_live(v) {
+                continue;
+            }
+            if let Some((kk, kid)) = GcHeapState::word_kind_id(k) {
+                Self::push_dep_edge(gc, dep_map, kk as u8, kid, v);
+            } else {
+                GcHeapState::push_word_to(&mut gc.worklist, v);
             }
         }
+    }
+
+    fn resolve_dependent_edges(&self, gc: &mut GcHeapState, max_dep: usize) -> usize {
+        let mut dep_map: HashMap<(u8, u32), Vec<JsWord>> = HashMap::new();
+        for (&(oid, _), &(g, s)) in &self.accessors {
+            Self::push_dep_edge(gc, &mut dep_map, M_OBJ as u8, oid, g);
+            Self::push_dep_edge(gc, &mut dep_map, M_OBJ as u8, oid, s);
+        }
+        for (&oid, &(t, h)) in &self.proxy_targets {
+            Self::push_dep_edge(gc, &mut dep_map, M_OBJ as u8, oid, t);
+            Self::push_dep_edge(gc, &mut dep_map, M_OBJ as u8, oid, h);
+        }
+        for (&k, &oid) in &self.fn_props {
+            if let Some((kk, kid)) = Self::fn_prop_dep_key(k) {
+                Self::push_dep_edge(gc, &mut dep_map, kk, kid, JsWord::from_obj_id(oid));
+            }
+        }
+        for mid in 0..gc.weak_maps.len() {
+            if gc.weak_maps[mid] != 0 {
+                self.push_weak_map_edges(mid, gc, &mut dep_map);
+            }
+        }
+        gc.track_newly_marked = true;
+        let mut iters = 0usize;
+        for _ in 0..max_dep {
+            if gc.worklist.is_empty() {
+                break;
+            }
+            iters = iters.saturating_add(1);
+            self.drain_gc_worklist(gc);
+            let new_wms = std::mem::take(&mut gc.newly_marked_wms);
+            for mid in new_wms {
+                self.push_weak_map_edges(mid as usize, gc, &mut dep_map);
+            }
+            let newly = std::mem::take(&mut gc.newly_marked);
+            if !dep_map.is_empty() {
+                for key in newly {
+                    if let Some(targets) = dep_map.remove(&key) {
+                        for w in targets {
+                            if !gc.is_word_live(w) {
+                                GcHeapState::push_word_to(&mut gc.worklist, w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        gc.track_newly_marked = false;
+        iters
     }
 
     fn is_fn_prop_key_live(k: u32, gc: &GcHeapState) -> bool {
@@ -287,7 +401,12 @@ impl RegVm {
         for (idx, &slot) in obj.slots.iter().enumerate() {
             if wm == Some(idx) {
                 if let Some(mid) = slot.as_map_id() {
-                    if let Some(f) = gc.weak_maps.get_mut(mid as usize) { *f = 1; }
+                    if let Some(f) = gc.weak_maps.get_mut(mid as usize) {
+                        if *f == 0 {
+                            *f = 1;
+                            if gc.track_newly_marked { gc.newly_marked_wms.push(mid); }
+                        }
+                    }
                     let _ = gc.mark_bit(M_MAP, mid);
                 }
             } else if ws == Some(idx) {
@@ -389,8 +508,16 @@ impl RegVm {
 
     fn sweep_gc_tables(&mut self, gc: &GcHeapState) {
         self.fn_props.retain(|&k, _| Self::is_fn_prop_key_live(k, gc));
+        let prev_acc = self.accessors.len();
         self.accessors.retain(|&(oid, _), _| gc.is_marked(M_OBJ, oid));
+        if self.accessors.len() != prev_acc {
+            self.rebuild_accessor_fast_sets();
+        }
+        let prev_pf = self.prop_flags.len();
         self.prop_flags.retain(|&(oid, _), _| gc.is_marked(M_OBJ, oid));
+        if self.prop_flags.len() != prev_pf {
+            self.rebuild_non_writable_fast_sets();
+        }
         self.proxy_targets.retain(|&oid, _| gc.is_marked(M_OBJ, oid));
         self.user_proto_owner.retain(|&oid, _| gc.is_marked(M_OBJ, oid));
         self.arr_class_id.retain(|&aid, _| gc.is_marked(M_ARR, aid));

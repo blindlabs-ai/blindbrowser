@@ -87,8 +87,8 @@ impl RegVm {
                         return Ok(val);
                     }
                     return Ok(match name.as_str() {
-                        "innerWidth" | "outerWidth" => JsWord::from_int(1280),
-                        "innerHeight" | "outerHeight" => JsWord::from_int(720),
+                        "innerWidth" | "outerWidth" => JsWord::from_int(self.viewport_w as i32),
+                        "innerHeight" | "outerHeight" => JsWord::from_int(self.viewport_h as i32),
                         "devicePixelRatio" => JsWord::from_int(1),
                         "scrollX" | "scrollY" | "pageXOffset" | "pageYOffset" | "screenX"
                         | "screenY" | "screenLeft" | "screenTop" | "length" => JsWord::from_int(0),
@@ -254,6 +254,13 @@ impl RegVm {
             }
         }
         if let Some(cid) = obj.as_class_id() {
+            if let Some(oid) = self.get_callable_props_oid(obj) {
+                if let Some(o) = self.objects.get(oid as usize) {
+                    if let Some(slot) = self.shapes.lookup(o.shape, sym) {
+                        return Ok(o.slots.get(usize::from(slot)).copied().unwrap_or(JsWord::UNDEFINED));
+                    }
+                }
+            }
             if let Some(val) = get_class_singleton_prop(self, cid, &name) {
                 return Ok(val);
             }
@@ -444,12 +451,27 @@ impl RegVm {
                     "contentWindow" | "contentDocument" if d.element(id).is_some_and(|e| e.tag == "iframe") => {
                         Some(Ok(JsWord::NULL))
                     }
-                    "scrollLeft" | "scrollTop" | "scrollWidth" | "scrollHeight"
-                    | "clientWidth" | "clientHeight" | "offsetWidth" | "offsetHeight"
-                    | "tabIndex" => Some(Ok(JsWord::from_int(0))),
-                    "hidden" | "disabled" | "checked" | "readOnly" | "async" | "defer" => {
+                    "scrollLeft" | "scrollTop" | "tabIndex" => Some(Ok(JsWord::from_int(0))),
+                    "clientWidth" | "offsetWidth" | "scrollWidth" => {
+                        let (_, _, w, _) = self.elem_layout_rect(d, id);
+                        Some(Ok(JsWord::from_int(w as i32)))
+                    }
+                    "clientHeight" | "offsetHeight" | "scrollHeight" => {
+                        let (_, _, _, h) = self.elem_layout_rect(d, id);
+                        Some(Ok(JsWord::from_int(h as i32)))
+                    }
+                    "offsetLeft" => {
+                        let (x, _, _, _) = self.elem_layout_rect(d, id);
+                        Some(Ok(JsWord::from_int(x as i32)))
+                    }
+                    "offsetTop" => {
+                        let (_, y, _, _) = self.elem_layout_rect(d, id);
+                        Some(Ok(JsWord::from_int(y as i32)))
+                    }
+                    "hidden" | "disabled" | "checked" | "selected" | "async" | "defer" => {
                         Some(Ok(JsWord::from_bool(d.has_attr(id, &name))))
                     }
+                    "readOnly" => Some(Ok(JsWord::from_bool(d.has_attr(id, "readonly")))),
                     "noModule" => d
                         .element(id)
                         .filter(|e| e.tag == "script")
@@ -762,6 +784,32 @@ impl RegVm {
         let is_reflect_obj = obj
             .as_nat_id()
             .is_some_and(|nid| matches!(self.native_fns.get(nid as usize), Some(NativeFn::ReflectObj)));
+        if let Some(cid) = obj.as_class_id() {
+            if is_singleton_class(self, cid) {
+                if let Some(m) = crate::reg_intrinsics::reg_webapi::webapi_singleton_method_name(self, cid, name) {
+                    return Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
+                        kind: BuiltInProtoKind::WebClass(cid),
+                        method: m,
+                    })?));
+                }
+                if let Some(&m) = [
+                    "toString",
+                    "hasOwnProperty",
+                    "valueOf",
+                    "isPrototypeOf",
+                    "propertyIsEnumerable",
+                ]
+                .iter()
+                .find(|&&m| m == name)
+                {
+                    return Ok(Some(self.alloc_bound_tearoff(
+                        BuiltInProtoKind::Object,
+                        m,
+                        obj,
+                    )?));
+                }
+            }
+        }
         if (obj.as_func_id().is_some()
             || (obj.as_nat_id().is_some() && !is_reflect_obj)
             || obj.as_class_id().is_some_and(|cid| !is_singleton_class(self, cid)))
@@ -1211,6 +1259,36 @@ impl RegVm {
         }
         self.globals.insert(sym, obj);
         Ok(obj)
+    }
+
+    pub(crate) fn elem_layout_rect(&self, d: &Document, id: usize) -> (u32, u32, u32, u32) {
+        let mut cur = Some(id);
+        let mut connected = false;
+        for _ in 0..512 {
+            let Some(nid) = cur else { break };
+            if d.has_attr(nid, "hidden") {
+                return (0, 0, 0, 0);
+            }
+            if let Some(st) = d.get_attr(nid, "style") {
+                let low = st.to_ascii_lowercase();
+                if low.contains("display:none") || low.contains("display: none") {
+                    return (0, 0, 0, 0);
+                }
+            }
+            if nid == d.root {
+                connected = true;
+                break;
+            }
+            cur = d.node(nid).and_then(|n| n.parent);
+        }
+        if let Some(&(x, y, w, h)) = self.layout_bounds.get(&(id as u32)) {
+            return (x, y, w, h);
+        }
+        if !connected {
+            return (0, 0, 0, 0);
+        }
+        let is_root = d.element(id).is_some_and(|e| matches!(e.tag.as_str(), "html" | "body"));
+        (0, 0, self.viewport_w, if is_root { self.viewport_h } else { 0 })
     }
 }
 

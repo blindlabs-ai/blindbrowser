@@ -6,7 +6,6 @@ use crate::html_dom::{Document, NodeId};
 use crate::nanbox::{HostBuiltin, JsWord, ShapeObj, ShapeTable, SymId, SymbolTable};
 use crate::reg_ast::parse_reg_program;
 use crate::reg_bytecode::{ClassSpec, RegOp, RegProto};
-use crate::reg_compiler::compile_reg_program;
 use crate::reg_vm_ops::FrameExec;
 use crate::ts_strip::strip_typescript;
 use crate::zero_js_ast::JsTrap;
@@ -237,7 +236,19 @@ pub struct RegVm {
     pub timer_args: HashMap<u64, Vec<JsWord>>,
     pub proxy_targets: HashMap<u32, (JsWord, JsWord)>,
     pub(crate) accessors: HashMap<(u32, u32), (JsWord, JsWord)>,
+    pub(crate) accessor_oids: HashSet<u32>,
+    pub(crate) accessor_syms: HashSet<u32>,
+    pub(crate) class_accessor_syms: HashSet<u32>,
     pub(crate) prop_flags: HashMap<(u32, u32), u8>,
+    pub(crate) non_writable_oids: HashSet<u32>,
+    pub(crate) non_writable_syms: HashSet<u32>,
+    pub(crate) css_style_class_id: Option<u32>,
+    pub(crate) sym_length: SymId,
+    pub(crate) sym_dunder_proto: SymId,
+    pub(crate) sym_constructor: SymId,
+    pub(crate) sym_prototype: SymId,
+    pub(crate) sym_css_text: SymId,
+    pub(crate) sym_next: SymId,
     pub(crate) sym_by_tag: HashMap<String, JsWord>,
     pub(crate) user_proto_owner: HashMap<u32, u32>,
     pub(crate) arr_class_id: HashMap<u32, u32>,
@@ -249,6 +260,11 @@ pub struct RegVm {
     pub(crate) gc: GcHeapState,
     pub(crate) lazy_fns: HashMap<u32, Arc<crate::reg_compiler::LazyFnBody>>,
     pub(crate) reg_pool: Vec<Box<[JsWord; 256]>>,
+    pub(crate) layout_bounds: HashMap<u32, (u32, u32, u32, u32)>,
+    pub(crate) viewport_w: u32,
+    pub(crate) viewport_h: u32,
+    pub(crate) module_namespaces: HashMap<String, JsWord>,
+    pub(crate) current_module_ns: Option<JsWord>,
 }
 
 const HOST_GLOBALS: [(&str, HostBuiltin); 21] = [
@@ -274,6 +290,12 @@ impl RegVm {
         }
         globals.insert(syms.intern("NaN"), JsWord::from_f64(f64::NAN));
         globals.insert(syms.intern("Infinity"), JsWord::from_f64(f64::INFINITY));
+        let sym_length = syms.intern("length");
+        let sym_dunder_proto = syms.intern("__proto__");
+        let sym_constructor = syms.intern("constructor");
+        let sym_prototype = syms.intern("prototype");
+        let sym_css_text = syms.intern("cssText");
+        let sym_next = syms.intern("next");
         let init_fuel_limit = policy.max_fuel;
         let mut vm = Self {
             policy, syms, shapes: ShapeTable::default(), strings: Vec::new(),
@@ -309,7 +331,19 @@ impl RegVm {
             timer_args: HashMap::new(),
             proxy_targets: HashMap::new(),
             accessors: HashMap::new(),
+            accessor_oids: HashSet::new(),
+            accessor_syms: HashSet::new(),
+            class_accessor_syms: HashSet::new(),
             prop_flags: HashMap::new(),
+            non_writable_oids: HashSet::new(),
+            non_writable_syms: HashSet::new(),
+            css_style_class_id: None,
+            sym_length,
+            sym_dunder_proto,
+            sym_constructor,
+            sym_prototype,
+            sym_css_text,
+            sym_next,
             sym_by_tag: HashMap::new(),
             user_proto_owner: HashMap::new(),
             arr_class_id: HashMap::new(),
@@ -321,6 +355,11 @@ impl RegVm {
             gc: GcHeapState::default(),
             lazy_fns: HashMap::new(),
             reg_pool: Vec::new(),
+            layout_bounds: HashMap::new(),
+            viewport_w: 1280,
+            viewport_h: 720,
+            module_namespaces: HashMap::new(),
+            current_module_ns: None,
         };
         let natives: [(&str, NativeFn); 28] = [
             ("Date", NativeFn::DateCtor),
@@ -359,6 +398,10 @@ impl RegVm {
             vm.globals.insert(sym, JsWord::from_nat_id(id));
         }
         crate::reg_intrinsics::install_web_apis(&mut vm);
+        vm.css_style_class_id = vm
+            .syms
+            .get(crate::constants::webapi::CLS_CSS_STYLE_DECL)
+            .and_then(|s| vm.classes.iter().position(|c| c.name == s).map(|i| i as u32));
         vm.builtin_nat_count = vm.native_fns.len();
         vm.builtin_closure_count = vm.closures.len();
         vm.builtin_class_count = vm.classes.len();
@@ -439,10 +482,42 @@ impl RegVm {
 
     pub(crate) fn set_accessor(&mut self, oid: u32, sym: SymId, get: JsWord, set: JsWord) {
         self.accessors.insert((oid, sym.0), (get, set));
+        self.accessor_oids.insert(oid);
+        self.accessor_syms.insert(sym.0);
     }
 
     pub(crate) fn clear_accessor(&mut self, oid: u32, sym: SymId) {
-        self.accessors.remove(&(oid, sym.0));
+        if self.accessors.remove(&(oid, sym.0)).is_some() {
+            self.rebuild_accessor_fast_sets();
+        }
+    }
+
+    pub(crate) fn rebuild_accessor_fast_sets(&mut self) {
+        self.accessor_oids.clear();
+        self.accessor_syms.clear();
+        for &(oid, sym_id) in self.accessors.keys() {
+            self.accessor_oids.insert(oid);
+            self.accessor_syms.insert(sym_id);
+        }
+        self.accessor_syms.extend(&self.class_accessor_syms);
+    }
+
+    pub(crate) fn register_class_accessor_syms_from(&mut self, start: usize) {
+        use crate::constants::vm_sentinels::{PREFIX_GET, PREFIX_SET};
+        let mut bases: Vec<String> = Vec::new();
+        for cls in self.classes.iter().skip(start) {
+            for &(msym, _) in &cls.methods {
+                let name = self.syms.resolve(msym);
+                if let Some(base) = name.strip_prefix(PREFIX_GET).or_else(|| name.strip_prefix(PREFIX_SET)) {
+                    bases.push(base.to_string());
+                }
+            }
+        }
+        for base in bases {
+            let sid = self.syms.intern(&base).0;
+            self.class_accessor_syms.insert(sid);
+            self.accessor_syms.insert(sid);
+        }
     }
 
     pub(crate) fn get_accessor(&self, oid: u32, sym: SymId) -> Option<(JsWord, JsWord)> {
@@ -450,10 +525,27 @@ impl RegVm {
     }
 
     pub(crate) fn set_prop_flags(&mut self, oid: u32, sym: SymId, flags: u8) {
-        if flags == 0 {
-            self.prop_flags.remove(&(oid, sym.0));
+        let prev = if flags == 0 {
+            self.prop_flags.remove(&(oid, sym.0)).unwrap_or(0)
         } else {
-            self.prop_flags.insert((oid, sym.0), flags);
+            self.prop_flags.insert((oid, sym.0), flags).unwrap_or(0)
+        };
+        if (flags & 1) != 0 {
+            self.non_writable_oids.insert(oid);
+            self.non_writable_syms.insert(sym.0);
+        } else if (prev & 1) != 0 {
+            self.rebuild_non_writable_fast_sets();
+        }
+    }
+
+    pub(crate) fn rebuild_non_writable_fast_sets(&mut self) {
+        self.non_writable_oids.clear();
+        self.non_writable_syms.clear();
+        for (&(oid, sym_id), &flags) in &self.prop_flags {
+            if (flags & 1) != 0 {
+                self.non_writable_oids.insert(oid);
+                self.non_writable_syms.insert(sym_id);
+            }
         }
     }
 
@@ -617,12 +709,45 @@ impl RegVm {
         doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
         let stripped = strip_typescript(source).map_err(JsTrap::ParseError)?;
-        let res = self.eval_js_inner(&stripped, doc);
+        let res = self.eval_js_inner(&stripped, doc, false);
         if let Err(ref trap) = res { self.blocked_traps.push(trap.clone()); }
         res
     }
 
-    fn eval_js_inner(&mut self, source: &str, mut doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
+    /// Evaluates an ES module under `specifier`, linking `import` and `export` declarations
+    /// against the VM's module namespace registry.
+    pub fn eval_module(&mut self, specifier: &str, source: &str) -> Result<JsWord, JsTrap> {
+        self.eval_module_with_doc(specifier, source, None)
+    }
+
+    /// Evaluates an ES module under `specifier` with an optional DOM document.
+    pub fn eval_module_with_doc(
+        &mut self,
+        specifier: &str,
+        source: &str,
+        doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        let stripped = strip_typescript(source).map_err(JsTrap::ParseError)?;
+        let ns = self.alloc_obj(None)?;
+        self.module_namespaces.insert(specifier.to_string(), ns);
+        let prev = self.current_module_ns.replace(ns);
+        let res = self.eval_js_inner(&stripped, doc, true);
+        self.current_module_ns = prev;
+        if let Err(ref trap) = res { self.blocked_traps.push(trap.clone()); }
+        res
+    }
+
+    /// Returns the live namespace object for an evaluated ES module, if registered.
+    pub fn module_namespace(&self, specifier: &str) -> Option<JsWord> {
+        self.module_namespaces.get(specifier).copied()
+    }
+
+    fn eval_js_inner(
+        &mut self,
+        source: &str,
+        mut doc: Option<&mut Document>,
+        is_module: bool,
+    ) -> Result<JsWord, JsTrap> {
         self.maybe_collect_garbage_quiescent();
         self.fuel_limit = self.fuel_used.saturating_add(self.policy.max_fuel);
         if self.fuel_used < self.fuel_limit {
@@ -631,9 +756,19 @@ impl RegVm {
         let prog = parse_reg_program(source)?;
         let pbase = self.protos.len() as u32;
         let cbase = self.classes.len() as u32;
-        let unit = compile_reg_program(&prog, &mut self.syms, &mut self.strings, &mut self.bigints, pbase, cbase)?;
+        let unit = crate::reg_compiler::compile_reg_program_with_mode(
+            &prog,
+            &mut self.syms,
+            &mut self.strings,
+            &mut self.bigints,
+            pbase,
+            cbase,
+            true,
+            is_module,
+        )?;
         self.protos.extend(unit.protos);
         self.classes.extend(unit.classes);
+        self.register_class_accessor_syms_from(cbase as usize);
         for (pid, body) in unit.lazy_fns { self.lazy_fns.insert(pid, body); }
         let timers_before = self.timers.len();
         let microtasks_before = self.microtasks.len();
@@ -684,8 +819,9 @@ impl RegVm {
         } else {
             this_val
         };
+        let reg_count = usize::from(code.reg_count).max(1).min(256);
         let mut regs: Box<[JsWord; 256]> = if let Some(mut buf) = self.reg_pool.pop() {
-            buf.fill(JsWord::UNDEFINED);
+            buf[..reg_count].fill(JsWord::UNDEFINED);
             buf
         } else {
             match vec![JsWord::UNDEFINED; 256].into_boxed_slice().try_into() {
@@ -753,6 +889,18 @@ impl RegVm {
                     if let Some(slot) = regs.get_mut(a) { *slot = JsWord::from_f64(l.to_num_lossy() + r.to_num_lossy()); }
                     continue;
                 }
+                if let (Some(ls), Some(rs)) = (l.as_str_id(), r.as_str_id()) {
+                    if !self.sym_descs.contains_key(&ls) && !self.sym_descs.contains_key(&rs) {
+                        let s1 = self.strings.get(ls as usize).map_or("", String::as_str);
+                        let s2 = self.strings.get(rs as usize).map_or("", String::as_str);
+                        let mut out = String::with_capacity(s1.len() + s2.len());
+                        out.push_str(s1);
+                        out.push_str(s2);
+                        let w = self.alloc_str(out);
+                        if let Some(slot) = regs.get_mut(a) { *slot = w; }
+                        continue;
+                    }
+                }
             }
             if op_u8 == RegOp::Return as u8 {
                 if !open_upvals.is_empty() { self.flush_open_upvals(&regs, &open_upvals); }
@@ -767,10 +915,202 @@ impl RegVm {
                 }
                 break Ok(val);
             }
+            match op_u8 {
+                0 => {
+                    if let Some(slot) = regs.get_mut(a) {
+                        *slot = code.consts.get(inst.bx()).copied().unwrap_or(JsWord::UNDEFINED);
+                    }
+                    continue;
+                }
+                1 => {
+                    if let Some(slot) = regs.get_mut(a) { *slot = JsWord::from_int(inst.sbx()); }
+                    continue;
+                }
+                2 => {
+                    let v = match inst.b() {
+                        1 => JsWord::NULL,
+                        2 => JsWord::FALSE,
+                        3 => JsWord::TRUE,
+                        4 => self.current_new_target,
+                        _ => JsWord::UNDEFINED,
+                    };
+                    if let Some(slot) = regs.get_mut(a) { *slot = v; }
+                    continue;
+                }
+                3 => {
+                    let rb = regs.get(inst.b()).copied().unwrap_or(JsWord::UNDEFINED);
+                    if let Some(slot) = regs.get_mut(a) { *slot = rb; }
+                    continue;
+                }
+                4 => {
+                    let sym = code.syms.get(inst.bx()).copied().unwrap_or(SymId(0));
+                    if let Some(&val) = self.globals.get(&sym) {
+                        if let Some(slot) = regs.get_mut(a) { *slot = val; }
+                        continue;
+                    }
+                }
+                6 => {
+                    let v = upvals.get(inst.bx())
+                        .and_then(|&uid| self.upvals.get(uid as usize).copied())
+                        .unwrap_or(JsWord::UNDEFINED);
+                    if let Some(slot) = regs.get_mut(a) { *slot = v; }
+                    continue;
+                }
+                7 => {
+                    if let Some(&uid) = upvals.get(inst.bx()) {
+                        let va = regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
+                        if let Some(slot) = self.upvals.get_mut(uid as usize) { *slot = va; }
+                    }
+                    continue;
+                }
+                24 | 25 => {
+                    let l = regs.get(inst.b()).copied().unwrap_or(JsWord::UNDEFINED);
+                    let r = regs.get(inst.c()).copied().unwrap_or(JsWord::UNDEFINED);
+                    let eq = self.strict_eq(l, r);
+                    if let Some(slot) = regs.get_mut(a) {
+                        *slot = JsWord::from_bool(if op_u8 == 24 { eq } else { !eq });
+                    }
+                    continue;
+                }
+                31 => {
+                    let rb = regs.get(inst.b()).copied().unwrap_or(JsWord::UNDEFINED);
+                    if let Some(slot) = regs.get_mut(a) { *slot = JsWord::from_bool(!self.is_truthy(rb)); }
+                    continue;
+                }
+                34 | 35 | 36 | 37 => {
+                    let take = match op_u8 {
+                        34 => true,
+                        35 => !self.is_truthy(regs.get(a).copied().unwrap_or(JsWord::UNDEFINED)),
+                        36 => self.is_truthy(regs.get(a).copied().unwrap_or(JsWord::UNDEFINED)),
+                        _ => regs.get(a).copied().unwrap_or(JsWord::UNDEFINED).is_nullish(),
+                    };
+                    if take {
+                        pc = ((pc as i32) + inst.sbx()) as usize;
+                        if pc < prev_pc {
+                            if fuel == 0 {
+                                self.fuel_used = max_fuel;
+                                self.record_cold_fuel_trace(proto_id, &code, pc, prev_pc, op_u8);
+                                break Err(JsTrap::FuelExhausted);
+                            }
+                            fuel = fuel.saturating_sub(1);
+                        }
+                    }
+                    continue;
+                }
+                41 | 43 | 66 | 68 => {
+                    let is_wide = op_u8 >= 66;
+                    let optional = op_u8 == 43 || op_u8 == 68;
+                    let obj = regs.get(inst.b()).copied().unwrap_or(JsWord::UNDEFINED);
+                    if optional && obj.is_nullish() {
+                        if let Some(slot) = regs.get_mut(a) { *slot = JsWord::UNDEFINED; }
+                        if is_wide { pc = pc.saturating_add(1); }
+                        continue;
+                    }
+                    let site_idx = if is_wide { ops.get(pc).map_or(0, |i| i.0 as usize) } else { inst.c() };
+                    if let Some(oid) = obj.as_obj_id() {
+                        if !self.accessor_oids.contains(&oid) && !self.proxy_targets.contains_key(&oid) {
+                            if let Some(site) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
+                                let ic_shape = site.ic.shape;
+                                let sym = site.sym;
+                                if let Some(o) = self.objects.get(oid as usize) {
+                                    if ic_shape != 0 && o.shape.0 == ic_shape {
+                                        if let Some(&v) = o.slots.get(usize::from(site.ic.slot)) {
+                                            site.ic.hits = site.ic.hits.saturating_add(1);
+                                            if let Some(slot) = regs.get_mut(a) { *slot = v; }
+                                            if is_wide { pc = pc.saturating_add(1); }
+                                            continue;
+                                        }
+                                    }
+                                    if sym != self.sym_dunder_proto
+                                        && sym != self.sym_constructor
+                                        && sym != self.sym_prototype
+                                        && sym != self.sym_css_text
+                                    {
+                                        if let Some(slot_idx) = self.shapes.lookup(o.shape, sym) {
+                                            let v = o.slots.get(usize::from(slot_idx)).copied().unwrap_or(JsWord::UNDEFINED);
+                                            site.ic.shape = o.shape.0;
+                                            site.ic.slot = slot_idx;
+                                            site.ic.misses = site.ic.misses.saturating_add(1);
+                                            if let Some(slot) = regs.get_mut(a) { *slot = v; }
+                                            if is_wide { pc = pc.saturating_add(1); }
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(site) = self.protos.get(proto_id as usize).and_then(|p| p.prop_sites.get(site_idx)) {
+                        if site.sym == self.sym_length {
+                            if let Some(aid) = obj.as_arr_id() {
+                                let len = self.arrays.get(aid as usize).map_or(0, Vec::len) as i32;
+                                if let Some(slot) = regs.get_mut(a) { *slot = JsWord::from_int(len); }
+                                if is_wide { pc = pc.saturating_add(1); }
+                                continue;
+                            }
+                            if let Some(sid) = obj.as_str_id() {
+                                if !self.sym_descs.contains_key(&sid) {
+                                    let len = self.strings.get(sid as usize).map_or(0, |s| s.chars().count()) as i32;
+                                    if let Some(slot) = regs.get_mut(a) { *slot = JsWord::from_int(len); }
+                                    if is_wide { pc = pc.saturating_add(1); }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                42 | 67 => {
+                    let is_wide = op_u8 == 67;
+                    let obj = regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
+                    if let Some(oid) = obj.as_obj_id() {
+                        if !self.accessor_oids.contains(&oid)
+                            && !self.proxy_targets.contains_key(&oid)
+                            && !self.non_writable_oids.contains(&oid)
+                        {
+                            let site_idx = if is_wide { ops.get(pc).map_or(0, |i| i.0 as usize) } else { inst.c() };
+                            if let Some(site) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
+                                let ic_shape = site.ic.shape;
+                                let ic_slot = site.ic.slot;
+                                let sym_id = site.sym.0;
+                                if ic_shape != 0 {
+                                    if let Some(o) = self.objects.get_mut(oid as usize) {
+                                        let no_class_setter = (o.class_id.is_none() && o.proto.is_none())
+                                            || !self.accessor_syms.contains(&sym_id);
+                                        let not_css_style = o.class_id.is_none() || o.class_id != self.css_style_class_id;
+                                        if o.shape.0 == ic_shape
+                                            && o.proto_tier == crate::nanbox::ProtoTier::UserCtor
+                                            && !o.frozen
+                                            && no_class_setter
+                                            && not_css_style
+                                        {
+                                            if let Some(slot) = o.slots.get_mut(usize::from(ic_slot)) {
+                                                *slot = regs.get(inst.b()).copied().unwrap_or(JsWord::UNDEFINED);
+                                                site.ic.hits = site.ic.hits.saturating_add(1);
+                                                if is_wide { pc = pc.saturating_add(1); }
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
             self.fuel_used = max_fuel.saturating_sub(fuel);
-            let saved_frame = self.op_may_reenter_js(op_u8);
+            let saved_frame = if matches!(op_u8, 41..=43 | 66..=68) {
+                !self.proxy_targets.is_empty() || {
+                    let site_idx = if op_u8 >= 66 { ops.get(pc).map_or(0, |i| i.0 as usize) } else { inst.c() };
+                    self.protos
+                        .get(proto_id as usize)
+                        .and_then(|p| p.prop_sites.get(site_idx))
+                        .is_some_and(|s| self.accessor_syms.contains(&s.sym.0))
+                }
+            } else {
+                self.op_may_reenter_js(op_u8)
+            };
             if saved_frame {
-                self.push_gc_frame(&regs, args, upvals, &open_upvals);
+                self.push_gc_frame(&regs[..reg_count], args, upvals, &open_upvals);
             }
             let mut fx = FrameExec {
                 proto_id, code: &code, regs: &mut regs, upvals,
@@ -809,7 +1149,9 @@ impl RegVm {
                 }
                 break Err(eff_trap);
             }
-            self.maybe_collect_garbage_in_frame(&regs, args, upvals, &open_upvals);
+            if Self::op_can_alloc(op_u8) {
+                self.maybe_collect_garbage_in_frame(&regs[..reg_count], args, upvals, &open_upvals);
+            }
             if pc < prev_pc {
                 if fuel == 0 {
                     self.fuel_used = max_fuel;
@@ -952,7 +1294,7 @@ impl RegVm {
         let inst = code.ops.get(pc)?;
         let op = RegOp::from_u8(inst.op_u8())?;
         match op {
-            RegOp::LoadGlobal | RegOp::StoreGlobal | RegOp::StoreGlobalConst => {
+            RegOp::LoadGlobal | RegOp::StoreGlobal | RegOp::StoreGlobalConst | RegOp::ExportProp => {
                 code.syms.get(inst.bx()).copied()
             }
             RegOp::AddGlobal => code.syms.get(inst.c()).copied(),

@@ -110,28 +110,56 @@ pub(super) fn enqueue_fetch_request(
     Ok(next_id)
 }
 
-fn extract_request_fields(vm: &RegVm, oid: u32) -> (Option<String>, String, Vec<(String, String)>, Vec<u8>) {
-    let url = get_obj_str_prop(vm, oid, "url");
-    let method = get_obj_str_prop(vm, oid, "method").unwrap_or_else(|| "GET".to_string());
-    let headers = vm
-        .get_obj_prop_by_name(oid, "headers")
-        .and_then(|w| w.as_obj_id())
-        .map_or_else(Vec::new, |ho| read_kv_entries(vm, ho, KEY_HDR_ENTRIES));
+fn extract_request_fields(
+    vm: &mut RegVm,
+    input: JsWord,
+    oid: u32,
+    mut doc: Option<&mut Document>,
+) -> Result<(Option<String>, String, Vec<(String, String)>, Vec<u8>), JsTrap> {
+    let url_w = vm.get_prop_by_name_val(input, "url", doc.as_deref_mut())?;
+    let url = if url_w.is_nullish() {
+        None
+    } else {
+        Some(vm.to_string_word(url_w, doc.as_deref_mut())?)
+    };
+    let meth_w = vm.get_prop_by_name_val(input, "method", doc.as_deref_mut())?;
+    let method = if meth_w.is_nullish() {
+        "GET".to_string()
+    } else {
+        vm.to_string_word(meth_w, doc.as_deref_mut())?.trim().to_ascii_uppercase()
+    };
+    let hdr_w = vm.get_prop_by_name_val(input, "headers", doc)?;
+    let headers = hdr_w
+        .as_obj_id()
+        .map_or_else(Vec::new, |ho| {
+            let entries = read_kv_entries(vm, ho, KEY_HDR_ENTRIES);
+            if entries.is_empty() { read_headers_init(vm, hdr_w) } else { entries }
+        });
     let body = vm
         .get_obj_prop_by_name(oid, KEY_RESP_U8A)
         .and_then(|w| w.as_u8a_id())
         .and_then(|uid| vm.u8arrays.get(uid as usize))
         .cloned()
         .unwrap_or_default();
-    (url, method, headers, body)
+    Ok((url, method, headers, body))
 }
 
-pub(crate) fn extract_fetch_request_url(vm: &RegVm, input: JsWord) -> Option<String> {
-    let oid = input.as_obj_id()?;
+pub(crate) fn extract_fetch_request_url(
+    vm: &mut RegVm,
+    input: JsWord,
+    mut doc: Option<&mut Document>,
+) -> Result<Option<String>, JsTrap> {
+    let Some(oid) = input.as_obj_id() else {
+        return Ok(None);
+    };
     if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() != Some("Request") {
-        return None;
+        return Ok(None);
     }
-    get_obj_str_prop(vm, oid, "url")
+    let url_w = vm.get_prop_by_name_val(input, "url", doc.as_deref_mut())?;
+    if url_w.is_nullish() {
+        return Ok(None);
+    }
+    Ok(Some(vm.to_string_word(url_w, doc)?))
 }
 
 pub(crate) fn queue_async_fetch_promise(
@@ -139,10 +167,11 @@ pub(crate) fn queue_async_fetch_promise(
     url: &str,
     input: Option<JsWord>,
     init: Option<JsWord>,
+    mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
-    let (mut method, mut headers, mut body) = match input.and_then(|w| w.as_obj_id()) {
-        Some(in_oid) if get_obj_str_prop(vm, in_oid, KEY_KIND).as_deref() == Some("Request") => {
-            let (_, m, h, b) = extract_request_fields(vm, in_oid);
+    let (mut method, mut headers, mut body) = match input.and_then(|w| w.as_obj_id().map(|oid| (w, oid))) {
+        Some((in_w, in_oid)) if get_obj_str_prop(vm, in_oid, KEY_KIND).as_deref() == Some("Request") => {
+            let (_, m, h, b) = extract_request_fields(vm, in_w, in_oid, doc.as_deref_mut())?;
             (m, h, b)
         }
         _ => ("GET".to_string(), Vec::new(), Vec::new()),
@@ -353,15 +382,23 @@ pub(super) fn init_request_obj(
     vm: &mut RegVm,
     inst: JsWord,
     args: &[JsWord],
-    _doc: Option<&mut Document>,
+    mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     let input = args.first().copied().unwrap_or(JsWord::UNDEFINED);
     let init_oid = args.get(1).and_then(|w| w.as_obj_id());
     let (raw_url, base_method, base_headers, base_body) = if let Some(in_oid) = input.as_obj_id() {
-        let (u, m, h, b) = extract_request_fields(vm, in_oid);
-        (u.unwrap_or_else(|| vm.format_word(input)), m, h, b)
+        if get_obj_str_prop(vm, in_oid, KEY_KIND).as_deref() == Some("Request") {
+            let (u, m, h, b) = extract_request_fields(vm, input, in_oid, doc.as_deref_mut())?;
+            let url_s = match u {
+                Some(s) => s,
+                None => vm.to_string_word(input, doc.as_deref_mut())?,
+            };
+            (url_s, m, h, b)
+        } else {
+            (vm.to_string_word(input, doc.as_deref_mut())?, "GET".to_string(), Vec::new(), Vec::new())
+        }
     } else {
-        (vm.format_word(input), "GET".to_string(), Vec::new(), Vec::new())
+        (vm.to_string_word(input, doc.as_deref_mut())?, "GET".to_string(), Vec::new(), Vec::new())
     };
     let resolved = resolve_page_url(&vm.page_url, &raw_url);
     let method = init_oid

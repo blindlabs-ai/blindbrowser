@@ -56,6 +56,102 @@ fn find_color_token(low: &str) -> Option<crate::css_layout::ColorRgba> {
     None
 }
 
+fn parse_nonneg_f32(raw: &str) -> Option<f32> {
+    raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn parse_pct_len(raw: &str) -> Option<f32> {
+    raw.strip_suffix('%')
+        .and_then(|n| n.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn apply_flex_basis_tok(st: &mut StyleV2, tok: &str, pw: u32, env: &MediaEnv) {
+    if matches!(tok, "auto" | "content") {
+        st.flex_basis = None;
+        st.flex_basis_pct = None;
+        return;
+    }
+    if let Some(px) = eval_length_px(tok, pw, st.font_size, env) {
+        st.flex_basis = Some(px.max(0) as u32);
+        st.flex_basis_pct = parse_pct_len(tok);
+    }
+}
+
+fn apply_flex_shorthand(st: &mut StyleV2, low: &str, pw: u32, env: &MediaEnv) {
+    let p = split_top_level(low, b' ');
+    match p.as_slice() {
+        ["none"] => {
+            st.flex_grow = 0;
+            st.flex_shrink = 0.0;
+            st.flex_basis = None;
+            st.flex_basis_pct = None;
+        }
+        ["auto"] => {
+            st.flex_grow = 1;
+            st.flex_shrink = 1.0;
+            st.flex_basis = None;
+            st.flex_basis_pct = None;
+        }
+        ["initial"] => {
+            st.flex_grow = 0;
+            st.flex_shrink = 1.0;
+            st.flex_basis = None;
+            st.flex_basis_pct = None;
+        }
+        [a] => {
+            if let Some(g) = parse_nonneg_f32(a) {
+                st.flex_grow = g.round() as u32;
+                st.flex_shrink = 1.0;
+                st.flex_basis = Some(0);
+                st.flex_basis_pct = None;
+            } else if let Some(px) = eval_length_px(a, pw, st.font_size, env) {
+                st.flex_grow = 1;
+                st.flex_shrink = 1.0;
+                st.flex_basis = Some(px.max(0) as u32);
+                st.flex_basis_pct = parse_pct_len(a);
+            }
+        }
+        [a, b] => {
+            let Some(g) = parse_nonneg_f32(a) else { return };
+            st.flex_grow = g.round() as u32;
+            if let Some(s) = parse_nonneg_f32(b) {
+                st.flex_shrink = s;
+                st.flex_basis = Some(0);
+                st.flex_basis_pct = None;
+            } else {
+                st.flex_shrink = 1.0;
+                apply_flex_basis_tok(st, b, pw, env);
+            }
+        }
+        [a, b, c, ..] => {
+            if let (Some(g), Some(s)) = (parse_nonneg_f32(a), parse_nonneg_f32(b)) {
+                st.flex_grow = g.round() as u32;
+                st.flex_shrink = s;
+                apply_flex_basis_tok(st, c, pw, env);
+            }
+        }
+        [] => {}
+    }
+}
+
+fn apply_width_prop(st: &mut StyleV2, low: &str, pw: u32, env: &MediaEnv) {
+    if matches!(low, "fit-content" | "max-content" | "min-content") {
+        st.fit_content = true;
+        st.width = None;
+        st.width_pct = None;
+        return;
+    }
+    st.fit_content = false;
+    if low == "auto" {
+        st.width = None;
+        st.width_pct = None;
+        return;
+    }
+    st.width = eval_length_px(low, pw, st.font_size, env).map(|n| n.max(0) as u32);
+    st.width_pct = parse_pct_len(low);
+}
+
 pub(crate) fn apply_decl_v2(
     st: &mut StyleV2,
     k: &str,
@@ -63,6 +159,7 @@ pub(crate) fn apply_decl_v2(
     pw: u32,
     ph: u32,
     parent_fs: u32,
+    parent_vis_hidden: bool,
     env: &MediaEnv,
 ) {
     let low = raw.trim().to_ascii_lowercase();
@@ -133,7 +230,7 @@ pub(crate) fn apply_decl_v2(
         "aspect-ratio" => {
             st.aspect_ratio = if low == "auto" { None } else { parse_aspect_ratio(&low) };
         }
-        "transform" => {
+        "transform" | "-webkit-transform" => {
             if low == "none" {
                 st.transform_tx = 0;
                 st.transform_ty = 0;
@@ -150,17 +247,32 @@ pub(crate) fn apply_decl_v2(
                 st.has_transform = has;
             }
         }
+        "opacity" => {
+            let parsed = if let Some(p) = low.strip_suffix('%') {
+                p.trim().parse::<f32>().ok().map(|v| v / 100.0)
+            } else {
+                low.parse::<f32>().ok()
+            };
+            if let Some(v) = parsed {
+                if v.is_finite() {
+                    st.opacity = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v };
+                }
+            }
+        }
+        "visibility" => {
+            match low.as_str() {
+                "visible" => st.visibility_hidden = false,
+                "hidden" | "collapse" => st.visibility_hidden = true,
+                "inherit" => st.visibility_hidden = parent_vis_hidden,
+                _ => {}
+            }
+        }
         "flex-direction" => st.flex_dir = if low == "column" { FlexDirV2::Column } else { FlexDirV2::Row },
         "flex-wrap" => st.flex_wrap = low.starts_with("wrap"),
-        "flex-grow" => if let Ok(g) = low.parse::<u32>() { st.flex_grow = g; },
-        "flex-shrink" => if let Ok(s) = low.parse::<u32>() { st.flex_shrink = s; },
-        "flex-basis" => st.flex_basis = px_w(&low),
-        "flex" => {
-            let p = split_top_level(&low, b' ');
-            if let Some(g) = p.first().and_then(|s| s.parse::<u32>().ok()) { st.flex_grow = g; }
-            if let Some(s) = p.get(1).and_then(|s| s.parse::<u32>().ok()) { st.flex_shrink = s; }
-            if let Some(b) = p.get(2).and_then(|s| px_w(s)) { st.flex_basis = Some(b); }
-        }
+        "flex-grow" => if let Some(g) = parse_nonneg_f32(&low) { st.flex_grow = g.round() as u32; },
+        "flex-shrink" => if let Some(s) = parse_nonneg_f32(&low) { st.flex_shrink = s; },
+        "flex-basis" => apply_flex_basis_tok(st, &low, pw, env),
+        "flex" => apply_flex_shorthand(st, &low, pw, env),
         "justify-content" => st.justify = match low.as_str() {
             "center" => JustifyV2::Center,
             "flex-end" | "end" => JustifyV2::End,
@@ -229,18 +341,16 @@ pub(crate) fn apply_decl_v2(
         "padding-left" => if let Some(v) = px_w(&low) { st.padding[3] = v; },
         "padding-inline" => if let Some(v) = px_w(&low) { st.padding[1] = v; st.padding[3] = v; },
         "padding-block" => if let Some(v) = px_h(&low) { st.padding[0] = v; st.padding[2] = v; },
-        "width" => {
-            if matches!(low.as_str(), "fit-content" | "max-content" | "min-content") {
-                st.fit_content = true;
-                st.width = None;
-            } else {
-                st.fit_content = false;
-                st.width = if low == "auto" { None } else { px_w(&low) };
-            }
-        }
+        "width" => apply_width_prop(st, &low, pw, env),
         "height" => st.height = if low == "auto" { None } else { px_h(&low) },
-        "max-width" => st.max_width = if low == "none" { None } else { px_w(&low) },
-        "min-width" => st.min_width = px_w(&low),
+        "max-width" => {
+            st.max_width = if low == "none" { None } else { px_w(&low) };
+            st.max_width_pct = if low == "none" { None } else { parse_pct_len(&low) };
+        }
+        "min-width" => {
+            st.min_width = if low == "auto" { None } else { px_w(&low) };
+            st.min_width_pct = if low == "auto" { None } else { parse_pct_len(&low) };
+        }
         "min-height" => st.min_height = px_h(&low),
         "background" | "background-color" => if let Some(c) = find_color_token(&low) {
             if st.bg_clip_text && c.a > 0 { st.color = c; st.background = crate::css_layout::ColorRgba::TRANSPARENT; }

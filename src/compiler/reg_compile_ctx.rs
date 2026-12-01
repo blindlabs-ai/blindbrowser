@@ -220,14 +220,72 @@ impl Compiler<'_> {
         if !fb.wide_jumps.is_empty() {
             resolve_wide_jumps(&mut fb.ops, &mut fb.wide_jumps)?;
         }
+        let reg_count = Self::compute_reg_count(&fb.ops, &fb.call_sites, fb.param_count);
         let id = self.proto_base.saturating_add(self.protos.len() as u32);
         let code = Arc::new(RegProtoCode {
             ops: fb.ops, consts: fb.consts, syms: fb.syms, call_sites: fb.call_sites,
-            upvals: fb.upvals, param_count: fb.param_count, is_async: fb.is_async,
+            upvals: fb.upvals, param_count: fb.param_count, reg_count, is_async: fb.is_async,
             is_strict: fb.is_strict, owner_class: fb.owner_class,
         });
         self.protos.push(RegProto { code, prop_sites: fb.prop_sites });
         Ok(id)
+    }
+
+    fn compute_reg_count(ops: &[Inst], call_sites: &[crate::reg_bytecode::CallSite], param_count: u8) -> u16 {
+        let mut max_r = usize::from(param_count).saturating_add(1);
+        let mut i = 0usize;
+        while i < ops.len() {
+            let inst = ops[i];
+            let op_u8 = inst.op_u8();
+            if op_u8 != RegOp::Jump as u8 {
+                max_r = max_r.max(inst.a().saturating_add(1));
+            }
+            if let Some(op) = RegOp::from_u8(op_u8) {
+                match op {
+                    RegOp::Call | RegOp::NewCall | RegOp::SuperCall => {
+                        max_r = max_r.max(inst.b().saturating_add(inst.c()).saturating_add(1));
+                    }
+                    RegOp::NewArr => {
+                        max_r = max_r.max(inst.b().saturating_add(inst.c()));
+                    }
+                    RegOp::CallMethod | RegOp::SuperMethod => {
+                        if let Some(cs) = call_sites.get(inst.c()) {
+                            max_r = max_r.max(inst.b().saturating_add(usize::from(cs.argc)).saturating_add(1));
+                        }
+                    }
+                    RegOp::CallMethodWide | RegOp::SuperMethodWide => {
+                        let idx = ops.get(i + 1).map_or(0, |w| w.0 as usize);
+                        if let Some(cs) = call_sites.get(idx) {
+                            max_r = max_r.max(inst.b().saturating_add(usize::from(cs.argc)).saturating_add(1));
+                        }
+                    }
+                    RegOp::Move | RegOp::ForLoopRange | RegOp::AddGlobal | RegOp::Neg | RegOp::Not | RegOp::BitNot
+                    | RegOp::Typeof | RegOp::GetPropIC | RegOp::SetPropIC | RegOp::GetPropOpt
+                    | RegOp::ToStr | RegOp::IterLen | RegOp::GetPropICWide | RegOp::SetPropICWide
+                    | RegOp::GetPropOptWide | RegOp::ObjKeys | RegOp::IterInit | RegOp::ArrayPush
+                    | RegOp::ObjectSpread | RegOp::DefineClassMethod | RegOp::SuperCallSpread
+                    | RegOp::SuperMethodSpread | RegOp::Await => {
+                        max_r = max_r.max(inst.b().saturating_add(1));
+                    }
+                    RegOp::Add | RegOp::AddInt | RegOp::AddNum | RegOp::Sub | RegOp::Mul
+                    | RegOp::Div | RegOp::Mod | RegOp::Pow | RegOp::BitAnd | RegOp::BitOr
+                    | RegOp::BitXor | RegOp::Shl | RegOp::Shr | RegOp::Ushr | RegOp::Eq
+                    | RegOp::Neq | RegOp::StrictEq | RegOp::StrictNeq | RegOp::Lt | RegOp::Le
+                    | RegOp::Gt | RegOp::Ge | RegOp::GetIndex | RegOp::SetIndex
+                    | RegOp::GetIndexOpt | RegOp::Concat | RegOp::InOp | RegOp::NewRegex
+                    | RegOp::DeleteProp | RegOp::DeleteIndex | RegOp::Instanceof
+                    | RegOp::IterStep | RegOp::ArraySpread | RegOp::CallSpread
+                    | RegOp::CallMethodSpread | RegOp::NewCallSpread => {
+                        max_r = max_r.max(inst.b().saturating_add(1)).max(inst.c().saturating_add(1));
+                    }
+                    _ => {}
+                }
+                i += if op.is_wide_op() { 2 } else { 1 };
+            } else {
+                i += 1;
+            }
+        }
+        max_r.min(256) as u16
     }
 
     pub fn cur(&mut self) -> Result<&mut FuncBuilder, JsTrap> {

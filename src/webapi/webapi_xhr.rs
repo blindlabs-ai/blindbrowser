@@ -43,14 +43,17 @@ pub(super) fn call_xhr_method(
 ) -> Result<JsWord, JsTrap> {
     match name {
         "open" => {
-            let method = args
-                .first()
-                .map(|&w| vm.format_word(w).trim().to_ascii_uppercase())
-                .unwrap_or_default();
+            let method = match args.first().copied() {
+                Some(w) => vm.to_string_word(w, doc.as_deref_mut())?.trim().to_ascii_uppercase(),
+                None => String::new(),
+            };
             if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "PATCH" | "OPTIONS") {
                 return Err(JsTrap::TypeError(format!("unsupported XHR method: {method}")));
             }
-            let raw_url = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
+            let raw_url = match args.get(1).copied() {
+                Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,
+                None => String::new(),
+            };
             let mw = vm.alloc_str(method);
             let uw = vm.alloc_str(raw_url);
             let empty_w = vm.alloc_str(String::new());

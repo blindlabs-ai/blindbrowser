@@ -270,6 +270,7 @@ impl<'a> Prescan<'a> {
             RStmt::Labeled { stmt, .. } => self.work.push(Work::Stmt(stmt.as_ref())),
             RStmt::Block(stmts) => self.work.push(Work::Block(stmts)),
             RStmt::Seq(stmts) => self.work.push(Work::Seq(stmts)),
+            RStmt::ImportDecl { .. } | RStmt::ExportDecl { .. } => {}
         }
     }
 
@@ -394,6 +395,7 @@ pub(crate) fn ensure_proto_compiled(vm: &mut RegVm, proto_id: u32) -> Result<(),
     vm.protos.extend(c.protos);
     vm.classes.extend(c.classes);
     for (pid, body) in c.lazy_fns { vm.lazy_fns.insert(pid, body); }
+    vm.register_class_accessor_syms_from(cbase as usize);
     let slot = vm.protos.get_mut(proto_id as usize).ok_or_else(|| JsTrap::RuntimeError("bad proto".to_string()))?;
     *slot = compiled_proto;
     Ok(())

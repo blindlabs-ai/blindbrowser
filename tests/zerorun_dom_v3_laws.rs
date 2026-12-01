@@ -53,7 +53,7 @@ fn inline_script_dom_mutations_change_layout_scene_counterfactually() {
 
     // Verify DrawImage emitted with CSS 2.1 Sections 10.3.2/10.6.2 intrinsic default 300x150 and rounded radius
     let img_cmd = tab_enabled.layout().paint_cmds.iter().find_map(|c| match c {
-        PaintCmd::DrawImage { rect, src, alt, radius } => Some((rect, src, alt, *radius)),
+        PaintCmd::DrawImage { rect, src, alt, radius, .. } => Some((rect, src, alt, *radius)),
         _ => None,
     });
     let (rect, src, alt, radius) = img_cmd.expect("expected PaintCmd::DrawImage for <img>");

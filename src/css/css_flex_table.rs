@@ -1,7 +1,7 @@
 //! Flexbox, CSS Grid, and HTML Table layout solvers for the V2 layout engine.
 
 use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, JustifyV2, PositionV2, StyleV2};
-use crate::css_grid_table::css_stack::FrameCtx;
+use crate::css_grid_table::css_stack::{clip_signed_rect_to_u32, scale_color_opacity, FrameCtx};
 use crate::css_grid_table::{layout_node, layout_out_of_flow, Ctx};
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
 use crate::css_measure::{
@@ -21,8 +21,200 @@ struct FlexItem {
     width_none: bool,
     fit_content: bool,
     flex_grow: u32,
+    flex_shrink: f32,
+    min_w: u32,
     margin_left_auto: bool,
     margin_right_auto: bool,
+}
+
+fn pct_px(base: u32, pct: f32) -> u32 {
+    ((f64::from(base) * f64::from(pct)) / 100.0).round().max(0.0) as u32
+}
+
+fn update_pct_opt(dst: &mut Option<u32>, pct_opt: Option<f32>, cur_pw: u32) -> bool {
+    let Some(pct) = pct_opt else { return false };
+    let val = pct_px(cur_pw, pct);
+    if *dst == Some(val) {
+        return false;
+    }
+    *dst = Some(val);
+    true
+}
+
+fn rebase_subtree_pct_widths(ctx: &mut Ctx<'_>, item_id: NodeId, item_inner_w: u32) -> bool {
+    let mut changed = false;
+    let mut stack: Vec<(NodeId, u32, usize)> = Vec::new();
+    for cid in composed_children(ctx.doc, item_id).into_iter().rev() {
+        stack.push((cid, item_inner_w, 1));
+    }
+    while let Some((nid, cur_pw, depth)) = stack.pop() {
+        if depth > 48 || ctx.doc.element(nid).is_none() {
+            continue;
+        }
+        let next_pw = {
+            let Some(st) = ctx.styles.get_mut(nid) else { continue };
+            if st.display == DisplayV2::None
+                || matches!(st.position, PositionV2::Absolute | PositionV2::Fixed)
+            {
+                continue;
+            }
+            changed |= update_pct_opt(&mut st.width, st.width_pct, cur_pw);
+            changed |= update_pct_opt(&mut st.max_width, st.max_width_pct, cur_pw);
+            changed |= update_pct_opt(&mut st.min_width, st.min_width_pct, cur_pw);
+            changed |= update_pct_opt(&mut st.flex_basis, st.flex_basis_pct, cur_pw);
+            let eff_w = st.max_width.map_or(st.width.unwrap_or(cur_pw), |mx| {
+                st.width.unwrap_or(cur_pw).min(mx)
+            });
+            eff_w.saturating_sub(st.padding[1]).saturating_sub(st.padding[3])
+        };
+        let next_d = depth.saturating_add(1);
+        for cid in composed_children(ctx.doc, nid).into_iter().rev() {
+            stack.push((cid, next_pw, next_d));
+        }
+    }
+    changed
+}
+
+fn sum_unfrozen_shrink(line: &[FlexItem], frozen: &[bool]) -> f64 {
+    let mut sum_s = 0.0f64;
+    for (it, &is_frz) in line.iter().zip(frozen.iter()) {
+        if !is_frz {
+            sum_s += f64::from(it.flex_shrink) * f64::from(it.cw);
+        }
+    }
+    sum_s
+}
+
+fn freeze_min_violations(
+    line: &[FlexItem],
+    rem_f: f64,
+    inv_sum_s: f64,
+    widths: &mut [u32],
+    frozen: &mut [bool],
+) -> bool {
+    let mut any_clamped = false;
+    for ((it, w), is_frz) in line.iter().zip(widths.iter_mut()).zip(frozen.iter_mut()) {
+        if *is_frz {
+            continue;
+        }
+        let s_i = f64::from(it.flex_shrink) * f64::from(it.cw);
+        let target_f = f64::from(it.cw) - rem_f * (s_i * inv_sum_s);
+        if target_f < f64::from(it.min_w) {
+            *w = it.min_w;
+            *is_frz = true;
+            any_clamped = true;
+        }
+    }
+    any_clamped
+}
+
+fn commit_shrink_step(
+    line: &[FlexItem],
+    rem_overflow: u32,
+    inv_sum_s: f64,
+    widths: &mut [u32],
+    frozen: &mut [bool],
+    cand: &mut [u32],
+) -> bool {
+    let last_unfrozen = frozen.iter().rposition(|&f| !f);
+    let rem_f = f64::from(rem_overflow);
+    let (mut s_cum, mut prev_shrunk, mut hit_floor) = (0.0f64, 0u32, false);
+    for (idx, it) in line.iter().enumerate() {
+        let cur_w = widths.get(idx).copied().unwrap_or(it.cw);
+        if let Some(c_slot) = cand.get_mut(idx) {
+            *c_slot = cur_w;
+        }
+        if frozen.get(idx).copied().unwrap_or(true) {
+            continue;
+        }
+        s_cum += f64::from(it.flex_shrink) * f64::from(it.cw);
+        let next_shrunk = if Some(idx) == last_unfrozen {
+            rem_overflow
+        } else {
+            ((rem_f * (s_cum * inv_sum_s)).round() as u32).min(rem_overflow)
+        };
+        let shrink_i = next_shrunk.saturating_sub(prev_shrunk);
+        prev_shrunk = next_shrunk;
+        let new_w = it.cw.saturating_sub(shrink_i);
+        if new_w < it.min_w {
+            if let Some(w_slot) = widths.get_mut(idx) { *w_slot = it.min_w; }
+            if let Some(f_slot) = frozen.get_mut(idx) { *f_slot = true; }
+            hit_floor = true;
+        } else if let Some(c_slot) = cand.get_mut(idx) {
+            *c_slot = new_w;
+        }
+    }
+    if hit_floor {
+        return false;
+    }
+    widths.copy_from_slice(cand);
+    true
+}
+
+#[derive(Default)]
+struct FlexLineScratch {
+    widths: Vec<u32>,
+    eff_heights: Vec<u32>,
+    frozen: Vec<bool>,
+    cand: Vec<u32>,
+}
+
+fn resolve_line_widths(
+    line: &[FlexItem],
+    avail_w: u32,
+    col_gap: u32,
+    scratch: &mut FlexLineScratch,
+) -> u32 {
+    let cnt = line.len() as u32;
+    let gaps = col_gap.saturating_mul(cnt.saturating_sub(1));
+    let used_sum = line.iter().fold(0u32, |acc, it| acc.saturating_add(it.iw_item));
+    let used = used_sum.saturating_add(gaps);
+    scratch.widths.clear();
+    scratch.widths.extend(line.iter().map(|it| it.cw));
+    if used <= avail_w {
+        let free = avail_w.saturating_sub(used);
+        let grow_sum = line.iter().fold(0u32, |acc, it| acc.saturating_add(it.flex_grow));
+        if grow_sum > 0 {
+            for (w, it) in scratch.widths.iter_mut().zip(line.iter()) {
+                let extra = free.saturating_mul(it.flex_grow).checked_div(grow_sum).unwrap_or(0);
+                *w = w.saturating_add(extra);
+            }
+        }
+        return free;
+    }
+    let margins_sum = line.iter().fold(0u32, |acc, it| acc.saturating_add(it.hm));
+    let target_cw_sum = avail_w.saturating_sub(gaps).saturating_sub(margins_sum);
+    scratch.frozen.clear();
+    scratch.frozen.extend(line.iter().map(|it| it.flex_shrink <= 0.0 || it.cw <= it.min_w));
+    scratch.cand.clear();
+    scratch.cand.extend_from_slice(&scratch.widths);
+    for _ in 0..line.len().saturating_add(1) {
+        let cur_cw_sum = scratch.widths.iter().copied().fold(0u32, |acc, w| acc.saturating_add(w));
+        if cur_cw_sum <= target_cw_sum {
+            break;
+        }
+        let rem_overflow = cur_cw_sum.saturating_sub(target_cw_sum);
+        let sum_s = sum_unfrozen_shrink(line, &scratch.frozen);
+        if sum_s <= 0.0 {
+            break;
+        }
+        let inv_sum_s = sum_s.recip();
+        let rem_f = f64::from(rem_overflow);
+        if freeze_min_violations(line, rem_f, inv_sum_s, &mut scratch.widths, &mut scratch.frozen) {
+            continue;
+        }
+        if commit_shrink_step(
+            line,
+            rem_overflow,
+            inv_sum_s,
+            &mut scratch.widths,
+            &mut scratch.frozen,
+            &mut scratch.cand,
+        ) {
+            break;
+        }
+    }
+    0
 }
 
 pub(crate) fn layout_flex(
@@ -54,10 +246,15 @@ pub(crate) fn layout_flex(
             let width_none = cst.width.is_none();
             let fit_content = cst.fit_content;
             let flex_grow = cst.flex_grow;
+            let flex_shrink = cst.flex_shrink;
+            let min_w = cst.min_width.unwrap_or(0);
+            let max_w = cst.max_width;
             let margin_left_auto = cst.margin_left_auto;
             let margin_right_auto = cst.margin_right_auto;
             let (cw, ch) = measure_v2_ex(ctx, cid, inner.w, child_frame.depth, shrink_kids);
-            let used_cw = cw_basis.unwrap_or(cw);
+            let mut used_cw = cw_basis.unwrap_or(cw);
+            if let Some(mx) = max_w { used_cw = used_cw.min(mx); }
+            used_cw = used_cw.max(min_w);
             items.push(FlexItem {
                 cid,
                 cw: used_cw,
@@ -68,6 +265,8 @@ pub(crate) fn layout_flex(
                 width_none,
                 fit_content,
                 flex_grow,
+                flex_shrink,
+                min_w,
                 margin_left_auto,
                 margin_right_auto,
             });
@@ -82,6 +281,11 @@ pub(crate) fn layout_flex(
             } else {
                 item.cw.min(inner.w)
             };
+            let item_inner_w = {
+                let ist = ctx.style(item.cid);
+                fw.saturating_sub(ist.padding[1]).saturating_sub(ist.padding[3])
+            };
+            let _ = rebase_subtree_pct_widths(ctx, item.cid, item_inner_w);
             let x_off = match st.align {
                 AlignV2::Center => inner.w.saturating_sub(fw.saturating_add(item.hm)) / 2,
                 AlignV2::End => inner.w.saturating_sub(fw.saturating_add(item.hm)),
@@ -117,31 +321,53 @@ pub(crate) fn layout_flex(
     let single_line = line_ranges.len() <= 1;
     let mut cy = inner.y;
     let mut row_idx = 0usize;
+    let mut scratch = FlexLineScratch::default();
     for (start, end) in line_ranges {
         let line = items.get(start..end).unwrap_or(&[]);
         let cnt = line.len() as u32;
         if cnt == 0 { continue; }
         if row_idx > 0 { cy = cy.saturating_add(st.row_gap); }
-        let (mut used_sum, mut grow, mut auto_cnt, mut raw_lh) = (0u32, 0u32, 0u32, 0u32);
-        for item in line {
-            used_sum = used_sum.saturating_add(item.iw_item);
+        let free = resolve_line_widths(line, inner.w, st.col_gap, &mut scratch);
+        let (mut grow, mut auto_cnt, mut raw_lh) = (0u32, 0u32, 0u32);
+        scratch.eff_heights.clear();
+        for (item, &fw) in line.iter().zip(scratch.widths.iter()) {
             grow = grow.saturating_add(item.flex_grow);
             auto_cnt = auto_cnt
                 .saturating_add(u32::from(item.margin_left_auto))
                 .saturating_add(u32::from(item.margin_right_auto));
-            raw_lh = raw_lh.max(item.ch_m);
+            let (item_inner_w, fixed_h, v_margin) = {
+                let ist = ctx.style(item.cid);
+                (
+                    fw.saturating_sub(ist.padding[1]).saturating_sub(ist.padding[3]),
+                    ist.height.is_some(),
+                    ist.margin[0].saturating_add(ist.margin[2]),
+                )
+            };
+            let rebased = rebase_subtree_pct_widths(ctx, item.cid, item_inner_w);
+            let eff_ch = if !fixed_h && (fw != item.cw || rebased) {
+                measure_v2_ex(ctx, item.cid, fw, child_frame.depth, true).1
+            } else {
+                item.ch
+            };
+            scratch.eff_heights.push(eff_ch);
+            raw_lh = raw_lh.max(eff_ch.saturating_add(v_margin));
         }
-        let used = used_sum.saturating_add(st.col_gap.saturating_mul(cnt.saturating_sub(1)));
-        let free = inner.w.saturating_sub(used);
         let line_h = if single_line { raw_lh.max(inner.h) } else { raw_lh };
-        let auto_unit = if grow == 0 && auto_cnt > 0 { free.checked_div(auto_cnt).unwrap_or(0) } else { 0 };
-        let (ox, eg) = if grow > 0 || auto_cnt > 0 {
+        let auto_unit = if grow == 0 && auto_cnt > 0 {
+            free.checked_div(auto_cnt).unwrap_or(0)
+        } else {
+            0
+        };
+        let (ox, eg) = if grow > 0 || auto_cnt > 0 || free == 0 {
             (0, 0)
         } else {
             match st.justify {
                 JustifyV2::Center => (free / 2, 0),
                 JustifyV2::End => (free, 0),
-                JustifyV2::SpaceBetween if cnt > 1 => (0, free.checked_div(cnt.saturating_sub(1)).unwrap_or(0)),
+                JustifyV2::SpaceBetween if cnt > 1 => (
+                    0,
+                    free.checked_div(cnt.saturating_sub(1)).unwrap_or(0),
+                ),
                 JustifyV2::SpaceAround => (
                     free.checked_div(cnt.saturating_mul(2)).unwrap_or(0),
                     free.checked_div(cnt).unwrap_or(0),
@@ -151,21 +377,26 @@ pub(crate) fn layout_flex(
         };
         let mut cx = inner.x.saturating_add(ox);
         let mut actual_lh = line_h;
-        for item in line {
-            let fw = if grow > 0 {
-                item.cw.saturating_add(free.saturating_mul(item.flex_grow).checked_div(grow).unwrap_or(0))
-            } else {
-                item.cw
-            };
+        for ((item, &fw), &eff_ch) in line
+            .iter()
+            .zip(scratch.widths.iter())
+            .zip(scratch.eff_heights.iter())
+        {
             let ml_auto = if item.margin_left_auto { auto_unit } else { 0 };
             let mr_auto = if item.margin_right_auto { auto_unit } else { 0 };
+            let eff_ch_m = item.ch_m.saturating_sub(item.ch).saturating_add(eff_ch);
             let y_off = match st.align {
-                AlignV2::Center => line_h.saturating_sub(item.ch_m) / 2,
-                AlignV2::End => line_h.saturating_sub(item.ch_m),
+                AlignV2::Center => line_h.saturating_sub(eff_ch_m) / 2,
+                AlignV2::End => line_h.saturating_sub(eff_ch_m),
                 _ => 0,
             };
-            let slot = RectU32 { x: cx.saturating_add(ml_auto), y: cy.saturating_add(y_off), w: fw, h: item.ch };
-            let used_h = layout_node(ctx, item.cid, slot, cb, Some((fw, item.ch)), &child_frame);
+            let slot = RectU32 {
+                x: cx.saturating_add(ml_auto),
+                y: cy.saturating_add(y_off),
+                w: fw,
+                h: eff_ch,
+            };
+            let used_h = layout_node(ctx, item.cid, slot, cb, Some((fw, eff_ch)), &child_frame);
             actual_lh = actual_lh.max(used_h);
             cx = cx.saturating_add(ml_auto).saturating_add(fw).saturating_add(item.hm)
                 .saturating_add(mr_auto).saturating_add(st.col_gap).saturating_add(eg);
@@ -246,7 +477,9 @@ pub(crate) fn layout_table(
     if total > inner.w && total > 0 {
         for w in &mut col_w { *w = (*w).saturating_mul(inner.w).checked_div(total).unwrap_or(0); }
     }
-    let tbl_border = ctx.style(tid).border_color;
+    let tbl_st = ctx.style(tid);
+    let tbl_border = tbl_st.border_color;
+    let tbl_vis_hidden = tbl_st.visibility_hidden;
     let mut cy = inner.y;
     for cells in grid {
         let mut rh = 24u32;
@@ -266,12 +499,24 @@ pub(crate) fn layout_table(
             } else {
                 ColorRgba { r: 203, g: 213, b: 225, a: 255 }
             });
-            ctx.push_paint(
-                &border_path,
-                frame.clip,
-                frame.ellipsis,
-                PaintCmd::StrokeRect { rect, color: border, radius: 0 },
-            );
+            let cell_opacity = frame.eff_opacity * cst.opacity;
+            if !tbl_vis_hidden && !cst.visibility_hidden {
+                if let Some(sr) = clip_signed_rect_to_u32(
+                    (cx as i32).saturating_add(frame.tx),
+                    (cy as i32).saturating_add(frame.ty),
+                    cw,
+                    rh,
+                ) {
+                    if let Some(scaled_b) = scale_color_opacity(border, cell_opacity) {
+                        ctx.push_paint(
+                            &border_path,
+                            frame.clip,
+                            frame.ellipsis,
+                            PaintCmd::StrokeRect { rect: sr, color: scaled_b, radius: 0 },
+                        );
+                    }
+                }
+            }
             let used_h = layout_node(ctx, cell, rect, cb, Some((cw, rh)), &child_frame);
             actual_rh = actual_rh.max(used_h);
             cx = cx.saturating_add(cw);

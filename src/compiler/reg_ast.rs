@@ -128,7 +128,30 @@ pub struct ClassMethod {
 }
 
 #[derive(Clone, Debug)]
+pub struct ImportSpec {
+    pub imported: String,
+    pub local: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportSpec {
+    pub local: String,
+    pub exported: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum RStmt {
+    ImportDecl {
+        specifier: String,
+        specs: Vec<ImportSpec>,
+    },
+    ExportDecl {
+        stmt: Option<Box<RStmt>>,
+        default_expr: Option<RExpr>,
+        specs: Vec<ExportSpec>,
+        from: Option<String>,
+        star_ns: Option<Option<String>>,
+    },
     VarDecl { pat: Pattern, is_const: bool, init: RExpr },
     FuncDecl { name: String, params: Vec<String>, body: Vec<RStmt>, is_async: bool },
     ClassDecl {

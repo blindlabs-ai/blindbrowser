@@ -133,6 +133,7 @@ fn inherit_non_element(parent_st: &StyleV2) -> StyleV2 {
         nowrap: parent_st.nowrap,
         overflow_hidden: parent_st.overflow_hidden,
         text_ellipsis: parent_st.text_ellipsis,
+        visibility_hidden: parent_st.visibility_hidden,
         custom_vars: Arc::clone(&parent_st.custom_vars),
         ..StyleV2::default()
     }

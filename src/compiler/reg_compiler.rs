@@ -35,7 +35,7 @@ pub fn measure_compile(src: &str, lazy: bool) -> Result<CompileStats, JsTrap> {
     let mut strings = Vec::new();
     let mut bigints = Vec::new();
     let t_cmp = std::time::Instant::now();
-    let unit = compile_reg_program_with_mode(&prog, &mut syms, &mut strings, &mut bigints, 0, 0, lazy)?;
+    let unit = compile_reg_program_with_mode(&prog, &mut syms, &mut strings, &mut bigints, 0, 0, lazy, false)?;
     let compile_us = t_cmp.elapsed().as_micros();
     let protos = unit.protos.len();
     let stubs = unit.protos.iter().filter(|p| p.code.ops.is_empty()).count();
@@ -51,7 +51,7 @@ pub fn compile_reg_program(
     proto_base: u32,
     class_base: u32,
 ) -> Result<CompiledUnit, JsTrap> {
-    compile_reg_program_with_mode(prog, syms, strings, bigints, proto_base, class_base, true)
+    compile_reg_program_with_mode(prog, syms, strings, bigints, proto_base, class_base, true, false)
 }
 
 pub(crate) fn has_use_strict_directive(stmts: &[RStmt]) -> bool {
@@ -76,6 +76,7 @@ pub(crate) fn compile_reg_program_with_mode(
     proto_base: u32,
     class_base: u32,
     lazy: bool,
+    is_module: bool,
 ) -> Result<CompiledUnit, JsTrap> {
     let mut c = Compiler {
         syms, strings, bigints, proto_base, class_base,
@@ -83,27 +84,47 @@ pub(crate) fn compile_reg_program_with_mode(
         defer_inner: lazy, stack: Vec::new(),
     };
     c.push_func(0, false, false);
-    c.cur()?.is_strict = has_use_strict_directive(&prog.stmts);
-    let ret_r = c.alloc_pinned_reg()?;
-    c.emit(Inst::abc(RegOp::LoadSpec, ret_r, 0, 0));
-    let mut last_reg: u8 = ret_r;
-    let total = prog.stmts.len();
-    for stmt in &prog.stmts {
-        if matches!(stmt, RStmt::FuncDecl { .. }) {
-            let _ = compile_stmt(&mut c, stmt)?;
-            c.rewind_scratch();
-        }
-    }
-    for (idx, stmt) in prog.stmts.iter().enumerate() {
-        let is_last = idx.saturating_add(1) == total;
-        if !matches!(stmt, RStmt::FuncDecl { .. }) {
-            last_reg = compile_stmt(&mut c, stmt)?;
-            if !is_last {
+    c.cur()?.is_strict = is_module || has_use_strict_directive(&prog.stmts);
+    if is_module {
+        c.push_func(0, false, false);
+        c.cur()?.is_strict = true;
+        let mod_ret = compile_body_hoisted_inner(&mut c, &prog.stmts, true)?;
+        let ret_r = match mod_ret {
+            Some(r) => r,
+            None => {
+                let u = c.alloc_reg()?;
+                c.emit(Inst::abc(RegOp::LoadSpec, u, 0, 0));
+                u
+            }
+        };
+        c.emit(Inst::abc(RegOp::Return, ret_r, 0, 0));
+        let mod_pid = c.pop_func()?;
+        let fn_r = c.alloc_reg()?;
+        c.emit(Inst::abx(RegOp::MakeClosure, fn_r, mod_pid as u16));
+        c.emit(Inst::abc(RegOp::Call, fn_r, fn_r, 0));
+        c.emit(Inst::abc(RegOp::Return, fn_r, 0, 0));
+    } else {
+        let ret_r = c.alloc_pinned_reg()?;
+        c.emit(Inst::abc(RegOp::LoadSpec, ret_r, 0, 0));
+        let mut last_reg: u8 = ret_r;
+        let total = prog.stmts.len();
+        for stmt in &prog.stmts {
+            if matches!(stmt, RStmt::FuncDecl { .. }) {
+                let _ = compile_stmt(&mut c, stmt)?;
                 c.rewind_scratch();
             }
         }
+        for (idx, stmt) in prog.stmts.iter().enumerate() {
+            let is_last = idx.saturating_add(1) == total;
+            if !matches!(stmt, RStmt::FuncDecl { .. }) {
+                last_reg = compile_stmt(&mut c, stmt)?;
+                if !is_last {
+                    c.rewind_scratch();
+                }
+            }
+        }
+        c.emit(Inst::abc(RegOp::Return, last_reg, 0, 0));
     }
-    c.emit(Inst::abc(RegOp::Return, last_reg, 0, 0));
     let main_id = c.pop_func()?;
     Ok(CompiledUnit {
         main_proto: main_id,
@@ -188,7 +209,12 @@ fn hoist_var_decls(c: &mut Compiler<'_>, root: &[RStmt]) -> Result<(), JsTrap> {
                     work.push(try_b);
                 }
                 RStmt::Labeled { stmt, .. } => work.push(std::slice::from_ref(stmt.as_ref())),
-                RStmt::FuncDecl { .. }
+                RStmt::ExportDecl { stmt: Some(inner), .. } => {
+                    work.push(std::slice::from_ref(inner.as_ref()));
+                }
+                RStmt::ImportDecl { .. }
+                | RStmt::ExportDecl { .. }
+                | RStmt::FuncDecl { .. }
                 | RStmt::ClassDecl { .. }
                 | RStmt::VarDecl { .. }
                 | RStmt::Return(_)
@@ -222,6 +248,9 @@ fn predeclare_class_slots(
                 }
                 RStmt::Seq(inner) | RStmt::Block(inner) => work.push(inner),
                 RStmt::Labeled { stmt, .. } => work.push(std::slice::from_ref(stmt.as_ref())),
+                RStmt::ExportDecl { stmt: Some(inner), .. } => {
+                    work.push(std::slice::from_ref(inner.as_ref()));
+                }
                 _ => {}
             }
         }
@@ -229,10 +258,40 @@ fn predeclare_class_slots(
     Ok(())
 }
 
+fn is_hoisted_func_stmt(s: &RStmt) -> bool {
+    match s {
+        RStmt::FuncDecl { .. } => true,
+        RStmt::ExportDecl { stmt: Some(inner), .. } => matches!(inner.as_ref(), RStmt::FuncDecl { .. }),
+        _ => false,
+    }
+}
+
 pub(crate) fn compile_body_hoisted(c: &mut Compiler<'_>, body: &[RStmt]) -> Result<(), JsTrap> {
+    let _ = compile_body_hoisted_inner(c, body, false)?;
+    Ok(())
+}
+
+pub(crate) fn compile_body_hoisted_inner(
+    c: &mut Compiler<'_>,
+    body: &[RStmt],
+    return_last: bool,
+) -> Result<Option<u8>, JsTrap> {
     let mut hoisted: Vec<HoistedFn<'_>> = Vec::new();
+    let mut hoisted_exports: Vec<(LocalSlot, &[crate::reg_ast::ExportSpec])> = Vec::new();
     for s in body {
-        if let RStmt::FuncDecl { name, params, body: fbody, is_async } = s {
+        let (fn_parts, exp_specs) = match s {
+            RStmt::FuncDecl { name, params, body: fbody, is_async } => {
+                (Some((name, params, fbody, *is_async)), None)
+            }
+            RStmt::ExportDecl { stmt: Some(inner), specs, .. } => match inner.as_ref() {
+                RStmt::FuncDecl { name, params, body: fbody, is_async } => {
+                    (Some((name, params, fbody, *is_async)), Some(specs.as_slice()))
+                }
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        if let Some((name, params, fbody, is_async)) = fn_parts {
             c.ensure_env_if_at_limit()?;
             let slot = c.alloc_local_slot(name, false)?;
             let (pc, dst_reg) = match &slot {
@@ -252,15 +311,32 @@ pub(crate) fn compile_body_hoisted(c: &mut Compiler<'_>, body: &[RStmt]) -> Resu
                     (pc, tmp)
                 }
             };
-            hoisted.push(HoistedFn { params, body: fbody, is_async: *is_async, pc, dst_reg });
+            hoisted.push(HoistedFn { params, body: fbody, is_async, pc, dst_reg });
+            if let Some(specs) = exp_specs {
+                hoisted_exports.push((slot, specs));
+            }
         }
+    }
+    for (slot, specs) in hoisted_exports {
+        let r = c.load_local_slot(&slot, None)?;
+        for sp in specs {
+            emit_export_prop(c, &sp.exported, r)?;
+        }
+        c.rewind_scratch();
     }
     hoist_var_decls(c, body)?;
     predeclare_class_slots(c, body, 0)?;
-    for s in body {
-        if !matches!(s, RStmt::FuncDecl { .. }) {
-            let _ = compile_stmt(c, s)?;
-            c.rewind_scratch();
+    let total = body.len();
+    let mut last_reg: Option<u8> = None;
+    for (idx, s) in body.iter().enumerate() {
+        if !is_hoisted_func_stmt(s) {
+            let is_last = return_last && idx.saturating_add(1) == total;
+            let r = compile_stmt(c, s)?;
+            if is_last && matches!(s, RStmt::Expr(_)) {
+                last_reg = Some(r);
+            } else {
+                c.rewind_scratch();
+            }
         }
     }
     for h in hoisted {
@@ -269,6 +345,12 @@ pub(crate) fn compile_body_hoisted(c: &mut Compiler<'_>, body: &[RStmt]) -> Resu
             *op = Inst::abx(RegOp::MakeClosure, h.dst_reg, pid as u16);
         }
     }
+    Ok(last_reg)
+}
+
+fn emit_export_prop(c: &mut Compiler<'_>, exported: &str, src_r: u8) -> Result<(), JsTrap> {
+    let sym = c.add_sym(exported)?;
+    c.emit(Inst::abx(RegOp::ExportProp, src_r, sym));
     Ok(())
 }
 
@@ -282,6 +364,76 @@ pub(crate) fn emit_global_store(c: &mut Compiler<'_>, name: &str, src_r: u8, is_
 pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsTrap> {
     let top_level = c.is_top_level();
     match stmt {
+        RStmt::ImportDecl { specifier, specs } => {
+            let spec_idx = c.add_str_const(specifier)?;
+            let ns_tmp = c.alloc_reg()?;
+            c.emit(Inst::abx(RegOp::LoadModuleNs, ns_tmp, spec_idx));
+            if specs.is_empty() {
+                c.rewind_scratch();
+                return Ok(0);
+            }
+            let ns_slot = c.pin_temp(ns_tmp)?;
+            c.rewind_scratch();
+            for sp in specs {
+                let ns_r = c.load_local_slot(&ns_slot, None)?;
+                let val_r = if sp.imported == "*" {
+                    ns_r
+                } else {
+                    let out_r = c.alloc_reg()?;
+                    let site = c.add_prop_site(&sp.imported)?;
+                    c.emit_get_prop(out_r, ns_r, site, true);
+                    out_r
+                };
+                if top_level {
+                    emit_global_store(c, &sp.local, val_r, true)?;
+                } else {
+                    c.ensure_env_if_at_limit()?;
+                    let slot = c.alloc_local_slot(&sp.local, true)?;
+                    c.store_local_slot(&slot, val_r)?;
+                }
+                c.rewind_scratch();
+            }
+            Ok(0)
+        }
+        RStmt::ExportDecl { stmt, default_expr, specs, from, star_ns } => {
+            if let Some(from_spec) = from {
+                let spec_idx = c.add_str_const(from_spec)?;
+                let ns_tmp = c.alloc_reg()?;
+                c.emit(Inst::abx(RegOp::LoadModuleNs, ns_tmp, spec_idx));
+                if let Some(opt_ns) = star_ns {
+                    if let Some(ns_name) = opt_ns {
+                        emit_export_prop(c, ns_name, ns_tmp)?;
+                    } else {
+                        c.emit(Inst::abc(RegOp::ExportStar, ns_tmp, 0, 0));
+                    }
+                } else {
+                    for sp in specs {
+                        let val_r = c.alloc_reg()?;
+                        let site = c.add_prop_site(&sp.local)?;
+                        c.emit_get_prop(val_r, ns_tmp, site, true);
+                        emit_export_prop(c, &sp.exported, val_r)?;
+                    }
+                }
+                c.rewind_scratch();
+                return Ok(0);
+            }
+            if let Some(expr) = default_expr {
+                let r = compile_expr(c, expr, None)?;
+                emit_export_prop(c, "default", r)?;
+                c.rewind_scratch();
+                return Ok(0);
+            }
+            if let Some(inner) = stmt {
+                let _ = compile_stmt(c, inner)?;
+                c.rewind_scratch();
+            }
+            for sp in specs {
+                let val_r = compile_expr(c, &RExpr::Ident(sp.local.clone()), None)?;
+                emit_export_prop(c, &sp.exported, val_r)?;
+                c.rewind_scratch();
+            }
+            Ok(0)
+        }
         RStmt::VarDecl { pat, is_const, init } => {
             match pat {
                 Pattern::Ident(raw_name) => {

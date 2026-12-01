@@ -80,6 +80,11 @@ impl RegVm {
     }
 
     pub(crate) fn make_resolved_promise(&mut self, val: JsWord) -> Result<JsWord, JsTrap> {
+        if val.as_prom_id().is_some() {
+            let pid = self.make_pending_promise()?;
+            self.settle_promise(pid, false, val)?;
+            return Ok(JsWord::from_prom_id(pid));
+        }
         Ok(JsWord::from_prom_id(self.alloc_promise(true, false, val)?))
     }
 
@@ -374,8 +379,12 @@ impl RegVm {
     pub(crate) fn has_null_proto_chain(&self, start_oid: u32) -> bool {
         let Some(proto_sym) = self.syms.get(SENTINEL_PROTO) else { return false; };
         let mut cur = Some(start_oid);
-        for _ in 0..16 {
-            let Some(id) = cur else { break; };
+        let mut hops = 0u8;
+        while let Some(id) = cur {
+            if hops >= 16 {
+                break;
+            }
+            hops = hops.saturating_add(1);
             let Some(o) = self.objects.get(id as usize) else { break; };
             if self.shapes.lookup(o.shape, proto_sym).and_then(|sl| o.slots.get(usize::from(sl)).copied()) == Some(JsWord::NULL) {
                 return true;
@@ -1037,13 +1046,15 @@ impl RegVm {
         {
             return self.alloc_method_closure(pid);
         }
-        if let Some(gsym) = self.syms.get(&format!("{PREFIX_GET}{prop_name}")) {
-            if let Some(pid) = self.objects.get(oid as usize)
-                .and_then(|o| o.class_id)
-                .and_then(|cid| self.lookup_class_method(cid, gsym))
-                .or_else(|| self.user_proto_method_pid(oid, gsym))
-            {
-                return self.exec_class_frame(pid, JsWord::from_obj_id(oid), &[], doc);
+        if self.accessor_syms.contains(&sym.0) {
+            if let Some(gsym) = self.syms.get(&format!("{PREFIX_GET}{prop_name}")) {
+                if let Some(pid) = self.objects.get(oid as usize)
+                    .and_then(|o| o.class_id)
+                    .and_then(|cid| self.lookup_class_method(cid, gsym))
+                    .or_else(|| self.user_proto_method_pid(oid, gsym))
+                {
+                    return self.exec_class_frame(pid, JsWord::from_obj_id(oid), &[], doc);
+                }
             }
         }
         if self.objects.get(oid as usize).is_some_and(|o| o.sealed_proto) {
@@ -1068,11 +1079,13 @@ impl RegVm {
                 found_class_pid = Some(pid);
                 break;
             }
-            if let Some(gsym) = self.syms.get(&format!("{PREFIX_GET}{prop_name}")) {
-                if let Some(pid) = po.class_id.and_then(|cid| self.lookup_class_method(cid, gsym))
-                    .or_else(|| self.user_proto_method_pid(poid, gsym))
-                {
-                    return self.exec_class_frame(pid, JsWord::from_obj_id(oid), &[], doc);
+            if self.accessor_syms.contains(&sym.0) {
+                if let Some(gsym) = self.syms.get(&format!("{PREFIX_GET}{prop_name}")) {
+                    if let Some(pid) = po.class_id.and_then(|cid| self.lookup_class_method(cid, gsym))
+                        .or_else(|| self.user_proto_method_pid(poid, gsym))
+                    {
+                        return self.exec_class_frame(pid, JsWord::from_obj_id(oid), &[], doc);
+                    }
                 }
             }
             let (is_sealed, next_proto) = (po.sealed_proto, po.proto);
@@ -1281,7 +1294,7 @@ impl RegVm {
                 return self.proxy_get_prop_depth(oid, prop_name, obj, doc, depth);
             }
             let sym = self.syms.intern(prop_name);
-            if !self.accessors.is_empty() {
+            if self.accessor_syms.contains(&sym.0) {
                 if let Some(v) = self.try_get_accessor_prop(obj, oid, sym, doc.as_deref_mut())? {
                     return Ok(v);
                 }
@@ -1423,7 +1436,7 @@ impl RegVm {
             .map(|s| (s.sym, s.ic.shape, s.ic.slot))
             .ok_or_else(|| JsTrap::RuntimeError("bad prop site".to_string()))?;
         if let Some(eid) = obj.as_elem_id() {
-            if self.accessors.is_empty() && self.get_elem_expando(eid, sym).is_none() {
+            if !self.accessor_syms.contains(&sym.0) && self.get_elem_expando(eid, sym).is_none() {
                 match self.syms.resolve(sym) {
                     "style" => return crate::webapi::webapi_cssom::make_or_get_css_style(self, eid, doc.as_deref()),
                     "textContent" | "innerText" => {
@@ -1440,14 +1453,14 @@ impl RegVm {
         if let Some(oid) = obj.as_obj_id() {
             let prop_ref = self.syms.resolve(sym);
             if prop_ref == "cssText"
-                && self.accessors.is_empty()
-                && (self.proxy_targets.is_empty() || !self.proxy_targets.contains_key(&oid))
+                && !self.accessor_oids.contains(&oid)
+                && !self.proxy_targets.contains_key(&oid)
                 && crate::webapi::webapi_cssom::is_css_style_obj(self, oid)
             {
                 return Ok(crate::webapi::webapi_cssom::read_css_style_text(self, oid));
             }
             let is_special = matches!(prop_ref, "__proto__" | "constructor" | "prototype" | "cssText");
-            if !is_special && self.proxy_targets.is_empty() && self.accessors.is_empty() {
+            if !is_special && !self.proxy_targets.contains_key(&oid) && !self.accessor_oids.contains(&oid) {
                 if let Some(o) = self.objects.get(oid as usize) {
                     if o.shape.0 == ic_shape && ic_shape != 0 {
                         if let Some(&v) = o.slots.get(usize::from(ic_slot)) {
@@ -1484,12 +1497,13 @@ impl RegVm {
             if !self.proxy_targets.is_empty() && self.proxy_targets.contains_key(&oid) {
                 return self.proxy_get_prop_depth(oid, &prop_name, obj, doc, 0);
             }
-            if !self.accessors.is_empty() {
+            if self.accessor_syms.contains(&sym.0) {
                 if let Some(v) = self.try_get_accessor_prop(obj, oid, sym, doc.as_deref_mut())? {
                     return Ok(v);
                 }
             }
-            let bypass_ic = !self.accessors.is_empty() || prop_name == "__proto__" || prop_name == "constructor" || prop_name == "prototype";
+            let bypass_ic = self.accessor_oids.contains(&oid)
+                || matches!(prop_name.as_str(), "__proto__" | "constructor" | "prototype" | "cssText");
             if let Some(o) = self.objects.get(oid as usize) {
                 if !bypass_ic && o.shape.0 == ic_shape && ic_shape != 0 {
                     if let Some(&v) = o.slots.get(usize::from(ic_slot)) {
@@ -1572,7 +1586,7 @@ impl RegVm {
             Attr(&'static str),
             NonNegNumExpando,
             IntAttrExpando(&'static str),
-            BoolAttrExpando(&'static str),
+            BoolAttr(&'static str),
         }
         const DOM_PROP_TABLE: &[(&str, ElemPropKind)] = &[
             ("textContent", ElemPropKind::TextContent),
@@ -1606,10 +1620,10 @@ impl RegVm {
             ("scrollLeft", ElemPropKind::NonNegNumExpando),
             ("scrollTop", ElemPropKind::NonNegNumExpando),
             ("tabIndex", ElemPropKind::IntAttrExpando("tabindex")),
-            ("hidden", ElemPropKind::BoolAttrExpando("hidden")),
-            ("disabled", ElemPropKind::BoolAttrExpando("disabled")),
-            ("checked", ElemPropKind::BoolAttrExpando("checked")),
-            ("selected", ElemPropKind::BoolAttrExpando("selected")),
+            ("hidden", ElemPropKind::BoolAttr("hidden")),
+            ("disabled", ElemPropKind::BoolAttr("disabled")),
+            ("checked", ElemPropKind::BoolAttr("checked")),
+            ("selected", ElemPropKind::BoolAttr("selected")),
         ];
         self.check_prop_write_guard_val(JsWord::from_elem_id(eid as u32), prop, val)?;
         if prop == "adoptedStyleSheets" {
@@ -1665,6 +1679,22 @@ impl RegVm {
             }
             return Ok(());
         }
+        let sym = self.syms.intern(prop);
+        let eid_u32 = eid as u32;
+        let recv = JsWord::from_elem_id(eid_u32);
+        if !self.accessors.is_empty() {
+            if let Some(exp_oid) = self.elem_expandos.get(&eid_u32).copied() {
+                if self.try_set_accessor_prop(recv, exp_oid, sym, val, doc.as_deref_mut())? {
+                    return Ok(());
+                }
+            }
+        }
+        let check_ce_acc = !self.accessors.is_empty()
+            || self.elem_expandos.contains_key(&eid_u32)
+            || doc.as_deref().and_then(|d| d.element(eid)).is_some_and(|e| e.tag.contains('-'));
+        if check_ce_acc && self.try_set_ce_elem_prop(recv, eid_u32, sym, prop, val, doc.as_deref_mut())? {
+            return Ok(());
+        }
         if let Some(&(_, kind)) = DOM_PROP_TABLE.iter().find(|&&(k, _)| k == prop) {
             match kind {
                 ElemPropKind::TextContent => {
@@ -1685,44 +1715,26 @@ impl RegVm {
                 ElemPropKind::NonNegNumExpando => {
                     let n = self.to_num(val);
                     let norm = if n.is_nan() { 0.0 } else { n.max(0.0) };
-                    let oid = self.ensure_elem_expando_oid(eid as u32)?;
-                    let sym = self.syms.intern(prop);
+                    let oid = self.ensure_elem_expando_oid(eid_u32)?;
                     self.set_obj_slot_sym(oid, sym, JsWord::from_num(norm))?;
                 }
                 ElemPropKind::IntAttrExpando(attr) => {
                     let n = self.to_num(val);
                     let iv = if n.is_finite() { n.trunc() } else { 0.0 };
-                    let oid = self.ensure_elem_expando_oid(eid as u32)?;
-                    let sym = self.syms.intern(prop);
+                    let oid = self.ensure_elem_expando_oid(eid_u32)?;
                     self.set_obj_slot_sym(oid, sym, JsWord::from_num(iv))?;
                     if let Some(d) = doc.as_deref_mut() {
                         let _ = d.set_attr(eid, attr, &format!("{}", iv as i64));
                     }
                 }
-                ElemPropKind::BoolAttrExpando(attr) => {
+                ElemPropKind::BoolAttr(attr) => {
                     let b = self.is_truthy(val);
-                    let oid = self.ensure_elem_expando_oid(eid as u32)?;
-                    let sym = self.syms.intern(prop);
-                    self.set_obj_slot_sym(oid, sym, JsWord::from_bool(b))?;
                     if let Some(d) = doc.as_deref_mut() {
                         if b { let _ = d.set_attr(eid, attr, ""); }
                         else { let _ = d.remove_attr(eid, attr); }
                     }
                 }
             }
-            return Ok(());
-        }
-        let sym = self.syms.intern(prop);
-        let eid_u32 = eid as u32;
-        let recv = JsWord::from_elem_id(eid_u32);
-        if !self.accessors.is_empty() {
-            if let Some(exp_oid) = self.elem_expandos.get(&eid_u32).copied() {
-                if self.try_set_accessor_prop(recv, exp_oid, sym, val, doc.as_deref_mut())? {
-                    return Ok(());
-                }
-            }
-        }
-        if self.try_set_ce_elem_prop(recv, eid_u32, sym, prop, val, doc.as_deref_mut())? {
             return Ok(());
         }
         let oid = self.ensure_elem_expando_oid(eid_u32)?;
@@ -1797,28 +1809,64 @@ impl RegVm {
         if let Some(oid) = obj.as_obj_id() {
             let prop_ref = self.syms.resolve(sym);
             if !matches!(prop_ref, "__proto__" | "prototype" | "constructor")
-                && (self.proxy_targets.is_empty() || !self.proxy_targets.contains_key(&oid))
-                && self.accessors.is_empty()
+                && !self.proxy_targets.contains_key(&oid)
+                && !self.accessor_oids.contains(&oid)
+                && !self.non_writable_oids.contains(&oid)
             {
-                let tier_user = self.objects.get(oid as usize).is_some_and(|o| o.proto_tier == ProtoTier::UserCtor);
-                if tier_user {
-                    if crate::webapi::webapi_cssom::is_css_style_obj(self, oid) {
-                        let _ = crate::webapi::webapi_cssom::try_set_css_style_prop(self, oid, sym, val, doc)?;
-                        return Ok(());
-                    }
-                    let writable = self.prop_flags.is_empty() || self.is_prop_writable(oid, sym);
-                    if let Some(o) = self.objects.get_mut(oid as usize) {
-                        if o.frozen || !writable {
+                if let Some(o) = self.objects.get(oid as usize) {
+                    if o.proto_tier == ProtoTier::UserCtor {
+                        if o.class_id.is_some() && o.class_id == self.css_style_class_id {
+                            let _ = crate::webapi::webapi_cssom::try_set_css_style_prop(self, oid, sym, val, doc)?;
                             return Ok(());
                         }
-                        if o.shape.0 == ic_shape && ic_shape != 0 && o.class_id.is_none() && o.proto.is_none() {
-                            if let Some(slot) = o.slots.get_mut(usize::from(ic_slot)) {
+                        if o.frozen {
+                            return Ok(());
+                        }
+                        let (shape, proto, class_id, sealed, non_extensible) = (
+                            o.shape, o.proto, o.class_id, o.sealed, o.non_extensible,
+                        );
+                        let no_class_setter = (class_id.is_none() && proto.is_none())
+                            || !self.accessor_syms.contains(&sym.0);
+                        if shape.0 == ic_shape && ic_shape != 0 && no_class_setter && prop_ref != "cssText" {
+                            if let Some(slot) = self.objects.get_mut(oid as usize).and_then(|ob| ob.slots.get_mut(usize::from(ic_slot))) {
                                 *slot = val;
                                 if let Some(s) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
                                     s.ic.hits = s.ic.hits.saturating_add(1);
                                 }
                                 return Ok(());
                             }
+                        }
+                        if let Some(slot_idx) = self.shapes.lookup(shape, sym) {
+                            if no_class_setter {
+                                if let Some(slot) = self.objects.get_mut(oid as usize).and_then(|ob| ob.slots.get_mut(usize::from(slot_idx))) {
+                                    *slot = val;
+                                }
+                                if let Some(s) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
+                                    s.ic.shape = shape.0;
+                                    s.ic.slot = slot_idx;
+                                    s.ic.misses = s.ic.misses.saturating_add(1);
+                                }
+                                return Ok(());
+                            }
+                        } else if !sealed
+                            && !non_extensible
+                            && !self.accessor_syms.contains(&sym.0)
+                            && !self.non_writable_syms.contains(&sym.0)
+                            && (proto.is_none() || self.proxy_targets.is_empty() || self.find_proto_proxy(oid).is_none())
+                        {
+                            let (next_shape, slot_idx) = self.shapes.transition(shape, sym, &self.syms)?;
+                            if let Some(ob) = self.objects.get_mut(oid as usize) {
+                                ob.shape = next_shape;
+                                let idx = usize::from(slot_idx);
+                                if idx == ob.slots.len() { ob.slots.push(val); }
+                                else if let Some(s) = ob.slots.get_mut(idx) { *s = val; }
+                            }
+                            if let Some(s) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
+                                s.ic.shape = next_shape.0;
+                                s.ic.slot = slot_idx;
+                                s.ic.misses = s.ic.misses.saturating_add(1);
+                            }
+                            return Ok(());
                         }
                     }
                 }
@@ -1845,7 +1893,7 @@ impl RegVm {
                     return Ok(());
                 }
             }
-            if !self.accessors.is_empty() {
+            if self.accessor_syms.contains(&sym.0) {
                 if let Some(oid) = self.get_callable_props_oid(obj) {
                     if self.try_set_accessor_prop(obj, oid, sym, val, doc.as_deref_mut())? {
                         return Ok(());
@@ -1862,12 +1910,14 @@ impl RegVm {
             return Ok(());
         }
         self.check_proto_write_policy(oid, &prop, Some(val))?;
-        if !self.accessors.is_empty() {
+        if self.accessor_syms.contains(&sym.0) {
             if self.try_set_accessor_prop(obj, oid, sym, val, doc.as_deref_mut())? {
                 return Ok(());
             }
         }
-        if self.try_call_class_setter(obj, oid, &prop, val, doc.as_deref_mut())? {
+        if self.accessor_syms.contains(&sym.0)
+            && self.try_call_class_setter(obj, oid, &prop, val, doc.as_deref_mut())?
+        {
             return Ok(());
         }
         if !self.proxy_targets.is_empty()
@@ -1881,7 +1931,13 @@ impl RegVm {
         let readonly = !self.is_prop_writable(oid, sym);
         if let Some(o) = self.objects.get_mut(oid as usize) {
             if o.frozen || readonly { return Ok(()); }
-            if o.shape.0 == ic_shape && ic_shape != 0 && self.accessors.is_empty() && self.prop_flags.is_empty() {
+            if o.shape.0 == ic_shape && ic_shape != 0
+                && !self.accessor_oids.contains(&oid)
+                && !self.non_writable_oids.contains(&oid)
+                && (o.class_id.is_none() && o.proto.is_none() || !self.accessor_syms.contains(&sym.0))
+                && (o.class_id.is_none() || o.class_id != self.css_style_class_id)
+                && !matches!(prop.as_str(), "__proto__" | "prototype" | "constructor" | "cssText")
+            {
                 if let Some(slot) = o.slots.get_mut(usize::from(ic_slot)) {
                     *slot = val;
                     if let Some(s) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
@@ -1902,10 +1958,14 @@ impl RegVm {
             if idx == o.slots.len() { o.slots.push(val); }
             else if let Some(s) = o.slots.get_mut(idx) { *s = val; }
         }
-        if let Some(s) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
-            s.ic.shape = next_shape.0;
-            s.ic.slot = slot_idx;
-            s.ic.misses = s.ic.misses.saturating_add(1);
+        if !matches!(prop.as_str(), "__proto__" | "prototype" | "constructor" | "cssText")
+            && !crate::webapi::webapi_cssom::is_css_style_obj(self, oid)
+        {
+            if let Some(s) = self.protos.get_mut(proto_id as usize).and_then(|p| p.prop_sites.get_mut(site_idx)) {
+                s.ic.shape = next_shape.0;
+                s.ic.slot = slot_idx;
+                s.ic.misses = s.ic.misses.saturating_add(1);
+            }
         }
         Ok(())
     }
@@ -1949,7 +2009,7 @@ impl RegVm {
         };
         self.check_proto_write_policy(oid, name, Some(val))?;
         let sym = self.syms.intern(name);
-        if !self.accessors.is_empty() {
+        if self.accessor_syms.contains(&sym.0) {
             if self.try_set_accessor_prop(obj, oid, sym, val, doc.as_deref_mut())? {
                 return Ok(());
             }

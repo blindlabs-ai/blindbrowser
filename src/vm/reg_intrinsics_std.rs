@@ -901,12 +901,17 @@ pub(crate) fn call_host_method(
                 };
             };
             match name {
-                "getElementById" => Ok(d.get_element_by_id(&arg).map_or(JsWord::NULL, |id| JsWord::from_elem_id(id as u32))),
-                "querySelector" => Ok(d.query_selector(&arg).map_or(JsWord::NULL, |id| JsWord::from_elem_id(id as u32))),
-                "querySelectorAll" => elems_to_arr(vm, d.query_selector_all(&arg)),
-                "getElementsByTagName" => elems_to_arr(vm, d.get_elements_by_tag_name(&arg)),
-                "getElementsByClassName" => elems_to_arr(vm, d.get_elements_by_class_name(&arg)),
-                "getElementsByName" => elems_to_arr(vm, collect_elements_by_name(d, d.root, &arg)),
+                "getElementById" | "querySelector" | "querySelectorAll" | "getElementsByTagName" | "getElementsByClassName" | "getElementsByName" => {
+                    match name {
+                        "getElementById" => Ok(d.get_element_by_id(&arg).map_or(JsWord::NULL, |id| JsWord::from_elem_id(id as u32))),
+                        "querySelector" => Ok(d.query_selector(&arg).map_or(JsWord::NULL, |id| JsWord::from_elem_id(id as u32))),
+                        "querySelectorAll" => elems_to_arr(vm, d.query_selector_all(&arg)),
+                        "getElementsByTagName" => elems_to_arr(vm, d.get_elements_by_tag_name(&arg)),
+                        "getElementsByClassName" => elems_to_arr(vm, d.get_elements_by_class_name(&arg)),
+                        "getElementsByName" => elems_to_arr(vm, collect_elements_by_name(d, d.root, &arg)),
+                        _ => unreachable!(),
+                    }
+                }
                 "importNode" => {
                     let deep = args.get(1).is_some_and(|&w| vm.is_truthy(w));
                     if let Some(eid) = args.first().and_then(|&w| w.as_elem_id()) {
@@ -1400,35 +1405,53 @@ pub(crate) fn call_std_obj_method(
                     }
                     Ok(JsWord::FALSE)
                 }
-                "matches" => {
-                    let parent = d.node(eid as usize).and_then(|n| n.parent).unwrap_or(d.root);
-                    Ok(JsWord::from_bool(d.query_selector_all_in(parent, &a0).contains(&(eid as usize))))
-                }
-                "closest" => {
-                    let mut cur = Some(eid as usize);
-                    let mut hops: usize = 0;
-                    while let Some(nid) = cur {
-                        let parent = d.node(nid).and_then(|n| n.parent).unwrap_or(d.root);
-                        if d.query_selector_all_in(parent, &a0).contains(&nid) {
-                            return Ok(JsWord::from_elem_id(nid as u32));
+                "matches" | "closest" | "querySelector" | "querySelectorAll" | "getElementsByTagName" | "getElementsByClassName" => {
+                    match name {
+                        "matches" => {
+                            let parent = d.node(eid as usize).and_then(|n| n.parent).unwrap_or(d.root);
+                            Ok(JsWord::from_bool(d.query_selector_all_in(parent, &a0).contains(&(eid as usize))))
                         }
-                        hops = hops.saturating_add(1);
-                        if hops >= 512 { break; }
-                        cur = d.node(nid).and_then(|n| n.parent);
+                        "closest" => {
+                            let mut cur = Some(eid as usize);
+                            let mut hops: usize = 0;
+                            let mut found = JsWord::NULL;
+                            while let Some(nid) = cur {
+                                let parent = d.node(nid).and_then(|n| n.parent).unwrap_or(d.root);
+                                if d.query_selector_all_in(parent, &a0).contains(&nid) {
+                                    found = JsWord::from_elem_id(nid as u32);
+                                    break;
+                                }
+                                hops = hops.saturating_add(1);
+                                if hops >= 512 { break; }
+                                cur = d.node(nid).and_then(|n| n.parent);
+                            }
+                            Ok(found)
+                        }
+                        "querySelector" => Ok(d.query_selector_in(eid as usize, &a0).map_or(JsWord::NULL, |id| JsWord::from_elem_id(id as u32))),
+                        "querySelectorAll" => elems_to_arr(vm, d.query_selector_all_in(eid as usize, &a0)),
+                        "getElementsByTagName" => elems_to_arr(vm, d.get_elements_by_tag_name_in(eid as usize, &a0)),
+                        "getElementsByClassName" => elems_to_arr(vm, d.get_elements_by_class_name_in(eid as usize, &a0)),
+                        _ => unreachable!(),
                     }
-                    Ok(JsWord::NULL)
                 }
-                "querySelector" => Ok(d.query_selector_in(eid as usize, &a0).map_or(JsWord::NULL, |id| JsWord::from_elem_id(id as u32))),
-                "querySelectorAll" => elems_to_arr(vm, d.query_selector_all_in(eid as usize, &a0)),
-                "getElementsByTagName" => elems_to_arr(vm, d.get_elements_by_tag_name_in(eid as usize, &a0)),
-                "getElementsByClassName" => elems_to_arr(vm, d.get_elements_by_class_name_in(eid as usize, &a0)),
                 "load" | "pause" | "focus" | "blur" | "click" | "scrollIntoView" | "scrollTo" | "scroll" => Ok(JsWord::UNDEFINED),
                 "play" => vm.make_resolved_promise(JsWord::UNDEFINED),
                 "getBoundingClientRect" => {
+                    let (x, y, w, h) = vm.elem_layout_rect(d, eid as usize);
                     let r = vm.alloc_obj(None)?;
-                    let z = JsWord::from_int(0);
-                    for k in ["top", "left", "right", "bottom", "width", "height", "x", "y"] {
-                        vm.set_obj_prop_name(r, k, z)?;
+                    let right = x.saturating_add(w);
+                    let bottom = y.saturating_add(h);
+                    for (k, v) in [
+                        ("top", y),
+                        ("left", x),
+                        ("right", right),
+                        ("bottom", bottom),
+                        ("width", w),
+                        ("height", h),
+                        ("x", x),
+                        ("y", y),
+                    ] {
+                        vm.set_obj_prop_name(r, k, JsWord::from_int(v as i32))?;
                     }
                     Ok(r)
                 }
@@ -1861,14 +1884,21 @@ pub(crate) fn resolve_page_url(base: &str, raw: &str) -> String {
 }
 
 pub(crate) fn eval_reg_fetch(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, JsTrap> {
-    let url = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+    let url = match args.first().copied() {
+        Some(w) => vm.to_string_word(w, None)?,
+        None => String::new(),
+    };
     vm.egress_attempts.push(url.clone());
     let clean = check_egress_url(&url, &vm.policy.net)?;
     let body = vm.fixtures.get(&clean).cloned().unwrap_or_else(|| "OK".to_string());
     Ok(vm.alloc_str(body))
 }
 
-pub(crate) fn eval_reg_fetch_async(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, JsTrap> {
+pub(crate) fn eval_reg_fetch_async(
+    vm: &mut RegVm,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
     let has_init_sig = args
         .get(1)
         .and_then(|w| w.as_obj_id())
@@ -1883,11 +1913,13 @@ pub(crate) fn eval_reg_fetch_async(vm: &mut RegVm, args: &[JsWord]) -> Result<Js
         };
         return vm.make_rejected_promise(rej);
     }
-    let raw = args
-        .first()
-        .copied()
-        .and_then(|w| crate::reg_intrinsics::reg_webapi::extract_fetch_request_url(vm, w))
-        .unwrap_or_else(|| args.first().map(|&w| vm.format_word(w)).unwrap_or_default());
+    let raw = match args.first().copied() {
+        Some(w) => match crate::reg_intrinsics::reg_webapi::extract_fetch_request_url(vm, w, doc.as_deref_mut())? {
+            Some(u) => u,
+            None => vm.to_string_word(w, doc.as_deref_mut())?,
+        },
+        None => String::new(),
+    };
     let resolved = resolve_page_url(&vm.page_url, &raw);
     vm.egress_attempts.push(resolved.clone());
     if crate::zero_js_dom::url_has_path_smuggling(&raw) {
@@ -1922,6 +1954,7 @@ pub(crate) fn eval_reg_fetch_async(vm: &mut RegVm, args: &[JsWord]) -> Result<Js
             &clean,
             args.first().copied(),
             args.get(1).copied(),
+            doc,
         );
     } else {
         "OK".to_string()

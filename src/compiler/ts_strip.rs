@@ -71,6 +71,7 @@ fn strip_inner(
     let mut var_brace_depth: usize = 0;
     let mut brace_depth: usize = 0;
     let mut ternary_stack: Vec<(usize, usize)> = Vec::new();
+    let mut in_module_spec = false;
 
     if start == 0 && !stop_rbrace {
         if b.starts_with(b"\xef\xbb\xbf") {
@@ -113,7 +114,15 @@ fn strip_inner(
         }
         if c.is_ascii_whitespace() {
             out.push(char::from(c));
-            if c == b'\n' && brace_depth == var_brace_depth { in_var_decl = false; }
+            if c == b'\n' {
+                if brace_depth == var_brace_depth { in_var_decl = false; }
+                if in_module_spec
+                    && brace_depth == 0
+                    && matches!(prev_punct, b'"' | b'\'' | b'}')
+                {
+                    in_module_spec = false;
+                }
+            }
             i = i.saturating_add(1);
             continue;
         }
@@ -148,6 +157,12 @@ fn strip_inner(
                 prev_punct = b';';
                 continue;
             }
+            if word == "import"
+                && is_stmt_boundary(&prev_word, prev_punct)
+                && !matches!(next_non_ws(b, i), Some(b'.' | b'('))
+            {
+                in_module_spec = true;
+            }
             if word == "export"
                 && is_stmt_boundary(&prev_word, prev_punct)
                 && !matches!(
@@ -155,10 +170,22 @@ fn strip_inner(
                     Some(b':' | b'(' | b',' | b'}' | b')' | b']' | b'=' | b'.' | b';')
                 )
             {
-                if peek_word_after_ws(src, i) == Some("default") {
-                    i = advance_past_word(b, i, out);
+                let next_w = peek_word_after_ws(src, i);
+                let is_ts_export = match next_w {
+                    Some("interface") => true,
+                    Some("type") => {
+                        let after_type = advance_past_word(b, i, &mut String::new());
+                        matches!(next_non_ws(b, after_type), Some(b'{'))
+                            || is_ts_type_decl_after(src, after_type, false)
+                    }
+                    _ => false,
+                };
+                if is_ts_export {
+                    continue;
                 }
-                continue;
+                if matches!(next_non_ws(b, i), Some(b'{' | b'*')) {
+                    in_module_spec = true;
+                }
             }
             if matches!(word, "readonly" | "public" | "private" | "protected")
                 && is_member_modifier_pos(b, i, &prev_word, prev_punct)
@@ -173,6 +200,7 @@ fn strip_inner(
                 continue;
             }
             let is_as = word == "as"
+                && !in_module_spec
                 && prev_punct != b'.'
                 && !matches!(
                     prev_word.as_str(),
@@ -308,6 +336,9 @@ fn strip_inner(
             }
         } else if matches!(c, b'=' | b';') && brace_depth == var_brace_depth {
             in_var_decl = false;
+        }
+        if c == b';' && brace_depth == 0 {
+            in_module_spec = false;
         }
         out.push(char::from(c));
         prev_word.clear();

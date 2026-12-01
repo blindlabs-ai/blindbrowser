@@ -6,6 +6,7 @@ use crate::reg_intrinsics_std::{resolve_page_url, url_origin};
 use super::webapi_events::{alloc_web_obj, get_obj_str_prop};
 use super::webapi_fetch::ensure_global_arr_id;
 use super::webapi_headers_usp::init_usp_obj;
+use crate::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
@@ -226,13 +227,20 @@ pub fn serialize_search_params(entries: &[(String, String)]) -> String {
     parts.join("&")
 }
 
-pub(super) fn init_url_obj(vm: &mut RegVm, inst: JsWord, args: &[JsWord]) -> Result<JsWord, JsTrap> {
-    let raw = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-    let base = args
-        .get(1)
-        .copied()
-        .filter(|&w| !w.is_nullish())
-        .map(|w| vm.format_word(w));
+pub(super) fn init_url_obj(
+    vm: &mut RegVm,
+    inst: JsWord,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let raw = match args.first().copied() {
+        Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,
+        None => String::new(),
+    };
+    let base = match args.get(1).copied().filter(|&w| !w.is_nullish()) {
+        Some(w) => Some(vm.to_string_word(w, doc)?),
+        None => None,
+    };
     let parsed = parse_url_components(&raw, base.as_deref())?;
 
     let kind_w = vm.alloc_str("URL".to_string());

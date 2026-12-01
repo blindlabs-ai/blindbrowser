@@ -20,6 +20,17 @@ use crate::nanbox::JsWord;
 use crate::reg_vm::{RegVm, TimerEntry};
 use crate::zero_js_ast::JsTrap;
 
+pub(crate) fn webapi_singleton_method_name(vm: &RegVm, cid: u32, name: &str) -> Option<&'static str> {
+    let tag = vm.classes.get(cid as usize).map(|c| vm.syms.resolve(c.name))?;
+    match tag {
+        CLS_CUSTOM_ELEMENTS => crate::constants::webapi::METHODS_CUSTOM_ELEM_REG
+            .iter()
+            .find(|&&m| m == name)
+            .copied(),
+        _ => None,
+    }
+}
+
 pub(crate) fn get_class_singleton_prop(vm: &mut RegVm, cid: u32, name: &str) -> Option<JsWord> {
     let tag = vm.classes.get(cid as usize).map(|c| vm.syms.resolve(c.name).to_string())?;
     match tag.as_str() {

@@ -40,6 +40,7 @@ pub enum PaintCmd {
         src: String,
         alt: String,
         radius: u32,
+        alpha: u8,
     },
 }
 

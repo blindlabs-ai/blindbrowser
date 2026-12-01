@@ -43,7 +43,7 @@ pub enum AlignV2 { Start, Center, End, Stretch }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridTrack { Px(u32), Pct(u32), Fr(u32) }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StyleV2 {
     pub display: DisplayV2,
     pub inline_flex: bool,
@@ -57,8 +57,9 @@ pub struct StyleV2 {
     pub flex_dir: FlexDirV2,
     pub flex_wrap: bool,
     pub flex_grow: u32,
-    pub flex_shrink: u32,
+    pub flex_shrink: f32,
     pub flex_basis: Option<u32>,
+    pub flex_basis_pct: Option<f32>,
     pub justify: JustifyV2,
     pub align: AlignV2,
     pub row_gap: u32,
@@ -71,10 +72,13 @@ pub struct StyleV2 {
     pub margin_right_auto: bool,
     pub padding: [u32; 4],
     pub width: Option<u32>,
+    pub width_pct: Option<f32>,
     pub fit_content: bool,
     pub height: Option<u32>,
     pub max_width: Option<u32>,
+    pub max_width_pct: Option<f32>,
     pub min_width: Option<u32>,
+    pub min_width_pct: Option<f32>,
     pub min_height: Option<u32>,
     pub aspect_ratio: Option<(u32, u32)>,
     pub overflow_hidden: bool,
@@ -99,6 +103,8 @@ pub struct StyleV2 {
     pub text_align: TextAlign,
     pub preserve_newlines: bool,
     pub nowrap: bool,
+    pub opacity: f32,
+    pub visibility_hidden: bool,
     pub custom_vars: Arc<BTreeMap<String, String>>,
 }
 
@@ -107,18 +113,21 @@ impl Default for StyleV2 {
         Self {
             display: DisplayV2::Block, inline_flex: false, position: PositionV2::Static,
             top: None, left: None, right: None, bottom: None, z_index: 0, z_index_auto: true,
-            flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0, flex_shrink: 1,
-            flex_basis: None, justify: JustifyV2::Start, align: AlignV2::Stretch,
-            row_gap: 0, col_gap: 0, grid_cols: Vec::new(), grid_col_span: 1,
-            margin: [0; 4], margin_auto_x: false, margin_left_auto: false, margin_right_auto: false,
-            padding: [0; 4], width: None, fit_content: false, height: None, max_width: None,
-            min_width: None, min_height: None, aspect_ratio: None, overflow_hidden: false,
-            text_ellipsis: false, transform_tx: 0, transform_ty: 0, transform_tx_pct: 0,
-            transform_ty_pct: 0, has_transform: false, background: ColorRgba::TRANSPARENT,
-            bg_clip_text: false, color: ColorRgba::BLACK, border_color: None, border_radius: 0,
-            font_size: 16, line_height: 22, line_height_mult: None, font_bold: false,
-            font_mono: false, has_important_color: false, has_important_bg: false,
+            flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0, flex_shrink: 1.0,
+            flex_basis: None, flex_basis_pct: None, justify: JustifyV2::Start,
+            align: AlignV2::Stretch, row_gap: 0, col_gap: 0, grid_cols: Vec::new(),
+            grid_col_span: 1, margin: [0; 4], margin_auto_x: false, margin_left_auto: false,
+            margin_right_auto: false, padding: [0; 4], width: None, width_pct: None,
+            fit_content: false, height: None, max_width: None, max_width_pct: None,
+            min_width: None, min_width_pct: None, min_height: None, aspect_ratio: None,
+            overflow_hidden: false, text_ellipsis: false, transform_tx: 0, transform_ty: 0,
+            transform_tx_pct: 0, transform_ty_pct: 0, has_transform: false,
+            background: ColorRgba::TRANSPARENT, bg_clip_text: false, color: ColorRgba::BLACK,
+            border_color: None, border_radius: 0, font_size: 16, line_height: 22,
+            line_height_mult: None, font_bold: false, font_mono: false,
+            has_important_color: false, has_important_bg: false,
             text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
+            opacity: 1.0, visibility_hidden: false,
             custom_vars: empty_custom_vars(),
         }
     }
@@ -389,7 +398,9 @@ pub(crate) fn compute_style_v2_full_indexed(
             } else {
                 Cow::Borrowed(d.val.as_str())
             };
-            apply_decl_v2(&mut st, &d.prop, &val, pw, ph, parent.font_size, env);
+            apply_decl_v2(
+                &mut st, &d.prop, &val, pw, ph, parent.font_size, parent.visibility_hidden, env,
+            );
         }
     }
     for d in &ordered {
@@ -406,7 +417,9 @@ pub(crate) fn compute_style_v2_full_indexed(
             } else {
                 Cow::Borrowed(d.val.as_str())
             };
-            apply_decl_v2(&mut st, &d.prop, &val, pw, ph, parent.font_size, env);
+            apply_decl_v2(
+                &mut st, &d.prop, &val, pw, ph, parent.font_size, parent.visibility_hidden, env,
+            );
         }
     }
     if doc.is_in_inert_template(id) || (st.width == Some(1) && st.height == Some(1)) {
@@ -420,6 +433,7 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
         color: p.color, font_size: p.font_size, line_height: p.line_height,
         line_height_mult: p.line_height_mult, font_bold: p.font_bold, font_mono: p.font_mono,
         text_align: p.text_align, preserve_newlines: p.preserve_newlines, nowrap: p.nowrap,
+        visibility_hidden: p.visibility_hidden,
         custom_vars: Arc::clone(&p.custom_vars),
         ..StyleV2::default()
     };

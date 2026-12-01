@@ -489,17 +489,7 @@ impl RegVm {
                 }
                 NativeFn::ProxyCtor => self.alloc_proxy_obj(&eff_args),
                 NativeFn::StringCtor => {
-                    let s = match eff_args.first().copied() {
-                        Some(w) => {
-                            let pw = self.try_symbol_to_primitive(w, "string", doc.as_deref_mut())?.unwrap_or(w);
-                            if let Some(d) = pw.as_str_id().and_then(|sid| self.sym_descs.get(&sid)) {
-                                format!("Symbol({})", d.as_deref().unwrap_or(""))
-                            } else {
-                                self.format_word(pw)
-                            }
-                        }
-                        None => String::new(),
-                    };
+                    let s = self.eval_string_ctor_arg(&eff_args, false, doc)?;
                     let sw = self.alloc_str(s);
                     self.init_prim_wrapper(inst, sw)
                 }
@@ -851,17 +841,21 @@ impl RegVm {
         (pat, flg)
     }
 
-    fn coerce_string_ctor_arg(&self, args: &[JsWord]) -> String {
-        match args.first().copied() {
-            Some(w) => {
-                if let Some(d) = w.as_str_id().and_then(|sid| self.sym_descs.get(&sid)) {
-                    format!("Symbol({})", d.as_deref().unwrap_or(""))
-                } else {
-                    self.format_word(w)
-                }
+    fn eval_string_ctor_arg(
+        &mut self,
+        args: &[JsWord],
+        allow_symbol: bool,
+        doc: Option<&mut Document>,
+    ) -> Result<String, JsTrap> {
+        let Some(w) = args.first().copied() else {
+            return Ok(String::new());
+        };
+        if allow_symbol {
+            if let Some(d) = w.as_str_id().and_then(|sid| self.sym_descs.get(&sid)) {
+                return Ok(format!("Symbol({})", d.as_deref().unwrap_or("")));
             }
-            None => String::new(),
         }
+        self.to_string_word(w, doc)
     }
 
     fn alloc_proxy_obj(&mut self, args: &[JsWord]) -> Result<JsWord, JsTrap> {
@@ -1072,6 +1066,16 @@ impl RegVm {
         callee: JsWord,
         this_val: JsWord,
         args: &[JsWord],
+        doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        self.call_word_inner(callee, this_val, args, doc)
+    }
+
+    fn call_word_inner(
+        &mut self,
+        callee: JsWord,
+        this_val: JsWord,
+        args: &[JsWord],
         mut doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
         if let Some(fid) = callee.as_func_id() {
@@ -1124,17 +1128,7 @@ impl RegVm {
                     self.alloc_regexp(&pat, &flg)
                 }
                 NativeFn::StringCtor => {
-                    let s = match args.first().copied() {
-                        Some(w) => {
-                            let pw = self.try_symbol_to_primitive(w, "string", doc.as_deref_mut())?.unwrap_or(w);
-                            if let Some(d) = pw.as_str_id().and_then(|sid| self.sym_descs.get(&sid)) {
-                                format!("Symbol({})", d.as_deref().unwrap_or(""))
-                            } else {
-                                self.format_word(pw)
-                            }
-                        }
-                        None => String::new(),
-                    };
+                    let s = self.eval_string_ctor_arg(args, true, doc)?;
                     Ok(self.alloc_str(s))
                 }
                 NativeFn::NumberCtor => {
@@ -1249,7 +1243,7 @@ impl RegVm {
         if let Some(host) = callee.as_host() {
             return match host {
                 HostBuiltin::BlindFetch => crate::reg_intrinsics_std::eval_reg_fetch(self, args),
-                HostBuiltin::Fetch => crate::reg_intrinsics_std::eval_reg_fetch_async(self, args),
+                HostBuiltin::Fetch => crate::reg_intrinsics_std::eval_reg_fetch_async(self, args, doc),
                 HostBuiltin::SetTimeout => {
                     let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
                     if cb.as_str_id().is_some() {
@@ -2090,14 +2084,19 @@ impl RegVm {
         args: &[JsWord],
         mut doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
-        let prop_name = self.syms.resolve(sym).to_string();
-        self.check_prop_read_guard(recv, &prop_name)?;
+        if sym == self.sym_dunder_proto && !self.is_allowed_dunder_proto_read(recv) {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        if sym == self.sym_constructor && recv.as_host() == Some(HostBuiltin::Window) {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
         if let Some(oid) = recv.as_obj_id() {
             if !self.proxy_targets.is_empty() && self.proxy_targets.contains_key(&oid) {
+                let prop_name = self.syms.resolve(sym).to_string();
                 let f = self.proxy_get_prop_depth(oid, &prop_name, recv, doc.as_deref_mut(), 0)?;
                 return self.call_word(f, recv, args, doc);
             }
-            if prop_name == "next"
+            if sym == self.sym_next
                 && self.get_obj_prop_by_name(oid, KEY_ITER_DONE) == Some(JsWord::TRUE)
             {
                 let res = self.alloc_obj(None)?;
@@ -2105,7 +2104,7 @@ impl RegVm {
                 self.set_obj_prop_name(res, "done", JsWord::TRUE)?;
                 return Ok(res);
             }
-            if !self.accessors.is_empty() {
+            if self.accessor_syms.contains(&sym.0) {
                 if let Some(f) = self.try_get_accessor_prop(recv, oid, sym, doc.as_deref_mut())? {
                     return self.call_word(f, recv, args, doc);
                 }
@@ -2123,11 +2122,13 @@ impl RegVm {
                     return self.exec_class_frame(pid, recv, args, doc);
                 }
                 if o.sealed_proto {
+                    let prop_name = self.syms.resolve(sym).to_string();
                     if let Some(f) = self.get_builtin_proto_method_mut(oid, &prop_name)? {
                         return self.call_word(f, recv, args, doc);
                     }
                 }
             }
+            let prop_name = self.syms.resolve(sym).to_string();
             let gsym = self.syms.get(&format!("{PREFIX_GET}{prop_name}"));
             if let Some(gs) = gsym {
                 if let Some(pid) = self
@@ -2145,7 +2146,7 @@ impl RegVm {
                     let f = self.proxy_get_prop_depth(poid, &prop_name, recv, doc.as_deref_mut(), 0)?;
                     return self.call_word(f, recv, args, doc);
                 }
-                if !self.accessors.is_empty() {
+                if self.accessor_syms.contains(&sym.0) {
                     if let Some(f) = self.try_get_accessor_prop(recv, poid, sym, doc.as_deref_mut())? {
                         return self.call_word(f, recv, args, doc);
                     }
@@ -2181,7 +2182,7 @@ impl RegVm {
             }
         } else if recv.as_class_id().is_none() {
             if let Some(poid) = self.get_callable_props_oid(recv) {
-                if !self.accessors.is_empty() {
+                if self.accessor_syms.contains(&sym.0) {
                     if let Some(f) = self.try_get_accessor_prop(recv, poid, sym, doc.as_deref_mut())? {
                         return self.call_word(f, recv, args, doc);
                     }
@@ -2505,7 +2506,7 @@ impl RegVm {
                     self.alloc_regexp(&pat, &flg)
                 }
                 NativeFn::StringCtor => {
-                    let s = self.coerce_string_ctor_arg(args);
+                    let s = self.eval_string_ctor_arg(args, false, doc)?;
                     Ok(self.alloc_str(s))
                 }
                 NativeFn::NumberCtor => {

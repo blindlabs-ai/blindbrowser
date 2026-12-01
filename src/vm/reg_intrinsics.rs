@@ -1170,7 +1170,7 @@ pub(crate) fn copy_own_enumerable(vm: &mut RegVm, dst: JsWord, src: JsWord) -> R
         return Ok(());
     }
     if let Some(sid) = src.as_obj_id().or_else(|| vm.get_callable_props_oid(src)) {
-        for (k, v) in read_obj_enumerable_pairs(vm, src, sid)? {
+        for (k, v) in read_obj_enumerable_pairs_inner(vm, src, sid, true)? {
             vm.set_obj_prop_name(dst, &k, v)?;
         }
     }
@@ -1182,6 +1182,15 @@ pub(crate) fn read_obj_enumerable_pairs(
     target: JsWord,
     oid: u32,
 ) -> Result<Vec<(String, JsWord)>, JsTrap> {
+    read_obj_enumerable_pairs_inner(vm, target, oid, false)
+}
+
+fn read_obj_enumerable_pairs_inner(
+    vm: &mut RegVm,
+    target: JsWord,
+    oid: u32,
+    include_symbols: bool,
+) -> Result<Vec<(String, JsWord)>, JsTrap> {
     let (syms, slots) = vm
         .objects
         .get(oid as usize)
@@ -1190,9 +1199,9 @@ pub(crate) fn read_obj_enumerable_pairs(
     let mut out = Vec::with_capacity(syms.len());
     for (s, v) in syms.into_iter().zip(slots) {
         let k = vm.syms.resolve(s).to_string();
+        let is_sym = k.starts_with(PREFIX_SYM) || k.starts_with(PREFIX_SYM_FOR);
         if !k.starts_with(SENTINEL_CHAR)
-            && !k.starts_with(PREFIX_SYM)
-            && !k.starts_with(PREFIX_SYM_FOR)
+            && (include_symbols || !is_sym)
             && vm.is_prop_enumerable(oid, s)
         {
             let val = if !vm.accessors.is_empty() && vm.get_accessor(oid, s).is_some() {

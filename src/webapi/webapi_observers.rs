@@ -333,6 +333,12 @@ pub(crate) fn evaluate_viewport_observers(
     viewport_w: f32,
     viewport_h: f32,
 ) -> Result<(usize, usize), JsTrap> {
+    vm.viewport_w = (viewport_w as u32).max(1);
+    vm.viewport_h = (viewport_h as u32).max(1);
+    vm.layout_bounds.clear();
+    for r in &layout.hit_regions {
+        vm.layout_bounds.entry(r.node_id as u32).or_insert((r.x, r.y, r.w, r.h));
+    }
     let mut int_total: usize = 0;
     let mut res_total: usize = 0;
     let ios = vm

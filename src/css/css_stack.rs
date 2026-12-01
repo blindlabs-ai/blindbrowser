@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::css_cascade::{parse_stylesheet_v2, CssRuleV2, MediaEnv, PositionV2, StyleV2};
-use crate::css_layout::{rect_intersect, HitRegion, PaintCmd, RectU32};
+use crate::css_layout::{rect_intersect, ColorRgba, HitRegion, PaintCmd, RectU32};
 use crate::css_text::{clip_text_to_width, text_width_px, truncate_text_ellipsis};
 use crate::html_dom::{
     dom_shadow::is_connected_to_document, shadow_root_ancestor, Document, DomNodeRole, NodeId,
@@ -19,11 +19,29 @@ pub(crate) struct FrameCtx {
     pub(crate) flow_cb: Option<RectU32>,
     pub(crate) ellipsis: bool,
     pub(crate) depth: usize,
+    pub(crate) eff_opacity: f32,
+    pub(crate) tx: i32,
+    pub(crate) ty: i32,
+    pub(crate) fixed_cb: Option<RectU32>,
+    pub(crate) fixed_tx: i32,
+    pub(crate) fixed_ty: i32,
 }
 
 impl FrameCtx {
     pub(crate) fn root() -> Self {
-        Self { stack: Vec::new(), clip: None, flow_cb: None, ellipsis: false, depth: 0 }
+        Self {
+            stack: Vec::new(),
+            clip: None,
+            flow_cb: None,
+            ellipsis: false,
+            depth: 0,
+            eff_opacity: 1.0,
+            tx: 0,
+            ty: 0,
+            fixed_cb: None,
+            fixed_tx: 0,
+            fixed_ty: 0,
+        }
     }
 
     pub(crate) fn next_depth(&self) -> Self {
@@ -33,6 +51,12 @@ impl FrameCtx {
             flow_cb: self.flow_cb,
             ellipsis: self.ellipsis,
             depth: self.depth.saturating_add(1),
+            eff_opacity: self.eff_opacity,
+            tx: self.tx,
+            ty: self.ty,
+            fixed_cb: self.fixed_cb,
+            fixed_tx: self.fixed_tx,
+            fixed_ty: self.fixed_ty,
         }
     }
 }
@@ -41,6 +65,7 @@ pub(crate) fn establishes_stacking_context(st: &StyleV2) -> bool {
     !st.z_index_auto
         || matches!(st.position, PositionV2::Fixed | PositionV2::Sticky)
         || st.has_transform
+        || st.opacity < 1.0
 }
 
 pub(crate) fn is_shadow_boundary(doc: &Document, id: NodeId) -> bool {
@@ -259,8 +284,9 @@ pub(crate) fn clip_paint_cmd(cmd: PaintCmd, clip: RectU32, ellipsis: bool) -> Op
         PaintCmd::StrokeRect { rect, color, radius } => {
             rect_intersect(rect, clip).map(|r| PaintCmd::StrokeRect { rect: r, color, radius })
         }
-        PaintCmd::DrawImage { rect, src, alt, radius } => {
-            rect_intersect(rect, clip).map(|r| PaintCmd::DrawImage { rect: r, src, alt, radius })
+        PaintCmd::DrawImage { rect, src, alt, radius, alpha } => {
+            rect_intersect(rect, clip)
+                .map(|r| PaintCmd::DrawImage { rect: r, src, alt, radius, alpha })
         }
         PaintCmd::TextRun { x, y, text, color, font_size, bold } => {
             let clip_r = clip.x.saturating_add(clip.w);
@@ -353,22 +379,95 @@ pub(crate) fn resolve_sticky_pos(
     (sx, sy)
 }
 
-pub(crate) fn add_i32_u32(base: u32, delta: i32) -> u32 {
-    if delta >= 0 {
-        base.saturating_add(delta as u32)
+pub(crate) fn split_signed_u32(base: u32, delta: i32) -> (u32, i32) {
+    let sum = i64::from(base).saturating_add(i64::from(delta));
+    if sum < 0 {
+        let neg = if sum < i64::from(i32::MIN) { i32::MIN } else { sum as i32 };
+        (0, neg)
     } else {
-        base.saturating_sub(delta.unsigned_abs())
+        let pos = if sum > i64::from(u32::MAX) { u32::MAX } else { sum as u32 };
+        (pos, 0)
     }
 }
 
-pub(crate) fn apply_transform_offset(bx: u32, by: u32, bw: u32, bh: u32, st: &StyleV2) -> (u32, u32) {
+pub(crate) fn compute_transform_delta(bw: u32, bh: u32, st: &StyleV2) -> (i32, i32) {
     if !st.has_transform {
-        return (bx, by);
+        return (0, 0);
     }
     let px_x = ((i64::from(bw).saturating_mul(i64::from(st.transform_tx_pct))) / 10000) as i32;
     let px_y = ((i64::from(bh).saturating_mul(i64::from(st.transform_ty_pct))) / 10000) as i32;
-    (
-        add_i32_u32(bx, st.transform_tx.saturating_add(px_x)),
-        add_i32_u32(by, st.transform_ty.saturating_add(px_y)),
-    )
+    (st.transform_tx.saturating_add(px_x), st.transform_ty.saturating_add(px_y))
+}
+
+pub(crate) fn is_offscreen_neg(sx: i32, sy: i32, w: u32, h: u32) -> bool {
+    let x_off = sx < 0 && sx.saturating_add(i32::try_from(w).unwrap_or(i32::MAX)) <= 0;
+    let y_off = sy < 0 && sy.saturating_add(i32::try_from(h).unwrap_or(i32::MAX)) <= 0;
+    x_off || y_off
+}
+
+pub(crate) fn clip_signed_rect_to_u32(sx: i32, sy: i32, w: u32, h: u32) -> Option<RectU32> {
+    if is_offscreen_neg(sx, sy, w, h) {
+        return None;
+    }
+    let (rx, rw) = if sx < 0 {
+        (0u32, w.saturating_sub(sx.unsigned_abs()))
+    } else {
+        (sx as u32, w)
+    };
+    let (ry, rh) = if sy < 0 {
+        (0u32, h.saturating_sub(sy.unsigned_abs()))
+    } else {
+        (sy as u32, h)
+    };
+    Some(RectU32 { x: rx, y: ry, w: rw, h: rh })
+}
+
+pub(crate) fn scale_color_opacity(c: ColorRgba, eff_opacity: f32) -> Option<ColorRgba> {
+    if c.a == 0 || eff_opacity <= 0.001 {
+        return None;
+    }
+    if eff_opacity >= 0.999 {
+        return Some(c);
+    }
+    let scaled = ((c.a as f32) * eff_opacity).round();
+    if scaled <= 0.0 {
+        return None;
+    }
+    let a = if scaled >= 255.0 { 255u8 } else { scaled as u8 };
+    Some(ColorRgba { r: c.r, g: c.g, b: c.b, a })
+}
+
+pub(crate) fn apply_opacity_to_cmd(cmd: PaintCmd, eff_opacity: f32) -> Option<PaintCmd> {
+    if eff_opacity <= 0.001 {
+        return None;
+    }
+    if eff_opacity >= 0.999 {
+        return Some(cmd);
+    }
+    match cmd {
+        PaintCmd::FillRect { rect, color, radius } => {
+            scale_color_opacity(color, eff_opacity)
+                .map(|c| PaintCmd::FillRect { rect, color: c, radius })
+        }
+        PaintCmd::StrokeRect { rect, color, radius } => {
+            scale_color_opacity(color, eff_opacity)
+                .map(|c| PaintCmd::StrokeRect { rect, color: c, radius })
+        }
+        PaintCmd::TextRun { x, y, text, color, font_size, bold } => {
+            scale_color_opacity(color, eff_opacity)
+                .map(|c| PaintCmd::TextRun { x, y, text, color: c, font_size, bold })
+        }
+        PaintCmd::DrawImage { rect, src, alt, radius, alpha } => {
+            if alpha == 0 {
+                return None;
+            }
+            let op_u16 = (eff_opacity * 255.0).round() as u16;
+            let scaled_a = ((u16::from(alpha) * op_u16 + 127) / 255) as u8;
+            if scaled_a == 0 {
+                None
+            } else {
+                Some(PaintCmd::DrawImage { rect, src, alt, radius, alpha: scaled_a })
+            }
+        }
+    }
 }

@@ -29,6 +29,32 @@ impl RegVm {
             && w.as_str_id().is_none()
     }
 
+    fn has_custom_accessor(&self, oid: u32, name: &str) -> bool {
+        if self.accessors.is_empty() {
+            return false;
+        }
+        let Some(sym) = self.syms.get(name) else {
+            return false;
+        };
+        let mut cur = Some(oid);
+        let mut hops = 0u8;
+        while let Some(id) = cur {
+            if hops >= 16 {
+                break;
+            }
+            hops = hops.saturating_add(1);
+            let Some(o) = self.objects.get(id as usize) else { break };
+            if o.sealed_proto {
+                return false;
+            }
+            if self.accessors.contains_key(&(id, sym.0)) {
+                return true;
+            }
+            cur = o.proto;
+        }
+        false
+    }
+
     fn find_custom_obj_method(&self, oid: u32, name: &str) -> Option<JsWord> {
         let sym = self.syms.get(name)?;
         let mut cur = Some(oid);
@@ -44,6 +70,72 @@ impl RegVm {
             cur = o.proto;
         }
         None
+    }
+
+    pub(crate) fn to_string_word(
+        &mut self,
+        w: JsWord,
+        doc: Option<&mut Document>,
+    ) -> Result<String, JsTrap> {
+        self.to_string_word_depth(w, doc, 0)
+    }
+
+    fn to_string_word_depth(
+        &mut self,
+        w: JsWord,
+        mut doc: Option<&mut Document>,
+        depth: u8,
+    ) -> Result<String, JsTrap> {
+        if depth >= 8 {
+            return Err(JsTrap::TypeError(
+                "Cannot convert object to primitive value".to_string(),
+            ));
+        }
+        if let Some(sid) = w.as_str_id() {
+            if self.sym_descs.contains_key(&sid) {
+                return Err(JsTrap::TypeError(
+                    "Cannot convert a Symbol value to a string".to_string(),
+                ));
+            }
+            return Ok(self.strings.get(sid as usize).cloned().unwrap_or_default());
+        }
+        if !Self::is_non_prim(w) {
+            return Ok(self.format_word(w));
+        }
+        if w.as_host() == Some(HostBuiltin::Location) {
+            return Ok(self.page_url.clone());
+        }
+        if let Some(prim) = self.try_symbol_to_primitive(w, "string", doc.as_deref_mut())? {
+            return self.to_string_word_depth(prim, doc, depth.saturating_add(1));
+        }
+        if let Some(oid) = w.as_obj_id() {
+            if !self.proxy_targets.contains_key(&oid)
+                && !self.has_custom_accessor(oid, "toString")
+                && !self.has_custom_accessor(oid, "valueOf")
+                && self.find_custom_obj_method(oid, "toString").is_none()
+                && self.find_custom_obj_method(oid, "valueOf").is_none()
+            {
+                if let Some(fast) = crate::reg_intrinsics::reg_webapi::format_webapi_obj(self, oid) {
+                    return Ok(fast);
+                }
+            }
+        }
+        for method in ["toString", "valueOf"] {
+            let fn_w = self.get_prop_by_name_val(w, method, doc.as_deref_mut())?;
+            if self.is_callable_word(fn_w) {
+                let res = self.call_word(fn_w, w, &[], doc.as_deref_mut())?;
+                if !Self::is_non_prim(res) {
+                    return self.to_string_word_depth(res, doc, depth.saturating_add(1));
+                }
+            }
+        }
+        if let Some(eid) = w.as_elem_id() {
+            let iface = self.elem_webidl_iface_name(eid, doc.as_deref());
+            return Ok(format!("[object {iface}]"));
+        }
+        Err(JsTrap::TypeError(
+            "Cannot convert object to primitive value".to_string(),
+        ))
     }
 
     pub(crate) fn try_symbol_to_primitive(
@@ -87,6 +179,16 @@ impl RegVm {
                 let s = self.call_word_or_to_string(w, doc)?;
                 return Ok(s);
             }
+            if !self.proxy_targets.contains_key(&oid)
+                && !self.has_custom_accessor(oid, "toString")
+                && !self.has_custom_accessor(oid, "valueOf")
+                && self.find_custom_obj_method(oid, "toString").is_none()
+                && self.find_custom_obj_method(oid, "valueOf").is_none()
+            {
+                if let Some(fast) = crate::reg_intrinsics::reg_webapi::format_webapi_obj(self, oid) {
+                    return Ok(self.alloc_str(fast));
+                }
+            }
             if let Some(f) = self.find_custom_obj_method(oid, "valueOf") {
                 if self.is_callable_word(f) {
                     let res = self.call_word(f, w, &[], doc.as_deref_mut())?;
@@ -97,11 +199,15 @@ impl RegVm {
             }
             if let Some(f) = self.find_custom_obj_method(oid, "toString") {
                 if self.is_callable_word(f) {
-                    let res = self.call_word(f, w, &[], doc)?;
+                    let res = self.call_word(f, w, &[], doc.as_deref_mut())?;
                     if !Self::is_non_prim(res) {
                         return Ok(res);
                     }
                 }
+            }
+            if self.has_custom_accessor(oid, "valueOf") || self.has_custom_accessor(oid, "toString") {
+                let s = self.to_string_word(w, doc)?;
+                return Ok(self.alloc_str(s));
             }
         }
         Ok(self.alloc_str(self.format_word(w)))
@@ -514,28 +620,47 @@ impl RegVm {
                 }
             }
             RegOp::Call => {
-                let mut args = Vec::with_capacity(c);
-                for i in 1..=c { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
                 if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
-                let out = self.call_word(rb, JsWord::UNDEFINED, &args, doc)?;
+                let out = if c == 0 {
+                    self.call_word(rb, JsWord::UNDEFINED, &[], doc)?
+                } else if b.saturating_add(c) < fx.regs.len() {
+                    self.call_word(rb, JsWord::UNDEFINED, &fx.regs[b + 1..b + 1 + c], doc)?
+                } else {
+                    let mut args = Vec::with_capacity(c);
+                    for i in 1..=c { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
+                    self.call_word(rb, JsWord::UNDEFINED, &args, doc)?
+                };
                 if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
                 set_r(fx.regs, a, out);
             }
             RegOp::CallMethod => {
                 let site = fx.code.call_sites.get(c).copied().ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
                 if site.optional && rb.is_nullish() { set_r(fx.regs, a, JsWord::UNDEFINED); return Ok(()); }
-                let mut args = Vec::with_capacity(usize::from(site.argc));
-                for i in 1..=usize::from(site.argc) { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
+                let argc = usize::from(site.argc);
                 if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
-                let out = self.call_method_sym(rb, site.sym, &args, doc).map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
+                let out = if argc == 0 {
+                    self.call_method_sym(rb, site.sym, &[], doc)
+                } else if b.saturating_add(argc) < fx.regs.len() {
+                    self.call_method_sym(rb, site.sym, &fx.regs[b + 1..b + 1 + argc], doc)
+                } else {
+                    let mut args = Vec::with_capacity(argc);
+                    for i in 1..=argc { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
+                    self.call_method_sym(rb, site.sym, &args, doc)
+                }.map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
                 if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
                 set_r(fx.regs, a, out);
             }
             RegOp::NewCall => {
-                let mut args = Vec::with_capacity(c);
-                for i in 1..=c { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
                 if !fx.open_upvals.is_empty() { self.flush_open_upvals(fx.regs, fx.open_upvals); }
-                let out = self.new_call(rb, &args, doc).map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
+                let out = if c == 0 {
+                    self.new_call(rb, &[], doc)
+                } else if b.saturating_add(c) < fx.regs.len() {
+                    self.new_call(rb, &fx.regs[b + 1..b + 1 + c], doc)
+                } else {
+                    let mut args = Vec::with_capacity(c);
+                    for i in 1..=c { args.push(fx.regs.get(b.saturating_add(i)).copied().unwrap_or(JsWord::UNDEFINED)); }
+                    self.new_call(rb, &args, doc)
+                }.map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
                 if !fx.open_upvals.is_empty() { self.reload_open_upvals(fx.regs, fx.open_upvals); }
                 set_r(fx.regs, a, out);
             }
@@ -590,7 +715,7 @@ impl RegVm {
                 } else { rb };
                 set_r(fx.regs, a, val);
             }
-            RegOp::ToStr => { let s = self.format_word(rb); let w = self.alloc_str(s); set_r(fx.regs, a, w); }
+            RegOp::ToStr => { let s = self.to_string_word(rb, doc)?; let w = self.alloc_str(s); set_r(fx.regs, a, w); }
             RegOp::Concat => {
                 let w = self.concat_words(rb, rc);
                 set_r(fx.regs, a, w);
@@ -783,6 +908,48 @@ impl RegVm {
                     }
                 }
                 *fx.open_upvals = kept;
+            }
+            RegOp::LoadModuleNs => {
+                let spec_w = fx.code.consts.get(inst.bx()).copied().unwrap_or(JsWord::UNDEFINED);
+                let spec = self.format_word(spec_w);
+                let ns = if let Some(&w) = self.module_namespaces.get(&spec) {
+                    w
+                } else if self.current_module_ns.is_some() {
+                    return Err(JsTrap::RuntimeError(format!("ReferenceError: Cannot find module '{spec}'")));
+                } else {
+                    JsWord::UNDEFINED
+                };
+                set_r(fx.regs, a, ns);
+            }
+            RegOp::ExportProp => {
+                if let Some(oid) = self.current_module_ns.and_then(|w| w.as_obj_id()) {
+                    let sym = fx.code.syms.get(inst.bx()).copied().unwrap_or(SymId(0));
+                    let val = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
+                    self.set_obj_slot_sym(oid, sym, val)?;
+                }
+            }
+            RegOp::ExportStar => {
+                if let Some(dst_oid) = self.current_module_ns.and_then(|w| w.as_obj_id()) {
+                    let src_w = fx.regs.get(a).copied().unwrap_or(JsWord::UNDEFINED);
+                    if let Some(src_oid) = src_w.as_obj_id() {
+                        let pairs = self
+                            .objects
+                            .get(src_oid as usize)
+                            .map(|o| {
+                                self.shapes
+                                    .prop_syms(o.shape)
+                                    .iter()
+                                    .copied()
+                                    .zip(o.slots.iter().copied())
+                                    .filter(|&(sym, _)| self.syms.resolve(sym) != "default")
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        for (sym, val) in pairs {
+                            self.set_obj_slot_sym(dst_oid, sym, val)?;
+                        }
+                    }
+                }
             }
             RegOp::ForLoopRange | RegOp::Return => {}
         }

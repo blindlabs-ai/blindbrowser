@@ -98,10 +98,13 @@ pub enum RegOp {
     CloseUpval = 88,
     SuperCallSpread = 89,
     SuperMethodSpread = 90,
+    LoadModuleNs = 91,
+    ExportProp = 92,
+    ExportStar = 93,
 }
 
 impl RegOp {
-    const LUT: [Self; 91] = [
+    const LUT: [Self; 94] = [
         Self::LoadConst, Self::LoadInt, Self::LoadSpec, Self::Move,
         Self::LoadGlobal, Self::StoreGlobal, Self::LoadUpval, Self::StoreUpval,
         Self::Add, Self::AddInt, Self::AddNum, Self::Sub,
@@ -125,6 +128,7 @@ impl RegOp {
         Self::IterVal, Self::NewTarget, Self::ObjectSpread, Self::ArraySpread,
         Self::CallSpread, Self::CallMethodSpread, Self::NewCallSpread, Self::DefineClassMethod,
         Self::CloseUpval, Self::SuperCallSpread, Self::SuperMethodSpread,
+        Self::LoadModuleNs, Self::ExportProp, Self::ExportStar,
     ];
 
     #[inline]
@@ -218,6 +222,7 @@ pub struct RegProtoCode {
     pub call_sites: Vec<CallSite>,
     pub upvals: Vec<UpvalDesc>,
     pub param_count: u8,
+    pub reg_count: u16,
     pub is_async: bool,
     pub is_strict: bool,
     pub owner_class: Option<u32>,
@@ -232,6 +237,7 @@ impl RegProtoCode {
             call_sites: Vec::new(),
             upvals: Vec::new(),
             param_count,
+            reg_count: u16::from(param_count).saturating_add(1),
             is_async,
             is_strict,
             owner_class,

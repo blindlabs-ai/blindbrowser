@@ -19,7 +19,9 @@ pub(crate) use super::webapi_cssom::{
 };
 pub(crate) use super::webapi_custom_elements::flush_ce_reactions;
 pub(super) use super::webapi_custom_elements::is_callable_word;
-pub(crate) use super::webapi_dispatch::{dispatch_sys_call_pub, get_class_singleton_prop};
+pub(crate) use super::webapi_dispatch::{
+    dispatch_sys_call_pub, get_class_singleton_prop, webapi_singleton_method_name,
+};
 pub(crate) use super::webapi_doc::{
     collect_elements_by_name, make_created_event, make_or_get_current_script_stub,
     make_or_get_dom_implementation,

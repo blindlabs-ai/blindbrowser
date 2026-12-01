@@ -97,7 +97,18 @@ pub(crate) fn body_may_capture(root: &[RStmt]) -> bool {
                 }
                 RStmt::Labeled { stmt, .. } => work.push(std::slice::from_ref(stmt.as_ref())),
                 RStmt::Block(inner) | RStmt::Seq(inner) => work.push(inner),
-                RStmt::Return(None) | RStmt::Break(_) | RStmt::Continue(_) => {}
+                RStmt::ExportDecl { stmt, default_expr, .. } => {
+                    if let Some(e) = default_expr {
+                        if expr_may_capture(e) { return true; }
+                    }
+                    if let Some(inner) = stmt {
+                        work.push(std::slice::from_ref(inner.as_ref()));
+                    }
+                }
+                RStmt::ImportDecl { .. }
+                | RStmt::Return(None)
+                | RStmt::Break(_)
+                | RStmt::Continue(_) => {}
             }
         }
     }

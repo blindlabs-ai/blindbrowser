@@ -1,8 +1,8 @@
 //! Statement parser for ZeroJS/ZeroTS V2 (classes, for..of, for..in, switch, try/catch, modules).
 
 use crate::reg_ast::{
-    ClassField, ClassMethod, ClassMethodKind, PatKey, Pattern, RBinOp, RExpr, RParser, RStmt,
-    RTarget, RUnOp, RichPat, SwitchCase,
+    ClassField, ClassMethod, ClassMethodKind, ExportSpec, ImportSpec, PatKey, Pattern, RBinOp,
+    RExpr, RParser, RStmt, RTarget, RUnOp, RichPat, SwitchCase,
 };
 use crate::reg_lex::RegTok;
 use crate::reg_parse_expr::{desugar_destr_assign, parse_assign_expr, parse_reg_expr, to_target};
@@ -18,7 +18,7 @@ pub fn parse_reg_stmt(p: &mut RParser) -> Result<RStmt, JsTrap> {
 fn parse_stmt_inner(p: &mut RParser) -> Result<RStmt, JsTrap> {
     match p.peek() {
         RegTok::Ident(s) if s == "import" && is_import_decl_start(p.peek_n(1)) => {
-            skip_import_decl(p)
+            parse_import_decl(p)
         }
         RegTok::Ident(s) if s == "export" && is_export_decl_start(p.peek_n(1)) => {
             parse_export_decl(p)
@@ -109,51 +109,214 @@ fn is_export_decl_start(tok: &RegTok) -> bool {
     )
 }
 
-fn eat_from_str(p: &mut RParser) -> bool {
-    if matches!(p.peek(), RegTok::Ident(s) if s == "from") {
+fn expect_mod_name(p: &mut RParser) -> Result<String, JsTrap> {
+    if let RegTok::Str(s) = p.peek().clone() {
         let _ = p.bump();
-        if matches!(p.peek(), RegTok::Str(_)) { let _ = p.bump(); }
+        return Ok(s);
+    }
+    p.expect_prop_name()
+}
+
+fn expect_mod_str(p: &mut RParser) -> Result<String, JsTrap> {
+    match p.bump() {
+        RegTok::Str(s) => Ok(s),
+        other => Err(JsTrap::ParseError(format!("expected module specifier string, got {other:?}"))),
+    }
+}
+
+fn eat_as_kw(p: &mut RParser) -> bool {
+    if matches!(p.peek(), RegTok::Ident(s) if s == "as") {
+        let _ = p.bump();
         true
     } else {
         false
     }
 }
 
-fn skip_import_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
+fn skip_inline_ts_type_spec(p: &mut RParser) -> bool {
+    if matches!(p.peek(), RegTok::Ident(s) if s == "type")
+        && matches!(p.peek_n(1), RegTok::Ident(nx) if nx != "as")
+    {
+        let _ = p.bump();
+        let _ = p.bump();
+        if eat_as_kw(p) {
+            let _ = p.bump();
+        }
+        let _ = p.eat(&RegTok::Comma);
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_import_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
     let _ = p.bump();
-    if matches!(p.peek(), RegTok::Str(_)) {
+    if let RegTok::Str(specifier) = p.peek().clone() {
         let _ = p.bump();
         let _ = p.eat(&RegTok::Semi);
-        return Ok(RStmt::Block(Vec::new()));
+        return Ok(RStmt::ImportDecl { specifier, specs: Vec::new() });
     }
-    while !matches!(p.peek(), RegTok::Semi | RegTok::Eof) {
-        if eat_from_str(p) { break; }
-        let _ = p.bump();
+    let mut specs = Vec::new();
+    let mut need_more = true;
+    if !matches!(p.peek(), RegTok::LBrace | RegTok::Star) {
+        let local = p.expect_ident()?;
+        specs.push(ImportSpec { imported: "default".to_string(), local });
+        need_more = p.eat(&RegTok::Comma);
     }
+    if need_more {
+        if p.eat(&RegTok::Star) {
+            if !eat_as_kw(p) {
+                return Err(JsTrap::ParseError("expected 'as' in namespace import".to_string()));
+            }
+            let local = p.expect_ident()?;
+            specs.push(ImportSpec { imported: "*".to_string(), local });
+        } else if p.eat(&RegTok::LBrace) {
+            while !matches!(p.peek(), RegTok::RBrace | RegTok::Eof) {
+                if skip_inline_ts_type_spec(p) {
+                    continue;
+                }
+                let imported = expect_mod_name(p)?;
+                let local = if eat_as_kw(p) { p.expect_ident()? } else { imported.clone() };
+                specs.push(ImportSpec { imported, local });
+                if !p.eat(&RegTok::Comma) {
+                    break;
+                }
+            }
+            p.req_tok(&RegTok::RBrace)?;
+        }
+    }
+    if !matches!(p.bump(), RegTok::Ident(s) if s == "from") {
+        return Err(JsTrap::ParseError("expected 'from' in import declaration".to_string()));
+    }
+    let specifier = expect_mod_str(p)?;
     let _ = p.eat(&RegTok::Semi);
-    Ok(RStmt::Block(Vec::new()))
+    Ok(RStmt::ImportDecl { specifier, specs })
+}
+
+fn export_stmt_with_name(stmt: RStmt, local: String, exported: String) -> RStmt {
+    RStmt::ExportDecl {
+        stmt: Some(Box::new(stmt)),
+        default_expr: None,
+        specs: vec![ExportSpec { local, exported }],
+        from: None,
+        star_ns: None,
+    }
+}
+
+fn stmt_decl_name(stmt: &RStmt) -> String {
+    match stmt {
+        RStmt::FuncDecl { name, .. } | RStmt::ClassDecl { name, .. } => name.clone(),
+        _ => String::new(),
+    }
 }
 
 fn parse_export_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
     let _ = p.bump();
     if p.eat(&RegTok::Default) {
-        if matches!(p.peek(), RegTok::Function | RegTok::Class | RegTok::Async) {
-            return parse_stmt_inner(p);
+        if matches!(p.peek(), RegTok::Function) && matches!(p.peek_n(1), RegTok::Ident(_)) {
+            let stmt = parse_func_decl(p, false)?;
+            let name = stmt_decl_name(&stmt);
+            return Ok(export_stmt_with_name(stmt, name, "default".to_string()));
         }
-        let expr = parse_reg_expr(p)?;
-        let _ = p.eat(&RegTok::Semi);
-        return Ok(RStmt::Expr(expr));
-    }
-    if matches!(p.peek(), RegTok::LBrace | RegTok::Star) {
-        while !matches!(p.peek(), RegTok::Semi | RegTok::Eof) {
-            if p.eat(&RegTok::RBrace) { let _ = eat_from_str(p); break; }
-            if eat_from_str(p) { break; }
+        if matches!(p.peek(), RegTok::Async)
+            && matches!(p.peek_n(1), RegTok::Function)
+            && matches!(p.peek_n(2), RegTok::Ident(_))
+        {
             let _ = p.bump();
+            let stmt = parse_func_decl(p, true)?;
+            let name = stmt_decl_name(&stmt);
+            return Ok(export_stmt_with_name(stmt, name, "default".to_string()));
         }
+        if matches!(p.peek(), RegTok::Class) && matches!(p.peek_n(1), RegTok::Ident(_)) {
+            let (stmt, name) = parse_class_decl_named(p)?;
+            return Ok(export_stmt_with_name(stmt, name, "default".to_string()));
+        }
+        let expr = parse_assign_expr(p)?;
         let _ = p.eat(&RegTok::Semi);
-        return Ok(RStmt::Block(Vec::new()));
+        return Ok(RStmt::ExportDecl {
+            stmt: None,
+            default_expr: Some(expr),
+            specs: Vec::new(),
+            from: None,
+            star_ns: None,
+        });
     }
-    parse_stmt_inner(p)
+    if p.eat(&RegTok::Star) {
+        let star_ns = if eat_as_kw(p) { Some(expect_mod_name(p)?) } else { None };
+        if !matches!(p.bump(), RegTok::Ident(s) if s == "from") {
+            return Err(JsTrap::ParseError("expected 'from' in export * declaration".to_string()));
+        }
+        let from = expect_mod_str(p)?;
+        let _ = p.eat(&RegTok::Semi);
+        return Ok(RStmt::ExportDecl {
+            stmt: None,
+            default_expr: None,
+            specs: Vec::new(),
+            from: Some(from),
+            star_ns: Some(star_ns),
+        });
+    }
+    if p.eat(&RegTok::LBrace) {
+        let mut specs = Vec::new();
+        while !matches!(p.peek(), RegTok::RBrace | RegTok::Eof) {
+            if skip_inline_ts_type_spec(p) {
+                continue;
+            }
+            let local = expect_mod_name(p)?;
+            let exported = if eat_as_kw(p) { expect_mod_name(p)? } else { local.clone() };
+            specs.push(ExportSpec { local, exported });
+            if !p.eat(&RegTok::Comma) {
+                break;
+            }
+        }
+        p.req_tok(&RegTok::RBrace)?;
+        let from = if matches!(p.peek(), RegTok::Ident(s) if s == "from") {
+            let _ = p.bump();
+            Some(expect_mod_str(p)?)
+        } else {
+            None
+        };
+        let _ = p.eat(&RegTok::Semi);
+        return Ok(RStmt::ExportDecl {
+            stmt: None,
+            default_expr: None,
+            specs,
+            from,
+            star_ns: None,
+        });
+    }
+    match p.peek() {
+        RegTok::Let | RegTok::Const | RegTok::Var => {
+            let (stmt, names) = parse_var_decl_with_names(p)?;
+            let specs = names
+                .into_iter()
+                .map(|n| ExportSpec { local: n.clone(), exported: n })
+                .collect();
+            Ok(RStmt::ExportDecl {
+                stmt: Some(Box::new(stmt)),
+                default_expr: None,
+                specs,
+                from: None,
+                star_ns: None,
+            })
+        }
+        RegTok::Async if matches!(p.peek_n(1), RegTok::Function) => {
+            let _ = p.bump();
+            let stmt = parse_func_decl(p, true)?;
+            let name = stmt_decl_name(&stmt);
+            Ok(export_stmt_with_name(stmt, name.clone(), name))
+        }
+        RegTok::Function => {
+            let stmt = parse_func_decl(p, false)?;
+            let name = stmt_decl_name(&stmt);
+            Ok(export_stmt_with_name(stmt, name.clone(), name))
+        }
+        RegTok::Class => {
+            let (stmt, name) = parse_class_decl_named(p)?;
+            Ok(export_stmt_with_name(stmt, name.clone(), name))
+        }
+        other => Err(JsTrap::ParseError(format!("unexpected export declaration: {other:?}"))),
+    }
 }
 
 pub(crate) fn prepend_stmts(mut prefix: Vec<RStmt>, body: Vec<RStmt>) -> Vec<RStmt> {
@@ -451,13 +614,42 @@ fn lower_pat_scoped(
     }
 }
 
+fn collect_rich_pat_names(pat: &RichPat, out: &mut Vec<String>) {
+    match pat {
+        RichPat::Ident(name) => out.push(name.clone()),
+        RichPat::Target(_) | RichPat::Hole => {}
+        RichPat::Array { elems, rest } => {
+            for (sub, _) in elems {
+                collect_rich_pat_names(sub, out);
+            }
+            if let Some(r) = rest {
+                collect_rich_pat_names(r, out);
+            }
+        }
+        RichPat::Object { props, rest } => {
+            for (_, sub, _) in props {
+                collect_rich_pat_names(sub, out);
+            }
+            if let Some(r) = rest {
+                collect_rich_pat_names(r, out);
+            }
+        }
+    }
+}
+
 fn parse_var_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
+    Ok(parse_var_decl_with_names(p)?.0)
+}
+
+fn parse_var_decl_with_names(p: &mut RParser) -> Result<(RStmt, Vec<String>), JsTrap> {
     let kw = p.bump();
     let is_const = matches!(kw, RegTok::Const);
     let is_var = matches!(kw, RegTok::Var);
     let mut decls = Vec::new();
+    let mut names = Vec::new();
     loop {
         let pat = parse_pattern_rich(p)?;
+        collect_rich_pat_names(&pat, &mut names);
         let (init, has_init) = if p.eat(&RegTok::Eq) {
             (parse_assign_expr(p)?, true)
         } else {
@@ -469,11 +661,12 @@ fn parse_var_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
         }
     }
     let _ = p.eat(&RegTok::Semi);
-    if decls.len() == 1 {
-        Ok(decls.pop().unwrap_or(RStmt::Block(Vec::new())))
+    let stmt = if decls.len() == 1 {
+        decls.pop().unwrap_or(RStmt::Block(Vec::new()))
     } else {
-        Ok(RStmt::Seq(decls))
-    }
+        RStmt::Seq(decls)
+    };
+    Ok((stmt, names))
 }
 
 fn parse_func_decl(p: &mut RParser, is_async: bool) -> Result<RStmt, JsTrap> {
@@ -533,6 +726,10 @@ pub(crate) fn parse_class_body(p: &mut RParser) -> Result<(Vec<ClassField>, Vec<
 }
 
 fn parse_class_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
+    Ok(parse_class_decl_named(p)?.0)
+}
+
+fn parse_class_decl_named(p: &mut RParser) -> Result<(RStmt, String), JsTrap> {
     p.req_tok(&RegTok::Class)?;
     let name = p.expect_ident()?;
     let ext_expr = if p.eat(&RegTok::Extends) { Some(parse_assign_expr(p)?) } else { None };
@@ -543,10 +740,10 @@ fn parse_class_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
             target: RTarget::Var(base_global.clone()),
             value: Box::new(ext),
         });
-        let cls = RStmt::ClassDecl { name, parent: Some(base_global), fields, methods };
-        Ok(RStmt::Seq(vec![bind_base, cls]))
+        let cls = RStmt::ClassDecl { name: name.clone(), parent: Some(base_global), fields, methods };
+        Ok((RStmt::Seq(vec![bind_base, cls]), name))
     } else {
-        Ok(RStmt::ClassDecl { name, parent: None, fields, methods })
+        Ok((RStmt::ClassDecl { name: name.clone(), parent: None, fields, methods }, name))
     }
 }
 

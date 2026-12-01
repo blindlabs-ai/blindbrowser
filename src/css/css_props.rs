@@ -202,6 +202,28 @@ pub(crate) fn parse_aspect_ratio(low: &str) -> Option<(u32, u32)> {
     Some((((r * 1000.0).round() as u32).max(1), 1000))
 }
 
+fn next_transform_call(s: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = s.trim_start();
+    let open = trimmed.find('(')?;
+    let fn_name = trimmed.get(..open)?.trim();
+    let after = trimmed.get(open.saturating_add(1)..)?;
+    let mut depth = 1usize;
+    let mut end = None;
+    for (idx, b) in after.bytes().enumerate() {
+        if b == b'(' {
+            depth = depth.saturating_add(1);
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                end = Some(idx);
+                break;
+            }
+        }
+    }
+    let end_i = end?;
+    Some((fn_name, after.get(..end_i)?, after.get(end_i.saturating_add(1)..)?))
+}
+
 pub(crate) fn parse_transform_translate(
     low: &str,
     pw: u32,
@@ -213,23 +235,20 @@ pub(crate) fn parse_transform_translate(
         return (0, 0, 0, 0, false);
     }
     let (mut tx, mut ty, mut tx_pct, mut ty_pct, mut has_t) = (0i32, 0i32, 0i32, 0i32, false);
-    for tok in crate::css_values::split_top_level(low, b' ') {
-        let Some(open) = tok.find('(') else { continue };
-        let Some(inner) = tok.get(open.saturating_add(1)..).and_then(|r| r.strip_suffix(')')) else {
-            continue;
-        };
-        let fn_name = tok.get(..open).unwrap_or("").trim();
+    let mut rest = low;
+    let parse_arg = |arg: &str, parent_px: u32| -> (i32, i32) {
+        let t = arg.trim();
+        if let Some(p) = t.strip_suffix('%') {
+            if let Ok(v) = p.trim().parse::<f32>() {
+                return (0, (v * 100.0).round() as i32);
+            }
+        }
+        (crate::css_values::eval_length_px(t, parent_px, fs, env).unwrap_or(0), 0)
+    };
+    while let Some((fn_name, inner, next_rest)) = next_transform_call(rest) {
+        rest = next_rest;
         has_t = true;
         let args = crate::css_values::split_top_level(inner, b',');
-        let parse_arg = |arg: &str, parent_px: u32| -> (i32, i32) {
-            let t = arg.trim();
-            if let Some(p) = t.strip_suffix('%') {
-                if let Ok(v) = p.trim().parse::<f32>() {
-                    return (0, (v * 100.0).round() as i32);
-                }
-            }
-            (crate::css_values::eval_length_px(t, parent_px, fs, env).unwrap_or(0), 0)
-        };
         match fn_name {
             "translate" | "translate3d" => {
                 if let Some(a0) = args.first() {

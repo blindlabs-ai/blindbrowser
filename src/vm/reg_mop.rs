@@ -443,12 +443,13 @@ impl RegVm {
         sym: SymId,
         prop_name: &str,
         set_val: Option<JsWord>,
+        include_data: bool,
         doc: Option<&mut Document>,
     ) -> Result<Option<JsWord>, JsTrap> {
         let is_get = set_val.is_none();
         let asym = self.syms.get(&format!("{}{prop_name}", if is_get { PREFIX_GET } else { PREFIX_SET }));
         let Some((acc, slot_v, class_acc_pid, class_method_pid)) =
-            self.resolve_ce_proto_member(eid, sym, asym, is_get, doc.as_deref())?
+            self.resolve_ce_proto_member(eid, sym, asym, include_data, doc.as_deref())?
         else { return Ok(None); };
         if let Some((getter, setter)) = acc {
             if let Some(v) = set_val {
@@ -478,7 +479,18 @@ impl RegVm {
         prop_name: &str,
         doc: Option<&mut Document>,
     ) -> Result<Option<JsWord>, JsTrap> {
-        self.access_ce_elem_prop(recv, eid, sym, prop_name, None, doc)
+        self.access_ce_elem_prop(recv, eid, sym, prop_name, None, true, doc)
+    }
+
+    pub(crate) fn try_get_ce_elem_accessor(
+        &mut self,
+        recv: JsWord,
+        eid: u32,
+        sym: SymId,
+        prop_name: &str,
+        doc: Option<&mut Document>,
+    ) -> Result<Option<JsWord>, JsTrap> {
+        self.access_ce_elem_prop(recv, eid, sym, prop_name, None, false, doc)
     }
 
     pub(crate) fn try_set_ce_elem_prop(
@@ -490,7 +502,7 @@ impl RegVm {
         val: JsWord,
         doc: Option<&mut Document>,
     ) -> Result<bool, JsTrap> {
-        Ok(self.access_ce_elem_prop(recv, eid, sym, prop_name, Some(val), doc)?.is_some())
+        Ok(self.access_ce_elem_prop(recv, eid, sym, prop_name, Some(val), false, doc)?.is_some())
     }
 
     pub(crate) fn get_non_obj_prop_unified(
@@ -509,6 +521,14 @@ impl RegVm {
                 }
             }
             if let Some(v) = self.get_elem_expando(eid, sym) { return Ok(v); }
+            let check_ce_acc = !self.accessors.is_empty()
+                || self.elem_expandos.contains_key(&eid)
+                || doc.as_deref().and_then(|d| d.element(eid as usize)).is_some_and(|e| e.tag.contains('-'));
+            if check_ce_acc {
+                if let Some(v) = self.try_get_ce_elem_accessor(obj, eid, sym, prop_name, doc.as_deref_mut())? {
+                    return Ok(v);
+                }
+            }
             let res = self.get_prop_non_obj(obj, sym, doc.as_deref())?;
             if res != JsWord::UNDEFINED { return Ok(res); }
             if let Some(v) = self.try_get_ce_elem_prop(obj, eid, sym, prop_name, doc)? { return Ok(v); }
