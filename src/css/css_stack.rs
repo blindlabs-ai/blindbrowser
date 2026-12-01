@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use crate::css_cascade::{parse_stylesheet_v2, CssRuleV2, MediaEnv, PositionV2, StyleV2};
 use crate::css_layout::{rect_intersect, ColorRgba, HitRegion, PaintCmd, RectU32};
 use crate::css_text::{clip_text_to_width, text_width_px, truncate_text_ellipsis};
+use crate::css_values::media_matches;
 use crate::html_dom::{
     dom_shadow::is_connected_to_document, shadow_root_ancestor, Document, DomNodeRole, NodeId,
     NodeKind, MAX_DOM_DEPTH,
@@ -112,11 +113,36 @@ fn custom_element_ancestor(doc: &Document, id: NodeId) -> Option<NodeId> {
     None
 }
 
+fn style_media_matches(doc: &Document, style_id: NodeId, env: Option<&MediaEnv>) -> bool {
+    let Some(m) = doc.get_attr(style_id, "media") else {
+        return true;
+    };
+    let trimmed = m.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match env {
+        Some(e) => media_matches(trimmed, e),
+        None => !trimmed.eq_ignore_ascii_case("print"),
+    }
+}
+
 pub(crate) fn collect_doc_style_nodes(doc: &Document) -> String {
+    collect_doc_style_nodes_inner(doc, None)
+}
+
+pub(crate) fn collect_doc_style_nodes_for_env(doc: &Document, env: &MediaEnv) -> String {
+    collect_doc_style_nodes_inner(doc, Some(env))
+}
+
+fn collect_doc_style_nodes_inner(doc: &Document, env: Option<&MediaEnv>) -> String {
     let mut out = String::new();
     for node in &doc.nodes {
         let NodeKind::Element(el) = &node.kind else { continue };
         if el.tag != "style" || doc.get_attr(node.id, "scoped").is_some() {
+            continue;
+        }
+        if !style_media_matches(doc, node.id, env) {
             continue;
         }
         if doc.is_in_inert_template(node.id)
@@ -137,6 +163,7 @@ fn collect_scoped_style_walk(
     nid: NodeId,
     allow_unscoped: bool,
     depth: usize,
+    env: Option<&MediaEnv>,
     css: &mut String,
 ) {
     if depth >= MAX_DOM_DEPTH {
@@ -152,15 +179,17 @@ fn collect_scoped_style_walk(
                 continue;
             }
             if el.tag == "style" && (allow_unscoped || doc.get_attr(cid, "scoped").is_some()) {
-                css.push_str(&style_node_css(doc, cid));
-                css.push('\n');
+                if style_media_matches(doc, cid, env) {
+                    css.push_str(&style_node_css(doc, cid));
+                    css.push('\n');
+                }
                 continue;
             }
             if el.tag.contains('-') {
                 continue;
             }
         }
-        collect_scoped_style_walk(doc, cid, allow_unscoped, depth.saturating_add(1), css);
+        collect_scoped_style_walk(doc, cid, allow_unscoped, depth.saturating_add(1), env, css);
     }
 }
 
@@ -207,7 +236,11 @@ pub(crate) fn collect_scoped_style_owners(doc: &Document) -> HashSet<NodeId> {
     owners
 }
 
-pub(crate) fn collect_scoped_css(doc: &Document, scope_id: NodeId) -> String {
+pub(crate) fn collect_scoped_css_for_env(
+    doc: &Document,
+    scope_id: NodeId,
+    env: &MediaEnv,
+) -> String {
     if doc.node(scope_id).is_none() {
         return String::new();
     }
@@ -220,7 +253,7 @@ pub(crate) fn collect_scoped_css(doc: &Document, scope_id: NodeId) -> String {
             css.push('\n');
         }
     }
-    collect_scoped_style_walk(doc, scope_id, is_shadow || is_custom, 0, &mut css);
+    collect_scoped_style_walk(doc, scope_id, is_shadow || is_custom, 0, Some(env), &mut css);
     for raw_css in doc.shadow_adopted_stylesheets(scope_id) {
         css.push_str(raw_css);
         css.push('\n');
@@ -233,7 +266,7 @@ pub(crate) fn collect_scoped_rules(
     scope_id: NodeId,
     env: &MediaEnv,
 ) -> Vec<CssRuleV2> {
-    let css = collect_scoped_css(doc, scope_id);
+    let css = collect_scoped_css_for_env(doc, scope_id, env);
     if css.trim().is_empty() {
         Vec::new()
     } else {

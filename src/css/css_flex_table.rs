@@ -5,8 +5,8 @@ use crate::css_grid_table::css_stack::{clip_signed_rect_to_u32, scale_color_opac
 use crate::css_grid_table::{layout_node, layout_out_of_flow, Ctx};
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
 use crate::css_measure::{
-    collect_row_cells, collect_table_rows, measure_v2, measure_v2_ex, resolve_grid_tracks,
-    span_track_width,
+    collect_row_cells, collect_table_rows, measure_min_content_w, measure_v2, measure_v2_ex,
+    resolve_grid_tracks, span_track_width,
 };
 use crate::html_dom::{composed_children, NodeId};
 
@@ -67,6 +67,11 @@ fn rebase_subtree_pct_widths(ctx: &mut Ctx<'_>, item_id: NodeId, item_inner_w: u
             });
             eff_w.saturating_sub(st.padding[1]).saturating_sub(st.padding[3])
         };
+        if changed {
+            if let Some(slot) = ctx.min_content_cache.get_mut(nid) {
+                *slot = None;
+            }
+        }
         let next_d = depth.saturating_add(1);
         for cid in composed_children(ctx.doc, nid).into_iter().rev() {
             stack.push((cid, next_pw, next_d));
@@ -239,18 +244,52 @@ pub(crate) fn layout_flex(
         if matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed) {
             out_of_flow.push(cid);
         } else {
-            let cw_basis = cst.flex_basis;
-            let [mt, mr, mb, ml] = cst.margin;
-            let hm = mr.saturating_add(ml);
-            let ch_mar = mt.saturating_add(mb);
-            let width_none = cst.width.is_none();
-            let fit_content = cst.fit_content;
-            let flex_grow = cst.flex_grow;
-            let flex_shrink = cst.flex_shrink;
-            let min_w = cst.min_width.unwrap_or(0);
-            let max_w = cst.max_width;
-            let margin_left_auto = cst.margin_left_auto;
-            let margin_right_auto = cst.margin_right_auto;
+            let (
+                cw_basis,
+                hm,
+                ch_mar,
+                explicit_w,
+                fit_content,
+                flex_grow,
+                flex_shrink,
+                explicit_min_w,
+                overflow_hidden,
+                max_w,
+                margin_left_auto,
+                margin_right_auto,
+            ) = {
+                let cst = ctx.style(cid);
+                let [mt, mr, mb, ml] = cst.margin;
+                (
+                    cst.flex_basis,
+                    mr.saturating_add(ml),
+                    mt.saturating_add(mb),
+                    cst.width,
+                    cst.fit_content,
+                    cst.flex_grow,
+                    cst.flex_shrink,
+                    cst.min_width,
+                    cst.overflow_hidden,
+                    cst.max_width,
+                    cst.margin_left_auto,
+                    cst.margin_right_auto,
+                )
+            };
+            let width_none = explicit_w.is_none();
+            let min_w = if let Some(mn) = explicit_min_w {
+                mn
+            } else if overflow_hidden {
+                0
+            } else {
+                let mut mw = measure_min_content_w(ctx, cid, child_frame.depth);
+                if let Some(ew) = explicit_w {
+                    mw = mw.min(ew);
+                }
+                if let Some(mx) = max_w {
+                    mw = mw.min(mx);
+                }
+                mw
+            };
             let (cw, ch) = measure_v2_ex(ctx, cid, inner.w, child_frame.depth, shrink_kids);
             let mut used_cw = cw_basis.unwrap_or(cw);
             if let Some(mx) = max_w { used_cw = used_cw.min(mx); }
@@ -468,52 +507,72 @@ pub(crate) fn layout_table(
     let mut col_w: Vec<u32> = Vec::new();
     for cells in &grid {
         for (ci, &cell) in cells.iter().enumerate() {
-            let mw = measure_v2(ctx, cell, inner.w, child_frame.depth).0.max(40);
-            if ci >= col_w.len() { col_w.resize(ci.saturating_add(1), 40); }
+            let mw = measure_v2(ctx, cell, inner.w, child_frame.depth).0;
+            if ci >= col_w.len() { col_w.resize(ci.saturating_add(1), 0); }
             if let Some(slot) = col_w.get_mut(ci) { *slot = (*slot).max(mw); }
         }
     }
     let total: u32 = col_w.iter().copied().sum();
+    let (tbl_has_w, tbl_border, tbl_vis_hidden) = {
+        let tbl_st = ctx.style(tid);
+        (tbl_st.width.is_some(), tbl_st.border_color, tbl_st.visibility_hidden)
+    };
     if total > inner.w && total > 0 {
         for w in &mut col_w { *w = (*w).saturating_mul(inner.w).checked_div(total).unwrap_or(0); }
+    } else if tbl_has_w && total < inner.w {
+        if total > 0 {
+            for w in &mut col_w { *w = (*w).saturating_mul(inner.w).checked_div(total).unwrap_or(0); }
+        } else if !col_w.is_empty() {
+            let eq = inner.w.checked_div(col_w.len() as u32).unwrap_or(0);
+            for w in &mut col_w { *w = eq; }
+        }
     }
-    let tbl_st = ctx.style(tid);
-    let tbl_border = tbl_st.border_color;
-    let tbl_vis_hidden = tbl_st.visibility_hidden;
+    let has_html_border = ctx
+        .doc
+        .get_attr(tid, "border")
+        .is_some_and(|b| !b.trim().is_empty() && b.trim() != "0");
     let mut cy = inner.y;
     for cells in grid {
         let mut rh = 24u32;
         for (ci, &cell) in cells.iter().enumerate() {
-            let cw = col_w.get(ci).copied().unwrap_or(60);
+            let cw = col_w.get(ci).copied().unwrap_or(0);
             rh = rh.max(measure_v2(ctx, cell, cw, child_frame.depth).1);
         }
         let mut cx = inner.x;
         let mut actual_rh = rh;
         for (ci, &cell) in cells.iter().enumerate() {
-            let cw = col_w.get(ci).copied().unwrap_or(60);
+            let cw = col_w.get(ci).copied().unwrap_or(0);
             let rect = RectU32 { x: cx, y: cy, w: cw, h: rh };
             let cst = ctx.style(cell);
             let is_dark = u16::from(cst.color.r) + u16::from(cst.color.g) + u16::from(cst.color.b) > 380;
-            let border = cst.border_color.or(tbl_border).unwrap_or(if is_dark {
-                ColorRgba { r: 38, g: 50, b: 82, a: 255 }
-            } else {
-                ColorRgba { r: 203, g: 213, b: 225, a: 255 }
+            let border_opt = cst.border_color.or(tbl_border).or_else(|| {
+                if has_html_border {
+                    Some(if is_dark {
+                        ColorRgba { r: 38, g: 50, b: 82, a: 255 }
+                    } else {
+                        ColorRgba { r: 203, g: 213, b: 225, a: 255 }
+                    })
+                } else {
+                    None
+                }
             });
             let cell_opacity = frame.eff_opacity * cst.opacity;
             if !tbl_vis_hidden && !cst.visibility_hidden {
-                if let Some(sr) = clip_signed_rect_to_u32(
-                    (cx as i32).saturating_add(frame.tx),
-                    (cy as i32).saturating_add(frame.ty),
-                    cw,
-                    rh,
-                ) {
-                    if let Some(scaled_b) = scale_color_opacity(border, cell_opacity) {
-                        ctx.push_paint(
-                            &border_path,
-                            frame.clip,
-                            frame.ellipsis,
-                            PaintCmd::StrokeRect { rect: sr, color: scaled_b, radius: 0 },
-                        );
+                if let Some(border) = border_opt {
+                    if let Some(sr) = clip_signed_rect_to_u32(
+                        (cx as i32).saturating_add(frame.tx),
+                        (cy as i32).saturating_add(frame.ty),
+                        cw,
+                        rh,
+                    ) {
+                        if let Some(scaled_b) = scale_color_opacity(border, cell_opacity) {
+                            ctx.push_paint(
+                                &border_path,
+                                frame.clip,
+                                frame.ellipsis,
+                                PaintCmd::StrokeRect { rect: sr, color: scaled_b, radius: 0 },
+                            );
+                        }
                     }
                 }
             }

@@ -23,7 +23,10 @@ use crate::css_measure::{
     compute_box_styles_with_rules as build_styles_with_rules, measure_v2, measure_v2_ex,
     parse_doc_rules_and_index,
 };
-use crate::css_text::{text_width_px_styled, truncate_text_ellipsis, wrap_text_lines_v2};
+use crate::css_text::{
+    measure_text_single_line_fast, space_width_px, text_width_px_styled, truncate_text_ellipsis,
+    wrap_text_lines_v2,
+};
 use crate::html_dom::{composed_children, Document, NodeId, NodeKind};
 use crate::svg_canvas::compile_svg_element_with_color;
 
@@ -31,6 +34,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
     pub(crate) styles: Vec<StyleV2>,
     pub(crate) env: &'a MediaEnv,
+    pub(crate) min_content_cache: Vec<Option<u32>>,
     paints: Vec<(StackPath, usize, (NodeId, PaintCmd))>,
     hits: Vec<(StackPath, usize, HitRegion)>,
     clips: Vec<(NodeId, RectU32)>,
@@ -148,6 +152,7 @@ pub fn layout_document_v2_with_rules(
         doc,
         styles,
         env,
+        min_content_cache: vec![None; doc.nodes.len()],
         paints: Vec::new(),
         hits: Vec::new(),
         clips: Vec::new(),
@@ -290,12 +295,218 @@ pub(crate) fn layout_out_of_flow(
     let _ = layout_node(ctx, cid, slot, base, Some((amw, amh)), &oof_frame);
 }
 
+fn align_text_x(area: RectU32, lw: u32, text_align: TextAlign) -> u32 {
+    match text_align {
+        TextAlign::Center => area.x.saturating_add(area.w.saturating_sub(lw) / 2),
+        TextAlign::Right => area.x.saturating_add(area.w.saturating_sub(lw)),
+        TextAlign::Left => area.x,
+    }
+}
+
+struct TextEmitArgs<'a> {
+    id: NodeId,
+    paint_path: &'a StackPath,
+    st: &'a StyleV2,
+    frame: &'a FrameCtx,
+    use_ellipsis: bool,
+    text_color: ColorRgba,
+}
+
+fn push_packed_text_run(
+    ctx: &mut Ctx<'_>,
+    args: &TextEmitArgs<'_>,
+    line: String,
+    tx: u32,
+    ty: u32,
+    max_w: u32,
+) {
+    let text = if args.use_ellipsis
+        && text_width_px_styled(&line, args.st.font_size, args.st.font_bold, args.st.font_mono) > max_w
+    {
+        truncate_text_ellipsis(&line, args.st.font_size, args.st.font_bold, max_w)
+    } else {
+        line
+    };
+    let lw = text_width_px_styled(&text, args.st.font_size, args.st.font_bold, args.st.font_mono);
+    let lead = args.st.line_height.saturating_sub(args.st.font_size) / 2;
+    let sx_i = (tx as i32).saturating_add(args.frame.tx);
+    let sy_i = (ty.saturating_add(lead) as i32).saturating_add(args.frame.ty);
+    if !is_offscreen_neg(sx_i, sy_i, lw, args.st.font_size) {
+        let px = if sx_i < 0 { 0 } else { sx_i as u32 };
+        let py = if sy_i < 0 { 0 } else { sy_i as u32 };
+        ctx.push_paint_for(
+            args.id,
+            args.paint_path,
+            args.frame.clip,
+            args.use_ellipsis,
+            PaintCmd::TextRun {
+                x: px,
+                y: py,
+                text,
+                color: args.text_color,
+                font_size: args.st.font_size,
+                bold: args.st.font_bold,
+            },
+        );
+    }
+}
+
+struct IfcCursor {
+    cy: u32,
+    ix: u32,
+    lh: u32,
+    pending_space: bool,
+}
+
+fn emit_text_ifc(
+    ctx: &mut Ctx<'_>,
+    id: NodeId,
+    t: &str,
+    area: RectU32,
+    st: &StyleV2,
+    frame: &FrameCtx,
+    cur: &mut IfcCursor,
+    next_inline_on_line: bool,
+) {
+    if t.is_empty() {
+        return;
+    }
+    let mut paint_path = frame.stack.clone();
+    paint_path.push((0, 0));
+    let use_ellipsis = st.nowrap
+        && (st.overflow_hidden || frame.clip.is_some())
+        && (st.text_ellipsis || frame.ellipsis);
+    let text_color = if !st.visibility_hidden && frame.eff_opacity > 0.001 {
+        scale_color_opacity(st.color, frame.eff_opacity)
+    } else {
+        None
+    };
+    let sp = space_width_px(st.font_size, st.font_bold, st.font_mono);
+    let area_right = area.x.saturating_add(area.w);
+    if !st.nowrap {
+        let need_sp = if cur.pending_space && cur.ix > area.x { sp } else { 0 };
+        let rem_w = area_right.saturating_sub(cur.ix).saturating_sub(need_sp);
+        if rem_w >= st.font_size.max(8) {
+            if let Some((w, 1)) = measure_text_single_line_fast(
+                t, st.font_size, st.font_bold, rem_w, false, false, st.font_mono,
+            ) {
+                cur.ix = cur.ix.saturating_add(need_sp);
+                if let Some(col) = text_color {
+                    let tx = if cur.ix == area.x && !next_inline_on_line {
+                        align_text_x(area, w, st.text_align)
+                    } else {
+                        cur.ix
+                    };
+                    let args = TextEmitArgs {
+                        id,
+                        paint_path: &paint_path,
+                        st,
+                        frame,
+                        use_ellipsis,
+                        text_color: col,
+                    };
+                    push_packed_text_run(ctx, &args, t.to_string(), tx, cur.cy, area_right.saturating_sub(tx));
+                }
+                cur.ix = cur.ix.saturating_add(w);
+                cur.lh = cur.lh.max(st.line_height);
+                cur.pending_space = false;
+                return;
+            }
+        }
+    }
+    let has_lead_ws = t.chars().next().is_some_and(char::is_whitespace);
+    let has_trail_ws = t.chars().last().is_some_and(char::is_whitespace);
+    if has_lead_ws && cur.ix > area.x {
+        cur.pending_space = true;
+    }
+    let mut cur_line = String::new();
+    let mut line_x = cur.ix;
+    let mut line_w = 0u32;
+    let mut had_word = false;
+    for word in t.split_whitespace() {
+        had_word = true;
+        let ww = text_width_px_styled(word, st.font_size, st.font_bold, st.font_mono);
+        let sp_w = if cur.pending_space && cur.ix > area.x { sp } else { 0 };
+        if !st.nowrap && cur.ix > area.x && cur.ix.saturating_add(sp_w).saturating_add(ww) > area_right {
+            if !cur_line.is_empty() {
+                if let Some(col) = text_color {
+                    let tx = if line_x == area.x {
+                        align_text_x(area, line_w, st.text_align)
+                    } else {
+                        line_x
+                    };
+                    let args = TextEmitArgs {
+                        id,
+                        paint_path: &paint_path,
+                        st,
+                        frame,
+                        use_ellipsis,
+                        text_color: col,
+                    };
+                    push_packed_text_run(
+                        ctx,
+                        &args,
+                        core::mem::take(&mut cur_line),
+                        tx,
+                        cur.cy,
+                        area_right.saturating_sub(tx),
+                    );
+                } else {
+                    cur_line.clear();
+                }
+                line_w = 0;
+            }
+            cur.cy = cur.cy.saturating_add(cur.lh);
+            cur.ix = area.x;
+            cur.lh = 0;
+            cur.pending_space = false;
+        }
+        if cur_line.is_empty() {
+            let sp_add = if cur.pending_space && cur.ix > area.x { sp } else { 0 };
+            cur.ix = cur.ix.saturating_add(sp_add);
+            line_x = cur.ix;
+            cur_line.push_str(word);
+            line_w = ww;
+            cur.ix = cur.ix.saturating_add(ww);
+        } else {
+            cur_line.push(' ');
+            cur_line.push_str(word);
+            line_w = line_w.saturating_add(sp).saturating_add(ww);
+            cur.ix = cur.ix.saturating_add(sp).saturating_add(ww);
+        }
+        cur.lh = cur.lh.max(st.line_height);
+        cur.pending_space = true;
+    }
+    if !cur_line.is_empty() {
+        if let Some(col) = text_color {
+            let tx = if line_x == area.x && !next_inline_on_line {
+                align_text_x(area, line_w, st.text_align)
+            } else {
+                line_x
+            };
+            let args = TextEmitArgs {
+                id,
+                paint_path: &paint_path,
+                st,
+                frame,
+                use_ellipsis,
+                text_color: col,
+            };
+            push_packed_text_run(ctx, &args, cur_line, tx, cur.cy, area_right.saturating_sub(tx));
+        }
+    }
+    if had_word {
+        cur.pending_space = has_trail_ws;
+    }
+}
+
 fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, frame: &FrameCtx) -> u32 {
     if frame.depth > 48 { return 0; }
     let children = composed_children(ctx.doc, pid);
     let child_frame = frame.next_depth();
-    let (mut cy, mut ix, mut lh) = (area.y, area.x, 0u32);
-    for cid in children {
+    let mut cur = IfcCursor { cy: area.y, ix: area.x, lh: 0, pending_space: false };
+    let area_right = area.x.saturating_add(area.w);
+    for (idx, &cid) in children.iter().enumerate() {
         let (display, position, inline_flex) = {
             let cst = ctx.style(cid);
             (cst.display, cst.position, cst.inline_flex)
@@ -305,25 +516,62 @@ fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, fram
             layout_out_of_flow(ctx, cid, area, cb, frame);
             continue;
         }
+        if let Some(NodeKind::Text(t)) = ctx.doc.node(cid).map(|n| &n.kind) {
+            let cst = ctx.style(cid).clone();
+            if !cst.preserve_newlines {
+                let next_inline_on_line = children.get(idx + 1..).is_some_and(|rest| {
+                    rest.iter().any(|&nid| {
+                        let nst = ctx.style(nid);
+                        nst.display != DisplayV2::None
+                            && !matches!(nst.position, PositionV2::Absolute | PositionV2::Fixed)
+                            && (matches!(nst.display, DisplayV2::Inline | DisplayV2::InlineBlock)
+                                || nst.inline_flex
+                                || ctx.doc.element(nid).is_none())
+                    })
+                });
+                emit_text_ifc(ctx, cid, t, area, &cst, &child_frame, &mut cur, next_inline_on_line);
+                continue;
+            }
+        }
         let (mw, mh) = measure_v2(ctx, cid, area.w, child_frame.depth);
         if (matches!(display, DisplayV2::Inline | DisplayV2::InlineBlock) || inline_flex)
             && ctx.doc.element(cid).is_some()
         {
-            if ix > area.x && ix.saturating_add(mw) > area.x.saturating_add(area.w) {
-                cy = cy.saturating_add(lh); ix = area.x; lh = 0;
+            let cst = ctx.style(cid);
+            let wm = mw.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
+            let sp = if cur.pending_space && cur.ix > area.x {
+                space_width_px(cst.font_size, cst.font_bold, cst.font_mono)
+            } else {
+                0
+            };
+            let nowrap = cst.nowrap;
+            if !nowrap && cur.ix > area.x && cur.ix.saturating_add(sp).saturating_add(wm) > area_right {
+                cur.cy = cur.cy.saturating_add(cur.lh);
+                cur.ix = area.x;
+                cur.lh = 0;
+                cur.pending_space = false;
             }
-            let slot = RectU32 { x: ix, y: cy, w: mw, h: mh };
+            if cur.pending_space && cur.ix > area.x {
+                cur.ix = cur.ix.saturating_add(sp);
+            }
+            let slot = RectU32 { x: cur.ix, y: cur.cy, w: mw, h: mh };
             let h = layout_node(ctx, cid, slot, cb, Some((mw, mh)), &child_frame);
-            ix = ix.saturating_add(mw);
-            lh = lh.max(h);
+            cur.ix = cur.ix.saturating_add(wm);
+            cur.lh = cur.lh.max(h);
+            cur.pending_space = false;
         } else {
-            if lh > 0 { cy = cy.saturating_add(lh); ix = area.x; lh = 0; }
-            let slot = RectU32 { x: area.x, y: cy, w: area.w, h: area.h };
+            if cur.lh > 0 {
+                cur.cy = cur.cy.saturating_add(cur.lh);
+                cur.ix = area.x;
+                cur.lh = 0;
+            }
+            cur.pending_space = false;
+            let slot = RectU32 { x: area.x, y: cur.cy, w: area.w, h: area.h };
             let h = layout_node(ctx, cid, slot, cb, None, &child_frame);
-            cy = cy.saturating_add(h);
+            cur.cy = cur.cy.saturating_add(h);
         }
     }
-    cy.saturating_add(lh).saturating_sub(area.y)
+    cur.cy.saturating_add(cur.lh).saturating_sub(area.y)
 }
 
 fn emit_text_node(
@@ -342,7 +590,6 @@ fn emit_text_node(
     let lines = wrap_text_lines_v2(
         t, st.font_size, st.font_bold, area.w, st.preserve_newlines, st.nowrap, st.font_mono,
     );
-    let lead = st.line_height.saturating_sub(st.font_size) / 2;
     let can_paint = !st.visibility_hidden && frame.eff_opacity > 0.001;
     let text_color = if can_paint {
         scale_color_opacity(st.color, frame.eff_opacity)
@@ -352,28 +599,17 @@ fn emit_text_node(
     let mut ty = area.y;
     for line in lines {
         if let Some(col) = text_color {
-            let text = if use_ellipsis
-                && text_width_px_styled(&line, st.font_size, st.font_bold, st.font_mono) > area.w
-            {
-                truncate_text_ellipsis(&line, st.font_size, st.font_bold, area.w)
-            } else {
-                line
+            let lw = text_width_px_styled(&line, st.font_size, st.font_bold, st.font_mono);
+            let tx = align_text_x(area, lw, st.text_align);
+            let args = TextEmitArgs {
+                id,
+                paint_path: &paint_path,
+                st,
+                frame,
+                use_ellipsis,
+                text_color: col,
             };
-            let lw = text_width_px_styled(&text, st.font_size, st.font_bold, st.font_mono);
-            let tx = match st.text_align {
-                TextAlign::Center => area.x.saturating_add(area.w.saturating_sub(lw) / 2),
-                TextAlign::Right => area.x.saturating_add(area.w.saturating_sub(lw)),
-                TextAlign::Left => area.x,
-            };
-            let sx_i = (tx as i32).saturating_add(frame.tx);
-            let sy_i = (ty.saturating_add(lead) as i32).saturating_add(frame.ty);
-            if !is_offscreen_neg(sx_i, sy_i, lw, st.font_size) {
-                let px = if sx_i < 0 { 0 } else { sx_i as u32 };
-                let py = if sy_i < 0 { 0 } else { sy_i as u32 };
-                ctx.push_paint_for(id, &paint_path, frame.clip, use_ellipsis, PaintCmd::TextRun {
-                    x: px, y: py, text, color: col, font_size: st.font_size, bold: st.font_bold,
-                });
-            }
+            push_packed_text_run(ctx, &args, line, tx, ty, area.w);
         }
         ty = ty.saturating_add(st.line_height);
     }
@@ -479,7 +715,13 @@ pub(crate) fn layout_node(
             } else {
                 cb
             };
-            emit_element_self_paint(ctx, id, &own_path, screen_rect, &st, frame, node_opacity);
+            let zero_h_clip = st.overflow_hidden
+                && st.height == Some(0)
+                && bh == 0
+                && !matches!(el.tag.as_str(), "html" | "body");
+            if !zero_h_clip {
+                emit_element_self_paint(ctx, id, &own_path, screen_rect, &st, frame, node_opacity);
+            }
             if let Some(sr) = screen_rect {
                 ctx.push_hit(
                     &own_path,
@@ -488,6 +730,10 @@ pub(crate) fn layout_node(
                         node_id: id, x: sr.x, y: sr.y, w: sr.w, h: sr.h, role: el.tag.clone(),
                     },
                 );
+            }
+            if zero_h_clip {
+                ctx.push_clip(id, RectU32 { x: 0, y: 0, w: 0, h: 0 });
+                return bh.saturating_add(st.margin[0]).saturating_add(st.margin[2]);
             }
             let inner = RectU32 {
                 x: bx.saturating_add(st.padding[3]),
@@ -501,18 +747,30 @@ pub(crate) fn layout_node(
                 inner.w,
                 inner.h,
             );
+            let not_root = !matches!(el.tag.as_str(), "html" | "body");
             let hard_clip = st.overflow_hidden
-                && !matches!(el.tag.as_str(), "html" | "body")
+                && not_root
                 && st.height.is_some()
                 && bw > 0
                 && bh > 0
                 && bh < ctx.env.viewport_h;
-            let child_clip = if hard_clip {
-                let eff = screen_rect
-                    .and_then(|sr| match frame.clip {
-                        Some(pc) => rect_intersect(sr, pc),
-                        None => Some(sr),
-                    })
+            let narrow_horiz_clip = !hard_clip
+                && st.overflow_hidden
+                && not_root
+                && st.height.is_none()
+                && bw > 0
+                && bw < ctx.env.viewport_w
+                && bh > 0;
+            let clip_box = if hard_clip {
+                screen_rect
+            } else if narrow_horiz_clip {
+                screen_rect.map(|sr| RectU32 { x: sr.x, y: sr.y, w: sr.w, h: u32::MAX / 2 })
+            } else {
+                None
+            };
+            let child_clip = if hard_clip || narrow_horiz_clip {
+                let eff = clip_box
+                    .and_then(|r| frame.clip.map_or(Some(r), |pc| rect_intersect(r, pc)))
                     .unwrap_or(RectU32 { x: 0, y: 0, w: 0, h: 0 });
                 ctx.push_clip(id, eff);
                 Some(eff)

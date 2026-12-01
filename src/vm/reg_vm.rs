@@ -80,6 +80,8 @@ pub enum NativeFn {
     DecodeUriComponent,
     EncodeUri,
     DecodeUri,
+    Escape,
+    Unescape,
     ProxyCtor,
     ProxyRevoke(u32),
     ReflectObj,
@@ -264,7 +266,10 @@ pub struct RegVm {
     pub(crate) viewport_w: u32,
     pub(crate) viewport_h: u32,
     pub(crate) module_namespaces: HashMap<String, JsWord>,
+    pub(crate) module_sources: HashMap<String, String>,
+    pub(crate) requested_modules: Vec<String>,
     pub(crate) current_module_ns: Option<JsWord>,
+    pub(crate) current_module_specifier: Option<String>,
 }
 
 const HOST_GLOBALS: [(&str, HostBuiltin); 21] = [
@@ -359,9 +364,12 @@ impl RegVm {
             viewport_w: 1280,
             viewport_h: 720,
             module_namespaces: HashMap::new(),
+            module_sources: HashMap::new(),
+            requested_modules: Vec::new(),
             current_module_ns: None,
+            current_module_specifier: None,
         };
-        let natives: [(&str, NativeFn); 28] = [
+        let natives: [(&str, NativeFn); 30] = [
             ("Date", NativeFn::DateCtor),
             ("Function", NativeFn::FunctionCtor),
             ("Error", NativeFn::ErrorCtor("Error")),
@@ -386,6 +394,8 @@ impl RegVm {
             ("decodeURIComponent", NativeFn::DecodeUriComponent),
             ("encodeURI", NativeFn::EncodeUri),
             ("decodeURI", NativeFn::DecodeUri),
+            ("escape", NativeFn::Escape),
+            ("unescape", NativeFn::Unescape),
             ("Proxy", NativeFn::ProxyCtor),
             ("Reflect", NativeFn::ReflectObj),
             ("clearTimeout", NativeFn::Noop),
@@ -720,6 +730,16 @@ impl RegVm {
         self.eval_module_with_doc(specifier, source, None)
     }
 
+    /// Registers raw JS/TS source text for lazy ES module evaluation by `import` / `import()`.
+    pub fn register_module_source(&mut self, specifier: String, source: String) {
+        self.module_sources.insert(specifier, source);
+    }
+
+    /// Drains dynamic/static module specifiers requested during execution that were not yet loaded.
+    pub fn drain_requested_modules(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.requested_modules)
+    }
+
     /// Evaluates an ES module under `specifier` with an optional DOM document.
     pub fn eval_module_with_doc(
         &mut self,
@@ -731,9 +751,14 @@ impl RegVm {
         let ns = self.alloc_obj(None)?;
         self.module_namespaces.insert(specifier.to_string(), ns);
         let prev = self.current_module_ns.replace(ns);
+        let prev_spec = self.current_module_specifier.replace(specifier.to_string());
         let res = self.eval_js_inner(&stripped, doc, true);
         self.current_module_ns = prev;
-        if let Err(ref trap) = res { self.blocked_traps.push(trap.clone()); }
+        self.current_module_specifier = prev_spec;
+        if let Err(ref trap) = res {
+            self.module_namespaces.remove(specifier);
+            self.blocked_traps.push(trap.clone());
+        }
         res
     }
 

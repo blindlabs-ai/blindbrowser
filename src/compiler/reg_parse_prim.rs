@@ -279,7 +279,8 @@ fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
             Some(_) => None,
             None => Some(p.parse_static_prop_key()?),
         };
-        let val = if p.eat(&RegTok::Colon) {
+        let is_colon = p.eat(&RegTok::Colon);
+        let val = if is_colon {
             if accessor_kind.is_some() {
                 return Err(JsTrap::ParseError("expected '(' for object accessor".to_string()));
             }
@@ -316,7 +317,20 @@ fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
         } else if let Some(k_expr) = dyn_key.filter(|_| static_key.is_none() || !dyn_stmts.is_empty()) {
             dyn_stmts.push(dyn_set_stmt(k_expr, val));
         } else if let Some(k) = static_key {
-            if dyn_stmts.is_empty() {
+            if k == "__proto__" && is_colon && dyn_stmts.is_empty() {
+                entries.push(("\x01__proto_lit__".to_string(), val));
+            } else if k == "__proto__" && is_colon {
+                let set_proto_fn = RExpr::Prop {
+                    obj: Box::new(RExpr::Ident("Object".to_string())),
+                    prop: "setPrototypeOf".to_string(),
+                    optional: false,
+                };
+                dyn_stmts.push(RStmt::Expr(RExpr::Call {
+                    callee: Box::new(set_proto_fn),
+                    args: vec![RExpr::Ident("__co".to_string()), val],
+                    optional: false,
+                }));
+            } else if dyn_stmts.is_empty() {
                 entries.push((k, val));
             } else {
                 dyn_stmts.push(dyn_set_stmt(RExpr::Str(k), val));

@@ -8,6 +8,7 @@ pub(crate) mod reg_compile_ops;
 pub mod reg_compiler;
 pub(crate) mod reg_lazy;
 pub(crate) mod reg_lex;
+pub(crate) mod reg_opt;
 pub(crate) mod reg_parse_expr;
 pub(crate) mod reg_parse_prim;
 pub(crate) mod reg_parse_stmt;

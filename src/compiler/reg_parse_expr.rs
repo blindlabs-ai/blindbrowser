@@ -438,7 +438,16 @@ pub(crate) fn parse_postfix(p: &mut RParser) -> Result<RExpr, JsTrap> {
             p.req_tok(&RegTok::RBracket)?;
             expr = RExpr::Index { obj: Box::new(expr), idx: Box::new(idx), optional: false };
         } else if matches!(p.peek(), RegTok::LParen) {
-            expr = RExpr::Call { callee: Box::new(expr), args: parse_args(p)?, optional: false };
+            let args = parse_args(p)?;
+            if !has_opt && matches!(&expr, RExpr::Ident(s) if s == "import") {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(JsTrap::ParseError("import() requires 1 or 2 arguments".to_string()));
+                }
+                let spec = args.into_iter().next().unwrap_or(RExpr::Undefined);
+                expr = RExpr::DynamicImport(Box::new(spec));
+            } else {
+                expr = RExpr::Call { callee: Box::new(expr), args, optional: false };
+            }
         } else if matches!(p.peek(), RegTok::Template(_)) {
             if has_opt {
                 return Err(JsTrap::ParseError("tagged template in optional chain".to_string()));
@@ -685,7 +694,10 @@ mod tests {
         ));
         assert!(matches!(vm.eval_ts("eval('1+1');"), Err(JsTrap::DynamicCodeForbidden)));
         assert!(matches!(vm.eval_ts("Function('return 1');"), Err(JsTrap::DynamicCodeForbidden)));
-        assert!(matches!(vm.eval_ts("import('/mod.js');"), Err(JsTrap::DynamicCodeForbidden)));
+        assert!(matches!(vm.eval_ts("window.import('/mod.js');"), Err(JsTrap::DynamicCodeForbidden)));
+        let dyn_imp = vm.eval_ts("import('/mod.js');").expect("dynamic import returns rejected Promise");
+        assert!(dyn_imp.as_prom_id().is_some());
+        assert_eq!(vm.drain_requested_modules(), vec!["/mod.js".to_string()]);
         assert!(vm.eval_ts("if (false) import('/mod.js'); 7;").is_ok());
         assert!(matches!(vm.eval_ts("(0, eval)('1+1');"), Err(JsTrap::DynamicCodeForbidden)));
     }

@@ -190,51 +190,232 @@ fn emit_rule_body(
     }
 }
 
-fn single_media_query_matches(query: &str, env: &MediaEnv) -> bool {
-    let mut q = query.trim();
-    if q.is_empty() { return true; }
-    let mut negate = false;
-    if let Some(rest) = q.strip_prefix("not ").or_else(|| q.strip_prefix("NOT ")) {
-        negate = true;
-        q = rest.trim_start();
-    } else if let Some(rest) = q.strip_prefix("only ").or_else(|| q.strip_prefix("ONLY ")) {
-        q = rest.trim_start();
-    }
-    let mut matched = true;
-    for raw_part in split_top_level(q, b' ') {
-        let p = raw_part.trim();
-        if p.is_empty() || p.eq_ignore_ascii_case("and") { continue; }
-        if !p.starts_with('(') {
-            let ty = p.to_ascii_lowercase();
-            if !matches!(ty.as_str(), "all" | "screen") {
-                matched = false;
-                break;
+fn has_nested_media_parens(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let (mut depth, mut prev_ident) = (0usize, false);
+    for &b in bytes {
+        if b == b'(' {
+            if depth == 0 && !prev_ident {
+                return true;
             }
+            depth = depth.saturating_add(1);
+            prev_ident = false;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            prev_ident = false;
+        } else {
+            prev_ident = b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        }
+    }
+    false
+}
+
+fn feature_px(name: &str, env: &MediaEnv) -> Option<(u32, f64)> {
+    match name {
+        "width" => Some((env.viewport_w, f64::from(env.viewport_w))),
+        "height" => Some((env.viewport_h, f64::from(env.viewport_h))),
+        _ => None,
+    }
+}
+
+fn cmp_media_op(lhs: f64, op: &str, rhs: f64) -> bool {
+    match op {
+        "<=" => lhs <= rhs,
+        ">=" => lhs >= rhs,
+        "<" => lhs < rhs,
+        ">" => lhs > rhs,
+        "=" => (lhs - rhs).abs() < 0.5,
+        _ => false,
+    }
+}
+
+fn eval_media_range(inner: &str, env: &MediaEnv) -> bool {
+    let bytes = inner.as_bytes();
+    let (mut p_depth, mut i) = (0usize, 0usize);
+    let mut ops: [(usize, usize, &str); 2] = [(0, 0, ""); 2];
+    let mut op_cnt = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'(' {
+            p_depth = p_depth.saturating_add(1);
+        } else if b == b')' {
+            p_depth = p_depth.saturating_sub(1);
+        } else if p_depth == 0 && matches!(b, b'<' | b'>' | b'=') {
+            let two = bytes.get(i.saturating_add(1)).copied() == Some(b'=');
+            let (op_str, len) = match (b, two) {
+                (b'<', true) => ("<=", 2usize),
+                (b'>', true) => (">=", 2usize),
+                (b'<', false) => ("<", 1usize),
+                (b'>', false) => (">", 1usize),
+                (b'=', false) => ("=", 1usize),
+                _ => return false,
+            };
+            if op_cnt >= 2 {
+                return false;
+            }
+            ops[op_cnt] = (i, i.saturating_add(len), op_str);
+            op_cnt = op_cnt.saturating_add(1);
+            i = i.saturating_add(len);
             continue;
         }
-        let inner = p.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(p).trim();
-        let Some((k, v)) = inner.split_once(':') else { continue };
-        let (key, val) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
-        let ok = match key.as_str() {
-            "max-width" => eval_length_px(&val, env.viewport_w, env.root_font_px, env)
-                .is_none_or(|px| (env.viewport_w as i32) <= px),
-            "min-width" => eval_length_px(&val, env.viewport_w, env.root_font_px, env)
-                .is_none_or(|px| (env.viewport_w as i32) >= px),
-            "prefers-color-scheme" => !((val == "dark" && !env.dark_mode) || (val == "light" && env.dark_mode)),
-            _ => true,
-        };
-        if !ok {
-            matched = false;
-            break;
-        }
+        i = i.saturating_add(1);
     }
+    if op_cnt == 1 {
+        let (s, e, op) = ops[0];
+        let a = inner.get(..s).unwrap_or("").trim();
+        let b = inner.get(e..).unwrap_or("").trim();
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        let a_low = a.to_ascii_lowercase();
+        if let Some((base_px, fval)) = feature_px(&a_low, env) {
+            return eval_length_f64(b, Some(base_px), env.root_font_px, env, 0)
+                .is_some_and(|rhs| cmp_media_op(fval, op, rhs));
+        }
+        let b_low = b.to_ascii_lowercase();
+        if let Some((base_px, fval)) = feature_px(&b_low, env) {
+            return eval_length_f64(a, Some(base_px), env.root_font_px, env, 0)
+                .is_some_and(|lhs| cmp_media_op(lhs, op, fval));
+        }
+        return false;
+    }
+    if op_cnt == 2 {
+        let (s1, e1, op1) = ops[0];
+        let (s2, e2, op2) = ops[1];
+        let same_dir = (op1.starts_with('<') && op2.starts_with('<'))
+            || (op1.starts_with('>') && op2.starts_with('>'));
+        if !same_dir {
+            return false;
+        }
+        let a = inner.get(..s1).unwrap_or("").trim();
+        let mid = inner.get(e1..s2).unwrap_or("").trim().to_ascii_lowercase();
+        let b = inner.get(e2..).unwrap_or("").trim();
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        let Some((base_px, fval)) = feature_px(&mid, env) else { return false };
+        let Some(lv) = eval_length_f64(a, Some(base_px), env.root_font_px, env, 0) else { return false };
+        let Some(rv) = eval_length_f64(b, Some(base_px), env.root_font_px, env, 0) else { return false };
+        return cmp_media_op(lv, op1, fval) && cmp_media_op(fval, op2, rv);
+    }
+    false
+}
+
+fn eval_media_feature(inner: &str, env: &MediaEnv) -> bool {
+    let Some((k, v)) = inner.split_once(':') else {
+        return eval_media_range(inner, env);
+    };
+    let (key, val) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+    match key.as_str() {
+        "max-width" => eval_length_f64(&val, Some(env.viewport_w), env.root_font_px, env, 0)
+            .is_some_and(|px| f64::from(env.viewport_w) <= px),
+        "min-width" => eval_length_f64(&val, Some(env.viewport_w), env.root_font_px, env, 0)
+            .is_some_and(|px| f64::from(env.viewport_w) >= px),
+        "max-height" => eval_length_f64(&val, Some(env.viewport_h), env.root_font_px, env, 0)
+            .is_some_and(|px| f64::from(env.viewport_h) <= px),
+        "min-height" => eval_length_f64(&val, Some(env.viewport_h), env.root_font_px, env, 0)
+            .is_some_and(|px| f64::from(env.viewport_h) >= px),
+        "width" => eval_length_f64(&val, Some(env.viewport_w), env.root_font_px, env, 0)
+            .is_some_and(|px| (f64::from(env.viewport_w) - px).abs() < 0.5),
+        "height" => eval_length_f64(&val, Some(env.viewport_h), env.root_font_px, env, 0)
+            .is_some_and(|px| (f64::from(env.viewport_h) - px).abs() < 0.5),
+        "prefers-color-scheme" => {
+            (val == "dark" && env.dark_mode) || (val == "light" && !env.dark_mode)
+        }
+        "hover" => val == "hover",
+        "pointer" => val == "fine",
+        "prefers-reduced-motion" => val == "no-preference",
+        "forced-colors" => val == "none",
+        "orientation" => {
+            (val == "landscape" && env.viewport_w >= env.viewport_h)
+                || (val == "portrait" && env.viewport_h > env.viewport_w)
+        }
+        _ => false,
+    }
+}
+
+fn eval_media_atom(tok: &str, env: &MediaEnv, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if !tok.starts_with('(') {
+        return matches!(tok.to_ascii_lowercase().as_str(), "all" | "screen");
+    }
+    let Some(inner) = tok.strip_prefix('(').and_then(|s| s.strip_suffix(')')).map(str::trim) else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    let low = inner.to_ascii_lowercase();
+    if low.starts_with("not ") || has_nested_media_parens(inner) {
+        return single_media_query_matches_depth(inner, env, depth.saturating_add(1));
+    }
+    eval_media_feature(inner, env)
+}
+
+fn single_media_query_matches_depth(query: &str, env: &MediaEnv, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let mut q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let mut negate = false;
+    if q.len() >= 4 && q.as_bytes()[..3].eq_ignore_ascii_case(b"not") && q.as_bytes()[3].is_ascii_whitespace() {
+        negate = true;
+        q = q[4..].trim_start();
+    } else if q.len() >= 5 && q.as_bytes()[..4].eq_ignore_ascii_case(b"only") && q.as_bytes()[4].is_ascii_whitespace() {
+        q = q[5..].trim_start();
+    }
+    let toks = split_top_level(q, b' ');
+    if toks.is_empty() {
+        return false;
+    }
+    let mut any_or_true = false;
+    let mut clause_ok = true;
+    let mut clause_has_term = false;
+    let mut neg_next = false;
+    for raw_part in toks {
+        let p = raw_part.trim();
+        if p.is_empty() || p.eq_ignore_ascii_case("and") {
+            continue;
+        }
+        if p.eq_ignore_ascii_case("or") {
+            if clause_has_term && clause_ok {
+                any_or_true = true;
+                break;
+            }
+            clause_ok = true;
+            clause_has_term = false;
+            neg_next = false;
+            continue;
+        }
+        if p.eq_ignore_ascii_case("not") {
+            neg_next = !neg_next;
+            continue;
+        }
+        clause_has_term = true;
+        if clause_ok {
+            let res = eval_media_atom(p, env, depth.saturating_add(1));
+            let eff = if neg_next { !res } else { res };
+            if !eff {
+                clause_ok = false;
+            }
+        }
+        neg_next = false;
+    }
+    let matched = any_or_true || (clause_has_term && clause_ok);
     if negate { !matched } else { matched }
 }
 
-fn media_matches(cond: &str, env: &MediaEnv) -> bool {
+pub(crate) fn media_matches(cond: &str, env: &MediaEnv) -> bool {
     let parts = split_top_level(cond, b',');
-    if parts.is_empty() { return true; }
-    parts.into_iter().any(|q| single_media_query_matches(q, env))
+    if parts.is_empty() {
+        return true;
+    }
+    parts.into_iter().any(|q| single_media_query_matches_depth(q, env, 0))
 }
 
 pub(crate) fn parse_decls_v2(part: &str) -> Vec<CssDeclV2> {
@@ -349,59 +530,286 @@ pub(crate) fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
 }
 
 pub fn eval_length_px(raw: &str, parent_px: u32, font_px: u32, env: &MediaEnv) -> Option<i32> {
-    let s = raw.trim();
-    if let Some(inner) = s.strip_prefix("env(").and_then(|t| t.strip_suffix(')')) {
-        let parts = split_top_level(inner, b',');
-        return parts.get(1).and_then(|fb| eval_length_px(fb, parent_px, font_px, env)).or(Some(0));
-    }
-    for (prefix, is_max) in [("max(", true), ("min(", false)] {
-        if let Some(inner) = s.strip_prefix(prefix).and_then(|t| t.strip_suffix(')')) {
-            let it = split_top_level(inner, b',').into_iter()
-                .filter_map(|t| eval_length_px(t, parent_px, font_px, env));
-            return if is_max { it.max() } else { it.min() };
-        }
-    }
-    if let Some(inner) = s.strip_prefix("clamp(").and_then(|t| t.strip_suffix(')')) {
-        let vals: Vec<i32> = split_top_level(inner, b',').into_iter()
-            .filter_map(|t| eval_length_px(t, parent_px, font_px, env))
-            .collect();
-        if vals.len() >= 3 { return Some(vals[1].max(vals[0]).min(vals[2])); }
-    }
-    if let Some(inner) = s.strip_prefix("calc(").and_then(|t| t.strip_suffix(')')) {
-        return eval_calc_expr(inner, parent_px, font_px, env);
-    }
-    if let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
-        return eval_calc_expr(inner, parent_px, font_px, env);
-    }
-    let units: [(&str, f32); 9] = [
-        ("px", 1.0), ("pt", 4.0 / 3.0), ("rem", env.root_font_px as f32), ("em", font_px as f32),
-        ("vw", env.viewport_w as f32 / 100.0), ("dvh", env.viewport_h as f32 / 100.0),
-        ("svh", env.viewport_h as f32 / 100.0), ("vh", env.viewport_h as f32 / 100.0),
-        ("%", parent_px as f32 / 100.0),
-    ];
-    for (u, mul) in units {
-        if let Some(v) = s.strip_suffix(u).and_then(|n| n.trim().parse::<f32>().ok()) {
-            return Some((v * mul).round() as i32);
-        }
-    }
-    s.parse::<f32>().ok().map(|v| v.round() as i32)
+    eval_length_px_opt(raw, Some(parent_px), font_px, env)
 }
 
-fn eval_calc_expr(inner: &str, parent_px: u32, font_px: u32, env: &MediaEnv) -> Option<i32> {
-    let toks = split_top_level(inner, b' ');
-    let mut acc = eval_length_px(toks.first()?, parent_px, font_px, env)? as f32;
-    let mut i: usize = 1;
-    while i.saturating_add(1) < toks.len() {
-        let (op, rhs_s) = (*toks.get(i)?, *toks.get(i.saturating_add(1))?);
-        let rhs = rhs_s.parse::<f32>().ok()
-            .or_else(|| eval_length_px(rhs_s, parent_px, font_px, env).map(|v| v as f32))?;
-        acc = match op {
-            "+" => acc + rhs, "-" => acc - rhs, "*" => acc * rhs,
-            "/" if rhs != 0.0 => acc / rhs, _ => acc,
-        };
-        i = i.saturating_add(2);
+pub(crate) fn eval_length_px_opt(
+    raw: &str,
+    parent_px: Option<u32>,
+    font_px: u32,
+    env: &MediaEnv,
+) -> Option<i32> {
+    eval_length_f64(raw, parent_px, font_px, env, 0).map(|v| v.round() as i32)
+}
+
+fn unit_multiplier(
+    unit: &str,
+    parent_px: Option<u32>,
+    font_px: u32,
+    env: &MediaEnv,
+) -> Option<f64> {
+    match unit {
+        "" | "px" => Some(1.0),
+        "pt" => Some(4.0 / 3.0),
+        "rem" => Some(f64::from(env.root_font_px)),
+        "em" => Some(f64::from(font_px)),
+        "vw" => Some(f64::from(env.viewport_w) / 100.0),
+        "dvh" | "svh" | "vh" => Some(f64::from(env.viewport_h) / 100.0),
+        "%" => parent_px.map(|p| f64::from(p) / 100.0),
+        _ => None,
     }
-    Some(acc.round() as i32)
+}
+
+fn eval_length_f64(
+    raw: &str,
+    parent_px: Option<u32>,
+    font_px: u32,
+    env: &MediaEnv,
+    depth: usize,
+) -> Option<f64> {
+    if depth > 16 {
+        return None;
+    }
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let nd = depth.saturating_add(1);
+    if let Some(inner) = strip_ci_fn(s, "env(") {
+        let parts = split_top_level(inner, b',');
+        return parts
+            .get(1)
+            .and_then(|fb| eval_length_f64(fb, parent_px, font_px, env, nd))
+            .or(Some(0.0));
+    }
+    for (prefix, is_max) in [("max(", true), ("min(", false)] {
+        if let Some(inner) = strip_ci_fn(s, prefix) {
+            let mut best: Option<f64> = None;
+            for tok in split_top_level(inner, b',') {
+                let v = eval_length_f64(tok, parent_px, font_px, env, nd)?;
+                best = Some(match best {
+                    None => v,
+                    Some(cur) => if is_max { cur.max(v) } else { cur.min(v) },
+                });
+            }
+            return best;
+        }
+    }
+    if let Some(inner) = strip_ci_fn(s, "clamp(") {
+        let parts = split_top_level(inner, b',');
+        if parts.len() >= 3 {
+            let lo = eval_length_f64(parts[0], parent_px, font_px, env, nd)?;
+            let mid = eval_length_f64(parts[1], parent_px, font_px, env, nd)?;
+            let hi = eval_length_f64(parts[2], parent_px, font_px, env, nd)?;
+            return Some(mid.max(lo).min(hi));
+        }
+        return None;
+    }
+    if let Some(inner) = strip_ci_fn(s, "calc(") {
+        return eval_calc_expr_f64(inner, parent_px, font_px, env, nd);
+    }
+    if let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        return eval_calc_expr_f64(inner, parent_px, font_px, env, nd);
+    }
+    let bytes = s.as_bytes();
+    let mut split = bytes.len();
+    while split > 0 && (bytes[split - 1].is_ascii_alphabetic() || bytes[split - 1] == b'%') {
+        split = split.saturating_sub(1);
+    }
+    let num_s = s.get(..split)?.trim();
+    let unit_s = s.get(split..)?.trim().to_ascii_lowercase();
+    let val = num_s.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let mul = unit_multiplier(&unit_s, parent_px, font_px, env)?;
+    Some(val * mul)
+}
+
+fn strip_ci_fn<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() > prefix.len()
+        && s.ends_with(')')
+        && s.get(..prefix.len())?.eq_ignore_ascii_case(prefix)
+    {
+        s.get(prefix.len()..s.len().saturating_sub(1))
+    } else {
+        None
+    }
+}
+
+struct CalcCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    parent_px: Option<u32>,
+    font_px: u32,
+    env: &'a MediaEnv,
+    depth: usize,
+}
+
+impl<'a> CalcCursor<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if !b.is_ascii_whitespace() {
+                break;
+            }
+            self.pos = self.pos.saturating_add(1);
+        }
+    }
+
+    fn parse_expr(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_term()?;
+        loop {
+            self.skip_ws();
+            let op = match self.bytes.get(self.pos).copied() {
+                Some(b @ (b'+' | b'-')) => b,
+                _ => break,
+            };
+            self.pos = self.pos.saturating_add(1);
+            let rhs = self.parse_term()?;
+            lhs = if op == b'+' { lhs + rhs } else { lhs - rhs };
+        }
+        Some(lhs)
+    }
+
+    fn parse_term(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            let op = match self.bytes.get(self.pos).copied() {
+                Some(b @ (b'*' | b'/')) => b,
+                _ => break,
+            };
+            self.pos = self.pos.saturating_add(1);
+            let rhs = self.parse_unary()?;
+            if op == b'*' {
+                lhs *= rhs;
+            } else if rhs != 0.0 {
+                lhs /= rhs;
+            } else {
+                return None;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<f64> {
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b'+') => {
+                self.pos = self.pos.saturating_add(1);
+                self.parse_unary()
+            }
+            Some(b'-') => {
+                self.pos = self.pos.saturating_add(1);
+                self.parse_unary().map(|v| -v)
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Option<f64> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.bytes.get(start).copied() == Some(b'(') {
+            self.pos = start.saturating_add(1);
+            let v = self.parse_expr()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos).copied() != Some(b')') {
+                return None;
+            }
+            self.pos = self.pos.saturating_add(1);
+            return Some(v);
+        }
+        let rest = self.src.get(start..)?;
+        for prefix in ["calc(", "min(", "max(", "clamp(", "env("] {
+            if rest.len() >= prefix.len()
+                && rest.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            {
+                let mut d = 1usize;
+                let mut k = start.saturating_add(prefix.len());
+                while k < self.bytes.len() {
+                    match self.bytes[k] {
+                        b'(' => d = d.saturating_add(1),
+                        b')' => {
+                            d = d.saturating_sub(1);
+                            if d == 0 {
+                                let end = k.saturating_add(1);
+                                self.pos = end;
+                                return eval_length_f64(
+                                    self.src.get(start..end)?,
+                                    self.parent_px,
+                                    self.font_px,
+                                    self.env,
+                                    self.depth.saturating_add(1),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    k = k.saturating_add(1);
+                }
+                return None;
+            }
+        }
+        let mut seen_digit = false;
+        let mut seen_dot = false;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_digit() {
+                seen_digit = true;
+                self.pos = self.pos.saturating_add(1);
+            } else if b == b'.' && !seen_dot {
+                seen_dot = true;
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if !seen_digit {
+            return None;
+        }
+        let num_end = self.pos;
+        let num_val = self.src.get(start..num_end)?.parse::<f64>().ok().filter(|v| v.is_finite())?;
+        let unit_start = self.pos;
+        if self.bytes.get(self.pos).copied() == Some(b'%') {
+            self.pos = self.pos.saturating_add(1);
+        } else {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if !b.is_ascii_alphabetic() {
+                    break;
+                }
+                self.pos = self.pos.saturating_add(1);
+            }
+        }
+        let unit_raw = self.src.get(unit_start..self.pos)?;
+        let unit_low = unit_raw.to_ascii_lowercase();
+        let mul = unit_multiplier(&unit_low, self.parent_px, self.font_px, self.env)?;
+        Some(num_val * mul)
+    }
+}
+
+fn eval_calc_expr_f64(
+    inner: &str,
+    parent_px: Option<u32>,
+    font_px: u32,
+    env: &MediaEnv,
+    depth: usize,
+) -> Option<f64> {
+    if depth > 16 {
+        return None;
+    }
+    let mut cur = CalcCursor {
+        src: inner,
+        bytes: inner.as_bytes(),
+        pos: 0,
+        parent_px,
+        font_px,
+        env,
+        depth,
+    };
+    let val = cur.parse_expr()?;
+    cur.skip_ws();
+    if cur.pos != cur.bytes.len() || !val.is_finite() {
+        return None;
+    }
+    Some(val)
 }
 
 pub(crate) fn parse_edges_v2(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> [u32; 4] {

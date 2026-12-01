@@ -101,10 +101,12 @@ pub enum RegOp {
     LoadModuleNs = 91,
     ExportProp = 92,
     ExportStar = 93,
+    DynamicImport = 94,
+    SetObjLitProto = 95,
 }
 
 impl RegOp {
-    const LUT: [Self; 94] = [
+    const LUT: [Self; 96] = [
         Self::LoadConst, Self::LoadInt, Self::LoadSpec, Self::Move,
         Self::LoadGlobal, Self::StoreGlobal, Self::LoadUpval, Self::StoreUpval,
         Self::Add, Self::AddInt, Self::AddNum, Self::Sub,
@@ -128,7 +130,8 @@ impl RegOp {
         Self::IterVal, Self::NewTarget, Self::ObjectSpread, Self::ArraySpread,
         Self::CallSpread, Self::CallMethodSpread, Self::NewCallSpread, Self::DefineClassMethod,
         Self::CloseUpval, Self::SuperCallSpread, Self::SuperMethodSpread,
-        Self::LoadModuleNs, Self::ExportProp, Self::ExportStar,
+        Self::LoadModuleNs, Self::ExportProp, Self::ExportStar, Self::DynamicImport,
+        Self::SetObjLitProto,
     ];
 
     #[inline]

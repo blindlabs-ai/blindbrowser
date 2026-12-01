@@ -220,6 +220,7 @@ impl Compiler<'_> {
         if !fb.wide_jumps.is_empty() {
             resolve_wide_jumps(&mut fb.ops, &mut fb.wide_jumps)?;
         }
+        crate::compiler::reg_opt::optimize_func_ops(&mut fb.ops);
         let reg_count = Self::compute_reg_count(&fb.ops, &fb.call_sites, fb.param_count);
         let id = self.proto_base.saturating_add(self.protos.len() as u32);
         let code = Arc::new(RegProtoCode {
@@ -264,7 +265,8 @@ impl Compiler<'_> {
                     | RegOp::ToStr | RegOp::IterLen | RegOp::GetPropICWide | RegOp::SetPropICWide
                     | RegOp::GetPropOptWide | RegOp::ObjKeys | RegOp::IterInit | RegOp::ArrayPush
                     | RegOp::ObjectSpread | RegOp::DefineClassMethod | RegOp::SuperCallSpread
-                    | RegOp::SuperMethodSpread | RegOp::Await => {
+                    | RegOp::SuperMethodSpread | RegOp::Await
+                    | RegOp::DynamicImport | RegOp::SetObjLitProto => {
                         max_r = max_r.max(inst.b().saturating_add(1));
                     }
                     RegOp::Add | RegOp::AddInt | RegOp::AddNum | RegOp::Sub | RegOp::Mul

@@ -94,6 +94,7 @@ pub enum RExpr {
     New { callee: Box<RExpr>, args: Vec<RExpr> },
     SuperCall(Vec<RExpr>),
     SuperMethod { method: String, args: Vec<RExpr> },
+    DynamicImport(Box<RExpr>),
 }
 
 #[derive(Clone, Debug)]

@@ -1,4 +1,4 @@
-//! SVG viewBox, attribute parsing, coordinate mapping, and path command parser.
+//! SVG viewBox, attribute/style parsing, 2D affine transforms, and path command parser.
 
 use crate::css_layout::{ColorRgba, RectU32};
 use crate::css_props::parse_color;
@@ -12,6 +12,99 @@ pub struct ViewBox {
     pub height: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+pub const AFFINE_IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+pub(crate) fn mul_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+#[inline]
+pub(crate) fn apply_affine(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+pub(crate) fn parse_svg_transform(raw: &str) -> [f32; 6] {
+    let mut mat = AFFINE_IDENTITY;
+    for part in raw.split_inclusive(')') {
+        let seg = part.trim();
+        let Some((name_raw, args_raw)) = seg.split_once('(') else {
+            continue;
+        };
+        let name = name_raw.trim().to_ascii_lowercase();
+        let args = parse_f32_list(args_raw.trim_end_matches(')'));
+        let step = match name.as_str() {
+            "translate" => {
+                let tx = args.first().copied().unwrap_or(0.0);
+                let ty = args.get(1).copied().unwrap_or(0.0);
+                if tx.is_finite() && ty.is_finite() {
+                    [1.0, 0.0, 0.0, 1.0, tx, ty]
+                } else {
+                    continue;
+                }
+            }
+            "scale" => {
+                let sx = args.first().copied().unwrap_or(1.0);
+                let sy = args.get(1).copied().unwrap_or(sx);
+                if sx.is_finite() && sy.is_finite() {
+                    [sx, 0.0, 0.0, sy, 0.0, 0.0]
+                } else {
+                    continue;
+                }
+            }
+            "rotate" => {
+                let Some(&deg) = args.first() else { continue };
+                if !deg.is_finite() {
+                    continue;
+                }
+                let (s, c) = deg.to_radians().sin_cos();
+                let cx = args.get(1).copied().unwrap_or(0.0);
+                let cy = args.get(2).copied().unwrap_or(0.0);
+                if cx != 0.0 || cy != 0.0 {
+                    let t1 = [1.0, 0.0, 0.0, 1.0, cx, cy];
+                    let r = [c, s, -s, c, 0.0, 0.0];
+                    let t2 = [1.0, 0.0, 0.0, 1.0, -cx, -cy];
+                    mul_affine(t1, mul_affine(r, t2))
+                } else {
+                    [c, s, -s, c, 0.0, 0.0]
+                }
+            }
+            "skewx" => {
+                let Some(&deg) = args.first() else { continue };
+                if !deg.is_finite() {
+                    continue;
+                }
+                [1.0, 0.0, deg.to_radians().tan(), 1.0, 0.0, 0.0]
+            }
+            "skewy" => {
+                let Some(&deg) = args.first() else { continue };
+                if !deg.is_finite() {
+                    continue;
+                }
+                [1.0, deg.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]
+            }
+            "matrix" if args.len() >= 6 && args[..6].iter().all(|v| v.is_finite()) => {
+                [args[0], args[1], args[2], args[3], args[4], args[5]]
+            }
+            _ => continue,
+        };
+        mat = mul_affine(mat, step);
+    }
+    mat
+}
+
 pub fn parse_viewbox(raw: &str) -> Option<ViewBox> {
     let n = parse_f32_list(raw);
     let (min_x, min_y, width, height) = (*n.first()?, *n.get(1)?, *n.get(2)?, *n.get(3)?);
@@ -23,68 +116,325 @@ pub fn parse_viewbox(raw: &str) -> Option<ViewBox> {
 pub(crate) struct SvgCtx {
     pub(crate) vb: ViewBox,
     pub(crate) dst: RectU32,
+    pub(crate) transform: [f32; 6],
     pub(crate) current_color: ColorRgba,
     pub(crate) fill: Option<ColorRgba>,
     pub(crate) stroke: Option<ColorRgba>,
     pub(crate) stroke_w: u32,
+    pub(crate) fill_rule: FillRule,
+    pub(crate) opacity: f32,
 }
 
 impl SvgCtx {
-    pub(crate) fn sx(self, x: f32) -> f32 {
-        self.dst.x as f32 + ((x - self.vb.min_x) / self.vb.width) * self.dst.w as f32
+    pub(crate) fn map_vb(self, x: f32, y: f32) -> (f32, f32) {
+        (
+            self.dst.x as f32 + ((x - self.vb.min_x) / self.vb.width) * self.dst.w as f32,
+            self.dst.y as f32 + ((y - self.vb.min_y) / self.vb.height) * self.dst.h as f32,
+        )
     }
-    pub(crate) fn sy(self, y: f32) -> f32 {
-        self.dst.y as f32 + ((y - self.vb.min_y) / self.vb.height) * self.dst.h as f32
+
+    pub(crate) fn tx(self, x: f32, y: f32) -> (f32, f32) {
+        let (ax, ay) = apply_affine(self.transform, x, y);
+        self.map_vb(ax, ay)
     }
-    pub(crate) fn sw(self, w: f32) -> f32 {
-        (w / self.vb.width) * self.dst.w as f32
+
+    pub(crate) fn scale_axis(self, v: f32, vertical: bool) -> f32 {
+        let (a, b, vb_len, dst_len) = if vertical {
+            (self.transform[2], self.transform[3], self.vb.height, self.dst.h)
+        } else {
+            (self.transform[0], self.transform[1], self.vb.width, self.dst.w)
+        };
+        let scale = (a * a + b * b).sqrt();
+        ((v * scale) / vb_len) * dst_len as f32
     }
-    pub(crate) fn sh(self, h: f32) -> f32 {
-        (h / self.vb.height) * self.dst.h as f32
+
+    pub(crate) fn is_axis_aligned_positive(self) -> bool {
+        self.transform[1].abs() < 1e-5
+            && self.transform[2].abs() < 1e-5
+            && self.transform[0] > 0.0
+            && self.transform[3] > 0.0
     }
 }
 
-fn tokenize_svg_path(d: &str) -> Vec<String> {
-    let (mut tokens, mut buf) = (Vec::new(), String::new());
-    for ch in d.chars() {
-        if ch.is_ascii_alphabetic() {
-            if !buf.is_empty() { tokens.push(core::mem::take(&mut buf)); }
-            tokens.push(ch.to_string());
-        } else if ch == ',' || ch.is_ascii_whitespace() {
-            if !buf.is_empty() { tokens.push(core::mem::take(&mut buf)); }
-        } else if ch == '-' && !buf.is_empty() {
-            tokens.push(core::mem::take(&mut buf));
-            buf.push(ch);
-        } else {
-            buf.push(ch);
+struct SvgPathCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SvgPathCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, bytes: src.as_bytes(), pos: 0 }
+    }
+
+    fn skip_sep(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b',' || b.is_ascii_whitespace() {
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
         }
     }
-    if !buf.is_empty() { tokens.push(buf); }
-    tokens
+
+    fn peek_cmd(&mut self) -> Option<char> {
+        self.skip_sep();
+        let &b = self.bytes.get(self.pos)?;
+        if b.is_ascii_alphabetic() {
+            Some(b as char)
+        } else {
+            None
+        }
+    }
+
+    fn consume_cmd(&mut self) -> Option<char> {
+        let ch = self.peek_cmd()?;
+        self.pos = self.pos.saturating_add(1);
+        Some(ch)
+    }
+
+    fn next_number(&mut self) -> Option<f32> {
+        self.skip_sep();
+        let start = self.pos;
+        let len = self.bytes.len();
+        if start >= len {
+            return None;
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+            self.pos = self.pos.saturating_add(1);
+        }
+        let mut saw_digit = false;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_digit() {
+                saw_digit = true;
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos = self.pos.saturating_add(1);
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b.is_ascii_digit() {
+                    saw_digit = true;
+                    self.pos = self.pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+        if !saw_digit {
+            self.pos = start;
+            return None;
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            let exp_save = self.pos;
+            self.pos = self.pos.saturating_add(1);
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos = self.pos.saturating_add(1);
+            }
+            let mut exp_digits = false;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b.is_ascii_digit() {
+                    exp_digits = true;
+                    self.pos = self.pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if !exp_digits {
+                self.pos = exp_save;
+            }
+        }
+        self.src.get(start..self.pos)?.parse::<f32>().ok().filter(|v| v.is_finite())
+    }
+
+    /// Packed 1-bit SVG arc flags (`0`/`1` without separator) are parsed strictly inside `A`/`a`.
+    fn next_arc_flag(&mut self) -> Option<bool> {
+        self.skip_sep();
+        match self.bytes.get(self.pos) {
+            Some(b'0') => {
+                self.pos = self.pos.saturating_add(1);
+                Some(false)
+            }
+            Some(b'1') => {
+                self.pos = self.pos.saturating_add(1);
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn sample_quad_bezier(
+    ctx: SvgCtx,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+) -> [(f32, f32); 6] {
+    const INV_STEPS: f32 = 1.0 / 6.0;
+    let mut out = [(0.0f32, 0.0f32); 6];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let t = (idx + 1) as f32 * INV_STEPS;
+        let mt = 1.0 - t;
+        let qx = mt * mt * p0.0 + 2.0 * mt * t * p1.0 + t * t * p2.0;
+        let qy = mt * mt * p0.1 + 2.0 * mt * t * p1.1 + t * t * p2.1;
+        *slot = ctx.tx(qx, qy);
+    }
+    out
+}
+
+fn sample_cubic_bezier(
+    ctx: SvgCtx,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+) -> [(f32, f32); 8] {
+    const INV_STEPS: f32 = 1.0 / 8.0;
+    let mut out = [(0.0f32, 0.0f32); 8];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let t = (idx + 1) as f32 * INV_STEPS;
+        let mt = 1.0 - t;
+        let cx = mt * mt * mt * p0.0
+            + 3.0 * mt * mt * t * p1.0
+            + 3.0 * mt * t * t * p2.0
+            + t * t * t * p3.0;
+        let cy = mt * mt * mt * p0.1
+            + 3.0 * mt * mt * t * p1.1
+            + 3.0 * mt * t * t * p2.1
+            + t * t * t * p3.1;
+        *slot = ctx.tx(cx, cy);
+    }
+    out
+}
+
+#[inline]
+fn recip_f64_pos(d: f64) -> f64 {
+    if d <= 1e-12 || !d.is_finite() {
+        return 0.0;
+    }
+    let mut y = f64::from_bits(0x7FDF_FFFF_FFFF_FFFFu64.saturating_sub(d.to_bits()));
+    y = y * (2.0 - d * y);
+    y = y * (2.0 - d * y);
+    y = y * (2.0 - d * y);
+    y = y * (2.0 - d * y);
+    y * (2.0 - d * y)
+}
+
+fn svg_vec_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dot = ux * vx + uy * vy;
+    let len = ((ux * ux + uy * uy) * (vx * vx + vy * vy)).sqrt();
+    let inv_len = recip_f64_pos(len);
+    if inv_len == 0.0 {
+        return 0.0;
+    }
+    let ratio = (dot * inv_len).min(1.0).max(-1.0);
+    let ang = ratio.acos();
+    if ux * vy - uy * vx < 0.0 { -ang } else { ang }
+}
+
+fn sample_elliptical_arc(
+    ctx: SvgCtx,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    rx_in: f32,
+    ry_in: f32,
+    x_rot_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+) -> ([(f32, f32); 24], usize) {
+    let mut out = [(0.0f32, 0.0f32); 24];
+    let (x1, y1, x2, y2) = (f64::from(p0.0), f64::from(p0.1), f64::from(p1.0), f64::from(p1.1));
+    if (x1 - x2).abs() < 1e-6 && (y1 - y2).abs() < 1e-6 {
+        return (out, 0);
+    }
+    let mut rx = f64::from(rx_in.abs());
+    let mut ry = f64::from(ry_in.abs());
+    if rx < 1e-6 || ry < 1e-6 {
+        out[0] = ctx.tx(p1.0, p1.1);
+        return (out, 1);
+    }
+    let phi = f64::from(x_rot_deg).to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    let dx2 = (x1 - x2) * 0.5;
+    let dy2 = (y1 - y2) * 0.5;
+    let x1p = cos_phi * dx2 + sin_phi * dy2;
+    let y1p = -sin_phi * dx2 + cos_phi * dy2;
+
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let x1p2 = x1p * x1p;
+    let y1p2 = y1p * y1p;
+    let denom = (rx2 * y1p2 + ry2 * x1p2).max(1e-12);
+    let num = (rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2).max(0.0);
+    let factor = (num / denom).sqrt() * if large_arc == sweep { -1.0 } else { 1.0 };
+    let cxp = factor * (rx * y1p) / ry;
+    let cyp = factor * -(ry * x1p) / rx;
+
+    let cx = cos_phi * cxp - sin_phi * cyp + (x1 + x2) * 0.5;
+    let cy = sin_phi * cxp + cos_phi * cyp + (y1 + y2) * 0.5;
+
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+
+    let theta1 = svg_vec_angle(1.0, 0.0, ux, uy);
+    let mut dtheta = svg_vec_angle(ux, uy, vx, vy);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= core::f64::consts::TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += core::f64::consts::TAU;
+    }
+
+    let segs = ((dtheta.abs() / (core::f64::consts::PI / 8.0)).ceil() as usize).min(24).max(4);
+    let inv_segs = 1.0 / (segs as f64);
+    for (idx, slot) in out.iter_mut().take(segs).enumerate() {
+        let t = theta1 + dtheta * ((idx + 1) as f64 * inv_segs);
+        let (st, ct) = t.sin_cos();
+        let ex = cx + cos_phi * (rx * ct) - sin_phi * (ry * st);
+        let ey = cy + sin_phi * (rx * ct) + cos_phi * (ry * st);
+        *slot = ctx.tx(ex as f32, ey as f32);
+    }
+    (out, segs)
 }
 
 pub(crate) fn parse_svg_paths(d: &str, ctx: SvgCtx) -> Vec<(Vec<(f32, f32)>, bool)> {
-    let tokens = tokenize_svg_path(d);
+    let mut cur_scan = SvgPathCursor::new(d);
     let mut subpaths = Vec::new();
     let (mut pts, mut cur, mut start, mut closed) =
         (Vec::new(), (0.0f32, 0.0f32), (0.0f32, 0.0f32), false);
-    let (mut idx, mut cmd) = (0usize, 'M');
-    let num = |i: usize| -> Option<f32> { tokens.get(i).and_then(|s| s.parse::<f32>().ok()) };
-    while let Some(tok) = tokens.get(idx) {
-        if tok.len() == 1 && tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-            cmd = tok.chars().next().unwrap_or('M');
-            idx = idx.saturating_add(1);
+    let (mut last_cubic_ctrl, mut last_quad_ctrl) = (None::<(f32, f32)>, None::<(f32, f32)>);
+    let mut cmd = 'M';
+
+    while cur_scan.pos < cur_scan.bytes.len() {
+        if let Some(new_cmd) = cur_scan.consume_cmd() {
+            cmd = new_cmd;
             if cmd == 'Z' || cmd == 'z' {
                 cur = start;
-                pts.push((ctx.sx(cur.0), ctx.sy(cur.1)));
+                pts.push(ctx.tx(cur.0, cur.1));
                 closed = true;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
                 continue;
             }
+        } else if cur_scan.peek_cmd().is_none() && cur_scan.pos >= cur_scan.bytes.len() {
+            break;
         }
+
         match cmd {
             'M' | 'L' | 'm' | 'l' => {
-                let (Some(a), Some(b)) = (num(idx), num(idx.saturating_add(1))) else { break };
-                idx = idx.saturating_add(2);
+                let (Some(a), Some(b)) = (cur_scan.next_number(), cur_scan.next_number()) else {
+                    break;
+                };
                 let is_move = cmd == 'M' || cmd == 'm';
                 if is_move && !pts.is_empty() {
                     subpaths.push((core::mem::take(&mut pts), closed));
@@ -95,96 +445,170 @@ pub(crate) fn parse_svg_paths(d: &str, ctx: SvgCtx) -> Vec<(Vec<(f32, f32)>, boo
                     start = cur;
                     cmd = if cmd == 'm' { 'l' } else { 'L' };
                 }
-                pts.push((ctx.sx(cur.0), ctx.sy(cur.1)));
+                pts.push(ctx.tx(cur.0, cur.1));
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
             }
             'H' | 'h' | 'V' | 'v' => {
-                let Some(a) = num(idx) else { break };
-                idx = idx.saturating_add(1);
+                let Some(a) = cur_scan.next_number() else { break };
                 match cmd {
                     'H' => cur.0 = a,
                     'h' => cur.0 += a,
                     'V' => cur.1 = a,
                     _ => cur.1 += a,
                 }
-                pts.push((ctx.sx(cur.0), ctx.sy(cur.1)));
+                pts.push(ctx.tx(cur.0, cur.1));
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
             }
             'Q' | 'q' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
-                    num(idx), num(idx.saturating_add(1)),
-                    num(idx.saturating_add(2)), num(idx.saturating_add(3)),
-                ) else { break };
-                idx = idx.saturating_add(4);
+                    cur_scan.next_number(), cur_scan.next_number(),
+                    cur_scan.next_number(), cur_scan.next_number(),
+                ) else {
+                    break;
+                };
                 let (p0, p1, p2) = if cmd == 'q' {
                     (cur, (cur.0 + x1, cur.1 + y1), (cur.0 + x2, cur.1 + y2))
                 } else {
                     (cur, (x1, y1), (x2, y2))
                 };
-                for step in 1..=4u32 {
-                    let t = step as f32 * 0.25;
-                    let mt = 1.0 - t;
-                    let qx = mt * mt * p0.0 + 2.0 * mt * t * p1.0 + t * t * p2.0;
-                    let qy = mt * mt * p0.1 + 2.0 * mt * t * p1.1 + t * t * p2.1;
-                    pts.push((ctx.sx(qx), ctx.sy(qy)));
-                }
+                pts.extend_from_slice(&sample_quad_bezier(ctx, p0, p1, p2));
                 cur = p2;
+                last_quad_ctrl = Some(p1);
+                last_cubic_ctrl = None;
+            }
+            'T' | 't' => {
+                let (Some(x2), Some(y2)) = (cur_scan.next_number(), cur_scan.next_number()) else {
+                    break;
+                };
+                let p1 = match last_quad_ctrl {
+                    Some(prev) => (2.0 * cur.0 - prev.0, 2.0 * cur.1 - prev.1),
+                    None => cur,
+                };
+                let p2 = if cmd == 't' { (cur.0 + x2, cur.1 + y2) } else { (x2, y2) };
+                pts.extend_from_slice(&sample_quad_bezier(ctx, cur, p1, p2));
+                cur = p2;
+                last_quad_ctrl = Some(p1);
+                last_cubic_ctrl = None;
             }
             'C' | 'c' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
-                    num(idx), num(idx.saturating_add(1)), num(idx.saturating_add(2)),
-                    num(idx.saturating_add(3)), num(idx.saturating_add(4)), num(idx.saturating_add(5)),
-                ) else { break };
-                idx = idx.saturating_add(6);
+                    cur_scan.next_number(), cur_scan.next_number(), cur_scan.next_number(),
+                    cur_scan.next_number(), cur_scan.next_number(), cur_scan.next_number(),
+                ) else {
+                    break;
+                };
                 let (p0, p1, p2, p3) = if cmd == 'c' {
                     (cur, (cur.0 + x1, cur.1 + y1), (cur.0 + x2, cur.1 + y2), (cur.0 + x3, cur.1 + y3))
                 } else {
                     (cur, (x1, y1), (x2, y2), (x3, y3))
                 };
-                for step in 1..=4u32 {
-                    let t = step as f32 * 0.25;
-                    let mt = 1.0 - t;
-                    let cx = mt * mt * mt * p0.0 + 3.0 * mt * mt * t * p1.0 + 3.0 * mt * t * t * p2.0 + t * t * t * p3.0;
-                    let cy = mt * mt * mt * p0.1 + 3.0 * mt * mt * t * p1.1 + 3.0 * mt * t * t * p2.1 + t * t * t * p3.1;
-                    pts.push((ctx.sx(cx), ctx.sy(cy)));
-                }
+                pts.extend_from_slice(&sample_cubic_bezier(ctx, p0, p1, p2, p3));
                 cur = p3;
+                last_cubic_ctrl = Some(p2);
+                last_quad_ctrl = None;
+            }
+            'S' | 's' => {
+                let (Some(x2), Some(y2), Some(x3), Some(y3)) = (
+                    cur_scan.next_number(), cur_scan.next_number(),
+                    cur_scan.next_number(), cur_scan.next_number(),
+                ) else {
+                    break;
+                };
+                let p1 = match last_cubic_ctrl {
+                    Some(prev) => (2.0 * cur.0 - prev.0, 2.0 * cur.1 - prev.1),
+                    None => cur,
+                };
+                let (p2, p3) = if cmd == 's' {
+                    ((cur.0 + x2, cur.1 + y2), (cur.0 + x3, cur.1 + y3))
+                } else {
+                    ((x2, y2), (x3, y3))
+                };
+                pts.extend_from_slice(&sample_cubic_bezier(ctx, cur, p1, p2, p3));
+                cur = p3;
+                last_cubic_ctrl = Some(p2);
+                last_quad_ctrl = None;
             }
             'A' | 'a' => {
-                let (Some(rx), Some(ry), Some(_rot), Some(_lg), Some(sw), Some(ex), Some(ey)) = (
-                    num(idx), num(idx.saturating_add(1)), num(idx.saturating_add(2)),
-                    num(idx.saturating_add(3)), num(idx.saturating_add(4)),
-                    num(idx.saturating_add(5)), num(idx.saturating_add(6)),
-                ) else { break };
-                idx = idx.saturating_add(7);
-                let p0 = cur;
+                let (Some(rx), Some(ry), Some(rot), Some(lg), Some(sw), Some(ex), Some(ey)) = (
+                    cur_scan.next_number(),
+                    cur_scan.next_number(),
+                    cur_scan.next_number(),
+                    cur_scan.next_arc_flag(),
+                    cur_scan.next_arc_flag(),
+                    cur_scan.next_number(),
+                    cur_scan.next_number(),
+                ) else {
+                    break;
+                };
                 let p2 = if cmd == 'a' { (cur.0 + ex, cur.1 + ey) } else { (ex, ey) };
-                let (dx, dy) = (p2.0 - p0.0, p2.1 - p0.1);
-                let len = (dx * dx + dy * dy).sqrt().max(0.001);
-                let bend = (rx.abs().min(ry.abs()) * 0.45).min(len * 0.65);
-                let sign = if sw > 0.5 { 1.0 } else { -1.0 };
-                let p1 = ((p0.0 + p2.0) * 0.5 - (dy / len) * bend * sign, (p0.1 + p2.1) * 0.5 + (dx / len) * bend * sign);
-                for step in 1..=4u32 {
-                    let t = step as f32 * 0.25;
-                    let mt = 1.0 - t;
-                    let qx = mt * mt * p0.0 + 2.0 * mt * t * p1.0 + t * t * p2.0;
-                    let qy = mt * mt * p0.1 + 2.0 * mt * t * p1.1 + t * t * p2.1;
-                    pts.push((ctx.sx(qx), ctx.sy(qy)));
+                let (arc_pts, arc_len) = sample_elliptical_arc(ctx, cur, p2, rx, ry, rot, lg, sw);
+                if let Some(slice) = arc_pts.get(..arc_len) {
+                    pts.extend_from_slice(slice);
                 }
                 cur = p2;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
             }
-            _ => idx = idx.saturating_add(1),
+            _ => break,
         }
     }
-    if !pts.is_empty() { subpaths.push((pts, closed)); }
+    if !pts.is_empty() {
+        subpaths.push((pts, closed));
+    }
     subpaths
 }
 
-pub(crate) fn parse_rotate_attr(raw: &str) -> Option<(f32, f32, f32)> {
-    let pos = raw.find("rotate(")?;
-    let rest = raw.get(pos.saturating_add(7)..)?;
-    let end = rest.find(')')?;
-    let n = parse_f32_list(rest.get(..end)?);
-    let deg = *n.first()?;
-    Some((deg.to_radians(), n.get(1).copied().unwrap_or(0.0), n.get(2).copied().unwrap_or(0.0)))
+pub(crate) fn svg_prop_str<'a>(doc: &'a Document, id: NodeId, prop: &str) -> Option<&'a str> {
+    if let Some(style) = doc.get_attr(id, "style") {
+        let mut found: Option<&str> = None;
+        for decl in style.split(';') {
+            let Some((k, v)) = decl.split_once(':') else { continue };
+            if k.trim().eq_ignore_ascii_case(prop) {
+                let vt = v.trim();
+                if !vt.is_empty() {
+                    found = Some(vt);
+                }
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    doc.get_attr(id, prop).map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn is_svg_display_none(doc: &Document, id: NodeId) -> bool {
+    svg_prop_str(doc, id, "display").is_some_and(|v| v.eq_ignore_ascii_case("none"))
+}
+
+pub(crate) fn is_svg_visibility_hidden(doc: &Document, id: NodeId) -> bool {
+    svg_prop_str(doc, id, "visibility")
+        .is_some_and(|v| v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse"))
+}
+
+pub(crate) fn resolve_fill_rule(doc: &Document, id: NodeId, parent: FillRule) -> FillRule {
+    match svg_prop_str(doc, id, "fill-rule") {
+        Some(v) if v.eq_ignore_ascii_case("evenodd") => FillRule::EvenOdd,
+        Some(v) if v.eq_ignore_ascii_case("nonzero") => FillRule::NonZero,
+        _ => parent,
+    }
+}
+
+pub(crate) fn resolve_opacity_f32(doc: &Document, id: NodeId, prop: &str, def: f32) -> f32 {
+    svg_prop_str(doc, id, prop)
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(def, |v| v.min(1.0).max(0.0))
+}
+
+pub(crate) fn scale_color_alpha(c: ColorRgba, alpha_scale: f32) -> ColorRgba {
+    if alpha_scale >= 0.999 {
+        return c;
+    }
+    let a = ((f32::from(c.a) * alpha_scale).round()).min(255.0).max(0.0) as u8;
+    ColorRgba { r: c.r, g: c.g, b: c.b, a }
 }
 
 pub(crate) fn resolve_paint_attr(
@@ -194,24 +618,31 @@ pub(crate) fn resolve_paint_attr(
     fb: Option<ColorRgba>,
     cur: ColorRgba,
 ) -> Option<ColorRgba> {
-    match doc.get_attr(id, attr) {
-        Some(v) if v.trim().eq_ignore_ascii_case("none") => None,
-        Some(v) if v.trim().eq_ignore_ascii_case("currentcolor") => Some(cur),
+    let raw = match svg_prop_str(doc, id, attr) {
+        Some(v) if v.eq_ignore_ascii_case("none") => return None,
+        Some(v) if v.eq_ignore_ascii_case("currentcolor") => Some(cur),
         Some(v) => parse_color(v).or(fb),
         None => fb,
-    }
+    };
+    let sub_prop = if attr == "fill" { "fill-opacity" } else { "stroke-opacity" };
+    let op = resolve_opacity_f32(doc, id, sub_prop, 1.0);
+    raw.map(|c| scale_color_alpha(c, op))
 }
 
 pub(crate) fn attr_f32(doc: &Document, id: NodeId, name: &str, def: f32) -> f32 {
-    doc.get_attr(id, name)
+    svg_prop_str(doc, id, name)
         .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(def)
 }
 
 pub(crate) fn parse_f32_list(raw: &str) -> Vec<f32> {
-    raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .filter_map(|s| s.parse::<f32>().ok())
-        .collect()
+    let mut cur = SvgPathCursor::new(raw);
+    let mut out = Vec::new();
+    while let Some(v) = cur.next_number() {
+        out.push(v);
+    }
+    out
 }
 
 pub(crate) fn mk_rect(x: f32, y: f32, w: f32, h: f32) -> RectU32 {

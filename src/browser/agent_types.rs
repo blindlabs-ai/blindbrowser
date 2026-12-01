@@ -4,6 +4,17 @@ use crate::html_dom::{Document, ElementData, NodeId, NodeKind, SanitizeStats};
 use crate::sha256::{hex_encode, sha256};
 use crate::zero_js_ast::JsTrap;
 
+pub type EffectEpoch = [u64; 6];
+
+pub mod effect_lane {
+    pub const NET: usize = 0;
+    pub const DOM: usize = 1;
+    pub const CSS: usize = 2;
+    pub const ESM: usize = 3;
+    pub const LAYOUT: usize = 4;
+    pub const PAINT: usize = 5;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentRole {
     Button,

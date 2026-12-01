@@ -12,7 +12,8 @@ pub(crate) fn expr_may_capture(root: &RExpr) -> bool {
     while let Some(e) = work.pop() {
         match e {
             RExpr::Func { .. } => return true,
-            RExpr::Spread(x) | RExpr::Await(x) | RExpr::Unary { expr: x, .. } => work.push(x),
+            RExpr::Spread(x) | RExpr::Await(x) | RExpr::Unary { expr: x, .. }
+            | RExpr::DynamicImport(x) => work.push(x),
             RExpr::Array(xs) | RExpr::Seq(xs) | RExpr::SuperCall(xs) => work.extend(xs.iter()),
             RExpr::Block { stmts, value } => {
                 if body_may_capture(stmts) {

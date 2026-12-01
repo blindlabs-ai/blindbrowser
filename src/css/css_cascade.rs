@@ -105,6 +105,7 @@ pub struct StyleV2 {
     pub nowrap: bool,
     pub opacity: f32,
     pub visibility_hidden: bool,
+    pub sr_clip_hidden: bool,
     pub custom_vars: Arc<BTreeMap<String, String>>,
 }
 
@@ -127,7 +128,7 @@ impl Default for StyleV2 {
             line_height_mult: None, font_bold: false, font_mono: false,
             has_important_color: false, has_important_bg: false,
             text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
-            opacity: 1.0, visibility_hidden: false,
+            opacity: 1.0, visibility_hidden: false, sr_clip_hidden: false,
             custom_vars: empty_custom_vars(),
         }
     }
@@ -255,7 +256,8 @@ pub fn compute_style_v2_with_index(
         rules,
         &[],
         None,
-        parent_sz,
+        (parent_sz.0, Some(parent_sz.1)),
+        Some(parent_sz.1),
         env,
         scope_root,
         index,
@@ -282,7 +284,8 @@ pub(crate) fn compute_style_v2_full(
         rules,
         host_rules,
         slotted,
-        parent_sz,
+        (parent_sz.0, Some(parent_sz.1)),
+        Some(parent_sz.1),
         env,
         scope_root,
         None,
@@ -314,13 +317,14 @@ pub(crate) fn compute_style_v2_full_indexed(
     rules: &[CssRuleV2],
     host_rules: &[CssRuleV2],
     slotted: Option<(&[CssRuleV2], NodeId)>,
-    parent_sz: (u32, u32),
+    parent_sz: (u32, Option<u32>),
+    pos_cb_h: Option<u32>,
     env: &MediaEnv,
     scope_root: Option<NodeId>,
     index: Option<&RuleIndex>,
     cand_scratch: &mut Vec<usize>,
 ) -> StyleV2 {
-    let (pw, ph) = parent_sz;
+    let (pw, ph_opt) = parent_sz;
     let tag = doc.element(id).map(|e| e.tag.as_str()).unwrap_or("");
     let mut st = default_style_v2(doc, id, tag, parent);
     let (mut norm, mut imp) = (Vec::new(), Vec::new());
@@ -392,19 +396,25 @@ pub(crate) fn compute_style_v2_full_indexed(
         }
     }
     for d in &ordered {
-        if d.prop == "font-size" {
+        if d.prop == "font-size" || d.prop == "position" {
             let val: Cow<'_, str> = if d.val.contains("var(") {
                 Cow::Owned(resolve_var_expr(&d.val, &st.custom_vars, 0))
             } else {
                 Cow::Borrowed(d.val.as_str())
             };
             apply_decl_v2(
-                &mut st, &d.prop, &val, pw, ph, parent.font_size, parent.visibility_hidden, env,
+                &mut st, &d.prop, &val, pw, ph_opt, parent.font_size, parent.visibility_hidden, env,
             );
         }
     }
+    let eff_ph = match st.position {
+        PositionV2::Fixed => Some(env.viewport_h),
+        PositionV2::Absolute => pos_cb_h,
+        _ if tag == "html" => Some(env.viewport_h),
+        _ => ph_opt,
+    };
     for d in &ordered {
-        if !d.prop.starts_with("--") && d.prop != "font-size" {
+        if !d.prop.starts_with("--") && d.prop != "font-size" && d.prop != "position" {
             if d.important {
                 if matches!(d.prop.as_str(), "color" | "-webkit-text-fill-color") {
                     st.has_important_color = true;
@@ -418,14 +428,29 @@ pub(crate) fn compute_style_v2_full_indexed(
                 Cow::Borrowed(d.val.as_str())
             };
             apply_decl_v2(
-                &mut st, &d.prop, &val, pw, ph, parent.font_size, parent.visibility_hidden, env,
+                &mut st, &d.prop, &val, pw, eff_ph, parent.font_size, parent.visibility_hidden, env,
             );
         }
     }
-    if doc.is_in_inert_template(id) || (st.width == Some(1) && st.height == Some(1)) {
+    let sr_tiny = st.width.is_some_and(|w| w <= 1)
+        && st.height.is_some_and(|h| h <= 1)
+        && st.overflow_hidden;
+    if doc.is_in_inert_template(id)
+        || st.sr_clip_hidden
+        || sr_tiny
+        || (st.width == Some(1) && st.height == Some(1))
+    {
         st.display = DisplayV2::None;
     }
     st
+}
+
+pub(crate) fn is_closed_details_child(doc: &Document, id: NodeId, tag: &str) -> bool {
+    doc.node(id).and_then(|n| n.parent).is_some_and(|pid| {
+        doc.element(pid).is_some_and(|pe| pe.tag == "details")
+            && doc.get_attr(pid, "open").is_none()
+            && tag != "summary"
+    })
 }
 
 fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> StyleV2 {
@@ -440,8 +465,14 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
     if matches!(tag, "pre" | "code" | "kbd" | "samp") {
         st.font_mono = true;
     }
-    let ua_hidden = doc.get_attr(id, "hidden").is_some() || doc.is_in_inert_template(id);
-    if NON_VISUAL_HTML_TAGS.contains(&tag) {
+    let ua_hidden = doc
+        .get_attr(id, "hidden")
+        .is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))
+        || doc.is_in_inert_template(id)
+        || (tag == "dialog" && doc.get_attr(id, "open").is_none())
+        || (doc.get_attr(id, "popover").is_some() && doc.get_attr(id, "popover-open").is_none())
+        || is_closed_details_child(doc, id, tag);
+    if NON_VISUAL_HTML_TAGS.contains(&tag) || matches!(tag, "datalist" | "source" | "track" | "param") {
         st.display = DisplayV2::None;
         return st;
     }

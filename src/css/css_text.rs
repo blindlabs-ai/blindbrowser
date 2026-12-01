@@ -55,6 +55,14 @@ pub fn text_width_px_styled(text: &str, font_size: u32, bold: bool, mono: bool) 
     }
 }
 
+pub(crate) fn space_width_px(font_size: u32, bold: bool, mono: bool) -> u32 {
+    if mono {
+        char_advance_v2(font_size)
+    } else {
+        glyph_advance_256(' ', bold).saturating_mul(font_size).saturating_add(255) / 256
+    }
+}
+
 pub(crate) fn measure_text_single_line_fast(
     text: &str,
     font_size: u32,

@@ -13,9 +13,9 @@ use super::webidl_table;
 pub(crate) use super::webapi_abort_ws::check_fetch_signal_aborted;
 pub(crate) use super::webapi_crypto_text::{fill_crypto_random_values, make_random_uuid};
 pub(crate) use super::webapi_cssom::{
-    extract_adopted_sheet_texts, make_media_query_list, make_or_get_css_style,
+    extract_adopted_sheet_texts, has_dirty_css_styles, make_media_query_list, make_or_get_css_style,
     make_or_get_dom_string_map, make_or_get_font_face_set, sync_dirty_css_styles,
-    KEY_DOC_ADOPTED_SHEETS,
+    update_media_query_lists, KEY_DOC_ADOPTED_SHEETS, KEY_MEDIA_VIEWPORT_READY, KEY_PREFERS_DARK,
 };
 pub(crate) use super::webapi_custom_elements::flush_ce_reactions;
 pub(super) use super::webapi_custom_elements::is_callable_word;
@@ -33,8 +33,8 @@ pub(super) use super::webapi_events::{
     fire_web_event_with_prop, get_obj_str_prop, has_web_event_handlers, init_event_obj,
 };
 pub(crate) use super::webapi_fetch::{
-    extract_fetch_request_url, is_async_fetch_mode, queue_async_fetch_promise, resolve_fetch_vm,
-    take_pending_fetches_vm,
+    enqueue_image_fetch_vm, extract_fetch_request_url, is_async_fetch_mode,
+    queue_async_fetch_promise, resolve_fetch_vm, take_pending_fetches_vm,
 };
 pub(super) use super::webapi_fetch::{
     alloc_u8a_word, consume_body_method, ensure_global_arr_id, word_to_body_bytes,

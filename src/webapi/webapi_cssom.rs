@@ -16,6 +16,10 @@ const KEY_ST_DIRTY_ARR: &str = "\x01st_dirty";
 const KEY_ST_DIRTY_FLAG: &str = "\x01st_d";
 const KEY_EMPTY_STR_WORD: &str = "\x01st_empty";
 pub(crate) const KEY_DOC_ADOPTED_SHEETS: &str = "\x01doc_adopted_sheets";
+pub(crate) const KEY_MEDIA_VIEWPORT_READY: &str = "\x01media_vp_ready";
+pub(crate) const KEY_PREFERS_DARK: &str = "\x01prefers_dark";
+const KEY_MQL_INSTANCES: &str = "\x01mql_instances";
+const KEY_MQL_LISTENERS: &str = "\x01mql_listeners";
 
 fn extract_css_sheet_text(vm: &RegVm, sheet: JsWord) -> Option<String> {
     let oid = sheet.as_obj_id()?;
@@ -129,33 +133,283 @@ pub(super) fn call_font_face_set_method(
 }
 
 
+fn parse_media_px(raw: &str, vw: u32, vh: u32) -> Option<f64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(v) = s.strip_suffix("px") {
+        return v.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    }
+    if let Some(v) = s.strip_suffix("rem").or_else(|| s.strip_suffix("em")) {
+        return v.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n * 16.0);
+    }
+    if let Some(v) = s.strip_suffix("vw") {
+        return v.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n * 0.01 * f64::from(vw));
+    }
+    if let Some(v) = s.strip_suffix("vh") {
+        return v.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n * 0.01 * f64::from(vh));
+    }
+    s.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn eval_single_media_query(query: &str, vw: u32, vh: u32, vp_ready: bool, prefers_dark: bool) -> bool {
+    let mut q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let mut negate = false;
+    if let Some(rest) = q.strip_prefix("not ").or_else(|| q.strip_prefix("NOT ")) {
+        negate = true;
+        q = rest.trim_start();
+    } else if let Some(rest) = q.strip_prefix("only ").or_else(|| q.strip_prefix("ONLY ")) {
+        q = rest.trim_start();
+    }
+    let mut matched = true;
+    let mut idx = 0usize;
+    let bytes = q.as_bytes();
+    while idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx = idx.saturating_add(1);
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        if bytes[idx] == b'(' {
+            let start = idx.saturating_add(1);
+            let mut depth = 1usize;
+            idx = start;
+            while idx < bytes.len() && depth > 0 {
+                if bytes[idx] == b'(' {
+                    depth = depth.saturating_add(1);
+                } else if bytes[idx] == b')' {
+                    depth = depth.saturating_sub(1);
+                }
+                idx = idx.saturating_add(1);
+            }
+            let end = if depth == 0 { idx.saturating_sub(1) } else { idx };
+            let inner = q.get(start..end).unwrap_or("").trim();
+            let ok = if let Some((k, v)) = inner.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_ascii_lowercase();
+                match key.as_str() {
+                    "min-width" => vp_ready
+                        && parse_media_px(&val, vw, vh).is_some_and(|px| f64::from(vw) + 1e-6 >= px),
+                    "max-width" => vp_ready
+                        && parse_media_px(&val, vw, vh).is_some_and(|px| f64::from(vw) - 1e-6 <= px),
+                    "width" => vp_ready
+                        && parse_media_px(&val, vw, vh).is_some_and(|px| (f64::from(vw) - px).abs() <= 0.5),
+                    "min-height" => vp_ready
+                        && parse_media_px(&val, vw, vh).is_some_and(|px| f64::from(vh) + 1e-6 >= px),
+                    "max-height" => vp_ready
+                        && parse_media_px(&val, vw, vh).is_some_and(|px| f64::from(vh) - 1e-6 <= px),
+                    "height" => vp_ready
+                        && parse_media_px(&val, vw, vh).is_some_and(|px| (f64::from(vh) - px).abs() <= 0.5),
+                    "prefers-color-scheme" => {
+                        if val == "dark" {
+                            prefers_dark
+                        } else if val == "light" {
+                            !prefers_dark
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !ok {
+                matched = false;
+                break;
+            }
+        } else {
+            let start = idx;
+            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'(' {
+                idx = idx.saturating_add(1);
+            }
+            let tok = q.get(start..idx).unwrap_or("").trim().to_ascii_lowercase();
+            if tok == "and" || tok.is_empty() {
+                continue;
+            }
+            if !matches!(tok.as_str(), "all" | "screen") {
+                matched = false;
+                break;
+            }
+        }
+    }
+    if negate { !matched } else { matched }
+}
+
+pub(crate) fn eval_media_query(vm: &RegVm, query: &str) -> bool {
+    let vp_ready = vm
+        .syms
+        .get(KEY_MEDIA_VIEWPORT_READY)
+        .and_then(|s| vm.globals.get(&s))
+        .copied()
+        == Some(JsWord::TRUE);
+    let prefers_dark = vm
+        .syms
+        .get(KEY_PREFERS_DARK)
+        .and_then(|s| vm.globals.get(&s))
+        .copied()
+        == Some(JsWord::TRUE);
+    let vw = vm.viewport_w.max(1);
+    let vh = vm.viewport_h.max(1);
+    query
+        .split(',')
+        .any(|part| eval_single_media_query(part, vw, vh, vp_ready, prefers_dark))
+}
+
 pub(crate) fn make_media_query_list(vm: &mut RegVm, q_arg: Option<JsWord>) -> Result<JsWord, JsTrap> {
     let q = q_arg.map(|w| vm.format_word(w)).unwrap_or_default();
+    let matches = eval_media_query(vm, &q);
     let obj = alloc_web_obj(vm, "MediaQueryList", "MediaQueryList")?;
     let mw = vm.alloc_str(q);
+    let listeners = vm.alloc_arr(Vec::new())?;
     for (k, v) in [
-        ("matches", JsWord::FALSE),
+        ("matches", JsWord::from_bool(matches)),
         ("media", mw),
         ("onchange", JsWord::NULL),
+        (KEY_MQL_LISTENERS, listeners),
     ] {
         vm.set_obj_prop_name(obj, k, v)?;
+    }
+    let mql_aid = ensure_global_arr_id(vm, KEY_MQL_INSTANCES)?;
+    if let Some(arr) = vm.arrays.get_mut(mql_aid as usize) {
+        arr.push(obj);
     }
     Ok(obj)
 }
 
+pub(crate) fn update_media_query_lists(
+    vm: &mut RegVm,
+    mut doc: Option<&mut Document>,
+) -> Result<usize, JsTrap> {
+    let mqls = vm
+        .syms
+        .get(KEY_MQL_INSTANCES)
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(|w| w.as_arr_id())
+        .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+        .unwrap_or_default();
+    let mut fired = 0usize;
+    for mql in mqls {
+        let Some(oid) = mql.as_obj_id() else { continue };
+        let media = get_obj_str_prop(vm, oid, "media").unwrap_or_default();
+        let next_matches = eval_media_query(vm, &media);
+        let prev_matches = vm
+            .get_obj_prop_by_name(oid, "matches")
+            .is_some_and(|w| w == JsWord::TRUE);
+        if next_matches == prev_matches {
+            continue;
+        }
+        vm.set_obj_prop_name(mql, "matches", JsWord::from_bool(next_matches))?;
+        let mut cbs = Vec::new();
+        if let Some(onch) = vm
+            .get_obj_prop_by_name(oid, "onchange")
+            .filter(|&w| super::webapi_custom_elements::is_callable_word(w))
+        {
+            cbs.push(onch);
+        }
+        if let Some(l_aid) = vm.get_obj_prop_by_name(oid, KEY_MQL_LISTENERS).and_then(|w| w.as_arr_id()) {
+            if let Some(arr) = vm.arrays.get(l_aid as usize) {
+                for &cb in arr {
+                    if super::webapi_custom_elements::is_callable_word(cb) && !cbs.contains(&cb) {
+                        cbs.push(cb);
+                    }
+                }
+            }
+        }
+        if cbs.is_empty() {
+            continue;
+        }
+        let ev = vm.alloc_obj(None)?;
+        let ty_w = vm.alloc_str("change".to_string());
+        let media_w = vm.alloc_str(media);
+        for (k, v) in [
+            ("type", ty_w),
+            ("matches", JsWord::from_bool(next_matches)),
+            ("media", media_w),
+            ("target", mql),
+            ("currentTarget", mql),
+        ] {
+            vm.set_obj_prop_name(ev, k, v)?;
+        }
+        for cb in cbs {
+            fired = fired.saturating_add(1);
+            let _ = vm.call_word(cb, mql, &[ev], doc.as_deref_mut())?;
+        }
+    }
+    Ok(fired)
+}
+
 pub(super) fn call_inert_event_target_method(
-    _vm: &mut RegVm,
-    _recv: JsWord,
-    _oid: u32,
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
     name: &str,
-    _args: &[JsWord],
-    _doc: Option<&mut Document>,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     match name {
-        "addEventListener" | "removeEventListener" | "addListener" | "removeListener" => {
+        "addEventListener" | "addListener" => {
+            let (is_change, cb) = if name == "addListener" {
+                (true, args.first().copied().unwrap_or(JsWord::UNDEFINED))
+            } else {
+                let ty = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+                (ty == "change", args.get(1).copied().unwrap_or(JsWord::UNDEFINED))
+            };
+            if is_change && super::webapi_custom_elements::is_callable_word(cb) {
+                if let Some(l_aid) = vm.get_obj_prop_by_name(oid, KEY_MQL_LISTENERS).and_then(|w| w.as_arr_id()) {
+                    if let Some(arr) = vm.arrays.get_mut(l_aid as usize) {
+                        if !arr.contains(&cb) {
+                            arr.push(cb);
+                        }
+                    }
+                }
+            }
             Ok(JsWord::UNDEFINED)
         }
-        "dispatchEvent" => Ok(JsWord::TRUE),
+        "removeEventListener" | "removeListener" => {
+            let (is_change, cb) = if name == "removeListener" {
+                (true, args.first().copied().unwrap_or(JsWord::UNDEFINED))
+            } else {
+                let ty = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+                (ty == "change", args.get(1).copied().unwrap_or(JsWord::UNDEFINED))
+            };
+            if is_change {
+                if let Some(l_aid) = vm.get_obj_prop_by_name(oid, KEY_MQL_LISTENERS).and_then(|w| w.as_arr_id()) {
+                    if let Some(arr) = vm.arrays.get_mut(l_aid as usize) {
+                        arr.retain(|&w| w != cb);
+                    }
+                }
+            }
+            Ok(JsWord::UNDEFINED)
+        }
+        "dispatchEvent" => {
+            let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            let ev_ty = ev
+                .as_obj_id()
+                .and_then(|eoid| get_obj_str_prop(vm, eoid, "type"))
+                .unwrap_or_default();
+            if ev_ty == "change" {
+                if let Some(onch) = vm
+                    .get_obj_prop_by_name(oid, "onchange")
+                    .filter(|&w| super::webapi_custom_elements::is_callable_word(w))
+                {
+                    let _ = vm.call_word(onch, recv, &[ev], doc.as_deref_mut())?;
+                }
+                let list = vm
+                    .get_obj_prop_by_name(oid, KEY_MQL_LISTENERS)
+                    .and_then(|w| w.as_arr_id())
+                    .and_then(|aid| vm.arrays.get(aid as usize).cloned())
+                    .unwrap_or_default();
+                for cb in list {
+                    if super::webapi_custom_elements::is_callable_word(cb) {
+                        let _ = vm.call_word(cb, recv, &[ev], doc.as_deref_mut())?;
+                    }
+                }
+            }
+            Ok(JsWord::TRUE)
+        }
         _ => Err(JsTrap::TypeError(format!("unknown MediaQueryList.{name}"))),
     }
 }
@@ -536,6 +790,15 @@ pub(crate) fn make_or_get_css_style(
     sync_css_style_obj_from_doc(vm, obj, oid, eid, doc, false)?;
     vm.globals.insert(sym, obj);
     Ok(obj)
+}
+
+pub(crate) fn has_dirty_css_styles(vm: &RegVm) -> bool {
+    vm.syms
+        .get(KEY_ST_DIRTY_ARR)
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(|w| w.as_arr_id())
+        .and_then(|aid| vm.arrays.get(aid as usize))
+        .is_some_and(|arr| !arr.is_empty())
 }
 
 pub(crate) fn sync_dirty_css_styles(vm: &mut RegVm, doc: &mut Document) -> Result<(), JsTrap> {

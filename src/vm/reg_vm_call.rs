@@ -43,26 +43,45 @@ fn epoch_ms() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
-fn civil_parts_to_ms(mut y: i64, m0: i64, day: f64, hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
-    if (0..=99).contains(&y) {
-        y += 1900;
+fn time_clip(ms: f64) -> f64 {
+    if !ms.is_finite() || ms.abs() > 8.64e15 {
+        f64::NAN
+    } else if ms == 0.0 {
+        0.0
+    } else {
+        ms.trunc()
     }
-    y += m0.div_euclid(12);
-    let m = (m0.rem_euclid(12) + 1) as u64;
+}
+
+fn civil_parts_to_ms_raw(mut y: i64, m0: i64, day: f64, hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
     if !(day.is_finite() && hour.is_finite() && min.is_finite() && sec.is_finite() && ms.is_finite()) {
         return f64::NAN;
     }
+    if day.abs() > 1e12 || hour.abs() > 1e12 || min.abs() > 1e12 || sec.abs() > 1e12 || ms.abs() > 8.65e15 {
+        return f64::NAN;
+    }
+    y = y.saturating_add(m0.div_euclid(12));
+    let m = (m0.rem_euclid(12) + 1) as u64;
     let y_adj = y - i64::from(m <= 2);
     let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
     let yoe = (y_adj - era * 400) as u64;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + (doe as i64) - 719_468 + (day.trunc() as i64 - 1);
-    (days as f64) * 86_400_000.0
-        + hour.trunc() * 3_600_000.0
-        + min.trunc() * 60_000.0
-        + sec.trunc() * 1_000.0
-        + ms.trunc()
+    time_clip(
+        (days as f64) * 86_400_000.0
+            + hour.trunc() * 3_600_000.0
+            + min.trunc() * 60_000.0
+            + sec.trunc() * 1_000.0
+            + ms.trunc(),
+    )
+}
+
+fn civil_parts_to_ms(mut y: i64, m0: i64, day: f64, hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
+    if (0..=99).contains(&y) {
+        y += 1900;
+    }
+    civil_parts_to_ms_raw(y, m0, day, hour, min, sec, ms)
 }
 
 fn date_parts_to_ms(vm: &RegVm, args: &[JsWord]) -> f64 {
@@ -302,6 +321,68 @@ fn js_decode_uri_component(s: &str) -> Result<String, JsTrap> {
 
 fn js_decode_uri(s: &str) -> Result<String, JsTrap> {
     js_decode_uri_inner(s, true)
+}
+
+fn is_escape_safe(cu: u16) -> bool {
+    cu < 128
+        && ((cu as u8).is_ascii_alphanumeric()
+            || matches!(cu as u8, b'@' | b'*' | b'_' | b'+' | b'-' | b'.' | b'/'))
+}
+
+fn js_escape(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for cu in s.encode_utf16() {
+        if is_escape_safe(cu) {
+            out.push(char::from(cu as u8));
+        } else if cu < 256 {
+            out.push('%');
+            out.push(char::from(HEX[((cu >> 4) & 0xF) as usize]));
+            out.push(char::from(HEX[(cu & 0xF) as usize]));
+        } else {
+            out.push_str("%u");
+            out.push(char::from(HEX[((cu >> 12) & 0xF) as usize]));
+            out.push(char::from(HEX[((cu >> 8) & 0xF) as usize]));
+            out.push(char::from(HEX[((cu >> 4) & 0xF) as usize]));
+            out.push(char::from(HEX[(cu & 0xF) as usize]));
+        }
+    }
+    out
+}
+
+fn js_unescape(s: &str) -> String {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut i = 0usize;
+    let hex_u16 = |u: u16| -> Option<u16> {
+        u8::try_from(u).ok().and_then(hex_val).map(u16::from)
+    };
+    while i < units.len() {
+        if units[i] == u16::from(b'%') {
+            if i.saturating_add(5) < units.len() && units[i + 1] == u16::from(b'u') {
+                if let (Some(h0), Some(h1), Some(h2), Some(h3)) = (
+                    hex_u16(units[i + 2]),
+                    hex_u16(units[i + 3]),
+                    hex_u16(units[i + 4]),
+                    hex_u16(units[i + 5]),
+                ) {
+                    out.push((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    i = i.saturating_add(6);
+                    continue;
+                }
+            }
+            if i.saturating_add(2) < units.len() {
+                if let (Some(hi), Some(lo)) = (hex_u16(units[i + 1]), hex_u16(units[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i = i.saturating_add(3);
+                    continue;
+                }
+            }
+        }
+        out.push(units[i]);
+        i = i.saturating_add(1);
+    }
+    String::from_utf16_lossy(&out)
 }
 
 fn is_callable_host(h: HostBuiltin) -> bool {
@@ -1200,6 +1281,20 @@ impl RegVm {
                     let dec = js_decode_uri_component(&s)?;
                     Ok(self.alloc_str(dec))
                 }
+                NativeFn::Escape => {
+                    let s = match args.first().copied() {
+                        Some(w) => self.to_string_word(w, doc)?,
+                        None => "undefined".to_string(),
+                    };
+                    Ok(self.alloc_str(js_escape(&s)))
+                }
+                NativeFn::Unescape => {
+                    let s = match args.first().copied() {
+                        Some(w) => self.to_string_word(w, doc)?,
+                        None => "undefined".to_string(),
+                    };
+                    Ok(self.alloc_str(js_unescape(&s)))
+                }
                 NativeFn::ProxyCtor => {
                     Err(JsTrap::TypeError("Constructor Proxy requires 'new'".to_string()))
                 }
@@ -1630,7 +1725,42 @@ impl RegVm {
         }
     }
 
-    fn exec_date_method(&mut self, this_val: JsWord, method: &str, args: &[JsWord]) -> Result<JsWord, JsTrap> {
+    fn sync_date_ms(&mut self, this_val: JsWord, oid: u32, next_ms: f64) -> Result<(), JsTrap> {
+        let key_date_ms = crate::constants::webapi::KEY_DATE_MS;
+        let has_key_ms = self.get_obj_prop_by_name(oid, key_date_ms).is_some();
+        let has_dunder_ms = self.get_obj_prop_by_name(oid, "__date_ms").is_some();
+        let ms_w = JsWord::from_f64(next_ms);
+        if has_key_ms {
+            self.set_obj_prop_name(this_val, key_date_ms, ms_w)?;
+        }
+        if has_dunder_ms || !has_key_ms {
+            self.set_obj_prop_name(this_val, "__date_ms", ms_w)?;
+        }
+        if has_dunder_ms {
+            let iso_w = self.alloc_str(format_iso_ms(next_ms));
+            let utc_w = self.alloc_str(format_utc_ms(next_ms));
+            for (prop, val) in [
+                ("getTime", ms_w),
+                ("valueOf", ms_w),
+                ("toISOString", iso_w),
+                ("toString", iso_w),
+                ("toUTCString", utc_w),
+                ("toGMTString", utc_w),
+            ] {
+                if let Some(cur_fn) = self.get_obj_prop_by_name(oid, prop) {
+                    if let Some(nid) = cur_fn.as_nat_id() {
+                        if matches!(self.native_fns.get(nid as usize), Some(NativeFn::ConstReturn(_))) {
+                            let fn_w = self.alloc_native(NativeFn::ConstReturn(val))?;
+                            self.set_obj_prop_name(this_val, prop, fn_w)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_date_method(&mut self, this_val: JsWord, method: &str, args: &[JsWord]) -> Result<JsWord, JsTrap> {
         match method {
             "__static_now" => return Ok(JsWord::from_num(epoch_ms())),
             "__static_parse" => {
@@ -1642,14 +1772,112 @@ impl RegVm {
         }
         let oid = this_val.as_obj_id().ok_or_else(|| JsTrap::TypeError("not a Date".to_string()))?;
         let ms = self
-            .get_obj_prop_by_name(oid, "__date_ms")
+            .get_obj_prop_by_name(oid, crate::constants::webapi::KEY_DATE_MS)
+            .or_else(|| self.get_obj_prop_by_name(oid, "__date_ms"))
             .and_then(|w| w.as_f64())
             .unwrap_or(f64::NAN);
         match method {
             "getTime" | "valueOf" => Ok(JsWord::from_f64(ms)),
             "setTime" => {
-                let next_ms = args.first().map_or(f64::NAN, |&w| self.to_num(w));
-                self.set_obj_prop_name(this_val, "__date_ms", JsWord::from_f64(next_ms))?;
+                let next_ms = time_clip(args.first().map_or(f64::NAN, |&w| self.to_num(w)));
+                self.sync_date_ms(this_val, oid, next_ms)?;
+                Ok(JsWord::from_f64(next_ms))
+            }
+            "setMilliseconds" | "setUTCMilliseconds"
+            | "setSeconds" | "setUTCSeconds"
+            | "setMinutes" | "setUTCMinutes"
+            | "setHours" | "setUTCHours"
+            | "setDate" | "setUTCDate"
+            | "setMonth" | "setUTCMonth"
+            | "setFullYear" | "setUTCFullYear"
+            | "setYear" => {
+                let is_full_year = matches!(method, "setFullYear" | "setUTCFullYear" | "setYear");
+                let base_ms = if is_full_year && !ms.is_finite() { 0.0 } else { ms };
+                let Some((y, m, d, h, min, sec, rem_ms, _)) = ms_to_utc_parts(base_ms) else {
+                    self.sync_date_ms(this_val, oid, f64::NAN)?;
+                    return Ok(JsWord::from_f64(f64::NAN));
+                };
+                let arg_n = |idx: usize| -> Option<f64> {
+                    args.get(idx).map(|&w| self.to_num(w))
+                };
+                let Some(a0) = arg_n(0) else {
+                    self.sync_date_ms(this_val, oid, f64::NAN)?;
+                    return Ok(JsWord::from_f64(f64::NAN));
+                };
+                let (mut ny, mut nm0, mut nd, mut nh, mut nmin, mut nsec, mut nms) = (
+                    y,
+                    i64::from(m) - 1,
+                    f64::from(d),
+                    h as f64,
+                    min as f64,
+                    sec as f64,
+                    rem_ms as f64,
+                );
+                let next_ms = match method {
+                    "setMilliseconds" | "setUTCMilliseconds" => {
+                        nms = a0;
+                        civil_parts_to_ms_raw(ny, nm0, nd, nh, nmin, nsec, nms)
+                    }
+                    "setSeconds" | "setUTCSeconds" => {
+                        nsec = a0;
+                        if let Some(v) = arg_n(1) { nms = v; }
+                        civil_parts_to_ms_raw(ny, nm0, nd, nh, nmin, nsec, nms)
+                    }
+                    "setMinutes" | "setUTCMinutes" => {
+                        nmin = a0;
+                        if let Some(v) = arg_n(1) { nsec = v; }
+                        if let Some(v) = arg_n(2) { nms = v; }
+                        civil_parts_to_ms_raw(ny, nm0, nd, nh, nmin, nsec, nms)
+                    }
+                    "setHours" | "setUTCHours" => {
+                        nh = a0;
+                        if let Some(v) = arg_n(1) { nmin = v; }
+                        if let Some(v) = arg_n(2) { nsec = v; }
+                        if let Some(v) = arg_n(3) { nms = v; }
+                        civil_parts_to_ms_raw(ny, nm0, nd, nh, nmin, nsec, nms)
+                    }
+                    "setDate" | "setUTCDate" => {
+                        nd = a0;
+                        civil_parts_to_ms_raw(ny, nm0, nd, nh, nmin, nsec, nms)
+                    }
+                    "setMonth" | "setUTCMonth" => {
+                        if !a0.is_finite() || a0.abs() > 1e12 {
+                            f64::NAN
+                        } else {
+                            nm0 = a0.trunc() as i64;
+                            if let Some(v) = arg_n(1) { nd = v; }
+                            civil_parts_to_ms_raw(ny, nm0, nd, nh, nmin, nsec, nms)
+                        }
+                    }
+                    "setFullYear" | "setUTCFullYear" => {
+                        if !a0.is_finite() || a0.abs() > 1e12 {
+                            f64::NAN
+                        } else {
+                            ny = a0.trunc() as i64;
+                            if let Some(v) = arg_n(1) {
+                                if !v.is_finite() || v.abs() > 1e12 {
+                                    f64::NAN
+                                } else {
+                                    nm0 = v.trunc() as i64;
+                                    if let Some(dv) = arg_n(2) { nd = dv; }
+                                    civil_parts_to_ms_raw(ny, nm0, nd, nh, nmin, nsec, nms)
+                                }
+                            } else {
+                                civil_parts_to_ms_raw(ny, nm0, nd, nh, nmin, nsec, nms)
+                            }
+                        }
+                    }
+                    _ => {
+                        if !a0.is_finite() || a0.abs() > 1e12 {
+                            f64::NAN
+                        } else {
+                            let yi = a0.trunc() as i64;
+                            ny = if (0..=99).contains(&yi) { 1900 + yi } else { yi };
+                            civil_parts_to_ms_raw(ny, nm0, nd, nh, nmin, nsec, nms)
+                        }
+                    }
+                };
+                self.sync_date_ms(this_val, oid, next_ms)?;
                 Ok(JsWord::from_f64(next_ms))
             }
             "getTimezoneOffset" => Ok(if ms.is_finite() { JsWord::from_int(0) } else { JsWord::from_f64(f64::NAN) }),

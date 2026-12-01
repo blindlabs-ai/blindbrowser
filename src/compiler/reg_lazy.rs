@@ -161,7 +161,7 @@ impl<'a> Prescan<'a> {
                 if !self.is_bound(name) { self.record_free(name.as_str()); }
             }
             RExpr::Spread(e) | RExpr::Await(e) | RExpr::Unary { expr: e, .. }
-            | RExpr::Prop { obj: e, .. } => self.work.push(Work::Expr(e)),
+            | RExpr::Prop { obj: e, .. } | RExpr::DynamicImport(e) => self.work.push(Work::Expr(e)),
             RExpr::Index { obj, idx, .. } | RExpr::Binary { left: obj, right: idx, .. } => {
                 self.work.push(Work::Expr(idx)); self.work.push(Work::Expr(obj));
             }

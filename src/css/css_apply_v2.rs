@@ -3,7 +3,9 @@
 use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, JustifyV2, PositionV2, StyleV2, TextAlign};
 use crate::css_props::{parse_aspect_ratio, parse_color, parse_transform_translate};
 use crate::css_selectors::MediaEnv;
-use crate::css_values::{eval_length_px, parse_edges_v2, parse_grid_tracks, split_top_level};
+use crate::css_values::{
+    eval_length_px, eval_length_px_opt, parse_edges_v2, parse_grid_tracks, split_top_level,
+};
 
 fn extract_gradient_color(tok: &str) -> Option<crate::css_layout::ColorRgba> {
     let open = tok.find('(')?;
@@ -152,19 +154,44 @@ fn apply_width_prop(st: &mut StyleV2, low: &str, pw: u32, env: &MediaEnv) {
     st.width_pct = parse_pct_len(low);
 }
 
+fn is_sr_clip_rect(inner: &str) -> bool {
+    let sep = if inner.contains(',') { b',' } else { b' ' };
+    let parts = split_top_level(inner, sep);
+    if parts.len() < 4 {
+        return false;
+    }
+    let parse_px0 = |tok: &str| -> Option<i32> {
+        let t = tok.trim();
+        if t == "0" {
+            return Some(0);
+        }
+        t.strip_suffix("px").and_then(|n| n.trim().parse::<f32>().ok()).map(|v| v.round() as i32)
+    };
+    let (Some(t), Some(r), Some(b), Some(l)) = (
+        parse_px0(parts[0]),
+        parse_px0(parts[1]),
+        parse_px0(parts[2]),
+        parse_px0(parts[3]),
+    ) else {
+        return false;
+    };
+    (t == b && l == r) || (t <= 1 && r <= 1 && b <= 1 && l <= 1)
+}
+
 pub(crate) fn apply_decl_v2(
     st: &mut StyleV2,
     k: &str,
     raw: &str,
     pw: u32,
-    ph: u32,
+    ph_opt: Option<u32>,
     parent_fs: u32,
     parent_vis_hidden: bool,
     env: &MediaEnv,
 ) {
     let low = raw.trim().to_ascii_lowercase();
+    let ph_fb = ph_opt.unwrap_or(env.viewport_h);
     let px_w = |v: &str| eval_length_px(v, pw, st.font_size, env).map(|n| n.max(0) as u32);
-    let px_h = |v: &str| eval_length_px(v, ph, st.font_size, env).map(|n| n.max(0) as u32);
+    let px_h = |v: &str| eval_length_px_opt(v, ph_opt, st.font_size, env).map(|n| n.max(0) as u32);
     match k {
         "display" => {
             st.inline_flex = low == "inline-flex";
@@ -187,10 +214,10 @@ pub(crate) fn apply_decl_v2(
             "sticky" => PositionV2::Sticky,
             _ => PositionV2::Static,
         },
-        "top" => st.top = eval_length_px(&low, ph, st.font_size, env),
+        "top" => st.top = eval_length_px_opt(&low, ph_opt, st.font_size, env),
         "left" => st.left = eval_length_px(&low, pw, st.font_size, env),
         "right" => st.right = eval_length_px(&low, pw, st.font_size, env),
-        "bottom" => st.bottom = eval_length_px(&low, ph, st.font_size, env),
+        "bottom" => st.bottom = eval_length_px_opt(&low, ph_opt, st.font_size, env),
         "inset" => {
             let p = split_top_level(&low, b' ');
             if !p.is_empty() {
@@ -198,9 +225,9 @@ pub(crate) fn apply_decl_v2(
                 let r_tok = p.get(1).or_else(|| p.first());
                 let b_tok = p.get(2).or_else(|| p.first());
                 let l_tok = p.get(3).or_else(|| p.get(1)).or_else(|| p.first());
-                st.top = t_tok.and_then(|v| eval_length_px(v, ph, st.font_size, env));
+                st.top = t_tok.and_then(|v| eval_length_px_opt(v, ph_opt, st.font_size, env));
                 st.right = r_tok.and_then(|v| eval_length_px(v, pw, st.font_size, env));
-                st.bottom = b_tok.and_then(|v| eval_length_px(v, ph, st.font_size, env));
+                st.bottom = b_tok.and_then(|v| eval_length_px_opt(v, ph_opt, st.font_size, env));
                 st.left = l_tok.and_then(|v| eval_length_px(v, pw, st.font_size, env));
             }
         }
@@ -222,8 +249,6 @@ pub(crate) fn apply_decl_v2(
         "overflow-x" | "overflow-y" => {
             if matches!(low.as_str(), "hidden" | "clip" | "scroll" | "auto") {
                 st.overflow_hidden = true;
-            } else if low == "visible" {
-                st.overflow_hidden = false;
             }
         }
         "text-overflow" => st.text_ellipsis = low == "ellipsis",
@@ -239,7 +264,7 @@ pub(crate) fn apply_decl_v2(
                 st.has_transform = false;
             } else {
                 let (tx, ty, txp, typ, has) =
-                    parse_transform_translate(&low, pw, ph, st.font_size, env);
+                    parse_transform_translate(&low, pw, ph_fb, st.font_size, env);
                 st.transform_tx = tx;
                 st.transform_ty = ty;
                 st.transform_tx_pct = txp;
@@ -342,7 +367,15 @@ pub(crate) fn apply_decl_v2(
         "padding-inline" => if let Some(v) = px_w(&low) { st.padding[1] = v; st.padding[3] = v; },
         "padding-block" => if let Some(v) = px_h(&low) { st.padding[0] = v; st.padding[2] = v; },
         "width" => apply_width_prop(st, &low, pw, env),
-        "height" => st.height = if low == "auto" { None } else { px_h(&low) },
+        "height" => {
+            if matches!(low.as_str(), "auto" | "fit-content" | "max-content" | "min-content") {
+                st.height = None;
+            } else if let Some(h) = px_h(&low) {
+                st.height = Some(h);
+            } else if eval_length_px(&low, 100, st.font_size, env).is_some() {
+                st.height = None;
+            }
+        }
         "max-width" => {
             st.max_width = if low == "none" { None } else { px_w(&low) };
             st.max_width_pct = if low == "none" { None } else { parse_pct_len(&low) };
@@ -351,7 +384,15 @@ pub(crate) fn apply_decl_v2(
             st.min_width = if low == "auto" { None } else { px_w(&low) };
             st.min_width_pct = if low == "auto" { None } else { parse_pct_len(&low) };
         }
-        "min-height" => st.min_height = px_h(&low),
+        "min-height" => {
+            if matches!(low.as_str(), "auto" | "none") {
+                st.min_height = None;
+            } else if let Some(h) = px_h(&low) {
+                st.min_height = Some(h);
+            } else if eval_length_px(&low, 100, st.font_size, env).is_some() {
+                st.min_height = None;
+            }
+        }
         "background" | "background-color" => if let Some(c) = find_color_token(&low) {
             if st.bg_clip_text && c.a > 0 { st.color = c; st.background = crate::css_layout::ColorRgba::TRANSPARENT; }
             else { st.background = c; }
@@ -428,7 +469,22 @@ pub(crate) fn apply_decl_v2(
             st.preserve_newlines = matches!(low.as_str(), "pre" | "pre-wrap" | "pre-line");
             st.nowrap = low == "nowrap";
         }
-        "clip" => if low.starts_with("rect(0") { st.display = DisplayV2::None; },
+        "clip" => {
+            if low == "auto" {
+                st.sr_clip_hidden = false;
+            } else if let Some(inner) = low.strip_prefix("rect(").and_then(|s| s.strip_suffix(')')) {
+                if is_sr_clip_rect(inner) {
+                    st.sr_clip_hidden = true;
+                }
+            }
+        }
+        "clip-path" => {
+            if low == "none" {
+                st.sr_clip_hidden = false;
+            } else if low.starts_with("inset(50%") || low.starts_with("inset(100%") {
+                st.sr_clip_hidden = true;
+            }
+        }
         _ => {}
     }
 }

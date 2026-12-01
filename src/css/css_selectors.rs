@@ -1,7 +1,7 @@
 //! CSS3 selector specificity, combinators (descendant/child/adjacent), attributes, and pseudos.
 
 use crate::css_values::split_top_level;
-use crate::html_dom::{shadow_root_ancestor, Document, DomNodeRole, NodeId};
+use crate::html_dom::{shadow_root_ancestor, Document, DomNodeRole, NodeId, NodeKind};
 
 pub type Specificity = (u16, u16, u16);
 
@@ -455,7 +455,15 @@ fn match_attr_expr(doc: &Document, id: NodeId, inside: &str) -> bool {
     let Some((raw_k, raw_v)) = inside.split_once('=') else {
         return doc.get_attr(id, inside).is_some();
     };
-    let val = raw_v.trim().trim_matches('"').trim_matches('\'');
+    let mut rv = raw_v.trim();
+    let mut ci = false;
+    if rv.len() >= 2 && (rv.ends_with(" i") || rv.ends_with(" I")) {
+        ci = true;
+        rv = rv.get(..rv.len().saturating_sub(2)).unwrap_or("").trim();
+    } else if rv.len() >= 2 && (rv.ends_with(" s") || rv.ends_with(" S")) {
+        rv = rv.get(..rv.len().saturating_sub(2)).unwrap_or("").trim();
+    }
+    let val = rv.trim_matches('"').trim_matches('\'');
     let (op, key) = match raw_k.as_bytes().last().copied() {
         Some(c @ (b'~' | b'|' | b'^' | b'$' | b'*')) => {
             (c, raw_k.get(..raw_k.len().saturating_sub(1)).unwrap_or("").trim())
@@ -463,6 +471,15 @@ fn match_attr_expr(doc: &Document, id: NodeId, inside: &str) -> bool {
         _ => (b'=', raw_k.trim()),
     };
     let Some(actual) = doc.get_attr(id, key) else { return false };
+    if ci {
+        let a_low = actual.to_ascii_lowercase();
+        let v_low = val.to_ascii_lowercase();
+        return match_attr_op(op, &a_low, &v_low);
+    }
+    match_attr_op(op, actual, val)
+}
+
+fn match_attr_op(op: u8, actual: &str, val: &str) -> bool {
     match op {
         b'~' => !val.is_empty() && actual.split_ascii_whitespace().any(|w| w == val),
         b'|' => actual == val || (actual.starts_with(val) && actual.as_bytes().get(val.len()) == Some(&b'-')),
@@ -634,12 +651,7 @@ fn match_pseudo(
                 let elems: Vec<NodeId> = p.children.iter().copied().filter(|&c| doc.element(c).is_some()).collect();
                 let Some(pos) = elems.iter().position(|&c| c == id) else { return false };
                 let idx = pos.saturating_add(1);
-                let trimmed = arg.trim().to_ascii_lowercase();
-                return match trimmed.as_str() {
-                    "odd" => idx % 2 == 1,
-                    "even" => idx % 2 == 0,
-                    n => n.parse::<usize>().ok() == Some(idx),
-                };
+                return match_an_plus_b(&arg.trim().to_ascii_lowercase(), idx);
             }
             _ => return false,
         }
@@ -649,15 +661,87 @@ fn match_pseudo(
         let elems: Vec<NodeId> = p.children.iter().copied().filter(|&c| doc.element(c).is_some()).collect();
         elems.iter().position(|&c| c == id).map(|pos| (pos.saturating_add(1), elems.len()))
     };
+    let type_idx = || -> Option<(usize, usize)> {
+        let tag = &doc.element(id)?.tag;
+        let p = doc.node(doc.node(id)?.parent?)?;
+        let elems: Vec<NodeId> = p
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| doc.element(c).is_some_and(|e| e.tag.eq_ignore_ascii_case(tag)))
+            .collect();
+        elems.iter().position(|&c| c == id).map(|pos| (pos.saturating_add(1), elems.len()))
+    };
+    let is_form = |tag: &str| {
+        matches!(
+            tag,
+            "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
+        )
+    };
     let low = pseudo_raw.to_ascii_lowercase();
     match low.as_str() {
         "host" => scope_root == Some(id),
         "root" => doc.node(id).and_then(|n| n.parent) == Some(doc.root),
         "hover" => env.hovered == Some(id),
         "focus" => env.focused == Some(id),
-        "checked" => doc.element(id).is_some_and(|e| e.attrs.iter().any(|a| a.name == "checked")),
+        "checked" => doc.element(id).is_some_and(|e| {
+            e.attrs.iter().any(|a| a.name == "checked")
+                || (e.tag == "option" && doc.get_attr(id, "selected").is_some())
+        }),
+        "disabled" => doc
+            .element(id)
+            .is_some_and(|e| is_form(&e.tag) && doc.get_attr(id, "disabled").is_some()),
+        "enabled" => doc
+            .element(id)
+            .is_some_and(|e| is_form(&e.tag) && doc.get_attr(id, "disabled").is_none()),
+        "empty" => doc.node(id).is_some_and(|n| {
+            n.children.iter().all(|&c| match doc.node(c).map(|cn| &cn.kind) {
+                Some(NodeKind::Comment(_)) => true,
+                Some(NodeKind::Text(t)) => t.is_empty(),
+                _ => false,
+            })
+        }),
+        "popover-open" => doc.get_attr(id, "popover-open").is_some(),
         "first-child" => elem_idx().is_some_and(|(i, _)| i == 1),
         "last-child" => elem_idx().is_some_and(|(i, t)| i == t),
+        "only-child" => elem_idx().is_some_and(|(i, t)| i == 1 && t == 1),
+        "first-of-type" => type_idx().is_some_and(|(i, _)| i == 1),
+        "last-of-type" => type_idx().is_some_and(|(i, t)| i == t),
         _ => false,
+    }
+}
+
+fn match_an_plus_b(expr: &str, idx: usize) -> bool {
+    match expr {
+        "odd" => idx % 2 == 1,
+        "even" => idx % 2 == 0,
+        _ => {
+            let clean: String = expr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let Some((a_s, b_s)) = clean.split_once('n') else {
+                return clean.parse::<usize>().ok() == Some(idx);
+            };
+            let a: isize = match a_s {
+                "" | "+" => 1,
+                "-" => -1,
+                _ => match a_s.parse::<isize>() {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                },
+            };
+            let b: isize = if b_s.is_empty() {
+                0
+            } else {
+                match b_s.parse::<isize>() {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                }
+            };
+            let idx_i = idx as isize;
+            if a == 0 {
+                return idx_i == b;
+            }
+            let diff = idx_i - b;
+            diff % a == 0 && diff / a >= 0
+        }
     }
 }

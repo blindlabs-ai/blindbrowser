@@ -134,13 +134,13 @@ impl RegVm {
     #[inline]
     pub(crate) fn op_may_reenter_js(&self, op_u8: u8) -> bool {
         let hooks = !self.accessors.is_empty() || !self.proxy_targets.is_empty();
-        matches!(op_u8, 8..=15 | 22..=23 | 26..=30 | 48..=51 | 57..=59 | 61..=63 | 65 | 69..=70 | 76 | 78..=79 | 82..=86)
+        matches!(op_u8, 8..=15 | 22..=23 | 26..=30 | 48..=51 | 57..=59 | 61..=63 | 65 | 69..=70 | 76 | 78..=79 | 82..=86 | 91 | 94)
             || (hooks && matches!(op_u8, 4 | 5 | 41..=46 | 66..=68 | 74..=75))
     }
 
     #[inline]
     pub(crate) fn op_can_alloc(op_u8: u8) -> bool {
-        !matches!(op_u8, 0..=3 | 5..=7 | 22..=37 | 52..=56 | 60 | 64 | 74..=77 | 80..=81 | 88)
+        !matches!(op_u8, 0..=3 | 5..=7 | 22..=37 | 52..=56 | 60 | 64 | 74..=77 | 80..=81 | 88 | 95)
     }
 
     #[inline(never)]

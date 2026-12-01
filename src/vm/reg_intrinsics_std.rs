@@ -831,6 +831,7 @@ pub(crate) fn call_host_method(
                 "requestIdleCallback" => dispatch_sys_call_pub(vm, KEY_RIC, args, doc),
                 "cancelIdleCallback" => dispatch_sys_call_pub(vm, KEY_CANCEL_RAF, args, doc),
                 "setInterval" => dispatch_sys_call_pub(vm, KEY_SET_INTERVAL, args, doc),
+                "import" | "eval" | "Function" => Err(JsTrap::DynamicCodeForbidden),
                 _ if is_object_proto_method(name) => {
                     call_object_proto_method(vm, JsWord::from_host(host), name, args, doc)
                 }
@@ -1177,6 +1178,31 @@ pub(crate) fn call_std_obj_method(
                 });
             }
             return Ok(JsWord::from_prom_id(next_id));
+        }
+    }
+    if let Some(oid) = recv.as_obj_id() {
+        if matches!(
+            name,
+            "setTime"
+                | "setMilliseconds"
+                | "setUTCMilliseconds"
+                | "setSeconds"
+                | "setUTCSeconds"
+                | "setMinutes"
+                | "setUTCMinutes"
+                | "setHours"
+                | "setUTCHours"
+                | "setDate"
+                | "setUTCDate"
+                | "setMonth"
+                | "setUTCMonth"
+                | "setFullYear"
+                | "setUTCFullYear"
+                | "setYear"
+        ) && (vm.get_obj_prop_by_name(oid, crate::constants::webapi::KEY_DATE_MS).is_some()
+            || vm.get_obj_prop_by_name(oid, "__date_ms").is_some())
+        {
+            return vm.exec_date_method(recv, name, args);
         }
     }
     if let Some(res) = try_call_webapi_method(vm, recv, name, args, doc.as_deref_mut())? {

@@ -124,6 +124,8 @@ pub(crate) fn compile_expr(
                 let vr = compile_expr(c, v, None)?;
                 if k == "__spread__" {
                     c.emit(Inst::abc(RegOp::ObjectSpread, dst, vr, 0));
+                } else if k == "\x01__proto_lit__" {
+                    c.emit(Inst::abc(RegOp::SetObjLitProto, dst, vr, 0));
                 } else {
                     let site = c.add_prop_site(k)?;
                     c.emit_set_prop(dst, vr, site);
@@ -374,6 +376,14 @@ pub(crate) fn compile_expr(
             let site = c.add_call_site(method, argc, false)?;
             c.emit_super_method(dst, base_r, site);
             c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
+            Ok(dst)
+        }
+        RExpr::DynamicImport(spec) => {
+            let saved = c.cur()?.next_reg;
+            let spec_r = compile_expr(c, spec, None)?;
+            let dst = hint.unwrap_or(saved);
+            c.emit(Inst::abc(RegOp::DynamicImport, dst, spec_r, 0));
+            c.cur()?.next_reg = if hint.is_some() { saved } else { saved.saturating_add(1) };
             Ok(dst)
         }
     }

@@ -103,7 +103,7 @@ fn lazy_preserves_closures_released_scopes_nfe_classes_and_fn_length() {
 fn lazy_enforces_static_wx_dynamic_code_forbidden_on_uncalled_functions() {
     for (uncalled, call_only) in [
         ("function deadEval() { return eval('1 + 1'); } 42;", "deadEval();"),
-        ("function deadImport() { return import('/evil.js'); } 42;", "deadImport();"),
+        ("function deadWinImport() { return window.import('/evil.js'); } 42;", "deadWinImport();"),
         ("const deadArrow = () => { Function = 1; }; 42;", "deadArrow();"),
     ] {
         let mut vm = new_vm();
@@ -119,6 +119,27 @@ fn lazy_enforces_static_wx_dynamic_code_forbidden_on_uncalled_functions() {
             "expected DynamicCodeForbidden when calling {call_only}, got {res_called:?}"
         );
     }
+
+    let mut dyn_vm = new_vm();
+    assert_eq!(
+        dyn_vm.eval_ts("function deadImport() { return import('/evil.js'); } 42;"),
+        Ok(JsWord::from_int(42))
+    );
+    let dyn_called = dyn_vm.eval_ts(
+        r#"
+        globalThis.__dynErr = "unset";
+        const p = deadImport();
+        p.catch((e) => { globalThis.__dynErr = String(e); });
+        p instanceof Promise
+        "#,
+    );
+    assert_eq!(dyn_called, Ok(JsWord::from_bool(true)));
+    let dyn_err = dyn_vm.eval_ts("globalThis.__dynErr").expect("dynErr");
+    assert!(dyn_vm.format_word(dyn_err).contains("TypeError"));
+    assert!(matches!(
+        dyn_vm.eval_ts("import('javascript:alert(1)')"),
+        Err(JsTrap::EgressBlocked(_))
+    ));
 }
 
 #[test]

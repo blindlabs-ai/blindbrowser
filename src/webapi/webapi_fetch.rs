@@ -192,6 +192,10 @@ pub(crate) fn queue_async_fetch_promise(
     Ok(JsWord::from_prom_id(pid))
 }
 
+pub(crate) fn enqueue_image_fetch_vm(vm: &mut RegVm, url: &str) -> Result<u64, JsTrap> {
+    enqueue_fetch_request(vm, url, "GET", Vec::new(), Vec::new(), None, None)
+}
+
 pub(crate) fn take_pending_fetches_vm(vm: &mut RegVm) -> Vec<crate::agent_types::PendingFetchReq> {
     let Some(q_aid) = vm.syms.get(KEY_PENDING_FETCH_Q).and_then(|s| vm.globals.get(&s)).and_then(|w| w.as_arr_id()) else {
         return Vec::new();

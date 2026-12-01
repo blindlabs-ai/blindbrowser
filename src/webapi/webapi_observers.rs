@@ -13,6 +13,97 @@ use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 
+const KEY_OBS_SEQ: &str = "\x01obs_seq";
+const KEY_OBS_UID: &str = "\x01obs_uid";
+const KEY_OBS_THRESHOLDS: &str = "\x01obs_thresholds";
+
+fn next_observer_uid(vm: &mut RegVm) -> u64 {
+    let sym = vm.syms.intern(KEY_OBS_SEQ);
+    let next = vm
+        .globals
+        .get(&sym)
+        .and_then(|w| w.as_f64())
+        .map_or(1u64, |v| (v as u64).saturating_add(1));
+    vm.globals.insert(sym, JsWord::from_f64(next as f64));
+    next
+}
+
+fn parse_io_thresholds(vm: &RegVm, init_oid: Option<u32>) -> Result<Vec<f64>, JsTrap> {
+    let Some(oid) = init_oid else {
+        return Ok(vec![0.0]);
+    };
+    let Some(tw) = vm.get_obj_prop_by_name(oid, "threshold").filter(|&w| w != JsWord::UNDEFINED) else {
+        return Ok(vec![0.0]);
+    };
+    let mut vals = Vec::new();
+    if let Some(aid) = tw.as_arr_id() {
+        let items = vm.arrays.get(aid as usize).cloned().unwrap_or_default();
+        for item in items {
+            let v = vm.to_num(item);
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(JsTrap::RuntimeError("RangeError: threshold must be in [0, 1]".to_string()));
+            }
+            vals.push(v);
+        }
+        if vals.is_empty() {
+            vals.push(0.0);
+        }
+    } else {
+        let v = vm.to_num(tw);
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(JsTrap::RuntimeError("RangeError: threshold must be in [0, 1]".to_string()));
+        }
+        vals.push(v);
+    }
+    vals.sort_by(f64::total_cmp);
+    vals.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+    Ok(vals)
+}
+
+fn parse_root_margin_token(tok: &str) -> (f64, bool) {
+    let t = tok.trim();
+    if let Some(num) = t.strip_suffix("px").or_else(|| t.strip_suffix("PX")) {
+        return (num.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0), false);
+    }
+    if let Some(num) = t.strip_suffix('%') {
+        return (num.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0), true);
+    }
+    (t.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0), false)
+}
+
+fn parse_root_margin_4(raw: &str) -> [(f64, bool); 4] {
+    let parts: Vec<(f64, bool)> = raw
+        .split_ascii_whitespace()
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .map(parse_root_margin_token)
+        .collect();
+    match parts.as_slice() {
+        [] => [(0.0, false); 4],
+        [a] => [*a, *a, *a, *a],
+        [v, h] => [*v, *h, *v, *h],
+        [t, h, b] => [*t, *h, *b, *h],
+        [t, r, b, l, ..] => [*t, *r, *b, *l],
+    }
+}
+
+fn resolve_margin_px(m: (f64, bool), basis: f64) -> f64 {
+    if m.1 { (m.0 * 0.01) * basis } else { m.0 }
+}
+
+fn threshold_bucket(is_isect: bool, ratio: f64, thresholds: &[f64]) -> i32 {
+    if !is_isect {
+        return -1;
+    }
+    let mut bucket = 0i32;
+    for &t in thresholds {
+        if ratio + 1e-9 >= t {
+            bucket = bucket.saturating_add(1);
+        }
+    }
+    bucket
+}
+
 pub(super) fn init_observer_kind(
     vm: &mut RegVm,
     inst: JsWord,
@@ -24,6 +115,7 @@ pub(super) fn init_observer_kind(
     if !is_callable_word(cb) {
         return Err(JsTrap::TypeError(format!("{obs_kind} callback must be a function")));
     }
+    let obs_uid = next_observer_uid(vm);
     let kw = vm.alloc_str("Observer".to_string());
     let okw = vm.alloc_str(obs_kind.to_string());
     let queue = vm.alloc_arr(Vec::new())?;
@@ -34,6 +126,7 @@ pub(super) fn init_observer_kind(
         (KEY_OBS_CB, cb),
         (KEY_OBS_QUEUE, queue),
         (KEY_OBS_TARGETS, targets),
+        (KEY_OBS_UID, JsWord::from_f64(obs_uid as f64)),
     ] {
         vm.set_obj_prop_name(inst, k, v)?;
     }
@@ -54,9 +147,13 @@ pub(super) fn init_observer_kind(
                 .and_then(|o| vm.get_obj_prop_by_name(o, "rootMargin"))
                 .filter(|&w| !w.is_nullish())
                 .map_or_else(|| "0px".to_string(), |w| vm.format_word(w));
+            let thresholds = parse_io_thresholds(vm, init_oid)?;
+            let th_words: Vec<JsWord> = thresholds.into_iter().map(JsWord::from_f64).collect();
+            let th_arr = vm.alloc_arr(th_words)?;
             let rm = vm.alloc_str(rm_s);
             vm.set_obj_prop_name(inst, "root", root)?;
             vm.set_obj_prop_name(inst, "rootMargin", rm)?;
+            vm.set_obj_prop_name(inst, KEY_OBS_THRESHOLDS, th_arr)?;
             KEY_IO_INSTANCES
         }
         "PerformanceObserver" => KEY_PO_INSTANCES,
@@ -174,9 +271,14 @@ pub(super) fn call_observer_method(
                     });
                     if !already {
                         let entry = vm.alloc_obj(None)?;
+                        let obs_uid = vm.get_obj_prop_by_name(oid, KEY_OBS_UID).unwrap_or(JsWord::from_int(0));
+                        let target_nid = target_w.as_elem_id().map_or(0i32, |id| id as i32);
                         vm.set_obj_prop_name(entry, "elem", target_w)?;
+                        vm.set_obj_prop_name(entry, "obs_id", obs_uid)?;
+                        vm.set_obj_prop_name(entry, "target_nid", JsWord::from_int(target_nid))?;
                         vm.set_obj_prop_name(entry, "last_isect", JsWord::NULL)?;
                         vm.set_obj_prop_name(entry, "last_ratio", JsWord::from_f64(-1.0))?;
+                        vm.set_obj_prop_name(entry, "last_bucket", JsWord::from_int(-2))?;
                         vm.set_obj_prop_name(entry, "last_w", JsWord::from_f64(-1.0))?;
                         vm.set_obj_prop_name(entry, "last_h", JsWord::from_f64(-1.0))?;
                         if let Some(arr) = vm.arrays.get_mut(t_aid as usize) {
@@ -354,12 +456,28 @@ pub(crate) fn evaluate_viewport_observers(
         let Some(cb) = vm.get_obj_prop_by_name(oid, KEY_OBS_CB).filter(|&w| is_callable_word(w)) else {
             continue;
         };
-        let (rx0, ry0, rx1, ry1) = if let Some(reid) = vm.get_obj_prop_by_name(oid, "root").and_then(|w| w.as_elem_id()) {
+        let (base_rx0, base_ry0, base_rx1, base_ry1) = if let Some(reid) = vm.get_obj_prop_by_name(oid, "root").and_then(|w| w.as_elem_id()) {
             let (rx, ry, rw, rh) = layout.bounds_of(reid as usize).unwrap_or((0, 0, 0, 0));
             (f64::from(rx), f64::from(ry), f64::from(rx) + f64::from(rw), f64::from(ry) + f64::from(rh))
         } else {
             (0.0, 0.0, f64::from(viewport_w), f64::from(viewport_h))
         };
+        let rm_raw = get_obj_str_prop(vm, oid, "rootMargin").unwrap_or_default();
+        let margins = parse_root_margin_4(&rm_raw);
+        let root_w = (base_rx1 - base_rx0).max(0.0);
+        let root_h = (base_ry1 - base_ry0).max(0.0);
+        let rx0 = base_rx0 - resolve_margin_px(margins[3], root_w);
+        let ry0 = base_ry0 - resolve_margin_px(margins[0], root_h);
+        let rx1 = base_rx1 + resolve_margin_px(margins[1], root_w);
+        let ry1 = base_ry1 + resolve_margin_px(margins[2], root_h);
+        let thresholds: Vec<f64> = vm
+            .get_obj_prop_by_name(oid, KEY_OBS_THRESHOLDS)
+            .and_then(|w| w.as_arr_id())
+            .and_then(|aid| vm.arrays.get(aid as usize))
+            .map(|arr| arr.iter().filter_map(|w| w.as_f64()).collect())
+            .filter(|v: &Vec<f64>| !v.is_empty())
+            .unwrap_or_else(|| vec![0.0]);
+        let min_threshold = thresholds.first().copied().unwrap_or(0.0);
         let targets = vm
             .get_obj_prop_by_name(oid, KEY_OBS_TARGETS)
             .and_then(|w| w.as_arr_id())
@@ -382,20 +500,29 @@ pub(crate) fn evaluate_viewport_observers(
             let ih = (iy1 - iy0).max(0.0);
             let inter_area = iw * ih;
             let target_area = tw_f * th_f;
-            let is_isect = bounds.is_some() && ix1 >= ix0 && iy1 >= iy0 && (iw > 0.0 || ih > 0.0 || (tx0 >= rx0 && tx0 <= rx1 && ty0 >= ry0 && ty0 <= ry1));
-            let ratio = if !is_isect {
+            let geom_isect = bounds.is_some()
+                && ix1 >= ix0
+                && iy1 >= iy0
+                && (iw > 0.0 || ih > 0.0 || (tx0 >= rx0 && tx0 <= rx1 && ty0 >= ry0 && ty0 <= ry1));
+            let ratio = if !geom_isect {
                 0.0
             } else if target_area > 0.0 {
                 (inter_area / target_area).min(1.0).max(0.0)
             } else {
                 1.0
             };
+            let bucket = threshold_bucket(geom_isect, ratio, &thresholds);
+            let is_isect = geom_isect && (ratio + 1e-9 >= min_threshold || min_threshold == 0.0);
             let prev_isect = vm.get_obj_prop_by_name(toid, "last_isect").unwrap_or(JsWord::NULL);
-            let prev_ratio = vm.get_obj_prop_by_name(toid, "last_ratio").and_then(|w| w.as_f64()).unwrap_or(-1.0);
+            let prev_bucket = vm
+                .get_obj_prop_by_name(toid, "last_bucket")
+                .and_then(|w| w.as_int())
+                .unwrap_or(-2);
             let next_isect = JsWord::from_bool(is_isect);
-            if prev_isect == JsWord::NULL || prev_isect != next_isect || (prev_ratio - ratio).abs() > 1e-6 {
+            if prev_isect == JsWord::NULL || bucket != prev_bucket {
                 vm.set_obj_prop_name(t_word, "last_isect", next_isect)?;
                 vm.set_obj_prop_name(t_word, "last_ratio", JsWord::from_f64(ratio))?;
+                vm.set_obj_prop_name(t_word, "last_bucket", JsWord::from_int(bucket))?;
                 let entry = vm.alloc_obj(None)?;
                 let bcr = make_dom_rect_obj(vm, tx0, ty0, tw_f, th_f)?;
                 let ir = make_dom_rect_obj(vm, ix0, iy0, iw, ih)?;

@@ -1,12 +1,12 @@
-# BlindBrowser + ZeroRun V2 (`v0.0.2.2` Alpha)
+# BlindBrowser + ZeroRun V2 (`v0.0.2.3` Alpha)
 
-**Release `v0.0.2.2` (Cargo package `0.0.2-rev.2`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
+**Release `v0.0.2.3` (Cargo package `0.0.2-rev.3`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
 
 Live demo running inside the isolated BlindOS desktop: **https://blindlabs.ai/os/**
 
 ## Honest Versioning Covenant (`v0.0.2.x -> v0.0.3`)
 
-We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.2`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
+We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.3`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
 
 - **`v0.0.2.x` (Current):** Core HTML5/CSS2.1/CSS3/ES2022 engine, W^X memory & dynamic-code isolation, `< 25 ms` startup, dual-mode live/offline rendering verification, and transparent known gaps.
 - **`v0.0.3` Gate:** Earned **only** when flagship mega-SPAs all render `100%` cleanly without missing async bundles or bundler runtime faults.
@@ -39,6 +39,44 @@ zerorun eval "const o = {}; Object.defineProperty(o, 'x', { get: () => 42 }); o.
 zerorun bench
 ```
 
+## What's New in `v0.0.2.3`
+
+- **W^X Bytecode Optimization, ES Module Graph & ECMA-262 Completeness:**
+  - Added a `382`-LOC dominator-CFG scoped Global Value Numbering (GVN) optimizer (`src/compiler/reg_opt.rs`) over register bytecode without emitting executable memory.
+  - Wired ECMA-262 dynamic `import(specifier)` Promises, `<script type="module">`, `<script type="importmap">`, and `<script nomodule>` into the browser module loader (`src/browser/module_loader.rs`), plus object-literal `{ __proto__: null/user/[] }` while preserving strict prototype-pollution defense (`JsTrap::PrototypePollutionBlocked`), `Date.prototype.set*` mutators, and Annex B `escape`/`unescape`.
+- **HTML5/CSS2.1/CSS3 Layout, SVG & Frame Settler Pipeline:**
+  - Implemented HTML5 UA stylesheet defaults, fail-closed Media Queries Level 4 range syntax and `calc()` inside `@media`, CSS 2.1 Section 10.5 percentage height resolution, CSS 2.1 Inline Formatting Context (IFC) horizontal flow, Flexbox Section 4.5 `O(N)` memoized min-content sizing, `InlineBlock` and `<table>` shrink-to-fit sizing, and `overflow: hidden` narrow clipping.
+  - Added an `EffectEpoch` frame settler (`src/browser/agent_dom.rs`) coordinating closed-loop `IntersectionObserver`, `ResizeObserver`, and `matchMedia` listeners across layout/paint epochs.
+  - Replaced legacy SVG fill paths with a unified `NonZero` / `EvenOdd` scanline rasterizer (`rasterize_svg_rgba` in `src/render/svg_raster.rs`).
+- **AEAD TLS 1.2 Fallback & RFC 8446 Downgrade Protection (`cosmic_bridge`):**
+  - Added AEAD-only TLS 1.2 fallback (`ECDHE_RSA` / `ECDHE_ECDSA` with AES-GCM / ChaCha20-Poly1305) enforcing RFC 8446 Section 4.1.3 ServerHello random downgrade sentinel protection, honest Firefox/BlindBrowser `User-Agent` negotiation, and HTML `&amp;` stylesheet URL decoding (fixing Craigslist TLS 1.2 `HTTP 200` and YouTube Home visual hydration).
+
+## Verified `v0.0.2.3` Top-25 Live Visual & Test Scorecard
+
+Verified across `228/228` `blindbrowser` release tests (`0` warnings across `31` test binaries) + `100/100` `cosmic_bridge` release tests (`0` warnings in `cosmic_bridge`) = **`328/328` release tests**, **`258/258` strict live Node/V8 ES2022 parity (`0` regressions)**, `0` external crates (`Cargo.lock "source =" == 0`), and calibrated Top-25 `1280x720` live HTTPS visual comparison against Chromium 144:
+
+- **Top-25 Aggregate:** `J_mean_all`: **`4.9296 -> 3.6563`** (`J_mean_reachable = 3.6160`), **`21/25` fault-free** (`19/23` reachable sites with `FLT=0`).
+
+| Site / Suite | `v0.0.2.3` Verified Result | Visual / Functional Notes |
+| :--- | :--- | :--- |
+| `wikipedia_rust` | `J=0.978`, `L1=0.053`, `FLT=0` | Vector-2022 layout recovered cleanly; dropdown menu no longer expands linearly above article |
+| `github_repo` | `L1: 0.826 -> 0.059`, `J=10.291`, `FLT=2` | Modal backdrop overlay eliminated; repository header and tree chrome align with Chromium |
+| `bbc` | `L1=0.489`, `PAINT=1,874`, `IMG=21`, `FLT=1` | Hollow SVG glyphs and horizontal sub-navigation restored cleanly |
+| `rust_lang` | `J: 11.36 -> 1.99` (`1.991`), `FLT=0` | Navigation, typography, and grid cards restored without layout collapse |
+| `w3c` | `J=0.037`, `L1=0.037`, `FLT=0` | Near-exact match against Chromium 144 |
+| `arxiv` | `J: 10.08 -> 0.12` (`0.120`), `L1=0.120`, `FLT=0` | Full subject list and typography cleanly structured |
+| `craigslist` | `J=3.022`, `L1=0.064`, `FLT=0` | TLS 1.2 AEAD fallback (`HTTP 200`) + HTML `&amp;` stylesheet decode working cleanly |
+| `youtube_home` | `J=1.515`, `L1=0.015`, `FLT=0` | Clean YouTube Home shell (`Sign in` pill, search bar, `"Try searching to get started"`) |
+| `blindlabs` | `J=1.559`, `L1=0.059`, `FLT=0` | Pixel-faithful obsidian layout (`PAINT=5,465`, `TEXT=2,904`) |
+| `es2022_diff_oracle` + Perf | `258/258` V8 parity (`0` regressions) | `328/328` total release tests (`228/228` `blindbrowser` + `100/100` `cosmic_bridge`), `0` warnings |
+
+## Honest Remaining Gaps for `v0.0.2.4 -> v0.0.3`
+
+1. **`youtube_search` Hydration Timing:** Renders the clean YouTube Search shell (`FLT=0`, `J=5.326`) with `TEXT=0` (`PAINT=10`) inside the `2,562 ms` budget before async search results hydrate.
+2. **`crates.io` & `archive.org`:** `crates.io` hits `23` JS faults (`J=14.910`) in its SvelteKit/Ember module runtime; `archive.org` loads an empty shell (`FLT=0`, `PAINT=2`, `J=6.921`).
+3. **Remaining Live JS Faults:** `github_repo` (`2` remaining JS faults), `bbc` (`1` remaining JS fault), and `mdn` (`1` remaining JS fault, `J=11.815`).
+4. **Anti-Bot Gates & Post-`v0.0.2.x` Scope:** Cloudflare Turnstile challenges (such as `stackoverflow`, `FLT=0`, `J=1.683`) are never bypassed. CSS subgrid, WebGL/WebGPU, WebRTC, and ServiceWorker/IndexedDB remain post-`v0.0.2.x` milestones.
+
 ## What's New in `v0.0.2.2`
 
 - **CSS3 Visual Fidelity, Compositing Alpha & SVG `<use>` Rasterization:**
@@ -49,7 +87,7 @@ zerorun bench
   - Implemented ES module `import` / `export` opcodes (`RegVm::eval_module`, namespace objects, `export *`, default/named bindings, and module-level lexical isolation), Promise adoption / thenable unwrapping in `async` functions, own enumerable `Symbol` spread and `Object.assign` copying, `Fetch` `URL`/`Request` getter and `ToString` cycle guards, `HTMLElement.hidden` reflection, and `CustomElementRegistry.define` tear-off safety.
   - Eliminated quadratic accessor-table scanning in `reg_gc.rs` (`104x` GC speedup on dense accessor heaps) and stabilized `PropIc` inline-cache dispatch for linear scaling (`200,000` IC operations in `< 0.5 s`).
 
-## Verified `v0.0.2.2` Dual-Mode Visual & Test Scorecard
+## Verified `v0.0.2.2` Dual-Mode Visual & Test Scorecard (Historical)
 
 Verified across `206/206` `blindbrowser` release tests (`0` warnings across `28` test binaries, including `+8` `v0.0.2.2` CSS visual laws and `+8` `v0.0.2.2` SPA hydration laws) + `96/96` `cosmic_bridge` release tests = **`302/302` release tests**, **`258/258` strict live Node/V8 ES2022 parity (`0` regressions)**, and side-by-side `1280x720` PNG comparison against Chromium 144:
 
@@ -60,13 +98,6 @@ Verified across `206/206` `blindbrowser` release tests (`0` warnings across `28`
 | `blindlabs.ai` (Offline + Live HTTPS) | `paint_cmds=5,282, text_runs=2,891, load_faults=0` | Near-pixel-identical parity with Chromium 144 (obsidian theme, single-row top nav with SVG icons, hero typography, ASCII dot-matrix artwork) |
 | `news.ycombinator.com` (Offline) | `paint_cmds=541, text_runs=377, load_faults=0` | Clean numbered story list, scores, authors, and comment counts |
 | `es2022_diff_oracle` + `ZeroRun V2` Perf | `258/258` V8 parity (`0` regressions), `104x` GC speedup | `v007_dom_setter_perf_laws` `p50=1.82ms p99=2.72ms`, `v007_layout_60fps_laws` `p50=0.179ms p99=0.582ms`, `RegVm::new(JsPolicy::default()).heap_len() == 0` |
-
-## Honest Remaining Gaps for `v0.0.2.3 -> v0.0.3`
-
-1. **Live GitHub Modal Overlay & `<script type="module">` Browser Graph Wiring:** Live GitHub (`paint_cmds=8,705, text_runs=8,081, load_faults=5`) still paints an opaque top modal/backdrop overlay (`<dialog>` / `:not([open])`) and has not yet wired browser `<script type="module">` graph + `<link rel="modulepreload">` loading directly into `RegVm::eval_module`.
-2. **Live Wikipedia Vector-2022 Dropdown:** Live Wikipedia (`paint_cmds=6,749, text_runs=6,441, img_cmds=28, load_faults=0`) renders the Vector-2022 menu dropdown expanded linearly above the article due to missing CSS `:checked ~` general-sibling / media-gating support.
-3. **YouTube Lazy Thumbnails & Polish:** YouTube search lazy `i.ytimg.com` thumbnails (`IntersectionObserver` / `yt-image`), YouTube homepage left mini-guide & masked red wordmark logo, `matchMedia("(prefers-color-scheme: dark)")` wiring, and HTML `<table>` `border="0"` shrink-to-fit cell sizing remain targets for `v0.0.2.3`.
-4. **Web Platform Scope:** CSS subgrid, WebGL/WebGPU, WebRTC, and ServiceWorker/IndexedDB remain post-`v0.0.2.x` milestones.
 
 ## What's New in `v0.0.2.1`
 
@@ -117,7 +148,7 @@ Measured under `JsPolicy::browser_default()` with `12` cooperative event-loop ti
 - **ZeroRun V2 Engine (`src/compiler/`, `src/vm/`, `src/webapi/`, `src/bin/zerorun.rs`):**
   - 64-bit IEEE-754 NaN-boxed `JsWord` values, hidden-class `ShapeTable`, inline caches (`PropIc`), bounded mark-sweep garbage collector (`reg_gc.rs`), lazy inner-function compilation + `O(1)` compiler string/identifier pools (`reg_lazy.rs`), `ForLoopRange` fused loops, lexical strict-mode `this` (`RegProtoCode.is_strict`), canonical `Object.getPrototypeOf({}) === Object.prototype`, own-slot-first host-method dispatch + 13-method `Reflect` allowlist, host-boundary `appendChild(script) -> onload` commutativity, unified WebIDL prototype chain (`181` constructors), zero-heap startup (`vm.heap_len() == 0`), and single-pass TypeScript type erasure (`strip_typescript`).
 - **Verified Test & Parity Scorecard:**
-  - `206/206` `blindbrowser` (`71` lib unit + `135` integration across `28` test binaries) + `96/96` `cosmic_bridge` = **`302/302` release tests** (`0` warnings), and **`258/258` live Node/V8 ES2022 differential parity**.
+  - `228/228` `blindbrowser` (`72` lib unit + `156` integration across `31` test binaries) + `100/100` `cosmic_bridge` = **`328/328` release tests** (`0` warnings), and **`258/258` live Node/V8 ES2022 differential parity**.
 - **Multi-Tab CoW Agent DOM (`src/browser/`):**
   - Scoped `localStorage`/`sessionStorage`, capture/bubble DOM event dispatch, multi-tab `BrowserWorkspace`, compact `BrowserTab::agent_snapshot()` trees with SHA-256 `state_sha256` digests, and speculative `BrowserTab::fork_cow()` CoW branching.
 

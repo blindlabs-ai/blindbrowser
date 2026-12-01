@@ -376,22 +376,36 @@ impl RegVm {
         self.is_user_class(w).map(|cid| SLOT_HIGH_BIT | (cid & U31_MAX))
     }
 
-    pub(crate) fn has_null_proto_chain(&self, start_oid: u32) -> bool {
+    pub(crate) fn sentinel_proto_chain_matches(&self, start_oid: u32, check_null: bool) -> bool {
         let Some(proto_sym) = self.syms.get(SENTINEL_PROTO) else { return false; };
         let mut cur = Some(start_oid);
-        let mut hops = 0u8;
-        while let Some(id) = cur {
-            if hops >= 16 {
-                break;
+        let mut found = false;
+        let mut stopped = false;
+        for _ in 0..64 {
+            if let Some(id) = cur {
+                if let Some(o) = self.objects.get(id as usize) {
+                    if let Some(pw) = self
+                        .shapes
+                        .lookup(o.shape, proto_sym)
+                        .and_then(|sl| o.slots.get(usize::from(sl)).copied())
+                    {
+                        if check_null {
+                            found |= pw == JsWord::NULL;
+                        } else if !stopped {
+                            if pw == JsWord::NULL {
+                                stopped = true;
+                            } else {
+                                found |= pw.as_arr_id().is_some();
+                            }
+                        }
+                    }
+                    cur = o.proto;
+                } else {
+                    cur = None;
+                }
             }
-            hops = hops.saturating_add(1);
-            let Some(o) = self.objects.get(id as usize) else { break; };
-            if self.shapes.lookup(o.shape, proto_sym).and_then(|sl| o.slots.get(usize::from(sl)).copied()) == Some(JsWord::NULL) {
-                return true;
-            }
-            cur = o.proto;
         }
-        false
+        found
     }
 
     pub(crate) fn fallback_obj_proto_prop(&mut self, oid: u32, prop_name: &str) -> Result<JsWord, JsTrap> {
@@ -409,7 +423,7 @@ impl RegVm {
                 }
             }
         }
-        if !self.has_null_proto_chain(oid) {
+        if !self.sentinel_proto_chain_matches(oid, true) {
             if let Some(obj_proto_oid) = self
                 .resolve_proto_prop_mut(JsWord::from_host(HostBuiltin::Object))?
                 .and_then(|w| w.as_obj_id())
@@ -869,6 +883,9 @@ impl RegVm {
             "getFullYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes",
             "getSeconds", "getMilliseconds", "getUTCFullYear", "getUTCMonth", "getUTCDate",
             "getUTCDay", "getUTCHours", "getUTCMinutes", "getUTCSeconds", "getUTCMilliseconds",
+            "setMilliseconds", "setSeconds", "setMinutes", "setHours", "setDate", "setMonth",
+            "setFullYear", "setYear", "setUTCMilliseconds", "setUTCSeconds", "setUTCMinutes",
+            "setUTCHours", "setUTCDate", "setUTCMonth", "setUTCFullYear",
         ];
         const NUMBER_METHODS: &[&str] = &["toFixed", "toPrecision", "toExponential", "toString", "valueOf"];
         const BOOLEAN_METHODS: &[&str] = &["toString", "valueOf"];
