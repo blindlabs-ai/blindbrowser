@@ -5,9 +5,56 @@ use crate::html5_tree::parse_html5;
 use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::svg_parse::{
     attr_f32, is_svg_display_none, is_svg_visibility_hidden, mk_rect, mul_affine, parse_f32_list,
-    parse_svg_paths, parse_svg_transform, parse_viewbox, resolve_fill_rule, resolve_opacity_f32,
-    resolve_paint_attr, scale_color_alpha, to_u32, FillRule, SvgCtx, ViewBox, AFFINE_IDENTITY,
+    parse_preserve_aspect_ratio, parse_svg_paths, parse_svg_transform, parse_viewbox,
+    resolve_fill_rule, resolve_opacity_f32, resolve_paint_attr, scale_color_alpha, to_u32,
+    FillRule, PreserveAspectRatio, SvgCtx, ViewBox, AFFINE_IDENTITY,
 };
+
+fn get_preserve_aspect_ratio_attr(doc: &Document, id: NodeId) -> PreserveAspectRatio {
+    doc.get_attr(id, "preserveaspectratio")
+        .or_else(|| doc.get_attr(id, "preserveAspectRatio"))
+        .map(parse_preserve_aspect_ratio)
+        .unwrap_or_default()
+}
+
+fn clip_rect_u32(r: RectU32, clip: RectU32) -> Option<RectU32> {
+    let x0 = r.x.max(clip.x);
+    let y0 = r.y.max(clip.y);
+    let x1 = r.x.saturating_add(r.w).min(clip.x.saturating_add(clip.w));
+    let y1 = r.y.saturating_add(r.h).min(clip.y.saturating_add(clip.h));
+    (x1 > x0 && y1 > y0).then_some(RectU32 {
+        x: x0,
+        y: y0,
+        w: x1.saturating_sub(x0),
+        h: y1.saturating_sub(y0),
+    })
+}
+
+fn clip_rect_f32_to_dst(x: f32, y: f32, w: f32, h: f32, dst: RectU32) -> Option<RectU32> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return None;
+    }
+    let dx0 = dst.x as f32;
+    let dy0 = dst.y as f32;
+    let dx1 = dst.x.saturating_add(dst.w) as f32;
+    let dy1 = dst.y.saturating_add(dst.h) as f32;
+    let cx0 = x.max(dx0);
+    let cy0 = y.max(dy0);
+    let cx1 = (x + w).min(dx1);
+    let cy1 = (y + h).min(dy1);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    let rw = to_u32(cx1 - cx0);
+    let rh = to_u32(cy1 - cy0);
+    (rw > 0 && rh > 0).then_some(RectU32 { x: to_u32(cx0), y: to_u32(cy0), w: rw, h: rh })
+}
 
 pub fn compile_svg_element(doc: &Document, svg_id: NodeId, dst: RectU32) -> Vec<PaintCmd> {
     compile_svg_element_with_color(doc, svg_id, dst, ColorRgba::BLACK)
@@ -35,19 +82,21 @@ pub fn compile_svg_element_with_color(
     let transform = doc
         .get_attr(svg_id, "transform")
         .map_or(AFFINE_IDENTITY, parse_svg_transform);
-    let scale = (dst.w as f32 / vb.width).min(dst.h as f32 / vb.height);
     let sw_raw = attr_f32(doc, svg_id, "stroke-width", 1.0);
-    let root = SvgCtx {
+    let par = get_preserve_aspect_ratio_attr(doc, svg_id);
+    let root = SvgCtx::with_viewbox(
         vb,
         dst,
+        (dst.x as f32, dst.y as f32, dst.w as f32, dst.h as f32),
+        par,
         transform,
         current_color,
-        fill: resolve_paint_attr(doc, svg_id, "fill", Some(current_color), current_color),
-        stroke: resolve_paint_attr(doc, svg_id, "stroke", None, current_color),
-        stroke_w: (sw_raw * scale).round().max(1.0) as u32,
-        fill_rule: resolve_fill_rule(doc, svg_id, FillRule::NonZero),
-        opacity: resolve_opacity_f32(doc, svg_id, "opacity", 1.0),
-    };
+        resolve_paint_attr(doc, svg_id, "fill", Some(current_color), current_color),
+        resolve_paint_attr(doc, svg_id, "stroke", None, current_color),
+        sw_raw,
+        resolve_fill_rule(doc, svg_id, FillRule::NonZero),
+        resolve_opacity_f32(doc, svg_id, "opacity", 1.0),
+    );
     let mut out = Vec::new();
     compile_svg_children(doc, svg_id, svg_id, root, &mut out, 0, 0);
     out
@@ -280,9 +329,23 @@ fn compile_svg_use(
             let uw = attr_f32(doc, cid, "width", ctx.vb.width);
             let uh = attr_f32(doc, cid, "height", ctx.vb.height);
             let (ox, oy) = ctx.tx(ux, uy);
-            let sym_dst = mk_rect(ox, oy, ctx.scale_axis(uw, false), ctx.scale_axis(uh, true));
-            if sym_dst.w > 0 && sym_dst.h > 0 {
-                let sym_ctx = SvgCtx { vb: sym_vb, dst: sym_dst, transform: AFFINE_IDENTITY, ..ctx };
+            let sw = ctx.scale_axis(uw, false);
+            let sh = ctx.scale_axis(uh, true);
+            if let Some(sym_dst) = clip_rect_f32_to_dst(ox, oy, sw, sh, ctx.dst) {
+                let mut sym_ctx = SvgCtx::with_viewbox(
+                    sym_vb,
+                    sym_dst,
+                    (ox, oy, sw, sh),
+                    get_preserve_aspect_ratio_attr(doc, tid),
+                    AFFINE_IDENTITY,
+                    ctx.current_color,
+                    ctx.fill,
+                    ctx.stroke,
+                    1.0,
+                    ctx.fill_rule,
+                    ctx.opacity,
+                );
+                sym_ctx.stroke_w = ctx.stroke_w;
                 compile_svg_children(
                     doc, svg_root, tid, sym_ctx, out, depth.saturating_add(1), use_depth.saturating_add(1),
                 );
@@ -331,8 +394,7 @@ fn compile_svg_node(
         .get_attr(cid, "transform")
         .map_or(parent.transform, |tf| mul_affine(parent.transform, parse_svg_transform(tf)));
     let scale_x = (transform[0] * transform[0] + transform[1] * transform[1]).sqrt();
-    let vb_scale = ((parent.dst.w as f32 / parent.vb.width).min(parent.dst.h as f32 / parent.vb.height))
-        * scale_x.max(1e-4);
+    let vb_scale = parent.stroke_vb_scale() * scale_x.max(1e-4);
     let has_sw = doc.get_attr(cid, "stroke-width").is_some();
     let sw_eff = if has_sw {
         (attr_f32(doc, cid, "stroke-width", 1.0) * vb_scale).round().max(1.0) as u32
@@ -354,9 +416,47 @@ fn compile_svg_node(
     let eff_stroke = ctx.stroke.map(|c| scale_color_alpha(c, ctx.opacity));
 
     match el.tag.as_str() {
-        "g" | "svg" => compile_svg_children(
+        "g" => compile_svg_children(
             doc, svg_root, cid, ctx, out, depth.saturating_add(1), use_depth,
         ),
+        "svg" => {
+            if cid != svg_root {
+                if let Some(nested_vb) = doc
+                    .get_attr(cid, "viewbox")
+                    .or_else(|| doc.get_attr(cid, "viewBox"))
+                    .and_then(parse_viewbox)
+                {
+                    let (ox, oy) = ctx.tx(attr_f32(doc, cid, "x", 0.0), attr_f32(doc, cid, "y", 0.0));
+                    let nw = ctx.scale_axis(attr_f32(doc, cid, "width", ctx.vb.width), false);
+                    let nh = ctx.scale_axis(attr_f32(doc, cid, "height", ctx.vb.height), true);
+                    if let Some(nested_dst) = clip_rect_f32_to_dst(ox, oy, nw, nh, ctx.dst) {
+                        let mut nested_ctx = SvgCtx::with_viewbox(
+                            nested_vb,
+                            nested_dst,
+                            (ox, oy, nw, nh),
+                            get_preserve_aspect_ratio_attr(doc, cid),
+                            AFFINE_IDENTITY,
+                            ctx.current_color,
+                            ctx.fill,
+                            ctx.stroke,
+                            attr_f32(doc, cid, "stroke-width", 1.0),
+                            ctx.fill_rule,
+                            ctx.opacity,
+                        );
+                        if !has_sw {
+                            nested_ctx.stroke_w = ctx.stroke_w;
+                        }
+                        compile_svg_children(
+                            doc, svg_root, cid, nested_ctx, out, depth.saturating_add(1), use_depth,
+                        );
+                    }
+                    return;
+                }
+            }
+            compile_svg_children(
+                doc, svg_root, cid, ctx, out, depth.saturating_add(1), use_depth,
+            );
+        }
         "use" => compile_svg_use(doc, svg_root, cid, ctx, out, depth, use_depth),
         "rect" if !hidden => {
             let x = attr_f32(doc, cid, "x", 0.0);
@@ -365,13 +465,16 @@ fn compile_svg_node(
             let h = attr_f32(doc, cid, "height", 0.0);
             if ctx.is_axis_aligned_positive() {
                 let (ox, oy) = ctx.tx(x, y);
-                let rect = mk_rect(ox, oy, ctx.scale_axis(w, false), ctx.scale_axis(h, true));
-                let radius = to_u32(ctx.scale_axis(attr_f32(doc, cid, "rx", 0.0), false));
-                if let Some(c) = eff_fill {
-                    out.push(PaintCmd::FillRect { rect, color: c, radius });
-                }
-                if let Some(c) = eff_stroke {
-                    out.push(PaintCmd::StrokeRect { rect, color: c, radius });
+                let rw = ctx.scale_axis(w, false);
+                let rh = ctx.scale_axis(h, true);
+                if let Some(rect) = clip_rect_f32_to_dst(ox, oy, rw, rh, ctx.dst) {
+                    let radius = to_u32(ctx.scale_axis(attr_f32(doc, cid, "rx", 0.0), false));
+                    if let Some(c) = eff_fill {
+                        out.push(PaintCmd::FillRect { rect, color: c, radius });
+                    }
+                    if let Some(c) = eff_stroke {
+                        out.push(PaintCmd::StrokeRect { rect, color: c, radius });
+                    }
                 }
             } else {
                 let poly = [
@@ -392,10 +495,15 @@ fn compile_svg_node(
             let cx = attr_f32(doc, cid, "cx", 0.0);
             let cy = attr_f32(doc, cid, "cy", 0.0);
             let r_raw = attr_f32(doc, cid, "r", 0.0);
-            if ctx.is_axis_aligned_positive() {
-                let (scx, scy) = ctx.tx(cx, cy);
-                let r = ctx.scale_axis(r_raw, false).max(1.0);
-                let rect = mk_rect(scx - r, scy - r, r * 2.0, r * 2.0);
+            let (scx, scy) = ctx.tx(cx, cy);
+            let r = ctx.scale_axis(r_raw, false).max(1.0);
+            let (x0, y0, x1, y1) = (scx - r, scy - r, scx + r, scy + r);
+            let in_bounds = x0 >= ctx.dst.x as f32
+                && y0 >= ctx.dst.y as f32
+                && x1 <= ctx.dst.x.saturating_add(ctx.dst.w) as f32
+                && y1 <= ctx.dst.y.saturating_add(ctx.dst.h) as f32;
+            if ctx.is_uniform_axis_aligned() && in_bounds {
+                let rect = mk_rect(x0, y0, r * 2.0, r * 2.0);
                 let rad = to_u32(r);
                 if let Some(c) = eff_fill {
                     out.push(PaintCmd::FillRect { rect, color: c, radius: rad });
@@ -466,14 +574,20 @@ fn compile_svg_node(
             let trimmed = txt.trim();
             if !trimmed.is_empty() {
                 let (tx, ty) = ctx.tx(attr_f32(doc, cid, "x", 0.0), attr_f32(doc, cid, "y", 0.0));
-                out.push(PaintCmd::TextRun {
-                    x: to_u32(tx),
-                    y: to_u32(ty),
-                    text: trimmed.to_string(),
-                    color: eff_fill.unwrap_or(ctx.current_color),
-                    font_size: to_u32(ctx.scale_axis(attr_f32(doc, cid, "font-size", 14.0), true)).max(8),
-                    bold: false,
-                });
+                let dx0 = ctx.dst.x as f32;
+                let dy0 = ctx.dst.y as f32;
+                let dx1 = ctx.dst.x.saturating_add(ctx.dst.w) as f32;
+                let dy1 = ctx.dst.y.saturating_add(ctx.dst.h) as f32;
+                if tx >= dx0 && tx < dx1 && ty >= dy0 && ty <= dy1 {
+                    out.push(PaintCmd::TextRun {
+                        x: to_u32(tx),
+                        y: to_u32(ty),
+                        text: trimmed.to_string(),
+                        color: eff_fill.unwrap_or(ctx.current_color),
+                        font_size: to_u32(ctx.scale_axis(attr_f32(doc, cid, "font-size", 14.0), true)).max(8),
+                        bold: false,
+                    });
+                }
             }
         }
         _ => {}
@@ -516,13 +630,15 @@ pub(crate) fn raster_line(
     let step_y = (p1.1 - p0.1) / (steps.max(1) as f32);
     let half = (thick as f32) * 0.5;
     while s <= steps {
-        let rect = RectU32 {
+        let raw = RectU32 {
             x: to_u32(p0.0 + step_x * (s as f32) - half),
             y: to_u32(p0.1 + step_y * (s as f32) - half),
             w: thick,
             h: thick,
         };
-        out.push(PaintCmd::FillRect { rect, color: c, radius: 0 });
+        if let Some(rect) = clip_rect_u32(raw, clip) {
+            out.push(PaintCmd::FillRect { rect, color: c, radius: 0 });
+        }
         s = s.saturating_add(stride);
     }
 }

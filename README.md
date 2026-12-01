@@ -1,12 +1,12 @@
-# BlindBrowser + ZeroRun V2 (`v0.0.2.3` Alpha)
+# BlindBrowser + ZeroRun V2 (`v0.0.2.4` Alpha)
 
-**Release `v0.0.2.3` (Cargo package `0.0.2-rev.3`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
+**Release `v0.0.2.4` (Cargo package `0.0.2-rev.4`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
 
 Live demo running inside the isolated BlindOS desktop: **https://blindlabs.ai/os/**
 
 ## Honest Versioning Covenant (`v0.0.2.x -> v0.0.3`)
 
-We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.3`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
+We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.4`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
 
 - **`v0.0.2.x` (Current):** Core HTML5/CSS2.1/CSS3/ES2022 engine, W^X memory & dynamic-code isolation, `< 25 ms` startup, dual-mode live/offline rendering verification, and transparent known gaps.
 - **`v0.0.3` Gate:** Earned **only** when flagship mega-SPAs all render `100%` cleanly without missing async bundles or bundler runtime faults.
@@ -39,7 +39,40 @@ zerorun eval "const o = {}; Object.defineProperty(o, 'x', { get: () => 42 }); o.
 zerorun bench
 ```
 
-## What's New in `v0.0.2.3`
+## What's New in `v0.0.2.4`
+
+- **Register VM & Compiler Architecture (`src/vm/`, `src/compiler/`):**
+  - Consolidated bytecode opcode metadata into a single canonical `REG_OP_META: [OpMeta; 96]` operator table (`src/vm/reg_bytecode.rs`) and replaced quadratic hidden-class copying with a parent-linked `Shape` transition tree (`O(K)` vs `O(K^2)`).
+  - Introduced a 64-byte-aligned 4-entry inline polymorphic `PropIc` borrowed by reference in `exec_frame`, keeping 1024-deep recursion safe on a default `2 MiB` thread with `~368 KiB` of stack headroom (`800 B` `exec_frame` + `528 B` `exec_slow_op` + `352 B` `call_word_inner` = `1,680 B/frame`).
+  - Added allocation-site presizing (`AllocSiteFeedback`), contiguous overlapping `value_stack` + `upval_root_stack` (retiring per-frame GC `Vec` copies), and a zero-cost `VmProbe` instrumentation hook.
+  - Wired `import.meta.url` (`LoadSpec(5)`) with zero-alloc `Copy` `Option<u32>` microtask module-base capture, direct operand copy-forwarding, fine-grained `captured_regs`, primitive `Int` constant folding, static `TryRange` sidetable metadata in `src/compiler/reg_opt.rs`, ES2022 class `static { ... }` blocks, and lexical `let`/`const` forward-capture predeclaration (`for_each_lexical_binding`).
+- **Visual Pipeline, Headless Async Drain & Airlock Isolation (`src/css/`, `src/render/`, `cosmic_bridge`):**
+  - Added SVG 1.1/2 `preserveAspectRatio` (`xMidYMid meet` default, `none`, and `slice` viewport clipping -- producing a crisp, unstretched BBC `NEWS` wordmark).
+  - Added CSS Grid `grid-template`, `grid-template-areas`, `grid-area`, `minmax(...)`, and `min-content` track sizing.
+  - Replaced polling waits with `Condvar`-driven headless async drain (`youtube_search` `J: 5.326 -> 1.290`, `TEXT=200`, `IMG=2`, `FLT=0`), added deterministic offline `--record-r3` / `--replay-r3` airlock trace replay, and landed the `OriginKey` + `SiteIsolationTable` per-origin isolation foundation.
+
+## Verified `v0.0.2.4` Top-25 Live Visual & Test Scorecard
+
+Verified across `244/244` `blindbrowser` release tests (`0` warnings across `34` test runners) + `107/107` `cosmic_bridge` release tests (`0` warnings in `cosmic_bridge`) = **`351/351` release tests**, **`258/258` strict live Node/V8 ES2022 parity (`0` regressions)**, `0` external crates (`Cargo.lock "source =" == 0`), and calibrated Top-25 `1280x720` live HTTPS visual comparison against Chromium 144:
+
+- **Top-25 Aggregate:** `J_mean_all`: **`3.6563 -> 3.5160`**, `J_mean_reachable`: **`3.6160 -> 3.4635`**, total wall time **`-22%`** (`28.25 s -> 21.95 s`), and deterministic offline `--replay-r3` (`0` sockets).
+- **ZeroRun V2 Perf Laws:** `v007_dom_setter_perf_laws p99 = 3.03 ms` (`< 5.0 ms`), `v007_layout_60fps_laws p99 = 0.315 ms` (`< 2.0 ms`).
+
+| Site / Suite | `v0.0.2.4` Verified Result | Visual / Functional Notes |
+| :--- | :--- | :--- |
+| `youtube_search` | `J: 5.326 -> 1.290`, `TEXT=200`, `IMG=2`, `FLT=0` | `Condvar`-driven headless async drain hydrates live `rust` search filter pills and video cards |
+| `bbc` | Crisp unstretched `NEWS` wordmark, `FLT=2` | SVG `preserveAspectRatio` (`xMidYMid meet`) eliminates horizontal logo stretching |
+| `es2022_diff_oracle` + Perf | `258/258` V8 parity (`0` regressions) | `351/351` total release tests (`244/244` `blindbrowser` across `34` runners + `107/107` `cosmic_bridge`), `0` warnings |
+
+## Honest Remaining Gaps for `v0.0.2.5 -> v0.0.3`
+
+1. **`mdn` Grid Track Narrowing:** `mdn` exhibits a narrowed article prose column under `min-content` grid track interaction (`FLT=1`).
+2. **Remaining Live JS Faults:** `github_repo` (`2` remaining JS faults), `bbc` (`2` faults), and `crates_io` (`FLT=23`) / `archive_org` (`PAINT=2`).
+3. **`wikipedia_rust` Viewport Breakpoint:** At `1280x720` with the browser sidebar open, `viewport_w=1108px < 1120px` triggers the stacked Vector-2022 TOC breakpoint.
+4. **VM Stack Frame Cold-Path Outlining:** `exec_frame` sits at `800 B/frame`; outlining remaining cold trap-formatting paths to `#[cold] #[inline(never)]` helpers for sub-`512 B` frames is queued for `v0.0.2.5`.
+5. **Anti-Bot Gates & Post-`v0.0.2.x` Scope:** Cloudflare Turnstile challenges are never bypassed. CSS subgrid, WebGL/WebGPU, WebRTC, and ServiceWorker/IndexedDB remain post-`v0.0.2.x` milestones.
+
+## What's New in `v0.0.2.3` (Historical)
 
 - **W^X Bytecode Optimization, ES Module Graph & ECMA-262 Completeness:**
   - Added a `382`-LOC dominator-CFG scoped Global Value Numbering (GVN) optimizer (`src/compiler/reg_opt.rs`) over register bytecode without emitting executable memory.
@@ -148,7 +181,7 @@ Measured under `JsPolicy::browser_default()` with `12` cooperative event-loop ti
 - **ZeroRun V2 Engine (`src/compiler/`, `src/vm/`, `src/webapi/`, `src/bin/zerorun.rs`):**
   - 64-bit IEEE-754 NaN-boxed `JsWord` values, hidden-class `ShapeTable`, inline caches (`PropIc`), bounded mark-sweep garbage collector (`reg_gc.rs`), lazy inner-function compilation + `O(1)` compiler string/identifier pools (`reg_lazy.rs`), `ForLoopRange` fused loops, lexical strict-mode `this` (`RegProtoCode.is_strict`), canonical `Object.getPrototypeOf({}) === Object.prototype`, own-slot-first host-method dispatch + 13-method `Reflect` allowlist, host-boundary `appendChild(script) -> onload` commutativity, unified WebIDL prototype chain (`181` constructors), zero-heap startup (`vm.heap_len() == 0`), and single-pass TypeScript type erasure (`strip_typescript`).
 - **Verified Test & Parity Scorecard:**
-  - `228/228` `blindbrowser` (`72` lib unit + `156` integration across `31` test binaries) + `100/100` `cosmic_bridge` = **`328/328` release tests** (`0` warnings), and **`258/258` live Node/V8 ES2022 differential parity**.
+  - `244/244` `blindbrowser` (`71` lib unit + `173` integration across `34` test runners) + `107/107` `cosmic_bridge` = **`351/351` release tests** (`0` warnings), and **`258/258` live Node/V8 ES2022 differential parity**.
 - **Multi-Tab CoW Agent DOM (`src/browser/`):**
   - Scoped `localStorage`/`sessionStorage`, capture/bubble DOM event dispatch, multi-tab `BrowserWorkspace`, compact `BrowserTab::agent_snapshot()` trees with SHA-256 `state_sha256` digests, and speculative `BrowserTab::fork_cow()` CoW branching.
 

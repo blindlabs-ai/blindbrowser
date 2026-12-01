@@ -15,14 +15,6 @@ const M_NAT: usize = 8; const M_STR: usize = 9; const M_UPV: usize = 10; const M
 enum GcRef { Word(JsWord), Obj(u32), Prom(u32), Upval(u32), Str(u32), Comb(u32) }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct GcFrameSlot {
-    pub(crate) regs: Vec<JsWord>,
-    pub(crate) args: Vec<JsWord>,
-    pub(crate) upvals: Vec<u32>,
-    pub(crate) open_upvals: Vec<(u8, u32)>,
-}
-
-#[derive(Clone, Debug, Default)]
 pub(crate) struct GcHeapState {
     free: [Vec<u32>; 9],
     marks: [Vec<u8>; 12],
@@ -35,8 +27,6 @@ pub(crate) struct GcHeapState {
     newly_marked_wms: Vec<u32>,
     next_threshold: usize,
     gc_cooldown: u32,
-    pub(crate) frames: Vec<GcFrameSlot>,
-    pub(crate) frame_pool: Vec<GcFrameSlot>,
     weak_syms: [Option<SymId>; 3],
 }
 
@@ -132,37 +122,13 @@ impl GcHeapState {
 
 impl RegVm {
     #[inline]
-    pub(crate) fn op_may_reenter_js(&self, op_u8: u8) -> bool {
-        let hooks = !self.accessors.is_empty() || !self.proxy_targets.is_empty();
-        matches!(op_u8, 8..=15 | 22..=23 | 26..=30 | 48..=51 | 57..=59 | 61..=63 | 65 | 69..=70 | 76 | 78..=79 | 82..=86 | 91 | 94)
-            || (hooks && matches!(op_u8, 4 | 5 | 41..=46 | 66..=68 | 74..=75))
-    }
-
-    #[inline]
     pub(crate) fn op_can_alloc(op_u8: u8) -> bool {
-        !matches!(op_u8, 0..=3 | 5..=7 | 22..=37 | 52..=56 | 60 | 64 | 74..=77 | 80..=81 | 88 | 95)
+        crate::reg_bytecode::RegOp::meta_u8(op_u8)
+            .is_some_and(|meta| (meta.flags & crate::reg_bytecode::OP_CAN_ALLOC) != 0)
     }
 
     #[inline(never)]
-    pub(crate) fn push_gc_frame(&mut self, regs: &[JsWord], args: &[JsWord], upvals: &[u32], open_upvals: &[(u8, u32)]) {
-        let mut slot = self.gc.frame_pool.pop().unwrap_or_default();
-        slot.regs.clear(); slot.regs.extend_from_slice(regs);
-        slot.args.clear(); slot.args.extend_from_slice(args);
-        slot.upvals.clear(); slot.upvals.extend_from_slice(upvals);
-        slot.open_upvals.clear(); slot.open_upvals.extend_from_slice(open_upvals);
-        self.gc.frames.push(slot);
-    }
-
-    #[inline(never)]
-    pub(crate) fn pop_gc_frame(&mut self) {
-        if let Some(mut slot) = self.gc.frames.pop() {
-            slot.regs.clear(); slot.args.clear(); slot.upvals.clear(); slot.open_upvals.clear();
-            self.gc.frame_pool.push(slot);
-        }
-    }
-
-    #[inline(never)]
-    pub(crate) fn maybe_collect_garbage_in_frame(&mut self, regs: &[JsWord], args: &[JsWord], upvals: &[u32], open_upvals: &[(u8, u32)]) {
+    pub(crate) fn maybe_collect_garbage_in_frame(&mut self) {
         let max_heap = self.policy.max_heap_objects;
         if max_heap == 0 { return; }
         if self.gc.gc_cooldown > 0 {
@@ -170,9 +136,7 @@ impl RegVm {
             return;
         }
         if self.heap_len() < self.gc.effective_threshold(max_heap) { return; }
-        self.push_gc_frame(regs, args, upvals, open_upvals);
         let _ = self.collect_garbage();
-        self.pop_gc_frame();
     }
 
     pub(crate) fn maybe_collect_garbage_quiescent(&mut self) {
@@ -197,7 +161,12 @@ impl RegVm {
         self.gc = gc;
         let after = self.heap_len();
         self.gc.update_threshold(after, self.policy.max_heap_objects);
-        before.saturating_sub(after)
+        let reclaimed = before.saturating_sub(after);
+        if self.probe_enabled {
+            self.probe.gc_runs = self.probe.gc_runs.saturating_add(1);
+            self.probe.gc_reclaimed = self.probe.gc_reclaimed.saturating_add(reclaimed as u64);
+        }
+        reclaimed
     }
 
     fn seed_gc_roots(&self, gc: &mut GcHeapState) {
@@ -226,10 +195,20 @@ impl RegVm {
             if let Some(pid) = m.target_prom { gc.worklist.push(GcRef::Prom(pid)); }
         }
         for (cid, c) in self.prom_combinators.iter().enumerate() { if !c.settled_out { gc.worklist.push(GcRef::Comb(cid as u32)); } }
-        for f in &gc.frames {
-            GcHeapState::push_words_to(&mut gc.worklist, &f.regs);
-            GcHeapState::push_words_to(&mut gc.worklist, &f.args);
-            for &uid in f.upvals.iter().chain(f.open_upvals.iter().map(|(_, u)| u)) { gc.worklist.push(GcRef::Upval(uid)); }
+        let live_vsp = self.vsp.min(self.value_stack.len());
+        GcHeapState::push_words_to(&mut gc.worklist, &self.value_stack[..live_vsp]);
+        for &uid in self.upval_root_stack.iter().chain(self.frame_open_upvals.iter().map(|(_, u)| u)) {
+            gc.worklist.push(GcRef::Upval(uid));
+        }
+        if !self.import_meta_objs.is_empty() {
+            if let Some(&w) = self.import_meta_objs.get(&self.current_import_meta_url()) {
+                GcHeapState::push_word_to(&mut gc.worklist, w);
+            }
+            for k in self.module_namespaces.keys() {
+                if let Some(&w) = self.import_meta_objs.get(k) {
+                    GcHeapState::push_word_to(&mut gc.worklist, w);
+                }
+            }
         }
     }
 
@@ -525,5 +504,6 @@ impl RegVm {
         self.set_ht.retain(|&sid, _| gc.is_marked(M_SET, sid));
         self.sym_descs.retain(|&sid, _| gc.is_marked(M_STR, sid));
         self.sym_by_tag.retain(|_, &mut w| w.as_str_id().is_some_and(|sid| gc.is_marked(M_STR, sid)));
+        self.import_meta_objs.retain(|_, &mut w| w.as_obj_id().is_some_and(|oid| gc.is_marked(M_OBJ, oid)));
     }
 }

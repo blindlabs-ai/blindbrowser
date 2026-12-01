@@ -105,6 +105,144 @@ pub enum RegOp {
     SetObjLitProto = 95,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpMeta {
+    pub op: u8,
+    pub read_mask: u8,
+    pub write_mask: u8,
+    pub flags: u16,
+}
+
+pub const EFF_GLOBALS: u8 = 1 << 0;
+pub const EFF_UPVAL: u8 = 1 << 1;
+pub const EFF_HEAP: u8 = 1 << 2;
+pub const EFF_EXC: u8 = 1 << 3;
+pub const EFF_DOM_ASYNC: u8 = 1 << 4;
+pub const EFF_COERCE: u8 = 1 << 5;
+pub const EFF_CONTROL: u8 = 1 << 6;
+pub const EFF_CALL: u8 = 1 << 7;
+pub const EFF_CALL_ALL: u8 = EFF_GLOBALS | EFF_UPVAL | EFF_HEAP | EFF_DOM_ASYNC | EFF_COERCE | EFF_CALL;
+
+pub const OP_IS_GVN: u16 = 1 << 0;
+pub const OP_HAS_DST: u16 = 1 << 1;
+pub const OP_MAY_REENTER: u16 = 1 << 2;
+pub const OP_IS_WIDE: u16 = 1 << 3;
+pub const OP_R0: u16 = 1 << 4;
+pub const OP_CAN_ALLOC: u16 = 1 << 5;
+pub const OP_MAY_REENTER_HOOKS: u16 = 1 << 6;
+
+const fn om(op: u8, read_mask: u8, write_mask: u8, flags: u16) -> OpMeta {
+    OpMeta { op, read_mask, write_mask, flags }
+}
+
+const DG: u16 = OP_HAS_DST | OP_IS_GVN;
+const DA: u16 = OP_HAS_DST | OP_CAN_ALLOC;
+const DAR: u16 = OP_HAS_DST | OP_CAN_ALLOC | OP_MAY_REENTER;
+const DAH: u16 = OP_HAS_DST | OP_CAN_ALLOC | OP_MAY_REENTER_HOOKS;
+const DR: u16 = OP_HAS_DST | OP_MAY_REENTER;
+const NA: u16 = OP_CAN_ALLOC;
+const NAR: u16 = OP_CAN_ALLOC | OP_MAY_REENTER;
+const NAH: u16 = OP_CAN_ALLOC | OP_MAY_REENTER_HOOKS;
+
+pub const REG_OP_META: [OpMeta; 96] = [
+    om(0, 0, 0, DG),
+    om(1, 0, 0, DG),
+    om(2, 0, 0, DG),
+    om(3, 0, 0, DG),
+    om(4, EFF_GLOBALS, 0, DG | OP_CAN_ALLOC | OP_MAY_REENTER_HOOKS),
+    om(5, 0, EFF_GLOBALS, OP_MAY_REENTER_HOOKS),
+    om(6, EFF_UPVAL, 0, DG),
+    om(7, 0, EFF_UPVAL, 0),
+    om(8, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(9, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(10, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(11, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(12, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(13, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(14, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(15, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(16, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(17, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(18, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(19, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(20, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(21, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(22, EFF_COERCE, EFF_CALL_ALL, DR),
+    om(23, EFF_COERCE, EFF_CALL_ALL, DR),
+    om(24, 0, 0, DG),
+    om(25, 0, 0, DG),
+    om(26, EFF_COERCE, EFF_CALL_ALL, DR),
+    om(27, EFF_COERCE, EFF_CALL_ALL, DR),
+    om(28, EFF_COERCE, EFF_CALL_ALL, DR),
+    om(29, EFF_COERCE, EFF_CALL_ALL, DR),
+    om(30, EFF_COERCE, EFF_CALL_ALL, DR),
+    om(31, 0, 0, DG),
+    om(32, EFF_COERCE, EFF_CALL_ALL, DR),
+    om(33, 0, 0, DG),
+    om(34, EFF_CONTROL, 0, 0),
+    om(35, EFF_CONTROL, 0, 0),
+    om(36, EFF_CONTROL, 0, 0),
+    om(37, EFF_CONTROL, 0, 0),
+    om(38, EFF_CONTROL, EFF_CONTROL, DA),
+    om(39, 0, EFF_HEAP, DA),
+    om(40, 0, EFF_HEAP, DA),
+    om(41, EFF_HEAP, EFF_CALL_ALL, DAH),
+    om(42, 0, EFF_CALL_ALL, NAH),
+    om(43, EFF_HEAP, EFF_CALL_ALL, DAH),
+    om(44, EFF_HEAP, EFF_CALL_ALL, DAH),
+    om(45, 0, EFF_CALL_ALL, NAH),
+    om(46, EFF_HEAP, EFF_CALL_ALL, DAH),
+    om(47, EFF_UPVAL, EFF_HEAP, DA),
+    om(48, EFF_UPVAL | EFF_GLOBALS, EFF_CALL_ALL, DAR),
+    om(49, EFF_CALL_ALL, EFF_CALL_ALL, DAR),
+    om(50, EFF_CALL_ALL, EFF_CALL_ALL, DAR),
+    om(51, EFF_CALL_ALL, EFF_CALL_ALL, DAR),
+    om(52, EFF_CONTROL, 0, 0),
+    om(53, EFF_EXC, EFF_EXC, 0),
+    om(54, EFF_EXC, EFF_EXC, 0),
+    om(55, EFF_EXC, EFF_EXC, 0),
+    om(56, EFF_EXC, EFF_EXC, OP_HAS_DST),
+    om(57, EFF_CALL_ALL, EFF_CALL_ALL, DAR),
+    om(58, EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(59, EFF_HEAP | EFF_COERCE, EFF_HEAP, DAR),
+    om(60, EFF_HEAP, 0, OP_HAS_DST),
+    om(61, EFF_HEAP, EFF_CALL_ALL, DAR),
+    om(62, EFF_CALL_ALL, EFF_CALL_ALL, DAR | OP_R0),
+    om(63, EFF_CALL_ALL, EFF_CALL_ALL, DAR),
+    om(64, 0, EFF_GLOBALS, 0),
+    om(65, EFF_GLOBALS | EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(66, EFF_HEAP, EFF_CALL_ALL, DAH | OP_IS_WIDE),
+    om(67, 0, EFF_CALL_ALL, NAH | OP_IS_WIDE),
+    om(68, EFF_HEAP, EFF_CALL_ALL, DAH | OP_IS_WIDE),
+    om(69, EFF_CALL_ALL, EFF_CALL_ALL, DAR | OP_IS_WIDE),
+    om(70, EFF_CALL_ALL, EFF_CALL_ALL, DAR | OP_IS_WIDE),
+    om(71, 0, EFF_HEAP, DA),
+    om(72, EFF_COERCE, EFF_HEAP, DA),
+    om(73, EFF_HEAP, EFF_HEAP, DA),
+    om(74, EFF_HEAP, EFF_GLOBALS | EFF_HEAP, OP_HAS_DST | OP_MAY_REENTER_HOOKS),
+    om(75, EFF_HEAP, EFF_GLOBALS | EFF_HEAP, OP_HAS_DST | OP_MAY_REENTER_HOOKS),
+    om(76, EFF_HEAP, EFF_CALL_ALL, OP_HAS_DST | OP_MAY_REENTER),
+    om(77, EFF_HEAP, EFF_HEAP, 0),
+    om(78, EFF_HEAP, EFF_CALL_ALL, DAR),
+    om(79, EFF_HEAP, EFF_CALL_ALL, DAR),
+    om(80, EFF_HEAP, 0, OP_HAS_DST),
+    om(81, 0, 0, OP_HAS_DST),
+    om(82, EFF_HEAP, EFF_CALL_ALL, NAR),
+    om(83, EFF_HEAP, EFF_CALL_ALL, NAR),
+    om(84, EFF_CALL_ALL, EFF_CALL_ALL, DAR),
+    om(85, EFF_CALL_ALL, EFF_CALL_ALL, DAR | OP_IS_WIDE),
+    om(86, EFF_CALL_ALL, EFF_CALL_ALL, DAR),
+    om(87, EFF_UPVAL, EFF_HEAP, NA | OP_IS_WIDE),
+    om(88, 0, EFF_UPVAL, 0),
+    om(89, EFF_CALL_ALL, EFF_CALL_ALL, DAR | OP_R0),
+    om(90, EFF_CALL_ALL, EFF_CALL_ALL, DAR | OP_IS_WIDE),
+    om(91, EFF_DOM_ASYNC, EFF_CALL_ALL, DAR),
+    om(92, 0, EFF_DOM_ASYNC | EFF_HEAP, NA),
+    om(93, EFF_HEAP, EFF_DOM_ASYNC | EFF_HEAP, NA),
+    om(94, EFF_DOM_ASYNC | EFF_COERCE, EFF_CALL_ALL, DAR),
+    om(95, 0, EFF_HEAP | EFF_GLOBALS, 0),
+];
+
 impl RegOp {
     const LUT: [Self; 96] = [
         Self::LoadConst, Self::LoadInt, Self::LoadSpec, Self::Move,
@@ -140,18 +278,18 @@ impl RegOp {
     }
 
     #[inline]
+    pub const fn meta(self) -> OpMeta {
+        REG_OP_META[self as usize]
+    }
+
+    #[inline]
+    pub fn meta_u8(op_u8: u8) -> Option<OpMeta> {
+        REG_OP_META.get(usize::from(op_u8)).copied()
+    }
+
+    #[inline]
     pub fn is_wide_op(self) -> bool {
-        matches!(
-            self,
-            Self::GetPropICWide
-                | Self::SetPropICWide
-                | Self::GetPropOptWide
-                | Self::CallMethodWide
-                | Self::SuperMethodWide
-                | Self::CallMethodSpread
-                | Self::SuperMethodSpread
-                | Self::DefineClassMethod
-        )
+        (REG_OP_META[self as usize].flags & OP_IS_WIDE) != 0
     }
 }
 

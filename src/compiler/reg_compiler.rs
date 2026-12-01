@@ -14,6 +14,7 @@ use crate::reg_compile_expr::compile_expr;
 use crate::zero_js_ast::JsTrap;
 
 pub(crate) use super::reg_lazy;
+pub use super::reg_opt::build_try_sidetable;
 pub(crate) use reg_lazy::{ensure_proto_compiled, LazyFnBody};
 
 /// Compilation metrics comparing eager and lazy bytecode emission.
@@ -228,25 +229,53 @@ fn hoist_var_decls(c: &mut Compiler<'_>, root: &[RStmt]) -> Result<(), JsTrap> {
     Ok(())
 }
 
-fn predeclare_class_slots(
+fn predeclare_one_lexical(
     c: &mut Compiler<'_>,
-    root: &[RStmt],
+    name: &str,
+    is_const: bool,
     scope_start: usize,
 ) -> Result<(), JsTrap> {
-    let mut work: Vec<&[RStmt]> = vec![root];
+    let exists = c
+        .cur()?
+        .locals
+        .get(scope_start..)
+        .is_some_and(|sl| sl.iter().any(|l| l.name == name));
+    if !exists {
+        c.ensure_env_if_at_limit()?;
+        let slot = c.alloc_local_slot(name, is_const)?;
+        init_local_undef(c, &slot)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn for_each_lexical_binding<'a>(
+    root: &'a [RStmt],
+    mut visit: impl FnMut(&'a str, bool) -> Result<(), JsTrap>,
+) -> Result<(), JsTrap> {
+    let mut work: Vec<&'a [RStmt]> = vec![root];
     while let Some(stmts) = work.pop() {
         for s in stmts {
             match s {
-                RStmt::ClassDecl { name, .. } => {
-                    let exists = c.cur()?.locals.get(scope_start..)
-                        .is_some_and(|sl| sl.iter().any(|l| l.name == *name));
-                    if !exists {
-                        c.ensure_env_if_at_limit()?;
-                        let slot = c.alloc_local_slot(name, true)?;
-                        init_local_undef(c, &slot)?;
+                RStmt::ClassDecl { name, .. } => visit(name.as_str(), true)?,
+                RStmt::VarDecl { pat, is_const, .. } => match pat {
+                    Pattern::Ident(raw) => {
+                        let (name, is_var, _) = strip_var_pat(raw);
+                        if !is_var {
+                            visit(name, *is_const)?;
+                        }
                     }
-                }
-                RStmt::Seq(inner) | RStmt::Block(inner) => work.push(inner),
+                    Pattern::Array(names) => {
+                        for name in names {
+                            visit(name.as_str(), *is_const)?;
+                        }
+                    }
+                    Pattern::Object(pairs) => {
+                        for (_, alias) in pairs {
+                            visit(alias.as_str(), *is_const)?;
+                        }
+                    }
+                },
+                RStmt::Seq(inner) => work.push(inner),
                 RStmt::Labeled { stmt, .. } => work.push(std::slice::from_ref(stmt.as_ref())),
                 RStmt::ExportDecl { stmt: Some(inner), .. } => {
                     work.push(std::slice::from_ref(inner.as_ref()));
@@ -256,6 +285,26 @@ fn predeclare_class_slots(
         }
     }
     Ok(())
+}
+
+pub(crate) fn predeclare_lexical_slots(
+    c: &mut Compiler<'_>,
+    root: &[RStmt],
+    scope_start: usize,
+) -> Result<(), JsTrap> {
+    for_each_lexical_binding(root, |name, is_const| predeclare_one_lexical(c, name, is_const, scope_start))
+}
+
+fn alloc_or_reuse_lexical_slot(
+    c: &mut Compiler<'_>,
+    name: &str,
+    is_const: bool,
+) -> Result<(LocalSlot, bool), JsTrap> {
+    if let Some((existing, _)) = c.resolve_current_scope_slot(name) {
+        return Ok((existing, true));
+    }
+    c.ensure_env_if_at_limit()?;
+    Ok((c.alloc_local_slot(name, is_const)?, false))
 }
 
 fn is_hoisted_func_stmt(s: &RStmt) -> bool {
@@ -325,7 +374,7 @@ pub(crate) fn compile_body_hoisted_inner(
         c.rewind_scratch();
     }
     hoist_var_decls(c, body)?;
-    predeclare_class_slots(c, body, 0)?;
+    predeclare_lexical_slots(c, body, 0)?;
     let total = body.len();
     let mut last_reg: Option<u8> = None;
     for (idx, s) in body.iter().enumerate() {
@@ -462,9 +511,10 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                         emit_global_store(c, name, val_r, *is_const)?;
                         c.rewind_scratch();
                     } else {
-                        c.ensure_env_if_at_limit()?;
-                        let slot = c.alloc_local_slot(name, *is_const)?;
-                        init_local_undef(c, &slot)?;
+                        let (slot, predeclared) = alloc_or_reuse_lexical_slot(c, name, *is_const)?;
+                        if !predeclared {
+                            init_local_undef(c, &slot)?;
+                        }
                         let val_r = compile_expr(c, init, None)?;
                         c.store_local_slot(&slot, val_r)?;
                         c.rewind_scratch();
@@ -488,7 +538,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                             c.emit(Inst::abc(RegOp::GetIndex, tmp, held_val, idx_r));
                             emit_global_store(c, name, tmp, *is_const)?;
                         } else {
-                            let slot = c.alloc_local_slot(name, *is_const)?;
+                            let (slot, _) = alloc_or_reuse_lexical_slot(c, name, *is_const)?;
                             match &slot {
                                 LocalSlot::Reg(r) => {
                                     c.emit(Inst::abc(RegOp::GetIndex, *r, held_val, idx_r));
@@ -528,7 +578,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                             c.emit_get_prop(tmp, held_val, site, false);
                             emit_global_store(c, alias, tmp, *is_const)?;
                         } else {
-                            let slot = c.alloc_local_slot(alias, *is_const)?;
+                            let (slot, _) = alloc_or_reuse_lexical_slot(c, alias, *is_const)?;
                             match &slot {
                                 LocalSlot::Reg(r) => {
                                     c.emit_get_prop(*r, held_val, site, false);
@@ -584,13 +634,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             let slot = if top_level {
                 None
             } else {
-                let fi = c.stack.len().saturating_sub(1);
-                if let Some((existing, _)) = c.resolve_local_slot(fi, name) {
-                    Some(existing)
-                } else {
-                    c.ensure_env_if_at_limit()?;
-                    Some(c.alloc_local_slot(name, true)?)
-                }
+                Some(alloc_or_reuse_lexical_slot(c, name, true)?.0)
             };
             let sym = c.syms.intern(name);
             let parent_name = parent.as_ref().map(|p| c.syms.intern(p));
@@ -611,11 +655,15 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             let mut field_stmts = Vec::new();
             let mut static_field_stmts = Vec::new();
             for f in fields {
-                let val = f.init.clone().unwrap_or(RExpr::Undefined);
-                let stmt = RStmt::Expr(RExpr::Assign {
-                    target: RTarget::Prop { obj: Box::new(RExpr::This), prop: f.name.clone() },
-                    value: Box::new(val),
-                });
+                let stmt = if let Some(ref block) = f.block {
+                    RStmt::Block(block.clone())
+                } else {
+                    let val = f.init.clone().unwrap_or(RExpr::Undefined);
+                    RStmt::Expr(RExpr::Assign {
+                        target: RTarget::Prop { obj: Box::new(RExpr::This), prop: f.name.clone() },
+                        value: Box::new(val),
+                    })
+                };
                 if f.is_static {
                     static_field_stmts.push(stmt);
                 } else {
@@ -814,7 +862,7 @@ pub(crate) fn compile_block_body(
     stmts: &[RStmt],
     prev_locals: usize,
 ) -> Result<(), JsTrap> {
-    predeclare_class_slots(c, stmts, prev_locals)?;
+    predeclare_lexical_slots(c, stmts, prev_locals)?;
     for s in stmts {
         let _ = compile_stmt(c, s)?;
         c.rewind_scratch();
@@ -838,6 +886,10 @@ fn compile_switch(c: &mut Compiler<'_>, disc: &RExpr, cases: &[SwitchCase]) -> R
     let disc_raw = compile_expr(c, disc, None)?;
     let disc_slot = c.pin_temp(disc_raw)?;
     c.rewind_scratch();
+    c.cur()?.scope_depth = c.cur()?.scope_depth.saturating_add(1);
+    for cs in cases {
+        predeclare_lexical_slots(c, &cs.body, prev_locals)?;
+    }
     c.push_switch_ctx()?;
     let mut j_bodies = Vec::new();
     let mut def_idx = None;
@@ -853,8 +905,6 @@ fn compile_switch(c: &mut Compiler<'_>, disc: &RExpr, cases: &[SwitchCase]) -> R
             def_idx = Some(idx);
         }
     }
-    let floor = prev_floor.max(c.cur()?.captured_reg_floor);
-    c.cur()?.reg_floor = floor;
     c.rewind_scratch();
     let j_def = c.emit_jump(RegOp::Jump, 0)?;
     let mut body_pos = Vec::new();
@@ -881,6 +931,7 @@ fn compile_switch(c: &mut Compiler<'_>, disc: &RExpr, cases: &[SwitchCase]) -> R
     for brk in lp.breaks {
         c.patch_jump(brk)?;
     }
+    c.cur()?.scope_depth = c.cur()?.scope_depth.saturating_sub(1);
     c.release_scope(prev_locals, prev_floor)?;
     Ok(0)
 }

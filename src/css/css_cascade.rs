@@ -41,7 +41,39 @@ pub enum JustifyV2 { Start, Center, End, SpaceBetween, SpaceAround }
 pub enum AlignV2 { Start, Center, End, Stretch }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GridTrack { Px(u32), Pct(u32), Fr(u32) }
+pub enum GridTrack {
+    Px(u32),
+    Pct(u32),
+    Fr(u32),
+    Auto,
+    MinContent,
+    MaxContent,
+    MinMaxPx(u32, u32),
+    MinMaxFr(u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GridLine {
+    #[default]
+    Auto,
+    Line(i32),
+    Span(u32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridAxisPlace {
+    pub start: GridLine,
+    pub end: GridLine,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridAreaDef {
+    pub name: String,
+    pub row_start: usize,
+    pub row_end: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StyleV2 {
@@ -65,6 +97,12 @@ pub struct StyleV2 {
     pub row_gap: u32,
     pub col_gap: u32,
     pub grid_cols: Vec<GridTrack>,
+    pub grid_rows: Vec<GridTrack>,
+    pub grid_auto_flow_col: bool,
+    pub grid_areas: Option<Arc<[GridAreaDef]>>,
+    pub grid_area: Option<Arc<str>>,
+    pub grid_col: GridAxisPlace,
+    pub grid_row: GridAxisPlace,
     pub grid_col_span: u32,
     pub margin: [u32; 4],
     pub margin_auto_x: bool,
@@ -117,6 +155,9 @@ impl Default for StyleV2 {
             flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0, flex_shrink: 1.0,
             flex_basis: None, flex_basis_pct: None, justify: JustifyV2::Start,
             align: AlignV2::Stretch, row_gap: 0, col_gap: 0, grid_cols: Vec::new(),
+            grid_rows: Vec::new(), grid_auto_flow_col: false, grid_areas: None,
+            grid_area: None, grid_col: GridAxisPlace::default(),
+            grid_row: GridAxisPlace::default(),
             grid_col_span: 1, margin: [0; 4], margin_auto_x: false, margin_left_auto: false,
             margin_right_auto: false, padding: [0; 4], width: None, width_pct: None,
             fit_content: false, height: None, max_width: None, max_width_pct: None,

@@ -26,6 +26,7 @@ pub(crate) struct LocalVar {
     pub slot: LocalSlot,
     pub is_const: bool,
     pub captured: bool,
+    pub scope_depth: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +154,7 @@ impl Compiler<'_> {
                 slot: LocalSlot::Reg(0),
                 is_const: true,
                 captured: false,
+                scope_depth: 0,
             });
             fb.reg_floor = 1;
             fb.next_reg = 1;
@@ -220,7 +222,8 @@ impl Compiler<'_> {
         if !fb.wide_jumps.is_empty() {
             resolve_wide_jumps(&mut fb.ops, &mut fb.wide_jumps)?;
         }
-        crate::compiler::reg_opt::optimize_func_ops(&mut fb.ops);
+        let captured_regs = self.compute_captured_regs(&fb.ops);
+        crate::compiler::reg_opt::optimize_func_ops_ctx(&mut fb.ops, &fb.consts, captured_regs);
         let reg_count = Self::compute_reg_count(&fb.ops, &fb.call_sites, fb.param_count);
         let id = self.proto_base.saturating_add(self.protos.len() as u32);
         let code = Arc::new(RegProtoCode {
@@ -230,6 +233,60 @@ impl Compiler<'_> {
         });
         self.protos.push(RegProto { code, prop_sites: fb.prop_sites });
         Ok(id)
+    }
+
+    fn mark_proto_upvals(&self, pid: u32, mask: &mut [u64; 4]) -> bool {
+        let Some(idx) = pid.checked_sub(self.proto_base).map(|v| v as usize) else {
+            return false;
+        };
+        let Some(proto) = self.protos.get(idx) else {
+            return false;
+        };
+        for u in &proto.code.upvals {
+            if u.is_local {
+                let r = usize::from(u.index);
+                if let Some(w) = mask.get_mut(r >> 6) {
+                    *w |= 1u64 << (r & 63);
+                }
+            }
+        }
+        true
+    }
+
+    fn compute_captured_regs(&self, ops: &[Inst]) -> [u64; 4] {
+        let mut mask = [0u64; 4];
+        let mut pc = 0usize;
+        while let Some(&inst) = ops.get(pc) {
+            let op = RegOp::from_u8(inst.op_u8());
+            let ok = match op {
+                Some(RegOp::MakeClosure) => self.mark_proto_upvals(inst.bx() as u32, &mut mask),
+                Some(RegOp::DefineClassMethod) => {
+                    let pid = ops.get(pc.saturating_add(1)).map_or(u32::MAX, |w| w.0);
+                    self.mark_proto_upvals(pid, &mut mask)
+                }
+                Some(RegOp::MakeClass) => self.mark_class_upvals(inst.bx() as u32, &mut mask),
+                _ => true,
+            };
+            if !ok {
+                return [u64::MAX; 4];
+            }
+            pc = pc.saturating_add(if op.is_some_and(RegOp::is_wide_op) { 2 } else { 1 });
+        }
+        mask
+    }
+
+    fn mark_class_upvals(&self, cid: u32, mask: &mut [u64; 4]) -> bool {
+        let Some(cidx) = cid.checked_sub(self.class_base).map(|v| v as usize) else {
+            return false;
+        };
+        let Some(cls) = self.classes.get(cidx) else {
+            return false;
+        };
+        let ctor_ok = cls.ctor_proto.is_none_or(|p| self.mark_proto_upvals(p, mask));
+        let static_ok = cls.static_fields_init.is_none_or(|p| self.mark_proto_upvals(p, mask));
+        let meth_ok = cls.methods.iter().all(|&(_, p)| self.mark_proto_upvals(p, mask));
+        let smeth_ok = cls.static_methods.iter().all(|&(_, p)| self.mark_proto_upvals(p, mask));
+        ctor_ok && static_ok && meth_ok && smeth_ok
     }
 
     fn compute_reg_count(ops: &[Inst], call_sites: &[crate::reg_bytecode::CallSite], param_count: u8) -> u16 {
@@ -424,29 +481,25 @@ impl Compiler<'_> {
             let fb = self.cur()?;
             (fb.reg_floor, SPILL_REG_FLOOR.max(fb.param_count.saturating_add(1)))
         };
-        if reg_floor < spill_limit {
+        let slot = if reg_floor < spill_limit {
             let r = self.alloc_pinned_reg()?;
-            let slot = LocalSlot::Reg(r);
+            LocalSlot::Reg(r)
+        } else {
+            let _ = self.ensure_env_reg()?;
             let fb = self.cur()?;
-            Self::push_local_in(fb, LocalVar {
-                name: name.to_string(),
-                slot: slot.clone(),
-                is_const,
-                captured: false,
-            });
-            return Ok(slot);
-        }
-        let _ = self.ensure_env_reg()?;
+            let seq = fb.spill_seq;
+            fb.spill_seq = seq.saturating_add(1);
+            let key = format!("{}{seq}:{name}", crate::constants::vm_sentinels::PREFIX_VAR_SPILL);
+            LocalSlot::Env(key)
+        };
         let fb = self.cur()?;
-        let seq = fb.spill_seq;
-        fb.spill_seq = seq.saturating_add(1);
-        let key = format!("{}{seq}:{name}", crate::constants::vm_sentinels::PREFIX_VAR_SPILL);
-        let slot = LocalSlot::Env(key);
+        let scope_depth = fb.scope_depth;
         Self::push_local_in(fb, LocalVar {
             name: name.to_string(),
             slot: slot.clone(),
             is_const,
             captured: false,
+            scope_depth,
         });
         Ok(slot)
     }
@@ -626,6 +679,17 @@ impl Compiler<'_> {
         let fb = self.stack.get(func_idx)?;
         let idx = Self::find_local_idx(fb, name)?;
         fb.locals.get(idx).map(|l| (l.slot.clone(), l.is_const))
+    }
+
+    pub fn resolve_current_scope_slot(&self, name: &str) -> Option<(LocalSlot, bool)> {
+        let fb = self.stack.last()?;
+        let depth = fb.scope_depth;
+        fb.locals
+            .iter()
+            .rev()
+            .take_while(|l| l.scope_depth == depth)
+            .find(|l| l.name == name)
+            .map(|l| (l.slot.clone(), l.is_const))
     }
 
     pub fn resolve_upval_access(&mut self, func_idx: usize, name: &str) -> Option<UpvalAccess> {

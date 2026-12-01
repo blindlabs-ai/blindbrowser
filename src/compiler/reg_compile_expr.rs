@@ -92,6 +92,7 @@ pub(crate) fn compile_expr(
             Ok(dst)
         }
         RExpr::NewTarget => emit_spec(c, hint, 4),
+        RExpr::ImportMeta => emit_spec(c, hint, 5),
         RExpr::Spread(inner) => compile_expr(c, inner, hint),
         RExpr::Ident(name) => {
             let fi = c.stack.len().saturating_sub(1);
@@ -151,11 +152,13 @@ pub(crate) fn compile_expr(
                     s
                 };
                 let nfe_key = format!("{}{seq}_{fname}", crate::constants::vm_sentinels::PREFIX_NFE);
+                let scope_depth = c.cur()?.scope_depth;
                 c.push_local(LocalVar {
                     name: fname.clone(),
                     slot: LocalSlot::Env(nfe_key.clone()),
                     is_const: true,
                     captured: false,
+                    scope_depth,
                 })?;
                 let res = c.compile_func_body(params, body, *is_async);
                 let was_captured = c.pop_local()?.is_some_and(|lv| lv.captured);

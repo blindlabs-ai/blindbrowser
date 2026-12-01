@@ -176,6 +176,7 @@ pub(crate) fn compile_for(
     let prev_floor = c.cur()?.reg_floor;
     c.cur()?.scope_depth = c.cur()?.scope_depth.saturating_add(1);
     if let Some(i_stmt) = init {
+        crate::reg_compiler::predeclare_lexical_slots(c, std::slice::from_ref(i_stmt), prev_locals)?;
         let _ = compile_stmt(c, i_stmt)?;
         c.rewind_scratch();
     }

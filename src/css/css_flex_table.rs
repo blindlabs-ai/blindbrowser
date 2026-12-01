@@ -6,7 +6,8 @@ use crate::css_grid_table::{layout_node, layout_out_of_flow, Ctx};
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
 use crate::css_measure::{
     collect_row_cells, collect_table_rows, measure_min_content_w, measure_v2, measure_v2_ex,
-    resolve_grid_tracks, span_track_width,
+    place_grid_items, resolve_grid_row_heights_into, resolve_grid_tracks_intrinsic_into,
+    span_track_width,
 };
 use crate::html_dom::{composed_children, NodeId};
 
@@ -458,36 +459,57 @@ pub(crate) fn layout_grid(
     frame: &FrameCtx,
 ) -> u32 {
     let kids = composed_children(ctx.doc, pid);
-    let tracks = resolve_grid_tracks(&st.grid_cols, inner.w, st.col_gap);
-    let cols = tracks.len().max(1);
-    let child_frame = frame.next_depth();
-    let (mut col, mut cy, mut rh) = (0usize, inner.y, 0u32);
+    let mut flow_kids = Vec::with_capacity(kids.len());
     for cid in kids {
-        let (display, position, grid_col_span) = {
+        let (display, position) = {
             let cst = ctx.style(cid);
-            (cst.display, cst.position, cst.grid_col_span)
+            (cst.display, cst.position)
         };
         if display == DisplayV2::None { continue; }
         if matches!(position, PositionV2::Absolute | PositionV2::Fixed) {
             layout_out_of_flow(ctx, cid, inner, cb, frame);
             continue;
         }
-        let span = (grid_col_span as usize).max(1).min(cols);
-        if col.saturating_add(span) > cols {
-            cy = cy.saturating_add(rh).saturating_add(st.row_gap);
-            col = 0;
-            rh = 0;
-        }
-        let mut x = inner.x;
-        for t in tracks.iter().take(col) { x = x.saturating_add(*t).saturating_add(st.col_gap); }
-        let sw = span_track_width(&tracks, col, span, st.col_gap);
-        let (_, ch) = measure_v2(ctx, cid, sw, child_frame.depth);
-        let slot = RectU32 { x, y: cy, w: sw, h: ch };
-        let used_h = layout_node(ctx, cid, slot, cb, Some((sw, ch)), &child_frame);
-        rh = rh.max(used_h);
-        col = col.saturating_add(span);
+        flow_kids.push(cid);
     }
-    cy.saturating_add(rh).saturating_sub(inner.y)
+    let placement = place_grid_items(ctx, st, &flow_kids);
+    let mut tracks = Vec::new();
+    resolve_grid_tracks_intrinsic_into(ctx, st, &placement, inner.w, frame.depth, &mut tracks);
+    let child_frame = frame.next_depth();
+    let mut item_sizes = Vec::with_capacity(placement.items.len());
+    let mut item_heights = Vec::with_capacity(placement.items.len());
+    for item in &placement.items {
+        let sw = span_track_width(&tracks, item.col, item.col_span, st.col_gap);
+        let (_, ch) = measure_v2(ctx, item.cid, sw, child_frame.depth);
+        let cst = ctx.style(item.cid);
+        let mh = ch.saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
+        item_sizes.push((sw, ch));
+        item_heights.push(mh);
+    }
+    let mut row_heights = Vec::new();
+    resolve_grid_row_heights_into(st, &placement, &item_heights, &mut row_heights);
+    let mut col_x = Vec::with_capacity(tracks.len());
+    let mut cx = inner.x;
+    for &tw in &tracks {
+        col_x.push(cx);
+        cx = cx.saturating_add(tw).saturating_add(st.col_gap);
+    }
+    let mut row_y = Vec::with_capacity(row_heights.len());
+    let mut cy = inner.y;
+    for &rh in &row_heights {
+        row_y.push(cy);
+        cy = cy.saturating_add(rh).saturating_add(st.row_gap);
+    }
+    for (idx, item) in placement.items.iter().enumerate() {
+        let (sw, ch) = item_sizes.get(idx).copied().unwrap_or((0, 0));
+        let x = col_x.get(item.col).copied().unwrap_or(inner.x);
+        let y = row_y.get(item.row).copied().unwrap_or(inner.y);
+        let span_h = span_track_width(&row_heights, item.row, item.row_span, st.row_gap);
+        let slot = RectU32 { x, y, w: sw, h: span_h.max(ch) };
+        let _ = layout_node(ctx, item.cid, slot, cb, Some((sw, ch)), &child_frame);
+    }
+    let row_gaps = st.row_gap.saturating_mul(row_heights.len().saturating_sub(1) as u32);
+    row_heights.iter().copied().sum::<u32>().saturating_add(row_gaps)
 }
 
 pub(crate) fn layout_table(

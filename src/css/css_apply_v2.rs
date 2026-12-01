@@ -1,10 +1,16 @@
 //! CSS3 V2 property declaration application helper (keeps css_cascade.rs <= 245L).
 
-use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, JustifyV2, PositionV2, StyleV2, TextAlign};
+use std::sync::Arc;
+
+use crate::css_cascade::{
+    AlignV2, DisplayV2, FlexDirV2, GridAxisPlace, GridLine, JustifyV2, PositionV2, StyleV2,
+    TextAlign,
+};
 use crate::css_props::{parse_aspect_ratio, parse_color, parse_transform_translate};
 use crate::css_selectors::MediaEnv;
 use crate::css_values::{
-    eval_length_px, eval_length_px_opt, parse_edges_v2, parse_grid_tracks, split_top_level,
+    eval_length_px, eval_length_px_opt, parse_edges_v2, parse_grid_line,
+    parse_grid_template_areas, parse_grid_template_parts, parse_grid_tracks, split_top_level,
 };
 
 fn extract_gradient_color(tok: &str) -> Option<crate::css_layout::ColorRgba> {
@@ -178,6 +184,14 @@ fn is_sr_clip_rect(inner: &str) -> bool {
     (t == b && l == r) || (t <= 1 && r <= 1 && b <= 1 && l <= 1)
 }
 
+fn infer_grid_span(place: GridAxisPlace) -> u32 {
+    match (place.start, place.end) {
+        (GridLine::Span(n), GridLine::Auto) | (_, GridLine::Span(n)) => n.max(1),
+        (GridLine::Line(a), GridLine::Line(b)) if a > 0 && b > a => (b - a) as u32,
+        _ => 1,
+    }
+}
+
 pub(crate) fn apply_decl_v2(
     st: &mut StyleV2,
     k: &str,
@@ -321,9 +335,66 @@ pub(crate) fn apply_decl_v2(
         "row-gap" => if let Some(g) = px_h(&low) { st.row_gap = g; },
         "column-gap" => if let Some(g) = px_w(&low) { st.col_gap = g; },
         "grid-template-columns" => st.grid_cols = parse_grid_tracks(&low, pw, st.font_size, env),
-        "grid-column" => if let Some(n) = low.strip_prefix("span").and_then(|s| s.trim().parse::<u32>().ok()) {
-            st.grid_col_span = n.max(1);
-        },
+        "grid-template-rows" => st.grid_rows = parse_grid_tracks(&low, pw, st.font_size, env),
+        "grid-template-areas" => {
+            st.grid_areas = if low == "none" { None } else { parse_grid_template_areas(raw) };
+        }
+        "grid-template" => {
+            let (rows, cols, areas) = parse_grid_template_parts(raw, pw, st.font_size, env);
+            st.grid_rows = rows;
+            st.grid_cols = cols;
+            st.grid_areas = areas;
+        }
+        "grid-auto-flow" => {
+            st.grid_auto_flow_col = split_top_level(&low, b' ').contains(&"column");
+        }
+        "grid-area" => {
+            let trimmed = raw.trim();
+            if low == "auto" {
+                st.grid_area = None;
+                st.grid_col = GridAxisPlace::default();
+                st.grid_row = GridAxisPlace::default();
+                st.grid_col_span = 1;
+            } else if trimmed.contains('/')
+                || trimmed.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+                || low.starts_with("span ")
+            {
+                let parts = split_top_level(trimmed, b'/');
+                st.grid_area = None;
+                st.grid_row.start = parts.first().map_or(GridLine::Auto, |s| parse_grid_line(s));
+                st.grid_col.start = parts.get(1).map_or(GridLine::Auto, |s| parse_grid_line(s));
+                st.grid_row.end = parts.get(2).map_or(GridLine::Auto, |s| parse_grid_line(s));
+                st.grid_col.end = parts.get(3).map_or(GridLine::Auto, |s| parse_grid_line(s));
+                st.grid_col_span = infer_grid_span(st.grid_col);
+            } else if !trimmed.is_empty() && !trimmed.contains(char::is_whitespace) {
+                st.grid_area = Some(Arc::from(trimmed));
+            }
+        }
+        "grid-column" => {
+            let parts = split_top_level(raw, b'/');
+            st.grid_col = GridAxisPlace {
+                start: parts.first().map_or(GridLine::Auto, |s| parse_grid_line(s)),
+                end: parts.get(1).map_or(GridLine::Auto, |s| parse_grid_line(s)),
+            };
+            st.grid_col_span = infer_grid_span(st.grid_col);
+        }
+        "grid-column-start" => {
+            st.grid_col.start = parse_grid_line(raw);
+            st.grid_col_span = infer_grid_span(st.grid_col);
+        }
+        "grid-column-end" => {
+            st.grid_col.end = parse_grid_line(raw);
+            st.grid_col_span = infer_grid_span(st.grid_col);
+        }
+        "grid-row" => {
+            let parts = split_top_level(raw, b'/');
+            st.grid_row = GridAxisPlace {
+                start: parts.first().map_or(GridLine::Auto, |s| parse_grid_line(s)),
+                end: parts.get(1).map_or(GridLine::Auto, |s| parse_grid_line(s)),
+            };
+        }
+        "grid-row-start" => st.grid_row.start = parse_grid_line(raw),
+        "grid-row-end" => st.grid_row.end = parse_grid_line(raw),
         "margin" => {
             let toks = split_top_level(&low, b' ');
             let (l_auto, r_auto) = match toks.len() {

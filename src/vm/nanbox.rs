@@ -1,6 +1,6 @@
 //! Safe 64-bit IEEE-754 Quiet-NaN tagged JsWord(u64) using f64::to_bits/from_bits.
 
-pub use crate::nanbox_shape::{PropIc, ProtoTier, Shape, ShapeId, ShapeObj, ShapeTable, SymId, SymbolTable};
+pub use crate::nanbox_shape::{AllocSiteFeedback, PropIc, ProtoTier, Shape, ShapeId, ShapeObj, ShapeTable, SymId, SymbolTable};
 
 const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
 const BOX_PREFIX: u64 = 0xFFF8_0000_0000_0000;

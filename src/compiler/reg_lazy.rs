@@ -2,10 +2,10 @@
 //! and static security-check pre-scanning.
 
 use crate::nanbox::SymId;
-use crate::reg_ast::{Pattern, RExpr, RStmt, RTarget, TplAst};
+use crate::reg_ast::{Pattern, RExpr, RStmt, RTarget, SwitchCase, TplAst};
 use crate::reg_bytecode::{Inst, RegOp, RegProto, RegProtoCode, UpvalDesc};
 use crate::reg_compile_ctx::{Compiler, UpvalAccess};
-use crate::reg_compiler::{compile_body_hoisted, strip_var_pat};
+use crate::reg_compiler::{compile_body_hoisted, for_each_lexical_binding, strip_var_pat};
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +29,7 @@ enum Work<'a> {
     FnBody { params: &'a [String], body: &'a [RStmt], is_arrow: bool, self_name: Option<&'a str> },
     Block(&'a [RStmt]),
     Seq(&'a [RStmt]),
+    SwitchCases(&'a [SwitchCase]),
     Catch { var: Option<&'a str>, body: &'a [RStmt] },
     FieldInit(&'a RExpr),
     Stmt(&'a RStmt),
@@ -93,35 +94,45 @@ impl<'a> Prescan<'a> {
         if self.track_upvals && self.seen_free.insert(name) { self.free_names.push(name); }
     }
 
-    fn collect_hoists(&mut self, root: &'a [RStmt], with_vars: bool) {
+    fn collect_lexical_hoists(&mut self, root: &'a [RStmt]) {
+        if !self.track_upvals { return; }
+        let _ = for_each_lexical_binding(root, |name, _| {
+            self.push_name(name);
+            Ok(())
+        });
+    }
+
+    fn collect_var_hoists(&mut self, root: &'a [RStmt]) {
         if !self.track_upvals { return; }
         let mut stack: Vec<&'a [RStmt]> = vec![root];
         while let Some(stmts) = stack.pop() {
             for s in stmts {
                 match s {
-                    RStmt::ClassDecl { name, .. } => self.push_name(name.as_str()),
-                    RStmt::VarDecl { pat: Pattern::Ident(raw), .. } if with_vars => {
+                    RStmt::VarDecl { pat: Pattern::Ident(raw), .. } => {
                         let (name, is_var, _) = strip_var_pat(raw);
                         if is_var { self.push_name(name); }
                     }
                     RStmt::Block(inner) | RStmt::Seq(inner) => stack.push(inner),
                     RStmt::Labeled { stmt, .. } => stack.push(std::slice::from_ref(stmt.as_ref())),
-                    RStmt::If { then_b, else_b, .. } if with_vars => {
+                    RStmt::ExportDecl { stmt: Some(inner), .. } => {
+                        stack.push(std::slice::from_ref(inner.as_ref()));
+                    }
+                    RStmt::If { then_b, else_b, .. } => {
                         stack.push(else_b);
                         stack.push(then_b);
                     }
                     RStmt::While { body, .. } | RStmt::DoWhile { body, .. }
-                    | RStmt::ForOf { body, .. } | RStmt::ForIn { body, .. } if with_vars => {
+                    | RStmt::ForOf { body, .. } | RStmt::ForIn { body, .. } => {
                         stack.push(body);
                     }
-                    RStmt::For { init, body, .. } if with_vars => {
+                    RStmt::For { init, body, .. } => {
                         stack.push(body);
                         if let Some(is) = init { stack.push(std::slice::from_ref(is.as_ref())); }
                     }
-                    RStmt::Switch { cases, .. } if with_vars => {
+                    RStmt::Switch { cases, .. } => {
                         for cs in cases.iter().rev() { stack.push(&cs.body); }
                     }
-                    RStmt::Try { try_b, catch_b, finally_b, .. } if with_vars => {
+                    RStmt::Try { try_b, catch_b, finally_b, .. } => {
                         stack.push(finally_b); stack.push(catch_b); stack.push(try_b);
                     }
                     _ => {}
@@ -132,7 +143,7 @@ impl<'a> Prescan<'a> {
 
     fn push_block(&mut self, stmts: &'a [RStmt], scoped: bool) {
         if scoped { self.work.push(Work::PopScope(self.names.len())); }
-        self.collect_hoists(stmts, false);
+        self.collect_lexical_hoists(stmts);
         for s in stmts.iter().rev() { self.work.push(Work::Stmt(s)); }
     }
 
@@ -155,7 +166,7 @@ impl<'a> Prescan<'a> {
         match expr {
             RExpr::Undefined | RExpr::Null | RExpr::Bool(_) | RExpr::Num(_)
             | RExpr::BigInt(_) | RExpr::Str(_) | RExpr::Regex { .. }
-            | RExpr::TaggedStrings { .. } | RExpr::NewTarget => {}
+            | RExpr::TaggedStrings { .. } | RExpr::NewTarget | RExpr::ImportMeta => {}
             RExpr::This => if self.fn_is_arrow.iter().all(|&a| a) { self.record_free(crate::constants::vm_sentinels::SENTINEL_THIS); },
             RExpr::Ident(name) => {
                 if !self.is_bound(name) { self.record_free(name.as_str()); }
@@ -224,6 +235,9 @@ impl<'a> Prescan<'a> {
                     if let Some(ref ke) = m.computed_key { self.work.push(Work::Expr(ke)); }
                 }
                 for f in fields.iter().rev() {
+                    if let Some(ref block) = f.block {
+                        self.work.push(Work::FnBody { params: &[], body: block, is_arrow: false, self_name: None });
+                    }
                     if let Some(ref init) = f.init { self.work.push(Work::FieldInit(init)); }
                 }
             }
@@ -240,7 +254,10 @@ impl<'a> Prescan<'a> {
                 self.work.push(Work::Block(body));
                 if let Some(se) = step { self.work.push(Work::Expr(se)); }
                 if let Some(ce) = cond { self.work.push(Work::Expr(ce)); }
-                if let Some(is) = init { self.work.push(Work::Stmt(is.as_ref())); }
+                if let Some(is) = init {
+                    self.collect_lexical_hoists(std::slice::from_ref(is.as_ref()));
+                    self.work.push(Work::Stmt(is.as_ref()));
+                }
             }
             RStmt::ForOf { var, iter, body } => {
                 self.work.push(Work::PopScope(self.names.len()));
@@ -255,11 +272,7 @@ impl<'a> Prescan<'a> {
                 self.work.push(Work::Expr(obj));
             }
             RStmt::Switch { disc, cases } => {
-                self.work.push(Work::PopScope(self.names.len()));
-                for cs in cases.iter().rev() {
-                    for s in cs.body.iter().rev() { self.work.push(Work::Stmt(s)); }
-                    if let Some(ref t) = cs.test { self.work.push(Work::Expr(t)); }
-                }
+                self.work.push(Work::SwitchCases(cases));
                 self.work.push(Work::Expr(disc));
             }
             RStmt::Try { try_b, has_catch: _, catch_var, catch_b, finally_b } => {
@@ -270,7 +283,11 @@ impl<'a> Prescan<'a> {
             RStmt::Labeled { stmt, .. } => self.work.push(Work::Stmt(stmt.as_ref())),
             RStmt::Block(stmts) => self.work.push(Work::Block(stmts)),
             RStmt::Seq(stmts) => self.work.push(Work::Seq(stmts)),
-            RStmt::ImportDecl { .. } | RStmt::ExportDecl { .. } => {}
+            RStmt::ExportDecl { stmt, default_expr, .. } => {
+                if let Some(inner) = stmt { self.work.push(Work::Stmt(inner.as_ref())); }
+                if let Some(expr) = default_expr { self.work.push(Work::Expr(expr)); }
+            }
+            RStmt::ImportDecl { .. } => {}
         }
     }
 
@@ -286,7 +303,8 @@ impl<'a> Prescan<'a> {
                     for s in body {
                         if let RStmt::FuncDecl { name, .. } = s { self.push_name(name.as_str()); }
                     }
-                    self.collect_hoists(body, true);
+                    self.collect_var_hoists(body);
+                    self.collect_lexical_hoists(body);
                     self.work.push(Work::PopFn(mark));
                     for s in body.iter().rev() {
                         if let RStmt::FuncDecl { params: fp, body: fb, .. } = s {
@@ -298,7 +316,17 @@ impl<'a> Prescan<'a> {
                     }
                 }
                 Work::Block(stmts) => self.push_block(stmts, true),
-                Work::Seq(stmts) => self.push_block(stmts, false),
+                Work::Seq(stmts) => {
+                    for s in stmts.iter().rev() { self.work.push(Work::Stmt(s)); }
+                }
+                Work::SwitchCases(cases) => {
+                    self.work.push(Work::PopScope(self.names.len()));
+                    for cs in cases { self.collect_lexical_hoists(&cs.body); }
+                    for cs in cases.iter().rev() {
+                        for s in cs.body.iter().rev() { self.work.push(Work::Stmt(s)); }
+                        if let Some(ref t) = cs.test { self.work.push(Work::Expr(t)); }
+                    }
+                }
                 Work::Catch { var, body } => {
                     self.work.push(Work::PopScope(self.names.len()));
                     if let Some(v) = var { self.push_name(v); }

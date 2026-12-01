@@ -1393,7 +1393,7 @@ impl BrowserTab {
     fn drain_vm_requested_modules(&mut self) -> bool {
         let mut added = false;
         for req_url in self.vm.drain_requested_modules() {
-            let resolved = resolve_script_url(&self.url, &req_url);
+            let resolved = self.module_graph.resolve_specifier(&req_url, &self.url);
             if self.module_graph.enqueue_url(resolved) {
                 added = true;
             }
@@ -1676,7 +1676,7 @@ impl BrowserTab {
         let mut out = self.module_graph.pending_urls();
         let mut seen: HashSet<String> = out.iter().cloned().collect();
         for req in &self.vm.requested_modules {
-            let resolved = resolve_script_url(&self.url, req);
+            let resolved = self.module_graph.resolve_specifier(req, &self.url);
             if !resolved.is_empty()
                 && !self.module_graph.delivered_modules.contains(&resolved)
                 && !self.module_graph.failed_modules.contains(&resolved)
@@ -1775,7 +1775,8 @@ impl BrowserTab {
                                 self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
                             self.drain_microtasks_or_record("settler_esm_microtask_trap", &mut dummy);
                         }
-                        if self.drain_vm_requested_modules() || ran_any > 0 {
+                        let new_dyn = self.drain_vm_requested_modules();
+                        if new_dyn || ran_any > 0 {
                             self.effect_epoch[effect_lane::ESM] =
                                 self.effect_epoch[effect_lane::ESM].saturating_add(1);
                         }
@@ -1785,6 +1786,10 @@ impl BrowserTab {
                         }
                         self.sync_external_dirty_epochs();
                         self.sync_stage_seen(STAGE_ESM, stage_read_mask(STAGE_ESM));
+                        if new_dyn {
+                            self.stage_last_seen[STAGE_ESM][effect_lane::ESM] =
+                                self.effect_epoch[effect_lane::ESM].saturating_sub(1);
+                        }
                     }
                     STAGE_STYLE => {
                         let had_dirty = reg_webapi::has_dirty_css_styles(&self.vm);
@@ -2056,7 +2061,8 @@ impl BrowserTab {
             let mut dummy = EventLoopTick::default();
             self.drain_microtasks_or_record("load_module_microtask_trap", &mut dummy);
         }
-        if self.drain_vm_requested_modules() && mod_ran == 0 {
+        let new_dyn = self.drain_vm_requested_modules();
+        if new_dyn {
             self.effect_epoch[effect_lane::ESM] =
                 self.effect_epoch[effect_lane::ESM].saturating_add(1);
         }
@@ -2080,6 +2086,13 @@ impl BrowserTab {
         }
         for stage in [STAGE_ESM, STAGE_STYLE, STAGE_LAYOUT, STAGE_PAINT] {
             self.stage_last_seen[stage] = self.effect_epoch;
+        }
+        if new_dyn || !self.module_graph.pending_queue.is_empty() {
+            if self.effect_epoch[effect_lane::ESM] == 0 {
+                self.effect_epoch[effect_lane::ESM] = 1;
+            }
+            self.stage_last_seen[STAGE_ESM][effect_lane::ESM] =
+                self.effect_epoch[effect_lane::ESM].saturating_sub(1);
         }
         self.stage_last_seen[STAGE_OBSERVERS] = [0; 6];
         self.stage_run_counts = [0; 5];

@@ -75,6 +75,7 @@ pub enum RExpr {
     Ident(String),
     This,
     NewTarget,
+    ImportMeta,
     Spread(Box<RExpr>),
     Array(Vec<RExpr>),
     Object(Vec<(String, RExpr)>),
@@ -108,6 +109,7 @@ pub struct ClassField {
     pub name: String,
     pub init: Option<RExpr>,
     pub is_static: bool,
+    pub block: Option<Vec<RStmt>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

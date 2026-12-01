@@ -111,11 +111,108 @@ pub fn parse_viewbox(raw: &str) -> Option<ViewBox> {
     (width > 0.0 && height > 0.0).then_some(ViewBox { min_x, min_y, width, height })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SvgAlign {
+    None,
+    Grid(u8, u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreserveAspectRatio {
+    pub(crate) align: SvgAlign,
+    pub(crate) slice: bool,
+}
+
+impl Default for PreserveAspectRatio {
+    fn default() -> Self {
+        Self { align: SvgAlign::Grid(1, 1), slice: false }
+    }
+}
+
+pub(crate) fn parse_preserve_aspect_ratio(raw: &str) -> PreserveAspectRatio {
+    let mut toks = raw.split_ascii_whitespace();
+    let Some(first) = toks.next() else {
+        return PreserveAspectRatio::default();
+    };
+    let align_tok = if first.eq_ignore_ascii_case("defer") {
+        let Some(next) = toks.next() else {
+            return PreserveAspectRatio::default();
+        };
+        next
+    } else {
+        first
+    };
+    let align = match align_tok.to_ascii_lowercase().as_str() {
+        "none" => SvgAlign::None,
+        "xminymin" => SvgAlign::Grid(0, 0),
+        "xmidymin" => SvgAlign::Grid(1, 0),
+        "xmaxymin" => SvgAlign::Grid(2, 0),
+        "xminymid" => SvgAlign::Grid(0, 1),
+        "xmidymid" => SvgAlign::Grid(1, 1),
+        "xmaxymid" => SvgAlign::Grid(2, 1),
+        "xminymax" => SvgAlign::Grid(0, 2),
+        "xmidymax" => SvgAlign::Grid(1, 2),
+        "xmaxymax" => SvgAlign::Grid(2, 2),
+        _ => return PreserveAspectRatio::default(),
+    };
+    let slice = match toks.next() {
+        None => false,
+        Some(ms) if ms.eq_ignore_ascii_case("meet") => false,
+        Some(ms) if ms.eq_ignore_ascii_case("slice") => true,
+        Some(_) => return PreserveAspectRatio::default(),
+    };
+    if toks.next().is_some() {
+        return PreserveAspectRatio::default();
+    }
+    if align == SvgAlign::None {
+        return PreserveAspectRatio { align: SvgAlign::None, slice: false };
+    }
+    PreserveAspectRatio { align, slice }
+}
+
+pub(crate) fn compute_viewbox_mapping(
+    vb: ViewBox,
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    par: PreserveAspectRatio,
+) -> (f32, f32, f32, f32) {
+    if !vb.width.is_finite()
+        || !vb.height.is_finite()
+        || !dst_w.is_finite()
+        || !dst_h.is_finite()
+        || vb.width <= 0.0
+        || vb.height <= 0.0
+        || dst_w <= 0.0
+        || dst_h <= 0.0
+    {
+        return (dst_x, dst_y, 1.0, 1.0);
+    }
+    let sx = (f64::from(dst_w) * recip_f64_pos(f64::from(vb.width))) as f32;
+    let sy = (f64::from(dst_h) * recip_f64_pos(f64::from(vb.height))) as f32;
+    match par.align {
+        SvgAlign::None => (dst_x, dst_y, sx, sy),
+        SvgAlign::Grid(ax, ay) => {
+            let s = if par.slice { sx.max(sy) } else { sx.min(sy) };
+            let sw = vb.width * s;
+            let sh = vb.height * s;
+            let ox = dst_x + match ax { 0 => 0.0, 1 => (dst_w - sw) * 0.5, _ => dst_w - sw };
+            let oy = dst_y + match ay { 0 => 0.0, 1 => (dst_h - sh) * 0.5, _ => dst_h - sh };
+            (ox, oy, s, s)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 pub(crate) struct SvgCtx {
     pub(crate) vb: ViewBox,
     pub(crate) dst: RectU32,
+    pub(crate) vb_ox: f32,
+    pub(crate) vb_oy: f32,
+    pub(crate) vb_sx: f32,
+    pub(crate) vb_sy: f32,
     pub(crate) transform: [f32; 6],
     pub(crate) current_color: ColorRgba,
     pub(crate) fill: Option<ColorRgba>,
@@ -126,10 +223,47 @@ pub(crate) struct SvgCtx {
 }
 
 impl SvgCtx {
+    pub(crate) fn with_viewbox(
+        vb: ViewBox,
+        dst: RectU32,
+        box_f32: (f32, f32, f32, f32),
+        par: PreserveAspectRatio,
+        transform: [f32; 6],
+        current_color: ColorRgba,
+        fill: Option<ColorRgba>,
+        stroke: Option<ColorRgba>,
+        stroke_w_raw: f32,
+        fill_rule: FillRule,
+        opacity: f32,
+    ) -> Self {
+        let (vb_ox, vb_oy, vb_sx, vb_sy) =
+            compute_viewbox_mapping(vb, box_f32.0, box_f32.1, box_f32.2, box_f32.3, par);
+        let sw_scale = if (vb_sx - vb_sy).abs() < 1e-6 {
+            vb_sx
+        } else {
+            ((vb_sx * vb_sx + vb_sy * vb_sy) * 0.5).sqrt()
+        };
+        Self {
+            vb,
+            dst,
+            vb_ox,
+            vb_oy,
+            vb_sx,
+            vb_sy,
+            transform,
+            current_color,
+            fill,
+            stroke,
+            stroke_w: (stroke_w_raw * sw_scale).round().max(1.0) as u32,
+            fill_rule,
+            opacity,
+        }
+    }
+
     pub(crate) fn map_vb(self, x: f32, y: f32) -> (f32, f32) {
         (
-            self.dst.x as f32 + ((x - self.vb.min_x) / self.vb.width) * self.dst.w as f32,
-            self.dst.y as f32 + ((y - self.vb.min_y) / self.vb.height) * self.dst.h as f32,
+            self.vb_ox + (x - self.vb.min_x) * self.vb_sx,
+            self.vb_oy + (y - self.vb.min_y) * self.vb_sy,
         )
     }
 
@@ -139,13 +273,21 @@ impl SvgCtx {
     }
 
     pub(crate) fn scale_axis(self, v: f32, vertical: bool) -> f32 {
-        let (a, b, vb_len, dst_len) = if vertical {
-            (self.transform[2], self.transform[3], self.vb.height, self.dst.h)
+        let (a, b, vb_scale) = if vertical {
+            (self.transform[2], self.transform[3], self.vb_sy)
         } else {
-            (self.transform[0], self.transform[1], self.vb.width, self.dst.w)
+            (self.transform[0], self.transform[1], self.vb_sx)
         };
         let scale = (a * a + b * b).sqrt();
-        ((v * scale) / vb_len) * dst_len as f32
+        v * scale * vb_scale
+    }
+
+    pub(crate) fn stroke_vb_scale(self) -> f32 {
+        if (self.vb_sx - self.vb_sy).abs() < 1e-6 {
+            self.vb_sx
+        } else {
+            ((self.vb_sx * self.vb_sx + self.vb_sy * self.vb_sy) * 0.5).sqrt()
+        }
     }
 
     pub(crate) fn is_axis_aligned_positive(self) -> bool {
@@ -153,6 +295,11 @@ impl SvgCtx {
             && self.transform[2].abs() < 1e-5
             && self.transform[0] > 0.0
             && self.transform[3] > 0.0
+    }
+
+    pub(crate) fn is_uniform_axis_aligned(self) -> bool {
+        self.is_axis_aligned_positive()
+            && (self.scale_axis(1.0, false) - self.scale_axis(1.0, true)).abs() < 1e-4
     }
 }
 

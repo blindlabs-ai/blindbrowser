@@ -2662,7 +2662,17 @@ impl RegVm {
         args: &[JsWord],
         doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
-        self.new_call_with_target(ctor, args, ctor, doc)
+        self.new_call_with_target_at_site(ctor, args, ctor, doc, 0)
+    }
+
+    pub(crate) fn new_call_at_site(
+        &mut self,
+        ctor: JsWord,
+        args: &[JsWord],
+        doc: Option<&mut Document>,
+        alloc_site: u32,
+    ) -> Result<JsWord, JsTrap> {
+        self.new_call_with_target_at_site(ctor, args, ctor, doc, alloc_site)
     }
 
     pub(crate) fn new_call_with_target(
@@ -2672,18 +2682,30 @@ impl RegVm {
         new_target: JsWord,
         doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
+        self.new_call_with_target_at_site(ctor, args, new_target, doc, 0)
+    }
+
+    pub(crate) fn new_call_with_target_at_site(
+        &mut self,
+        ctor: JsWord,
+        args: &[JsWord],
+        new_target: JsWord,
+        doc: Option<&mut Document>,
+        alloc_site: u32,
+    ) -> Result<JsWord, JsTrap> {
         let prev_nt = self.current_new_target;
         self.current_new_target = new_target;
-        let res = self.new_call_inner(ctor, args, doc);
+        let res = self.new_call_inner_at_site(ctor, args, doc, alloc_site);
         self.current_new_target = prev_nt;
         res
     }
 
-    fn new_call_inner(
+    fn new_call_inner_at_site(
         &mut self,
         ctor: JsWord,
         args: &[JsWord],
         doc: Option<&mut Document>,
+        alloc_site: u32,
     ) -> Result<JsWord, JsTrap> {
         let nt_proto_oid = if self.current_new_target != ctor && !self.current_new_target.is_nullish() {
             self.resolve_proto_prop_mut(self.current_new_target)?.and_then(|w| w.as_obj_id())
@@ -2703,7 +2725,7 @@ impl RegVm {
             } else {
                 None
             };
-            let inst = self.alloc_obj_with_proto(None, proto_oid, false, false)?;
+            let inst = self.alloc_obj_with_proto_at_site(None, proto_oid, false, false, alloc_site)?;
             let ret = self.exec_frame(cl.proto_id, inst, args, &cl.upvals, doc)?;
             return Ok(if is_obj_override(ret) { ret } else { inst });
         }
@@ -2715,7 +2737,7 @@ impl RegVm {
             } else {
                 self.get_user_fn_proto_oid_ro(ctor)
             };
-            let inst = self.alloc_obj_with_proto(Some(cid), proto_oid, false, false)?;
+            let inst = self.alloc_obj_with_proto_at_site(Some(cid), proto_oid, false, false, alloc_site)?;
             return self.construct_class_in_place(cid, inst, args, doc, 0);
         }
         if let Some(nid) = ctor.as_nat_id() {

@@ -417,7 +417,7 @@ pub(crate) fn parse_postfix(p: &mut RParser) -> Result<RExpr, JsTrap> {
         if p.eat(&RegTok::Dot) {
             let prop = p.expect_prop_name()?;
             if prop == "meta" && !has_opt && matches!(&expr, RExpr::Ident(s) if s == "import") {
-                expr = RExpr::Object(vec![("url".to_string(), RExpr::Str(String::new()))]);
+                expr = RExpr::ImportMeta;
             } else {
                 expr = RExpr::Prop { obj: Box::new(expr), prop, optional: false };
             }

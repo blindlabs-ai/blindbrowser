@@ -691,7 +691,8 @@ pub(crate) fn parse_class_body(p: &mut RParser) -> Result<(Vec<ClassField>, Vec<
         if is_static {
             let _ = p.bump();
             if matches!(p.peek(), RegTok::LBrace) {
-                let _ = p.parse_block()?;
+                let block = p.parse_block()?;
+                fields.push(ClassField { name: String::new(), init: None, is_static: true, block: Some(block) });
                 continue;
             }
         }
@@ -718,7 +719,7 @@ pub(crate) fn parse_class_body(p: &mut RParser) -> Result<(Vec<ClassField>, Vec<
         } else {
             let init = if p.eat(&RegTok::Eq) { Some(parse_assign_expr(p)?) } else { None };
             let _ = p.eat(&RegTok::Semi);
-            fields.push(ClassField { name: mname, init, is_static });
+            fields.push(ClassField { name: mname, init, is_static, block: None });
         }
     }
     p.req_tok(&RegTok::RBrace)?;
