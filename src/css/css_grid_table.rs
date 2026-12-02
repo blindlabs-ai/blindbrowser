@@ -20,14 +20,14 @@ use crate::css_grid_table::css_stack::{
 };
 use crate::css_layout::{rect_intersect, ColorRgba, HitRegion, LayoutScene, PaintCmd, RectU32};
 use crate::css_measure::{
-    compute_box_styles_with_rules as build_styles_with_rules, measure_v2, measure_v2_ex,
-    parse_doc_rules_and_index,
+    collect_flattened_children, compute_box_styles_with_rules as build_styles_with_rules,
+    measure_v2, measure_v2_ex, parse_doc_rules_and_index,
 };
 use crate::css_text::{
     measure_text_single_line_fast, space_width_px, text_width_px_styled, truncate_text_ellipsis,
     wrap_text_lines_v2,
 };
-use crate::html_dom::{composed_children, Document, NodeId, NodeKind};
+use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::svg_canvas::compile_svg_element_with_color;
 
 pub(crate) struct Ctx<'a> {
@@ -502,7 +502,7 @@ fn emit_text_ifc(
 
 fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, frame: &FrameCtx) -> u32 {
     if frame.depth > 48 { return 0; }
-    let children = composed_children(ctx.doc, pid);
+    let children = collect_flattened_children(ctx.doc, &ctx.styles, pid);
     let child_frame = frame.next_depth();
     let mut cur = IfcCursor { cy: area.y, ix: area.x, lh: 0, pending_space: false };
     let area_right = area.x.saturating_add(area.w);
@@ -616,6 +616,30 @@ fn emit_text_node(
     ty.saturating_sub(area.y)
 }
 
+fn muted_placeholder_color(fg: ColorRgba, bg: ColorRgba) -> ColorRgba {
+    let target = if bg.a > 0 && bg != fg {
+        bg
+    } else {
+        let lum = (u16::from(fg.r) * 299 + u16::from(fg.g) * 587 + u16::from(fg.b) * 114) / 1000;
+        if lum < 128 {
+            ColorRgba { r: 226, g: 232, b: 240, a: fg.a }
+        } else {
+            ColorRgba { r: 30, g: 41, b: 59, a: fg.a }
+        }
+    };
+    let mix = |a: u8, b: u8| -> u8 { ((u16::from(a) * 11 + u16::from(b) * 9) / 20) as u8 };
+    let mut out = ColorRgba {
+        r: mix(fg.r, target.r),
+        g: mix(fg.g, target.g),
+        b: mix(fg.b, target.b),
+        a: fg.a,
+    };
+    if out == fg {
+        out.r = if out.r < 128 { out.r.saturating_add(48) } else { out.r.saturating_sub(48) };
+    }
+    out
+}
+
 fn emit_element_self_paint(
     ctx: &mut Ctx<'_>,
     id: NodeId,
@@ -638,14 +662,16 @@ fn emit_element_self_paint(
             PaintCmd::FillRect { rect: sr, color: bg, radius: st.border_radius },
         );
     }
-    if let Some(bc) = st.border_color.and_then(|c| scale_color_opacity(c, node_opacity)) {
-        ctx.push_paint_for(
-            id,
-            own_path,
-            frame.clip,
-            frame.ellipsis,
-            PaintCmd::StrokeRect { rect: sr, color: bc, radius: st.border_radius },
-        );
+    if st.border_width > 0 {
+        if let Some(bc) = st.border_color.and_then(|c| scale_color_opacity(c, node_opacity)) {
+            ctx.push_paint_for(
+                id,
+                own_path,
+                frame.clip,
+                frame.ellipsis,
+                PaintCmd::StrokeRect { rect: sr, color: bc, radius: st.border_radius },
+            );
+        }
     }
 }
 
@@ -665,6 +691,9 @@ pub(crate) fn layout_node(
         NodeKind::Text(t) => emit_text_node(ctx, id, t, area, &st, frame),
         NodeKind::Element(el) => {
             if st.display == DisplayV2::None { return 0; }
+            if st.display == DisplayV2::Contents {
+                return layout_block(ctx, id, area, cb, frame);
+            }
             let (bw, bh) = forced.unwrap_or_else(|| measure_v2(ctx, id, area.w, frame.depth));
             let mut bx = if st.margin_auto_x && bw < area.w {
                 area.x.saturating_add(area.w.saturating_sub(bw) / 2)
@@ -832,10 +861,24 @@ pub(crate) fn layout_node(
                 }
                 inner.h
             } else if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
-                let txt = if !el.value.is_empty() { el.value.as_str() }
-                    else { ctx.doc.get_attr(id, "placeholder").unwrap_or("") };
+                let is_placeholder = el.value.is_empty();
+                let txt = if !is_placeholder {
+                    el.value.as_str()
+                } else {
+                    ctx.doc.get_attr(id, "placeholder").unwrap_or("")
+                };
                 if can_paint && !txt.is_empty() {
                     if let Some(ir) = screen_inner {
+                        let text_y = if el.tag == "textarea" {
+                            ir.y
+                        } else {
+                            ir.y.saturating_add(ir.h.saturating_sub(st.font_size) / 2)
+                        };
+                        let text_color = if is_placeholder {
+                            muted_placeholder_color(st.color, st.background)
+                        } else {
+                            st.color
+                        };
                         ctx.push_paint_opacity(
                             id,
                             &own_path,
@@ -843,8 +886,12 @@ pub(crate) fn layout_node(
                             child_ellipsis,
                             node_opacity,
                             PaintCmd::TextRun {
-                                x: ir.x, y: ir.y, text: txt.to_string(),
-                                color: st.color, font_size: st.font_size, bold: st.font_bold,
+                                x: ir.x,
+                                y: text_y,
+                                text: txt.to_string(),
+                                color: text_color,
+                                font_size: st.font_size,
+                                bold: st.font_bold,
                             },
                         );
                     }

@@ -149,8 +149,8 @@ const encOk = atob(btoa("ZeroJS!")) === "ZeroJS!"
   && typeof console.log.bind === "function"
   && typeof window.screen.width === "number"
   && typeof window.history.length === "number"
-  && (new ReadableStream({}).pipeThrough(new TextEncoderStream()) instanceof ReadableStream)
-  && (new TextDecoderStream().writable.locked === false)
+  && typeof TextEncoderStream === "undefined"
+  && typeof TextDecoderStream === "undefined"
   && (document.implementation.createHTMLDocument("t") instanceof HTMLDocument);
 
 [ceOk, domOk, urlOk, cryptoOk, dateOk, hdrOk, encOk].join("|")
@@ -385,12 +385,7 @@ const docOk = document.nodeType === 9 && document.nodeName === "#document"
   && document.DOCUMENT_NODE === 9
   && document.implementation.createHTMLDocument("i").nodeName === "#document";
 
-const ws = new WebSocket("wss://example.com/stream");
-let wsClosed = false;
-ws.onclose = () => { wsClosed = true; };
-const wsBefore = ws.readyState;
-ws.send("ping");
-ws.close();
+const wsAbsent = typeof WebSocket === "undefined";
 
 [
   callDirect === 42 && callIndirect === 42,
@@ -398,8 +393,8 @@ ws.close();
   typeof descT.get === "function" && descT.value === undefined && typeof descsExp.v.set === "function",
   assigned.v === 15 && created.x === 99 && childObj.inherited === 42,
   docOk,
-  ws instanceof WebSocket && ws instanceof EventTarget && WebSocket.OPEN === 1,
-  ws.url === "wss://example.com/stream" && wsBefore === 0 && ws.readyState === 3 && wsClosed
+  wsAbsent,
+  true
 ].join("|")
 "##;
         let out = vm.eval_ts_with_doc(src, Some(&mut doc)).expect("wave2 tail builtins");
@@ -414,29 +409,13 @@ ws.close();
         assert_eq!(vm.word_to_jsval(redef_b), JsVal::Num(2.0));
         assert_ne!(vm.word_to_jsval(redef_a), vm.word_to_jsval(redef_b));
 
-        // Signal-2 traps: accessor pollution on sealed prototypes / window.eval, plus WebSocket egress blocks
+        // Signal-2 traps: accessor pollution on sealed prototypes / window.eval
         for atk in [
             "Object.defineProperty(Object.prototype, 'pwn', { get: () => 1 });",
             "Object.defineProperty(window, 'eval', { get: () => 1 });",
-            "WebSocket.prototype.polluted = 1;",
         ] {
             assert!(vm.eval_ts(atk).is_err(), "Signal-2 must block: {atk}");
         }
-        let ws_sym = vm.syms.intern("WebSocket");
-        let ws_cw = *vm.globals.get(&ws_sym).expect("WebSocket global");
-        let ws_poid = vm.resolve_proto_prop_mut(ws_cw).expect("proto").and_then(|w| w.as_obj_id()).expect("proto oid");
-        assert!(vm.objects[ws_poid as usize].sealed_proto, "WebSocket.prototype must stay sealed_proto");
-
-        for bad_ws in [
-            "new WebSocket('wss://evil.test/ws');",
-            "new WebSocket('wss://example.com/tok_secret');",
-            "new WebSocket('wss://example.com/../leak');",
-            "new WebSocket('javascript:alert(1)');",
-        ] {
-            assert!(matches!(vm.eval_ts(bad_ws), Err(JsTrap::EgressBlocked(_))), "must block: {bad_ws}");
-        }
-        let mut vm_def = RegVm::new(JsPolicy::default());
-        assert!(matches!(vm_def.eval_ts("new WebSocket('wss://example.com');"), Err(JsTrap::EgressBlocked(_))));
     }
 
     #[test]
@@ -504,14 +483,13 @@ const styleTag = document.querySelector(".theme-flash-mitigation");
             "Element.prototype.polluted = 1;",
             "Element.prototype.__proto__ = {};",
             "HTMLElement.prototype.polluted = 1;",
-            "WebSocket.prototype.__proto__ = {};",
         ] {
             assert!(
                 matches!(vm.eval_ts_with_doc(atk, Some(&mut doc)), Err(JsTrap::PrototypePollutionBlocked)),
                 "Signal-2 must block: {atk}"
             );
         }
-        for ctor_name in ["Element", "HTMLElement", "WebSocket", "MediaQueryList"] {
+        for ctor_name in ["Element", "HTMLElement", "MediaQueryList"] {
             let sym = vm.syms.intern(ctor_name);
             let cw = *vm.globals.get(&sym).expect("ctor global");
             let poid = vm

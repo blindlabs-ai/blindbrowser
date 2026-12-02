@@ -1,7 +1,17 @@
 //! Singleton class static property lookup, static method dispatch, and global system calls.
 
 use crate::constants::vm_sentinels::{HOOK_ANIM_FINISH_CB, HOOK_ATOB, HOOK_BTOA, HOOK_DECODE_URI, HOOK_ENCODE_URI, HOOK_GET_COMPUTED_STYLE, HOOK_MATCH_MEDIA, HOOK_MC_DELIVER, HOOK_RAF, KEY_CANCEL_RAF, KEY_RIC, KEY_SET_INTERVAL};
-use crate::constants::webapi::{CLS_ABORT_SIGNAL, CLS_ANIMATION, CLS_ARRAY_BUFFER, CLS_BI64_ARR, CLS_BU64_ARR, CLS_CSS, CLS_CUSTOM_ELEMENTS, CLS_DATE, CLS_DOM_MATRIX, CLS_DOM_MATRIX_RO, CLS_DOM_RECT, CLS_DOM_RECT_RO, CLS_F32_ARR, CLS_F64_ARR, CLS_HTML_MEDIA_ELEMENT, CLS_I16_ARR, CLS_I32_ARR, CLS_I8_ARR, CLS_INTL, CLS_INTL_DTF, CLS_INTL_NF, CLS_LOCAL_STORAGE, CLS_MEDIA_SOURCE, CLS_MESSAGE_CHANNEL, CLS_MESSAGE_PORT, CLS_NODE, CLS_NODE_FILTER, CLS_PERFORMANCE, CLS_PERF_OBSERVER, CLS_SESSION_STORAGE, CLS_STORAGE, CLS_SYS_DISPATCH, CLS_U16_ARR, CLS_U32_ARR, CLS_U8C_ARR, CLS_URL, CLS_WEBSOCKET, KEY_AB_IS_VIEW_FN, KEY_CSS_ESCAPE_FN, KEY_CSS_SUPPORTS_FN, KEY_INTL_DTF_CTOR, KEY_INTL_GCL_FN, KEY_INTL_NF_CTOR, KEY_INTL_SLO_FN, KEY_MS_IS_TYPE_FN, KEY_PO_TYPES_ARR, KEY_URL_CREATE_OBJ_FN, KEY_URL_REVOKE_OBJ_FN, PERF_ENTRY_TYPES};
+use crate::constants::webapi::{
+    CLS_ABORT_SIGNAL, CLS_ANIMATION, CLS_ARRAY_BUFFER, CLS_BI64_ARR, CLS_BU64_ARR, CLS_CSS,
+    CLS_CUSTOM_ELEMENTS, CLS_DATE, CLS_DOM_MATRIX, CLS_DOM_MATRIX_RO, CLS_DOM_RECT,
+    CLS_DOM_RECT_RO, CLS_F32_ARR, CLS_F64_ARR, CLS_HTML_MEDIA_ELEMENT, CLS_I16_ARR, CLS_I32_ARR,
+    CLS_I8_ARR, CLS_INTL, CLS_INTL_DTF, CLS_INTL_NF, CLS_LOCAL_STORAGE, CLS_MEDIA_SOURCE,
+    CLS_MESSAGE_CHANNEL, CLS_MESSAGE_PORT, CLS_NODE, CLS_NODE_FILTER, CLS_PERFORMANCE,
+    CLS_PERF_OBSERVER, CLS_SESSION_STORAGE, CLS_STORAGE, CLS_SYS_DISPATCH, CLS_U16_ARR,
+    CLS_U32_ARR, CLS_U8C_ARR, CLS_URL, KEY_AB_IS_VIEW_FN, KEY_CSS_ESCAPE_FN, KEY_CSS_SUPPORTS_FN,
+    KEY_INTL_DTF_CTOR, KEY_INTL_GCL_FN, KEY_INTL_NF_CTOR, KEY_INTL_SLO_FN, KEY_MS_IS_TYPE_FN,
+    KEY_PO_TYPES_ARR, KEY_URL_CREATE_OBJ_FN, KEY_URL_REVOKE_OBJ_FN, PERF_ENTRY_TYPES,
+};
 use crate::reg_intrinsics_std::is_object_proto_method;
 use super::reg_storage::{call_storage_method, storage_get_item_opt, storage_length};
 use super::reg_webapi::{HOOK_AB_IS_VIEW, HOOK_CSS_ESCAPE, HOOK_CSS_SUPPORTS, HOOK_CTOR_INTL_DTF, HOOK_CTOR_INTL_NF, HOOK_FINALLY_FULFILL, HOOK_FINALLY_REJECT, HOOK_INTL_GCL, HOOK_INTL_SLO, HOOK_MS_IS_TYPE, HOOK_URL_CREATE_OBJ, HOOK_URL_REVOKE_OBJ, get_or_install_intl_ctor, get_or_install_sys_fn, node_type_const};
@@ -12,13 +22,61 @@ use super::webapi_custom_elements::call_custom_elements_method;
 use super::webapi_dataview::is_array_buffer_view;
 use super::webapi_geom::{make_dom_matrix_from_arg, make_dom_rect_from_obj};
 use super::webapi_media::{deliver_message_port_msg, finish_animation_microtask, is_mse_type_supported};
-use super::webapi_streams_intl::{css_escape_impl, css_supports_impl, intl_canonical_locales, intl_supported_locales_of, make_intl_formatter};
+use super::webapi_streams_intl::{
+    css_escape_impl, css_supports_impl, init_intl_fmt_obj, intl_canonical_locales,
+    intl_supported_locales_of, make_intl_formatter,
+};
 use super::webapi_timers::{attach_then_simple, call_performance_method, make_const_return_closure, make_raf_wrapper, performance_now_ms, unix_epoch_ms};
 use super::webapi_url::{url_create_object_url, url_revoke_object_url};
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
+use crate::reg_bytecode::{CallSite, ClassSpec, Inst, RegOp, RegProto, RegProtoCode};
 use crate::reg_vm::{RegVm, TimerEntry};
 use crate::zero_js_ast::JsTrap;
+use std::sync::Arc;
+
+const CLS_INTL_LF: &str = "\x01IntlListFormat";
+const KEY_INTL_LF_CTOR: &str = "\x01intl_lf_ctor";
+const HOOK_INIT_INTL_LF: &str = "\x01init_intl_lf";
+
+fn get_or_install_intl_lf_ctor(vm: &mut RegVm) -> JsWord {
+    let key_sym = vm.syms.intern(KEY_INTL_LF_CTOR);
+    if let Some(&w) = vm.globals.get(&key_sym) {
+        return w;
+    }
+    let sys_w = vm
+        .syms
+        .get(CLS_SYS_DISPATCH)
+        .and_then(|s| vm.globals.get(&s).copied())
+        .unwrap_or_else(|| JsWord::from_class_id(0));
+    let hook_sym = vm.syms.intern(HOOK_INIT_INTL_LF);
+    let mut code = RegProtoCode::empty(2, false, false, None);
+    code.ops = vec![
+        Inst::abc(RegOp::Move, 4, 0, 0),
+        Inst::abc(RegOp::Move, 5, 1, 0),
+        Inst::abc(RegOp::Move, 6, 2, 0),
+        Inst::abx(RegOp::LoadConst, 3, 0),
+        Inst::abc(RegOp::CallMethod, 7, 3, 0),
+        Inst::abc(RegOp::Return, 7, 0, 0),
+    ];
+    code.consts = vec![sys_w];
+    code.call_sites = vec![CallSite { sym: hook_sym, argc: 3, optional: false }];
+    let pid = vm.protos.len() as u32;
+    vm.protos.push(RegProto { code: Arc::new(code), prop_sites: Vec::new() });
+    let tag_sym = vm.syms.intern(CLS_INTL_LF);
+    let cid = vm.classes.len() as u32;
+    vm.classes.push(ClassSpec {
+        name: tag_sym,
+        parent_name: None,
+        ctor_proto: Some(pid),
+        methods: Vec::new(),
+        static_methods: Vec::new(),
+        static_fields_init: None,
+    });
+    let w = JsWord::from_class_id(cid);
+    vm.globals.insert(key_sym, w);
+    w
+}
 
 pub(crate) fn webapi_singleton_method_name(vm: &RegVm, cid: u32, name: &str) -> Option<&'static str> {
     let tag = vm.classes.get(cid as usize).map(|c| vm.syms.resolve(c.name))?;
@@ -64,13 +122,6 @@ pub(crate) fn get_class_singleton_prop(vm: &mut RegVm, cid: u32, name: &str) -> 
             "FILTER_SKIP" => Some(JsWord::from_int(3)),
             _ => None,
         },
-        CLS_WEBSOCKET => match name {
-            "CONNECTING" => Some(JsWord::from_int(0)),
-            "OPEN" => Some(JsWord::from_int(1)),
-            "CLOSING" => Some(JsWord::from_int(2)),
-            "CLOSED" => Some(JsWord::from_int(3)),
-            _ => None,
-        },
         CLS_URL => match name {
             "createObjectURL" => Some(get_or_install_sys_fn(vm, KEY_URL_CREATE_OBJ_FN, HOOK_URL_CREATE_OBJ, 1)),
             "revokeObjectURL" => Some(get_or_install_sys_fn(vm, KEY_URL_REVOKE_OBJ_FN, HOOK_URL_REVOKE_OBJ, 1)),
@@ -95,14 +146,17 @@ pub(crate) fn get_class_singleton_prop(vm: &mut RegVm, cid: u32, name: &str) -> 
         },
         CLS_INTL => match name {
             "DateTimeFormat" => Some(get_or_install_intl_ctor(vm, KEY_INTL_DTF_CTOR, CLS_INTL_DTF, HOOK_CTOR_INTL_DTF)),
-            "NumberFormat" | "Collator" | "PluralRules" | "RelativeTimeFormat"
-            | "Segmenter" | "ListFormat" | "DisplayNames" => {
-                Some(get_or_install_intl_ctor(vm, KEY_INTL_NF_CTOR, CLS_INTL_NF, HOOK_CTOR_INTL_NF))
-            }
+            "NumberFormat" => Some(get_or_install_intl_ctor(
+                vm,
+                KEY_INTL_NF_CTOR,
+                CLS_INTL_NF,
+                HOOK_CTOR_INTL_NF,
+            )),
+            "ListFormat" => Some(get_or_install_intl_lf_ctor(vm)),
             "getCanonicalLocales" => Some(get_or_install_sys_fn(vm, KEY_INTL_GCL_FN, HOOK_INTL_GCL, 1)),
             _ => None,
         },
-        CLS_INTL_DTF | CLS_INTL_NF => match name {
+        CLS_INTL_DTF | CLS_INTL_NF | CLS_INTL_LF => match name {
             "supportedLocalesOf" => Some(get_or_install_sys_fn(vm, KEY_INTL_SLO_FN, HOOK_INTL_SLO, 1)),
             _ => None,
         },
@@ -195,13 +249,12 @@ pub(super) fn try_call_webapi_class(
         },
         CLS_INTL => match name {
             "getCanonicalLocales" => Some(intl_canonical_locales(vm, args.first().copied())),
-            "DateTimeFormat" | "NumberFormat" | "Collator" | "PluralRules"
-            | "RelativeTimeFormat" | "Segmenter" | "ListFormat" | "DisplayNames" => {
+            "DateTimeFormat" | "NumberFormat" | "ListFormat" => {
                 Some(make_intl_formatter(vm, args, name))
             }
             _ => None,
         },
-        CLS_INTL_DTF | CLS_INTL_NF => match name {
+        CLS_INTL_DTF | CLS_INTL_NF | CLS_INTL_LF => match name {
             "supportedLocalesOf" => Some(intl_supported_locales_of(vm, args.first().copied())),
             _ => None,
         },
@@ -325,6 +378,12 @@ pub(super) fn dispatch_sys_call(
         ))),
         HOOK_INTL_GCL => intl_canonical_locales(vm, args.first().copied()),
         HOOK_INTL_SLO => intl_supported_locales_of(vm, args.first().copied()),
+        HOOK_INIT_INTL_LF => init_intl_fmt_obj(
+            vm,
+            args.first().copied().unwrap_or(JsWord::UNDEFINED),
+            args.get(1..).unwrap_or(&[]),
+            "ListFormat",
+        ),
         HOOK_MC_DELIVER => deliver_message_port_msg(vm, args, doc),
         HOOK_ANIM_FINISH_CB => finish_animation_microtask(vm, args, doc),
         _ => Err(JsTrap::TypeError(format!("unknown sys dispatch {name}"))),

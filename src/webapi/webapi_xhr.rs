@@ -138,7 +138,7 @@ pub(super) fn call_xhr_method(
                 } else if let Some(hook) = vm.fetch_hook.clone() {
                     (hook.0)(&clean)
                 } else {
-                    Ok("OK".to_string())
+                    Err("NetworkError".to_string())
                 };
             match outcome {
                 Ok(body) => {

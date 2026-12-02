@@ -5,9 +5,9 @@ use crate::css_grid_table::css_stack::{clip_signed_rect_to_u32, scale_color_opac
 use crate::css_grid_table::{layout_node, layout_out_of_flow, Ctx};
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
 use crate::css_measure::{
-    collect_row_cells, collect_table_rows, measure_min_content_w, measure_v2, measure_v2_ex,
-    place_grid_items, resolve_grid_row_heights_into, resolve_grid_tracks_intrinsic_into,
-    span_track_width,
+    collect_flattened_children, collect_row_cells, collect_table_rows, measure_min_content_w,
+    measure_v2, measure_v2_ex, place_grid_items, resolve_grid_row_heights_into,
+    resolve_grid_tracks_intrinsic_into, span_track_width,
 };
 use crate::html_dom::{composed_children, NodeId};
 
@@ -59,14 +59,18 @@ fn rebase_subtree_pct_widths(ctx: &mut Ctx<'_>, item_id: NodeId, item_inner_w: u
             {
                 continue;
             }
-            changed |= update_pct_opt(&mut st.width, st.width_pct, cur_pw);
-            changed |= update_pct_opt(&mut st.max_width, st.max_width_pct, cur_pw);
-            changed |= update_pct_opt(&mut st.min_width, st.min_width_pct, cur_pw);
-            changed |= update_pct_opt(&mut st.flex_basis, st.flex_basis_pct, cur_pw);
-            let eff_w = st.max_width.map_or(st.width.unwrap_or(cur_pw), |mx| {
-                st.width.unwrap_or(cur_pw).min(mx)
-            });
-            eff_w.saturating_sub(st.padding[1]).saturating_sub(st.padding[3])
+            if st.display == DisplayV2::Contents {
+                cur_pw
+            } else {
+                changed |= update_pct_opt(&mut st.width, st.width_pct, cur_pw);
+                changed |= update_pct_opt(&mut st.max_width, st.max_width_pct, cur_pw);
+                changed |= update_pct_opt(&mut st.min_width, st.min_width_pct, cur_pw);
+                changed |= update_pct_opt(&mut st.flex_basis, st.flex_basis_pct, cur_pw);
+                let eff_w = st.max_width.map_or(st.width.unwrap_or(cur_pw), |mx| {
+                    st.width.unwrap_or(cur_pw).min(mx)
+                });
+                eff_w.saturating_sub(st.padding[1]).saturating_sub(st.padding[3])
+            }
         };
         if changed {
             if let Some(slot) = ctx.min_content_cache.get_mut(nid) {
@@ -231,7 +235,7 @@ pub(crate) fn layout_flex(
     cb: RectU32,
     frame: &FrameCtx,
 ) -> u32 {
-    let kids = composed_children(ctx.doc, pid);
+    let kids = collect_flattened_children(ctx.doc, &ctx.styles, pid);
     let is_row = st.flex_dir == FlexDirV2::Row;
     let shrink_kids = is_row || st.align != AlignV2::Stretch;
     let child_frame = frame.next_depth();
@@ -458,7 +462,7 @@ pub(crate) fn layout_grid(
     cb: RectU32,
     frame: &FrameCtx,
 ) -> u32 {
-    let kids = composed_children(ctx.doc, pid);
+    let kids = collect_flattened_children(ctx.doc, &ctx.styles, pid);
     let mut flow_kids = Vec::with_capacity(kids.len());
     for cid in kids {
         let (display, position) = {

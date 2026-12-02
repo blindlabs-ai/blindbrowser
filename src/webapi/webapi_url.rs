@@ -308,7 +308,7 @@ pub(super) fn url_create_object_url(vm: &mut RegVm, args: &[JsWord]) -> Result<J
         .unwrap_or(0)
         .saturating_add(1);
     vm.globals.insert(seq_sym, JsWord::from_int(next_seq));
-    let origin = url_origin(&vm.page_url).unwrap_or("https://blindlabs.invalid");
+    let origin = url_origin(&vm.page_url).unwrap_or("null");
     let blob_url = format!("blob:{origin}/{next_seq}");
     let aid = ensure_global_arr_id(vm, KEY_OBJECT_URLS)?;
     let uw = vm.alloc_str(blob_url);
@@ -343,5 +343,26 @@ pub(super) fn url_revoke_object_url(vm: &mut RegVm, args: &[JsWord]) -> Result<J
         }
     }
     Ok(JsWord::UNDEFINED)
+}
+
+pub(super) fn lookup_object_url_target(vm: &RegVm, url: &str) -> Option<JsWord> {
+    let target_url = url.trim();
+    if target_url.is_empty() {
+        return None;
+    }
+    let aid = vm
+        .syms
+        .get(KEY_OBJECT_URLS)
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(|w| w.as_arr_id())?;
+    let entries = vm.arrays.get(aid as usize)?;
+    for &p in entries.iter().rev() {
+        let Some(pid) = p.as_arr_id() else { continue };
+        let Some(pair) = vm.arrays.get(pid as usize) else { continue };
+        if pair.first().is_some_and(|&k| vm.format_word(k) == target_url) {
+            return pair.get(1).copied();
+        }
+    }
+    None
 }
 

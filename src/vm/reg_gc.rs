@@ -27,6 +27,8 @@ pub(crate) struct GcHeapState {
     newly_marked_wms: Vec<u32>,
     next_threshold: usize,
     gc_cooldown: u32,
+    low_yield_streak: u8,
+    last_low_yield_heap: usize,
     weak_syms: [Option<SymId>; 3],
 }
 
@@ -39,25 +41,63 @@ impl GcHeapState {
 
     pub(crate) fn effective_threshold(&self, max_heap: usize) -> usize {
         if max_heap == 0 { return 0; }
-        let base = (max_heap.saturating_mul(3) / 4).max(1);
-        if self.next_threshold == 0 { base } else { self.next_threshold.min(max_heap) }
+        let cap = max_heap.saturating_sub((max_heap / 16).max(64).min(4096)).max(1);
+        let base = (max_heap.saturating_mul(3) / 4).max(1).min(cap);
+        if self.next_threshold == 0 { base } else { self.next_threshold.min(cap) }
     }
 
-    fn update_threshold(&mut self, live_after: usize, max_heap: usize) {
-        if max_heap == 0 { self.next_threshold = 0; self.gc_cooldown = 0; return; }
-        let base = (max_heap.saturating_mul(3) / 4).max(1);
-        if live_after < max_heap / 2 {
+    #[inline]
+    fn allow_emergency_gc(&self, heap_len: usize, max_heap: usize) -> bool {
+        if heap_len < max_heap.saturating_sub(32) {
+            return false;
+        }
+        let headroom = max_heap.saturating_sub(self.last_low_yield_heap);
+        let min_growth = (headroom / 2).min(256).max(32);
+        self.low_yield_streak == 0
+            || heap_len >= self.last_low_yield_heap.saturating_add(min_growth)
+    }
+
+    fn update_threshold(&mut self, before: usize, after: usize, max_heap: usize) {
+        if max_heap == 0 {
+            self.next_threshold = 0;
+            self.gc_cooldown = 0;
+            self.low_yield_streak = 0;
+            self.last_low_yield_heap = 0;
+            return;
+        }
+        let cap = max_heap.saturating_sub((max_heap / 16).max(64).min(4096)).max(1);
+        let base = (max_heap.saturating_mul(3) / 4).max(1).min(cap);
+        let zone = max_heap.saturating_sub(cap);
+        let reclaimed = before.saturating_sub(after);
+        let low_yield_floor = (max_heap / 64).min((zone / 8).max(64)).max(64);
+        let good_yield_floor = (max_heap / 32).min((zone / 2).max(128)).max(128);
+        if after < max_heap / 2 {
             self.next_threshold = base;
             self.gc_cooldown = 0;
-        } else if live_after >= max_heap.saturating_sub(1024) {
-            self.next_threshold = max_heap;
-            self.gc_cooldown = 4096;
-        } else if live_after >= max_heap.saturating_mul(7) / 8 {
-            self.next_threshold = max_heap;
+            self.low_yield_streak = 0;
+            self.last_low_yield_heap = 0;
+        } else if after < cap {
+            self.next_threshold = after
+                .saturating_add((max_heap.saturating_sub(after) / 2).max(1))
+                .min(cap);
             self.gc_cooldown = 0;
+            self.low_yield_streak = 0;
+            self.last_low_yield_heap = 0;
         } else {
-            self.next_threshold = live_after.saturating_add((max_heap.saturating_sub(live_after) / 2).max(1)).min(max_heap);
-            self.gc_cooldown = 0;
+            self.next_threshold = cap;
+            if reclaimed < low_yield_floor {
+                let cd = (4096usize << self.low_yield_streak.min(3)).min(32_768);
+                self.gc_cooldown = u32::try_from(cd).unwrap_or(32_768);
+                self.low_yield_streak = self.low_yield_streak.saturating_add(1);
+                self.last_low_yield_heap = after;
+            } else {
+                if reclaimed >= good_yield_floor {
+                    self.low_yield_streak = 0;
+                    self.last_low_yield_heap = 0;
+                }
+                let cd = (max_heap.saturating_sub(after) / 2).min(1024).max(256);
+                self.gc_cooldown = u32::try_from(cd).unwrap_or(1024);
+            }
         }
     }
 
@@ -131,17 +171,23 @@ impl RegVm {
     pub(crate) fn maybe_collect_garbage_in_frame(&mut self) {
         let max_heap = self.policy.max_heap_objects;
         if max_heap == 0 { return; }
-        if self.gc.gc_cooldown > 0 {
+        let heap_len = self.heap_len();
+        if !self.gc.allow_emergency_gc(heap_len, max_heap) && self.gc.gc_cooldown > 0 {
             self.gc.gc_cooldown -= 1;
             return;
         }
-        if self.heap_len() < self.gc.effective_threshold(max_heap) { return; }
+        if heap_len < self.gc.effective_threshold(max_heap) { return; }
         let _ = self.collect_garbage();
     }
 
     pub(crate) fn maybe_collect_garbage_quiescent(&mut self) {
         let max_heap = self.policy.max_heap_objects;
-        if max_heap != 0 && self.call_depth == 0 && self.gc.gc_cooldown == 0 && self.heap_len() >= self.gc.effective_threshold(max_heap).max((max_heap / 2).max(1)) {
+        let heap_len = self.heap_len();
+        if max_heap != 0
+            && self.call_depth == 0
+            && (self.gc.gc_cooldown == 0 || self.gc.allow_emergency_gc(heap_len, max_heap))
+            && heap_len >= self.gc.effective_threshold(max_heap).max((max_heap / 2).max(1))
+        {
             let _ = self.collect_garbage();
         }
     }
@@ -160,7 +206,7 @@ impl RegVm {
         self.sweep_gc_tables(&gc);
         self.gc = gc;
         let after = self.heap_len();
-        self.gc.update_threshold(after, self.policy.max_heap_objects);
+        self.gc.update_threshold(before, after, self.policy.max_heap_objects);
         let reclaimed = before.saturating_sub(after);
         if self.probe_enabled {
             self.probe.gc_runs = self.probe.gc_runs.saturating_add(1);

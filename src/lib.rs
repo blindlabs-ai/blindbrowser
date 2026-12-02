@@ -9,6 +9,7 @@ pub mod compiler;
 pub mod constants;
 pub mod css;
 pub mod dom;
+pub mod host_env;
 pub mod js_policy;
 pub mod render;
 pub mod vm;

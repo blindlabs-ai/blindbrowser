@@ -266,10 +266,13 @@ fn find_last_idx(
     vm: &mut RegVm,
     items: &[JsWord],
     cb: JsWord,
+    this_arg: JsWord,
+    recv: JsWord,
     mut doc: Option<&mut Document>,
 ) -> Result<Option<usize>, JsTrap> {
     for (i, &v) in items.iter().enumerate().rev() {
-        let ok = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+        let args = [v, JsWord::from_int(i as i32), recv];
+        let ok = vm.call_word(cb, this_arg, &args, doc.as_deref_mut())?;
         if vm.is_truthy(ok) {
             return Ok(Some(i));
         }
@@ -286,6 +289,8 @@ fn call_array_method(
 ) -> Result<JsWord, JsTrap> {
     let items = vm.arrays.get(aid as usize).cloned().unwrap_or_default();
     let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+    let recv = JsWord::from_arr_id(aid);
     match name {
         "push" => {
             if let Some(arr) = vm.arrays.get_mut(aid as usize) {
@@ -328,14 +333,16 @@ fn call_array_method(
         "map" => {
             let mut out = Vec::with_capacity(items.len());
             for (i, &v) in items.iter().enumerate() {
-                out.push(vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?);
+                let cargs = [v, JsWord::from_int(i as i32), recv];
+                out.push(vm.call_word(cb, this_arg, &cargs, doc.as_deref_mut())?);
             }
             vm.alloc_arr(out)
         }
         "filter" => {
             let mut out = Vec::new();
             for (i, &v) in items.iter().enumerate() {
-                let keep = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                let cargs = [v, JsWord::from_int(i as i32), recv];
+                let keep = vm.call_word(cb, this_arg, &cargs, doc.as_deref_mut())?;
                 if vm.is_truthy(keep) { out.push(v); }
             }
             vm.alloc_arr(out)
@@ -344,7 +351,8 @@ fn call_array_method(
             let (mut acc, start) = if let Some(&init) = args.get(1) { (init, 0usize) }
             else { (items.first().copied().unwrap_or(JsWord::UNDEFINED), 1usize) };
             for (i, &v) in items.iter().enumerate().skip(start) {
-                acc = vm.call_word(cb, JsWord::UNDEFINED, &[acc, v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                let cargs = [acc, v, JsWord::from_int(i as i32), recv];
+                acc = vm.call_word(cb, JsWord::UNDEFINED, &cargs, doc.as_deref_mut())?;
             }
             Ok(acc)
         }
@@ -354,40 +362,47 @@ fn call_array_method(
                 (init, len)
             } else {
                 if len == 0 {
-                    return Err(JsTrap::TypeError("Reduce of empty array with no initial value".to_string()));
+                    return Err(JsTrap::TypeError(
+                        "Reduce of empty array with no initial value".to_string(),
+                    ));
                 }
                 (items.last().copied().unwrap_or(JsWord::UNDEFINED), len - 1)
             };
             for i in (0..start_rev).rev() {
                 if let Some(&v) = items.get(i) {
-                    acc = vm.call_word(cb, JsWord::UNDEFINED, &[acc, v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                    let cargs = [acc, v, JsWord::from_int(i as i32), recv];
+                    acc = vm.call_word(cb, JsWord::UNDEFINED, &cargs, doc.as_deref_mut())?;
                 }
             }
             Ok(acc)
         }
         "forEach" => {
             for (i, &v) in items.iter().enumerate() {
-                let _ = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                let cargs = [v, JsWord::from_int(i as i32), recv];
+                let _ = vm.call_word(cb, this_arg, &cargs, doc.as_deref_mut())?;
             }
             Ok(JsWord::UNDEFINED)
         }
         "find" => {
             for (i, &v) in items.iter().enumerate() {
-                let ok = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                let cargs = [v, JsWord::from_int(i as i32), recv];
+                let ok = vm.call_word(cb, this_arg, &cargs, doc.as_deref_mut())?;
                 if vm.is_truthy(ok) { return Ok(v); }
             }
             Ok(JsWord::UNDEFINED)
         }
         "some" => {
             for (i, &v) in items.iter().enumerate() {
-                let ok = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                let cargs = [v, JsWord::from_int(i as i32), recv];
+                let ok = vm.call_word(cb, this_arg, &cargs, doc.as_deref_mut())?;
                 if vm.is_truthy(ok) { return Ok(JsWord::TRUE); }
             }
             Ok(JsWord::FALSE)
         }
         "every" => {
             for (i, &v) in items.iter().enumerate() {
-                let ok = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                let cargs = [v, JsWord::from_int(i as i32), recv];
+                let ok = vm.call_word(cb, this_arg, &cargs, doc.as_deref_mut())?;
                 if !vm.is_truthy(ok) { return Ok(JsWord::FALSE); }
             }
             Ok(JsWord::TRUE)
@@ -474,11 +489,18 @@ fn call_array_method(
             }
             vm.alloc_arr(out)
         }
-        "findLast" => Ok(find_last_idx(vm, &items, cb, doc)?.and_then(|i| items.get(i).copied()).unwrap_or(JsWord::UNDEFINED)),
-        "findLastIndex" => Ok(JsWord::from_int(find_last_idx(vm, &items, cb, doc)?.map_or(-1, |i| i as i32))),
+        "findLast" => Ok(
+            find_last_idx(vm, &items, cb, this_arg, recv, doc)?
+                .and_then(|i| items.get(i).copied())
+                .unwrap_or(JsWord::UNDEFINED),
+        ),
+        "findLastIndex" => Ok(JsWord::from_int(
+            find_last_idx(vm, &items, cb, this_arg, recv, doc)?.map_or(-1, |i| i as i32),
+        )),
         "findIndex" => {
             for (i, &v) in items.iter().enumerate() {
-                let ok = vm.call_word(cb, JsWord::UNDEFINED, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                let cargs = [v, JsWord::from_int(i as i32), recv];
+                let ok = vm.call_word(cb, this_arg, &cargs, doc.as_deref_mut())?;
                 if vm.is_truthy(ok) { return Ok(JsWord::from_int(i as i32)); }
             }
             Ok(JsWord::from_int(-1))
@@ -527,10 +549,10 @@ fn call_array_method(
             vm.alloc_arr(out)
         }
         "flatMap" => {
-            let this_arg = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
             let mut out = Vec::new();
             for (i, &v) in items.iter().enumerate() {
-                let mapped = vm.call_word(cb, this_arg, &[v, JsWord::from_int(i as i32)], doc.as_deref_mut())?;
+                let cargs = [v, JsWord::from_int(i as i32), recv];
+                let mapped = vm.call_word(cb, this_arg, &cargs, doc.as_deref_mut())?;
                 if let Some(oaid) = mapped.as_arr_id() {
                     if let Some(sub) = vm.arrays.get(oaid as usize) {
                         out.extend_from_slice(sub);

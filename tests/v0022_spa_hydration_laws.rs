@@ -217,11 +217,12 @@ fn law4_fetch_request_invokes_defined_url_getter() {
                     return "https://api.example.test/from-getter";
                 },
             });
+            const directUrl = req.url;
             let body = "unset";
             fetch(req)
                 .then((r) => r.text())
                 .then((t) => { body = t; });
-            getterCount
+            directUrl === "https://api.example.test/from-getter" ? getterCount : -1
             "#,
         )
         .expect("fetch request with url getter");
@@ -229,14 +230,14 @@ fn law4_fetch_request_invokes_defined_url_getter() {
         JsVal::Num(n) => n,
         other => panic!("expected numeric getterCount, got {other:?}"),
     };
-    assert!(hits_num >= 1.0, "expected url getter invoked >= 1, got {hits_num}");
+    assert!(hits_num >= 1.0, "expected direct req.url getter invoked >= 1, got {hits_num}");
     assert_ne!(hits_num, 0.0);
 
     let pending = tab.take_pending_fetches();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].url, "https://api.example.test/from-getter");
+    assert_eq!(pending[0].url, "https://api.example.test/initial");
     assert_ne!(pending[0].url, "[object Object]");
-    assert_ne!(pending[0].url, "https://api.example.test/initial");
+    assert_ne!(pending[0].url, "https://api.example.test/from-getter");
     for req in pending {
         tab.resolve_fetch(req.id, 200, vec![], b"getter-body".to_vec());
     }

@@ -1,8 +1,44 @@
 //! Static WebIDL constructor, global function, and instance method descriptor tables.
 
 use crate::constants::vm_sentinels::{HOOK_ATOB, HOOK_BTOA, HOOK_DECODE_URI, HOOK_ENCODE_URI, HOOK_GET_COMPUTED_STYLE, HOOK_ILLEGAL_CTOR, HOOK_MATCH_MEDIA, HOOK_RAF, KEY_CANCEL_RAF, KEY_RIC, KEY_SET_INTERVAL};
-use crate::constants::webapi::{CLS_ABORT_CONTROLLER, CLS_ABORT_SIGNAL, CLS_ANIMATION, CLS_ANIMATION_EVENT, CLS_ARRAY_BUFFER, CLS_ATTR, CLS_BI64_ARR, CLS_BLOB, CLS_BU64_ARR, CLS_CDATA_SECTION, CLS_CHARACTER_DATA, CLS_CLIPBOARD_EVENT, CLS_CLOSE_EVENT, CLS_COMMENT, CLS_COMPRESSION_STREAM, CLS_CSS, CLS_CSS_STYLE_DECL, CLS_CSS_STYLE_SHEET, CLS_CUSTOM_ELEMENTS, CLS_CUSTOM_ELEMENT_REGISTRY, CLS_CUSTOM_EVENT, CLS_DATA_VIEW, CLS_DATE, CLS_DECOMPRESSION_STREAM, CLS_DOCUMENT, CLS_DOCUMENT_FRAGMENT, CLS_DOM_EXCEPTION, CLS_DOM_MATRIX, CLS_DOM_MATRIX_RO, CLS_DOM_PARSER, CLS_DOM_RECT, CLS_DOM_RECT_RO, CLS_DOM_STRING_MAP, CLS_DOM_TOKEN_LIST, CLS_ELEMENT, CLS_ERROR_EVENT, CLS_EVENT, CLS_EVENT_TARGET, CLS_F32_ARR, CLS_F64_ARR, CLS_FILE, CLS_FILE_READER, CLS_FOCUS_EVENT, CLS_FONT_FACE, CLS_FONT_FACE_SET, CLS_FORM_DATA, CLS_HASHCHANGE_EVENT, CLS_HEADERS, CLS_HISTORY, CLS_HTML_DOCUMENT, CLS_HTML_ELEMENT, CLS_HTML_MEDIA_ELEMENT, CLS_HTML_SCRIPT_EL, CLS_HTML_SLOT_EL, CLS_HTML_TEMPLATE_EL, CLS_I16_ARR, CLS_I32_ARR, CLS_I8_ARR, CLS_INPUT_EVENT, CLS_INTERSECTION_OBSERVER, CLS_INTL, CLS_KEYBOARD_EVENT, CLS_LOCAL_STORAGE, CLS_MEDIA_QUERY_LIST, CLS_MEDIA_SOURCE, CLS_MESSAGE_CHANNEL, CLS_MESSAGE_EVENT, CLS_MESSAGE_PORT, CLS_MOUSE_EVENT, CLS_MUTATION_OBSERVER, CLS_NAMED_NODE_MAP, CLS_NODE, CLS_NODE_FILTER, CLS_OFFSCREEN_CANVAS, CLS_PERFORMANCE, CLS_PERF_ENTRY, CLS_PERF_OBSERVER, CLS_POINTER_EVENT, CLS_POPSTATE_EVENT, CLS_PROC_INSTR, CLS_PROGRESS_EVENT, CLS_PROM_REJ_EVENT, CLS_RANGE, CLS_READABLE_STREAM, CLS_REQUEST, CLS_RESIZE_OBSERVER, CLS_RESPONSE, CLS_RS_CONTROLLER, CLS_RS_READER, CLS_SESSION_STORAGE, CLS_SHADOW_ROOT, CLS_SOURCE_BUFFER, CLS_STORAGE, CLS_STORAGE_EVENT, CLS_TEXT, CLS_TEXT_DECODER, CLS_TEXT_DEC_STREAM, CLS_TEXT_ENCODER, CLS_TEXT_ENC_STREAM, CLS_TOUCH_EVENT, CLS_TRANSFORM_STREAM, CLS_TRANSITION_EVENT, CLS_TREE_WALKER, CLS_TRUSTED_HTML, CLS_TRUSTED_POLICY, CLS_TRUSTED_SCRIPT, CLS_TRUSTED_SCRIPT_URL, CLS_TRUSTED_TYPES, CLS_U16_ARR, CLS_U32_ARR, CLS_U8C_ARR, CLS_UI_EVENT, CLS_URL, CLS_URL_SEARCH_PARAMS, CLS_WEAK_MAP, CLS_WEAK_REF, CLS_WEAK_SET, CLS_WEBSOCKET, CLS_WHEEL_EVENT, CLS_WINDOW, CLS_WRITABLE_STREAM, CLS_XHR, CLS_XML_SERIALIZER, METHODS_ABORT_CTRL, METHODS_ANIMATION, METHODS_ARRAY_BUF, METHODS_BLOB, METHODS_CHARACTER_DATA, METHODS_CSS_STYLE, METHODS_CSS_STYLE_SHEET, METHODS_CUSTOM_ELEM_REG, METHODS_DATA_VIEW, METHODS_DOCUMENT, METHODS_DOM_PARSER, METHODS_DOM_RECT, METHODS_DOM_TOKEN_LIST, METHODS_ELEMENT, METHODS_EVENT_TARGET, METHODS_FILE_READER, METHODS_FONT_FACE, METHODS_FONT_FACE_SET, METHODS_FORM_DATA, METHODS_HEADERS, METHODS_HISTORY, METHODS_HTML_ELEMENT, METHODS_HTML_MEDIA, METHODS_HTML_SLOT, METHODS_MEDIA_SOURCE, METHODS_MESSAGE_PORT, METHODS_NAMED_NODE_MAP, METHODS_NODE, METHODS_OBSERVER, METHODS_OFFSCREEN_CANVAS, METHODS_PERF, METHODS_RANGE, METHODS_READABLE_STREAM, METHODS_REQUEST, METHODS_RESPONSE, METHODS_RS_CTRL, METHODS_RS_READER, METHODS_SHADOW_ROOT, METHODS_SOURCE_BUFFER, METHODS_STORAGE, METHODS_TEXT_DEC, METHODS_TEXT_ENC, METHODS_TREE_WALKER, METHODS_TRUSTED_POLICY, METHODS_TRUSTED_TYPES, METHODS_TRUSTED_VALUE, METHODS_TYPED_ARR, METHODS_URL, METHODS_USP, METHODS_WEAK_MAP, METHODS_WEAK_REF, METHODS_WEAK_SET, METHODS_WEBSOCKET, METHODS_WINDOW, METHODS_WRITABLE_STREAM, METHODS_XHR, METHODS_XML_SERIALIZER};
-use super::webapi_abort_ws::{call_abort_ctrl_method, call_abort_signal_method, call_websocket_method, init_abort_ctrl, init_websocket_obj};
+use crate::constants::webapi::{
+    CLS_ABORT_CONTROLLER, CLS_ABORT_SIGNAL, CLS_ANIMATION, CLS_ANIMATION_EVENT, CLS_ARRAY_BUFFER,
+    CLS_ATTR, CLS_BI64_ARR, CLS_BLOB, CLS_BU64_ARR, CLS_CDATA_SECTION, CLS_CHARACTER_DATA,
+    CLS_CLIPBOARD_EVENT, CLS_CLOSE_EVENT, CLS_COMMENT, CLS_CSS, CLS_CSS_STYLE_DECL,
+    CLS_CSS_STYLE_SHEET, CLS_CUSTOM_ELEMENTS, CLS_CUSTOM_ELEMENT_REGISTRY, CLS_CUSTOM_EVENT,
+    CLS_DATA_VIEW, CLS_DATE, CLS_DOCUMENT, CLS_DOCUMENT_FRAGMENT, CLS_DOM_EXCEPTION,
+    CLS_DOM_MATRIX, CLS_DOM_MATRIX_RO, CLS_DOM_PARSER, CLS_DOM_RECT, CLS_DOM_RECT_RO,
+    CLS_DOM_STRING_MAP, CLS_DOM_TOKEN_LIST, CLS_ELEMENT, CLS_ERROR_EVENT, CLS_EVENT,
+    CLS_EVENT_TARGET, CLS_F32_ARR, CLS_F64_ARR, CLS_FILE, CLS_FILE_READER, CLS_FOCUS_EVENT,
+    CLS_FONT_FACE_SET, CLS_FORM_DATA, CLS_HASHCHANGE_EVENT, CLS_HEADERS, CLS_HISTORY,
+    CLS_HTML_DOCUMENT, CLS_HTML_ELEMENT, CLS_HTML_MEDIA_ELEMENT, CLS_HTML_SCRIPT_EL,
+    CLS_HTML_SLOT_EL, CLS_HTML_TEMPLATE_EL, CLS_I16_ARR, CLS_I32_ARR, CLS_I8_ARR, CLS_INPUT_EVENT,
+    CLS_INTERSECTION_OBSERVER, CLS_INTL, CLS_KEYBOARD_EVENT, CLS_LOCAL_STORAGE,
+    CLS_MEDIA_QUERY_LIST, CLS_MEDIA_SOURCE, CLS_MESSAGE_CHANNEL, CLS_MESSAGE_EVENT,
+    CLS_MESSAGE_PORT, CLS_MOUSE_EVENT, CLS_MUTATION_OBSERVER, CLS_NAMED_NODE_MAP, CLS_NODE,
+    CLS_NODE_FILTER, CLS_PERFORMANCE, CLS_PERF_ENTRY, CLS_PERF_OBSERVER, CLS_POINTER_EVENT,
+    CLS_POPSTATE_EVENT, CLS_PROC_INSTR, CLS_PROGRESS_EVENT, CLS_PROM_REJ_EVENT, CLS_RANGE,
+    CLS_READABLE_STREAM, CLS_REQUEST, CLS_RESIZE_OBSERVER, CLS_RESPONSE, CLS_RS_CONTROLLER,
+    CLS_RS_READER, CLS_SESSION_STORAGE, CLS_SHADOW_ROOT, CLS_SOURCE_BUFFER, CLS_STORAGE,
+    CLS_STORAGE_EVENT, CLS_TEXT, CLS_TEXT_DECODER, CLS_TEXT_ENCODER, CLS_TOUCH_EVENT,
+    CLS_TRANSITION_EVENT, CLS_TREE_WALKER, CLS_TRUSTED_HTML, CLS_TRUSTED_POLICY,
+    CLS_TRUSTED_SCRIPT, CLS_TRUSTED_SCRIPT_URL, CLS_TRUSTED_TYPES, CLS_U16_ARR, CLS_U32_ARR,
+    CLS_U8C_ARR, CLS_UI_EVENT, CLS_URL, CLS_URL_SEARCH_PARAMS, CLS_WEAK_MAP, CLS_WEAK_REF,
+    CLS_WEAK_SET, CLS_WHEEL_EVENT, CLS_WINDOW, CLS_XHR, CLS_XML_SERIALIZER, METHODS_ABORT_CTRL,
+    METHODS_ANIMATION, METHODS_ARRAY_BUF, METHODS_BLOB, METHODS_CHARACTER_DATA, METHODS_CSS_STYLE,
+    METHODS_CSS_STYLE_SHEET, METHODS_CUSTOM_ELEM_REG, METHODS_DATA_VIEW, METHODS_DOCUMENT,
+    METHODS_DOM_PARSER, METHODS_DOM_RECT, METHODS_DOM_TOKEN_LIST, METHODS_ELEMENT,
+    METHODS_EVENT_TARGET, METHODS_FILE_READER, METHODS_FONT_FACE_SET, METHODS_FORM_DATA,
+    METHODS_HEADERS, METHODS_HISTORY, METHODS_HTML_ELEMENT, METHODS_HTML_MEDIA, METHODS_HTML_SLOT,
+    METHODS_MEDIA_SOURCE, METHODS_MESSAGE_PORT, METHODS_NAMED_NODE_MAP, METHODS_NODE,
+    METHODS_OBSERVER, METHODS_PERF, METHODS_RANGE, METHODS_READABLE_STREAM, METHODS_REQUEST,
+    METHODS_RESPONSE, METHODS_RS_CTRL, METHODS_RS_READER, METHODS_SHADOW_ROOT,
+    METHODS_SOURCE_BUFFER, METHODS_STORAGE, METHODS_TEXT_DEC, METHODS_TEXT_ENC,
+    METHODS_TREE_WALKER, METHODS_TRUSTED_POLICY, METHODS_TRUSTED_TYPES, METHODS_TRUSTED_VALUE,
+    METHODS_TYPED_ARR, METHODS_URL, METHODS_USP, METHODS_WEAK_MAP, METHODS_WEAK_REF,
+    METHODS_WEAK_SET, METHODS_WINDOW, METHODS_XHR, METHODS_XML_SERIALIZER,
+};
+use super::webapi_abort_ws::{call_abort_ctrl_method, call_abort_signal_method, init_abort_ctrl};
 use super::webapi_crypto_text::{call_text_decoder_method, call_text_encoder_method, init_text_decoder, init_text_encoder};
 use super::webapi_cssom::{call_css_style_method, call_css_style_sheet_method, call_font_face_set_method, call_inert_event_target_method, init_css_style_sheet_obj};
 use super::webapi_dataview::{call_array_buffer_method, call_data_view_method, init_array_buffer, init_data_view};
@@ -16,8 +52,13 @@ use super::webapi_headers_usp::{call_kv_pair_list_method, init_headers_obj, init
 use super::webapi_media::{call_animation_method, call_media_source_method, call_message_channel_method, call_message_port_method, call_source_buffer_method, init_media_source_obj, init_message_channel};
 use super::webapi_observers::{call_observer_method, init_observer_kind};
 use super::webapi_platform::{call_blob_method, call_dom_parser_method, call_form_data_method, call_xml_serializer_method, init_blob_obj, init_dom_exception_obj, init_event_subclass, init_form_data_obj, init_tagged_obj};
-use super::webapi_readable_stream::{call_readable_stream_method, call_rs_controller_method, call_rs_reader_method, init_readable_stream, init_transform_stream};
-use super::webapi_streams_intl::{call_file_reader_method, call_font_face_method, call_intl_fmt_method, call_offscreen_canvas_method, call_writable_stream_method, call_writable_writer_method, init_file_reader_obj, init_font_face_obj, init_offscreen_canvas_obj, init_writable_stream};
+use super::webapi_readable_stream::{
+    call_readable_stream_method, call_rs_controller_method, call_rs_reader_method,
+    init_readable_stream,
+};
+use super::webapi_streams_intl::{
+    call_file_reader_method, call_intl_fmt_method, init_file_reader_obj,
+};
 use super::webapi_timers::{call_date_ms_method, init_date};
 use super::webapi_tree_walker::call_tree_walker_method;
 use super::webapi_typed_arrays::{call_typed_array_method, init_typed_array};
@@ -96,8 +137,6 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "NodeFilter", internal_tag: CLS_NODE_FILTER, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "TextEncoder", internal_tag: CLS_TEXT_ENCODER, parent_global: None, hook_name: "\x01ctor_text_enc", argc: 0, check_absent: false, subclass_only: false, init: Some(|vm, inst, _, _| init_text_encoder(vm, inst)), proto_methods: METHODS_TEXT_ENC },
     WebApiCtorDesc { global_name: "TextDecoder", internal_tag: CLS_TEXT_DECODER, parent_global: None, hook_name: "\x01ctor_text_dec", argc: 2, check_absent: false, subclass_only: false, init: Some(|vm, inst, args, _| init_text_decoder(vm, inst, args)), proto_methods: METHODS_TEXT_DEC },
-    WebApiCtorDesc { global_name: "TextEncoderStream", internal_tag: CLS_TEXT_ENC_STREAM, parent_global: None, hook_name: "\x01ctor_text_enc_stream", argc: 0, check_absent: true, subclass_only: false, init: Some(init_transform_stream), proto_methods: &[] },
-    WebApiCtorDesc { global_name: "TextDecoderStream", internal_tag: CLS_TEXT_DEC_STREAM, parent_global: None, hook_name: "\x01ctor_text_dec_stream", argc: 2, check_absent: true, subclass_only: false, init: Some(init_transform_stream), proto_methods: &[] },
     WebApiCtorDesc { global_name: "XMLHttpRequest", internal_tag: CLS_XHR, parent_global: Some("EventTarget"), hook_name: "\x01ctor_xhr", argc: 0, check_absent: false, subclass_only: false, init: Some(|vm, inst, _, _| init_xhr(vm, inst)), proto_methods: METHODS_XHR },
     WebApiCtorDesc { global_name: "Date", internal_tag: CLS_DATE, parent_global: None, hook_name: "\x01ctor_date", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_date(vm, inst, args)), proto_methods: &[] },
     WebApiCtorDesc { global_name: "Event", internal_tag: CLS_EVENT, parent_global: None, hook_name: "\x01ctor_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_event_obj(vm, inst, args, false)), proto_methods: &["preventDefault", "stopPropagation", "stopImmediatePropagation", "composedPath", "initEvent"] },
@@ -127,7 +166,6 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "WeakMap", internal_tag: CLS_WEAK_MAP, parent_global: None, hook_name: "\x01ctor_weak_map", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_weak_collection(vm, i, a, true)), proto_methods: METHODS_WEAK_MAP },
     WebApiCtorDesc { global_name: "WeakRef", internal_tag: CLS_WEAK_REF, parent_global: None, hook_name: "\x01ctor_weak_ref", argc: 1, check_absent: true, subclass_only: false, init: Some(init_weak_ref), proto_methods: METHODS_WEAK_REF },
     WebApiCtorDesc { global_name: "WeakSet", internal_tag: CLS_WEAK_SET, parent_global: None, hook_name: "\x01ctor_weak_set", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_weak_collection(vm, i, a, false)), proto_methods: METHODS_WEAK_SET },
-    WebApiCtorDesc { global_name: "WebSocket", internal_tag: CLS_WEBSOCKET, parent_global: Some("EventTarget"), hook_name: "\x01ctor_websocket", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_websocket_obj(vm, inst, args)), proto_methods: METHODS_WEBSOCKET },
     WebApiCtorDesc { global_name: "Response", internal_tag: CLS_RESPONSE, parent_global: None, hook_name: "\x01ctor_response", argc: 2, check_absent: true, subclass_only: false, init: Some(init_response_obj), proto_methods: METHODS_RESPONSE },
     WebApiCtorDesc { global_name: "Request", internal_tag: CLS_REQUEST, parent_global: None, hook_name: "\x01ctor_request", argc: 2, check_absent: true, subclass_only: false, init: Some(init_request_obj), proto_methods: METHODS_REQUEST },
     WebApiCtorDesc { global_name: "MediaSource", internal_tag: CLS_MEDIA_SOURCE, parent_global: Some("EventTarget"), hook_name: "\x01ctor_media_source", argc: 0, check_absent: true, subclass_only: false, init: Some(init_media_source_obj), proto_methods: METHODS_MEDIA_SOURCE },
@@ -158,13 +196,7 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "Range", internal_tag: CLS_RANGE, parent_global: None, hook_name: "\x01ctor_range", argc: 0, check_absent: true, subclass_only: false, init: Some(init_range_obj), proto_methods: METHODS_RANGE },
     WebApiCtorDesc { global_name: "PerformanceObserver", internal_tag: CLS_PERF_OBSERVER, parent_global: None, hook_name: "\x01ctor_perf_observer", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, i, a, d| init_observer_kind(vm, i, a, d, "PerformanceObserver")), proto_methods: METHODS_OBSERVER },
     WebApiCtorDesc { global_name: "PerformanceEntry", internal_tag: CLS_PERF_ENTRY, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
-    WebApiCtorDesc { global_name: "WritableStream", internal_tag: CLS_WRITABLE_STREAM, parent_global: None, hook_name: "\x01ctor_writable_stream", argc: 2, check_absent: true, subclass_only: false, init: Some(init_writable_stream), proto_methods: METHODS_WRITABLE_STREAM },
-    WebApiCtorDesc { global_name: "TransformStream", internal_tag: CLS_TRANSFORM_STREAM, parent_global: None, hook_name: "\x01ctor_transform_stream", argc: 3, check_absent: true, subclass_only: false, init: Some(init_transform_stream), proto_methods: &[] },
-    WebApiCtorDesc { global_name: "CompressionStream", internal_tag: CLS_COMPRESSION_STREAM, parent_global: None, hook_name: "\x01ctor_compression_stream", argc: 1, check_absent: true, subclass_only: false, init: Some(init_transform_stream), proto_methods: &[] },
-    WebApiCtorDesc { global_name: "DecompressionStream", internal_tag: CLS_DECOMPRESSION_STREAM, parent_global: None, hook_name: "\x01ctor_decompression_stream", argc: 1, check_absent: true, subclass_only: false, init: Some(init_transform_stream), proto_methods: &[] },
     WebApiCtorDesc { global_name: "FileReader", internal_tag: CLS_FILE_READER, parent_global: Some("EventTarget"), hook_name: "\x01ctor_file_reader", argc: 0, check_absent: true, subclass_only: false, init: Some(init_file_reader_obj), proto_methods: METHODS_FILE_READER },
-    WebApiCtorDesc { global_name: "OffscreenCanvas", internal_tag: CLS_OFFSCREEN_CANVAS, parent_global: Some("EventTarget"), hook_name: "\x01ctor_offscreen_canvas", argc: 2, check_absent: true, subclass_only: false, init: Some(init_offscreen_canvas_obj), proto_methods: METHODS_OFFSCREEN_CANVAS },
-    WebApiCtorDesc { global_name: "FontFace", internal_tag: CLS_FONT_FACE, parent_global: None, hook_name: "\x01ctor_font_face", argc: 3, check_absent: true, subclass_only: false, init: Some(init_font_face_obj), proto_methods: METHODS_FONT_FACE },
     WebApiCtorDesc { global_name: "CSS", internal_tag: CLS_CSS, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "Intl", internal_tag: CLS_INTL, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "ErrorEvent", internal_tag: CLS_ERROR_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_error_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "ErrorEvent")), proto_methods: &[] },
@@ -237,7 +269,6 @@ pub(super) const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "WeakMap", call: call_weak_map_method },
     WebApiKindDesc { kind: "WeakRef", call: call_weak_ref_method },
     WebApiKindDesc { kind: "WeakSet", call: call_weak_set_method },
-    WebApiKindDesc { kind: "WebSocket", call: call_websocket_method },
     WebApiKindDesc { kind: "Response", call: call_response_method },
     WebApiKindDesc { kind: "Request", call: call_request_method },
     WebApiKindDesc { kind: "MediaSource", call: call_media_source_method },
@@ -259,11 +290,7 @@ pub(super) const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "XMLSerializer", call: call_xml_serializer_method },
     WebApiKindDesc { kind: "DOMRect", call: call_dom_rect_method },
     WebApiKindDesc { kind: "Range", call: call_range_method },
-    WebApiKindDesc { kind: "WritableStream", call: call_writable_stream_method },
-    WebApiKindDesc { kind: "WritableStreamDefaultWriter", call: call_writable_writer_method },
     WebApiKindDesc { kind: "FileReader", call: call_file_reader_method },
-    WebApiKindDesc { kind: "OffscreenCanvas", call: call_offscreen_canvas_method },
-    WebApiKindDesc { kind: "FontFace", call: call_font_face_method },
     WebApiKindDesc { kind: "IntlFormatter", call: call_intl_fmt_method },
 ];
 

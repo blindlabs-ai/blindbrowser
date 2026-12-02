@@ -197,6 +197,8 @@ pub(super) fn try_call_elem_webapi_method(
                 let changed = d.set_attr(id, &a0, &a1);
                 if a0.eq_ignore_ascii_case("style") {
                     let _ = super::webapi_cssom::invalidate_css_style_cache(vm, eid, Some(d));
+                } else if a0.eq_ignore_ascii_case("src") {
+                    super::webapi_media::on_media_src_assigned(vm, id, &a1, Some(d))?;
                 }
                 Some(JsWord::from_bool(changed))
             }

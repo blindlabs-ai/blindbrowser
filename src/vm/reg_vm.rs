@@ -285,6 +285,7 @@ pub struct RegVm {
     pub(crate) layout_bounds: HashMap<u32, (u32, u32, u32, u32)>,
     pub(crate) viewport_w: u32,
     pub(crate) viewport_h: u32,
+    pub host_env: crate::host_env::HostEnv,
     pub(crate) module_namespaces: HashMap<String, JsWord>,
     pub(crate) module_sources: HashMap<String, String>,
     pub(crate) requested_modules: Vec<String>,
@@ -293,6 +294,7 @@ pub struct RegVm {
     pub(crate) module_spec_pool: Vec<String>,
     pub(crate) module_proto_ranges: Vec<(u32, u32, u32)>,
     pub(crate) cloned_proto_specs: HashMap<u32, u32>,
+    pub(crate) node_proto_consts_synced: bool,
 }
 
 const HOST_GLOBALS: [(&str, HostBuiltin); 21] = [
@@ -394,6 +396,7 @@ impl RegVm {
             layout_bounds: HashMap::new(),
             viewport_w: 1280,
             viewport_h: 720,
+            host_env: crate::host_env::HostEnv::detect(),
             module_namespaces: HashMap::new(),
             module_sources: HashMap::new(),
             requested_modules: Vec::new(),
@@ -402,6 +405,7 @@ impl RegVm {
             module_spec_pool: Vec::new(),
             module_proto_ranges: Vec::new(),
             cloned_proto_specs: HashMap::new(),
+            node_proto_consts_synced: false,
         };
         let natives: [(&str, NativeFn); 30] = [
             ("Date", NativeFn::DateCtor),
@@ -452,7 +456,63 @@ impl RegVm {
         vm
     }
 
+    #[inline(never)]
+    pub(crate) fn maybe_sync_node_proto_consts(&mut self) {
+        if !self.node_proto_consts_synced
+            && crate::reg_intrinsics::reg_webapi::sync_node_proto_consts_if_materialized(self)
+        {
+            self.node_proto_consts_synced = true;
+        }
+    }
+
+    pub(crate) fn set_sealed_proto_slot(
+        &mut self,
+        oid: u32,
+        sym: SymId,
+        val: JsWord,
+    ) -> Result<(), JsTrap> {
+        let shape = self
+            .objects
+            .get(oid as usize)
+            .map_or(self.shapes.empty_shape(), |o| o.shape);
+        let (next, slot) = self.shapes.transition(shape, sym, &self.syms)?;
+        if let Some(o) = self.objects.get_mut(oid as usize) {
+            o.shape = next;
+            let idx = usize::from(slot);
+            if idx == o.slots.len() {
+                o.slots.push(val);
+            } else if let Some(s) = o.slots.get_mut(idx) {
+                *s = val;
+            }
+        }
+        Ok(())
+    }
+
     pub fn policy(&self) -> &JsPolicy { &self.policy }
+
+    pub fn host_env(&self) -> &crate::host_env::HostEnv {
+        &self.host_env
+    }
+
+    pub fn host_env_mut(&mut self) -> &mut crate::host_env::HostEnv {
+        &mut self.host_env
+    }
+
+    pub fn set_host_env(&mut self, env: crate::host_env::HostEnv) {
+        self.host_env = env;
+    }
+
+    pub fn set_viewport_metrics(&mut self, dpr: f64, scroll_x: f64, scroll_y: f64) {
+        if dpr.is_finite() && dpr > 0.0 {
+            self.host_env.device_pixel_ratio = dpr;
+        }
+        if scroll_x.is_finite() {
+            self.host_env.scroll_x = scroll_x.max(0.0);
+        }
+        if scroll_y.is_finite() {
+            self.host_env.scroll_y = scroll_y.max(0.0);
+        }
+    }
 
     pub(crate) fn alloc_symbol(&mut self, desc: Option<String>) -> Result<JsWord, JsTrap> {
         self.check_heap()?;
@@ -1349,6 +1409,11 @@ impl RegVm {
             if self.probe_enabled {
                 self.probe.slow_ops_executed = self.probe.slow_ops_executed.saturating_add(1);
             }
+            if Self::op_can_alloc(op_u8)
+                && self.heap_len() >= self.gc.effective_threshold(self.policy.max_heap_objects)
+            {
+                self.maybe_collect_garbage_in_frame();
+            }
             let mut fx = FrameExec {
                 proto_id, code: &code, reg_base, reg_len, upval_base, upval_len,
                 args_base, args_len, open_base, pc: &mut pc, try_stack: &mut try_stack,
@@ -1386,6 +1451,11 @@ impl RegVm {
             }
             if Self::op_can_alloc(op_u8) {
                 self.maybe_collect_garbage_in_frame();
+            }
+            if !self.node_proto_consts_synced
+                && matches!(op_u8, 41 | 43 | 45 | 66 | 68)
+            {
+                self.maybe_sync_node_proto_consts();
             }
             if pc < prev_pc {
                 if fuel == 0 {
@@ -1888,7 +1958,10 @@ mod tests {
              "a1b2".replace(/(\d)/g,"$1!"), "aba".replaceAll("a","Z"), "x1y2".match(/\d/g).join(","),
              "x1y2".matchAll(/(\d)/g).length, performance.getEntriesByName("m").length, (new C(41)).v].join("|")"##, Some(&mut doc)).expect("dom");
         assert_ne!(vm.format_word(dom), "");
-        assert_eq!(vm.format_word(dom), "true|false|0|1|true|probably|99|true|true|a1!b2!|ZbZ|1,2|2|1|42");
+        assert_eq!(
+            vm.format_word(dom),
+            "true|false|0|1|true|maybe|99|true|true|a1!b2!|ZbZ|1,2|2|1|42"
+        );
         assert!(vm.listeners.iter().any(|l| l.event == "click"));
         assert!(matches!(vm.eval_ts("\"ab\".matchAll(/a/)"), Err(JsTrap::TypeError(_))));
         assert!(matches!(vm.eval_ts("\"ab\".replaceAll(/a/, \"x\")"), Err(JsTrap::TypeError(_))));

@@ -297,6 +297,7 @@ pub struct BrowserTab {
     async_fetch_enabled: bool,
     cooperative_event_loop: bool,
     prefers_dark: bool,
+    host_env: crate::host_env::HostEnv,
     effect_epoch: EffectEpoch,
     stage_last_seen: [EffectEpoch; 5],
     stage_run_counts: [u64; 5],
@@ -360,6 +361,7 @@ impl BrowserTab {
             async_fetch_enabled: false,
             cooperative_event_loop: false,
             prefers_dark: false,
+            host_env: crate::host_env::HostEnv::detect(),
             effect_epoch: [0; 6],
             stage_last_seen: [[0; 6]; 5],
             stage_run_counts: [0; 5],
@@ -392,6 +394,7 @@ impl BrowserTab {
     fn sync_vm_runtime_flags(&mut self) {
         self.vm.viewport_w = self.viewport_w.max(1);
         self.vm.viewport_h = self.viewport_h.max(1);
+        self.vm.set_host_env(self.host_env.clone());
         let vp_sym = self.vm.syms.intern(reg_webapi::KEY_MEDIA_VIEWPORT_READY);
         self.vm.globals.insert(vp_sym, JsWord::TRUE);
         let dark_sym = self.vm.syms.intern(reg_webapi::KEY_PREFERS_DARK);
@@ -426,6 +429,20 @@ impl BrowserTab {
         self.cached_css = None;
         self.sync_vm_runtime_flags();
         self.refresh_media_queries_and_layout();
+    }
+
+    pub fn host_env(&self) -> &crate::host_env::HostEnv {
+        self.vm.host_env()
+    }
+
+    pub fn set_host_env(&mut self, env: crate::host_env::HostEnv) {
+        self.host_env = env.clone();
+        self.vm.set_host_env(env);
+    }
+
+    pub fn set_viewport_metrics(&mut self, dpr: f64, scroll_x: f64, scroll_y: f64) {
+        self.vm.set_viewport_metrics(dpr, scroll_x, scroll_y);
+        self.host_env = self.vm.host_env().clone();
     }
 
     pub fn effect_epoch(&self) -> EffectEpoch {

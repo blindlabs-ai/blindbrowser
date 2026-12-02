@@ -918,21 +918,6 @@ impl RegVm {
         Ok(true)
     }
 
-    fn cache_sealed_proto_slot(&mut self, oid: u32, sym: SymId, val: JsWord) -> Result<(), JsTrap> {
-        let shape = self.objects.get(oid as usize).map_or(self.shapes.empty_shape(), |o| o.shape);
-        let (next, slot) = self.shapes.transition(shape, sym, &self.syms)?;
-        if let Some(o) = self.objects.get_mut(oid as usize) {
-            o.shape = next;
-            let idx = usize::from(slot);
-            if idx == o.slots.len() {
-                o.slots.push(val);
-            } else if let Some(s) = o.slots.get_mut(idx) {
-                *s = val;
-            }
-        }
-        Ok(())
-    }
-
     fn builtin_proto_method_name(kind: BuiltInProtoKind, name: &str) -> Option<(BuiltInProtoKind, &'static str)> {
         let name = crate::reg_intrinsics::normalize_builtin_method_name(name);
         const OBJECT_METHODS: &[&str] = &[
@@ -1042,7 +1027,7 @@ impl RegVm {
             let sym = self.syms.intern(name);
             if let Some(pid) = self.lookup_class_method(cid, sym) {
                 let fw = self.alloc_method_closure(pid)?;
-                self.cache_sealed_proto_slot(oid, sym, fw)?;
+                self.set_sealed_proto_slot(oid, sym, fw)?;
                 return Ok(Some(fw));
             }
             if let Some(static_name) = crate::reg_intrinsics::reg_webapi::webapi_class_method_name(self, cid, name) {
@@ -1051,7 +1036,7 @@ impl RegVm {
                     method: static_name,
                 })?;
                 let cache_sym = self.syms.intern(static_name);
-                self.cache_sealed_proto_slot(oid, cache_sym, fn_w)?;
+                self.set_sealed_proto_slot(oid, cache_sym, fn_w)?;
                 return Ok(Some(fn_w));
             }
         }
@@ -1072,7 +1057,7 @@ impl RegVm {
             method: static_name,
         })?;
         let sym = self.syms.intern(static_name);
-        self.cache_sealed_proto_slot(oid, sym, fn_w)?;
+        self.set_sealed_proto_slot(oid, sym, fn_w)?;
         Ok(Some(fn_w))
     }
 
@@ -1821,7 +1806,12 @@ impl RegVm {
                 }
                 ElemPropKind::Attr(attr) => {
                     let s = self.format_word(val);
-                    if let Some(d) = doc { let _ = d.set_attr(eid, attr, &s); }
+                    if let Some(d) = doc.as_deref_mut() {
+                        let _ = d.set_attr(eid, attr, &s);
+                    }
+                    if attr.eq_ignore_ascii_case("src") {
+                        crate::webapi::webapi_media::on_media_src_assigned(self, eid, &s, doc)?;
+                    }
                 }
                 ElemPropKind::NonNegNumExpando => {
                     let n = self.to_num(val);
@@ -2730,14 +2720,14 @@ impl ReCompiler {
         match max {
             Some(mx) => {
                 let extra = mx.saturating_sub(min_capped).min(REGEX_MAX_UNROLL);
+                let step = atom.len().saturating_add(1);
+                let after_extra = out.len().saturating_add(extra.saturating_mul(step));
                 for _ in 0..extra {
-                    let base = out.len();
-                    let body_pc = base.saturating_add(1);
-                    let exit_pc = body_pc.saturating_add(atom.len());
+                    let body_pc = out.len().saturating_add(1);
                     if lazy {
-                        out.push(ReOp::Split(exit_pc, body_pc));
+                        out.push(ReOp::Split(after_extra, body_pc));
                     } else {
-                        out.push(ReOp::Split(body_pc, exit_pc));
+                        out.push(ReOp::Split(body_pc, after_extra));
                     }
                     append_shifted(&mut out, &atom, body_pc);
                     if out.len() > REGEX_MAX_OPS {

@@ -107,7 +107,12 @@ fn init_char_data_common(
     )
 }
 
-pub(super) fn init_audio_obj(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
+pub(super) fn init_audio_obj(
+    vm: &mut RegVm,
+    inst: JsWord,
+    args: &[JsWord],
+    doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
     let _ = init_web_kind(vm, inst, "HTMLElement")?;
     let raw_src = args
         .first()
@@ -115,15 +120,18 @@ pub(super) fn init_audio_obj(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc
         .filter(|&w| !w.is_nullish())
         .map(|w| vm.format_word(w))
         .unwrap_or_default();
-    let resolved_src = if raw_src.trim().is_empty() {
+    let trimmed_src = raw_src.trim();
+    let resolved_src = if trimmed_src.is_empty() {
         String::new()
+    } else if trimmed_src.starts_with("blob:") {
+        trimmed_src.to_string()
     } else {
-        crate::reg_intrinsics_std::resolve_page_url(&vm.page_url, &raw_src)
+        crate::reg_intrinsics_std::resolve_page_url(&vm.page_url, trimmed_src)
     };
     let audio_tag = vm.alloc_str("AUDIO".to_string());
-    let src_w = vm.alloc_str(resolved_src);
+    let src_w = vm.alloc_str(resolved_src.clone());
     let auto_w = vm.alloc_str("auto".to_string());
-    init_tagged_props(
+    let out = init_tagged_props(
         vm,
         inst,
         "HTMLAudioElement",
@@ -143,7 +151,9 @@ pub(super) fn init_audio_obj(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc
             ("autoplay", JsWord::FALSE),
             ("preload", auto_w),
         ],
-    )
+    )?;
+    super::webapi_media::attach_media_source_to_url(vm, &resolved_src, doc)?;
+    Ok(out)
 }
 
 pub(super) fn init_char_data_text(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
@@ -431,14 +441,8 @@ pub(super) fn call_web_node_elem_method(
         }
         "getText" | "getValue" => Ok(vm.alloc_str(String::new())),
         "canPlayType" => {
-            let m = args.first().map(|&w| vm.format_word(w)).unwrap_or_default().to_ascii_lowercase();
-            let r = if m.contains("mp4") || m.contains("avc1") {
-                "probably"
-            } else if m.starts_with("video/") || m.starts_with("audio/") {
-                "maybe"
-            } else {
-                ""
-            };
+            let m = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            let r = crate::host_env::DecoderCaps::default().can_play_type(&m);
             Ok(vm.alloc_str(r.to_string()))
         }
         "getBoundingClientRect" => {

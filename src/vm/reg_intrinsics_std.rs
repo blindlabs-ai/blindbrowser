@@ -332,6 +332,9 @@ pub(crate) fn new_std_ctor(
     args: &[JsWord],
     doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
+    if vm.heap_len() >= vm.gc.effective_threshold(vm.policy.max_heap_objects) {
+        vm.maybe_collect_garbage_in_frame();
+    }
     vm.check_heap()?;
     match host {
         HostBuiltin::MapCtor => {
@@ -824,7 +827,24 @@ pub(crate) fn call_host_method(
                     let eid = args.first().and_then(|w| w.as_elem_id()).unwrap_or(0);
                     make_or_get_css_style(vm, eid, doc.as_deref())
                 }
-                "scrollTo" | "scroll" | "scrollBy" | "focus" | "blur" | "postMessage" => {
+                "scrollTo" | "scroll" => {
+                    let (nx, ny) = parse_scroll_args(
+                        vm,
+                        args,
+                        vm.host_env.scroll_x,
+                        vm.host_env.scroll_y,
+                    );
+                    vm.host_env.scroll_x = nx.max(0.0);
+                    vm.host_env.scroll_y = ny.max(0.0);
+                    Ok(JsWord::UNDEFINED)
+                }
+                "scrollBy" => {
+                    let (dx, dy) = parse_scroll_args(vm, args, 0.0, 0.0);
+                    vm.host_env.scroll_x = (vm.host_env.scroll_x + dx).max(0.0);
+                    vm.host_env.scroll_y = (vm.host_env.scroll_y + dy).max(0.0);
+                    Ok(JsWord::UNDEFINED)
+                }
+                "focus" | "blur" | "postMessage" => {
                     Ok(JsWord::UNDEFINED)
                 }
                 "getSelection" => Ok(JsWord::NULL),
@@ -1460,7 +1480,27 @@ pub(crate) fn call_std_obj_method(
                         _ => unreachable!(),
                     }
                 }
-                "load" | "pause" | "focus" | "blur" | "click" | "scrollIntoView" | "scrollTo" | "scroll" => Ok(JsWord::UNDEFINED),
+                "load" | "pause" | "focus" | "blur" | "scrollIntoView" | "scrollTo" | "scroll" => {
+                    Ok(JsWord::UNDEFINED)
+                }
+                "click" => {
+                    let ev = crate::reg_intrinsics::reg_webapi::make_created_event(
+                        vm,
+                        "MouseEvent",
+                    )?;
+                    let ty = vm.alloc_str("click".to_string());
+                    vm.set_obj_prop_name(ev, "type", ty)?;
+                    vm.set_obj_prop_name(ev, "bubbles", JsWord::TRUE)?;
+                    vm.set_obj_prop_name(ev, "cancelable", JsWord::TRUE)?;
+                    let _ = dispatch_dom_event(
+                        vm,
+                        eid as usize,
+                        JsWord::from_elem_id(eid),
+                        ev,
+                        Some(d),
+                    )?;
+                    Ok(JsWord::UNDEFINED)
+                }
                 "play" => vm.make_resolved_promise(JsWord::UNDEFINED),
                 "getBoundingClientRect" => {
                     let (x, y, w, h) = vm.elem_layout_rect(d, eid as usize);
@@ -1482,9 +1522,7 @@ pub(crate) fn call_std_obj_method(
                     Ok(r)
                 }
                 "canPlayType" => {
-                    let m = a0.to_ascii_lowercase();
-                    let r = if m.contains("mp4") || m.contains("avc1") { "probably" }
-                        else if m.starts_with("video/") || m.starts_with("audio/") { "maybe" } else { "" };
+                    let r = vm.host_env.decoder_caps.can_play_type(&a0);
                     Ok(vm.alloc_str(r.to_string()))
                 }
                 "appendChild" => {
@@ -1946,6 +1984,9 @@ pub(crate) fn eval_reg_fetch_async(
         },
         None => String::new(),
     };
+    if let Some(prom) = crate::reg_intrinsics::reg_webapi::try_eval_data_url_fetch(vm, &raw)? {
+        return Ok(prom);
+    }
     let resolved = resolve_page_url(&vm.page_url, &raw);
     vm.egress_attempts.push(resolved.clone());
     if crate::zero_js_dom::url_has_path_smuggling(&raw) {
@@ -1983,7 +2024,8 @@ pub(crate) fn eval_reg_fetch_async(
             doc,
         );
     } else {
-        "OK".to_string()
+        let ew = vm.alloc_str("TypeError: Failed to fetch".to_string());
+        return vm.make_rejected_promise(ew);
     };
     let ct = if body.trim_start().starts_with('{') || body.trim_start().starts_with('[') {
         "application/json"
@@ -2232,4 +2274,37 @@ fn format_i128_radix(v: i128, radix: u32) -> String {
     }
     buf.reverse();
     buf.into_iter().collect()
+}
+
+fn parse_scroll_args(vm: &RegVm, args: &[JsWord], def_x: f64, def_y: f64) -> (f64, f64) {
+    if let Some(oid) = args.first().and_then(|w| w.as_obj_id()) {
+        let x = vm
+            .get_obj_prop_by_name(oid, "left")
+            .filter(|w| !w.is_nullish())
+            .map(|w| vm.to_num(w))
+            .filter(|v| v.is_finite())
+            .unwrap_or(def_x);
+        let y = vm
+            .get_obj_prop_by_name(oid, "top")
+            .filter(|w| !w.is_nullish())
+            .map(|w| vm.to_num(w))
+            .filter(|v| v.is_finite())
+            .unwrap_or(def_y);
+        return (x, y);
+    }
+    let x = args
+        .first()
+        .copied()
+        .filter(|w| !w.is_nullish())
+        .map(|w| vm.to_num(w))
+        .filter(|v| v.is_finite())
+        .unwrap_or(def_x);
+    let y = args
+        .get(1)
+        .copied()
+        .filter(|w| !w.is_nullish())
+        .map(|w| vm.to_num(w))
+        .filter(|v| v.is_finite())
+        .unwrap_or(def_y);
+    (x, y)
 }

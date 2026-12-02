@@ -16,15 +16,24 @@ use crate::zero_js_ast::JsTrap;
 
 pub(super) fn is_mse_type_supported(vm: &RegVm, arg: Option<JsWord>) -> bool {
     let raw = arg.map(|w| vm.format_word(w)).unwrap_or_default();
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
+    crate::host_env::DecoderCaps::default().can_decode_mime(&raw)
+}
+
+fn throw_dom_exception(vm: &mut RegVm, name: &str, msg: String) -> JsTrap {
+    let code = match name {
+        "NotSupportedError" => 9,
+        "InvalidStateError" => 11,
+        _ => 0,
+    };
+    if let Ok(err) = alloc_web_obj(vm, "DOMException", "DOMException") {
+        let nw = vm.alloc_str(name.to_string());
+        let mw = vm.alloc_str(msg.clone());
+        let _ = vm.set_obj_prop_name(err, "name", nw);
+        let _ = vm.set_obj_prop_name(err, "message", mw);
+        let _ = vm.set_obj_prop_name(err, "code", JsWord::from_int(code));
+        vm.last_exc = err;
     }
-    lower.starts_with("video/mp4")
-        || lower.starts_with("audio/mp4")
-        || lower.starts_with("video/webm")
-        || lower.starts_with("audio/webm")
-        || lower.starts_with("application/mp4")
+    JsTrap::RuntimeError(format!("{name}: {msg}"))
 }
 
 pub(super) fn init_media_source_obj(
@@ -33,15 +42,70 @@ pub(super) fn init_media_source_obj(
     _args: &[JsWord],
     _doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
-    let rs = vm.alloc_str("open".to_string());
+    let rs = vm.alloc_str("closed".to_string());
     let bufs = vm.alloc_arr(Vec::new())?;
     set_uniform_prop(vm, inst, &["sourceBuffers", "activeSourceBuffers", KEY_MS_BUFFERS], bufs)?;
     init_tagged_props(
         vm,
         inst,
         "MediaSource",
-        &[("readyState", rs), ("duration", JsWord::from_f64(f64::NAN))],
+        &[
+            ("readyState", rs),
+            ("duration", JsWord::from_f64(f64::NAN)),
+            ("onsourceopen", JsWord::NULL),
+            ("onsourceended", JsWord::NULL),
+            ("onsourceclose", JsWord::NULL),
+        ],
     )
+}
+
+pub(crate) fn attach_media_source_to_url(
+    vm: &mut RegVm,
+    src: &str,
+    doc: Option<&mut Document>,
+) -> Result<(), JsTrap> {
+    let trimmed = src.trim();
+    if !trimmed.starts_with("blob:") {
+        return Ok(());
+    }
+    let Some(ms) = super::webapi_url::lookup_object_url_target(vm, trimmed) else {
+        return Ok(());
+    };
+    let Some(ms_oid) = ms.as_obj_id() else {
+        return Ok(());
+    };
+    if get_obj_str_prop(vm, ms_oid, crate::constants::webapi::KEY_KIND).as_deref()
+        != Some("MediaSource")
+    {
+        return Ok(());
+    }
+    if get_obj_str_prop(vm, ms_oid, "readyState").as_deref() != Some("closed") {
+        return Ok(());
+    }
+    let open_w = vm.alloc_str("open".to_string());
+    vm.set_obj_prop_name(ms, "readyState", open_w)?;
+    let ev = alloc_web_obj(vm, "Event", "Event")?;
+    let ty_w = vm.alloc_str("sourceopen".to_string());
+    vm.set_obj_prop_name(ev, "type", ty_w)?;
+    vm.set_obj_prop_name(ev, "target", ms)?;
+    vm.set_obj_prop_name(ev, "currentTarget", ms)?;
+    fire_web_event_with_prop(vm, ms, ms_oid, "onsourceopen", ev, "sourceopen", doc)
+}
+
+pub(crate) fn on_media_src_assigned(
+    vm: &mut RegVm,
+    eid: usize,
+    src: &str,
+    mut doc: Option<&mut Document>,
+) -> Result<(), JsTrap> {
+    let is_media = doc
+        .as_deref()
+        .and_then(|d| d.element(eid))
+        .is_some_and(|e| matches!(e.tag.as_str(), "video" | "audio"));
+    if !is_media {
+        return Ok(());
+    }
+    attach_media_source_to_url(vm, src, doc.as_deref_mut())
 }
 
 fn enqueue_media_chunk(
@@ -80,9 +144,20 @@ pub(super) fn call_media_source_method(
     }
     match name {
         "addSourceBuffer" => {
+            if get_obj_str_prop(vm, oid, "readyState").as_deref() != Some("open") {
+                return Err(throw_dom_exception(
+                    vm,
+                    "InvalidStateError",
+                    "MediaSource readyState is not 'open'".to_string(),
+                ));
+            }
             let mime = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
             if !is_mse_type_supported(vm, args.first().copied()) {
-                return Err(JsTrap::TypeError(format!("unsupported MediaSource mime: {mime}")));
+                return Err(throw_dom_exception(
+                    vm,
+                    "NotSupportedError",
+                    format!("unsupported MediaSource mime: {mime}"),
+                ));
             }
             let sb = alloc_web_obj(vm, "SourceBuffer", "SourceBuffer")?;
             let mw = vm.alloc_str(mime);
@@ -126,9 +201,21 @@ pub(super) fn call_media_source_method(
             Ok(JsWord::UNDEFINED)
         }
         "endOfStream" => {
+            if get_obj_str_prop(vm, oid, "readyState").as_deref() != Some("open") {
+                return Err(throw_dom_exception(
+                    vm,
+                    "InvalidStateError",
+                    "MediaSource readyState is not 'open'".to_string(),
+                ));
+            }
             let ended = vm.alloc_str("ended".to_string());
             vm.set_obj_prop_name(recv, "readyState", ended)?;
             enqueue_media_chunk(vm, 0, String::new(), Vec::new(), 0, true)?;
+            let ev = alloc_web_obj(vm, "Event", "Event")?;
+            let ty_w = vm.alloc_str("sourceended".to_string());
+            vm.set_obj_prop_name(ev, "type", ty_w)?;
+            vm.set_obj_prop_name(ev, "target", recv)?;
+            fire_web_event_with_prop(vm, recv, oid, "onsourceended", ev, "sourceended", doc)?;
             Ok(JsWord::UNDEFINED)
         }
         "setLiveSeekableRange" | "clearLiveSeekableRange" => Ok(JsWord::UNDEFINED),

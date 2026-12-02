@@ -18,7 +18,6 @@ pub(crate) use super::webapi_cssom::{
     update_media_query_lists, KEY_DOC_ADOPTED_SHEETS, KEY_MEDIA_VIEWPORT_READY, KEY_PREFERS_DARK,
 };
 pub(crate) use super::webapi_custom_elements::flush_ce_reactions;
-pub(super) use super::webapi_custom_elements::is_callable_word;
 pub(crate) use super::webapi_dispatch::{
     dispatch_sys_call_pub, get_class_singleton_prop, webapi_singleton_method_name,
 };
@@ -35,6 +34,7 @@ pub(super) use super::webapi_events::{
 pub(crate) use super::webapi_fetch::{
     enqueue_image_fetch_vm, extract_fetch_request_url, is_async_fetch_mode,
     queue_async_fetch_promise, resolve_fetch_vm, take_pending_fetches_vm,
+    try_eval_data_url_fetch,
 };
 pub(super) use super::webapi_fetch::{
     alloc_u8a_word, consume_body_method, ensure_global_arr_id, word_to_body_bytes,
@@ -58,7 +58,9 @@ pub use super::webapi_url::{
 };
 pub(crate) use super::webapi_window::{make_or_get_history, make_or_get_trusted_types};
 
-use crate::constants::vm_sentinels::{HOOK_ILLEGAL_CTOR, KEY_WEBAPIS_INSTALLED};
+use crate::constants::vm_sentinels::{
+    HOOK_ILLEGAL_CTOR, KEY_WEBAPIS_INSTALLED, SLOT_HIGH_BIT, SLOT_LEN_MASK,
+};
 pub(super) use crate::constants::webapi::*;
 pub(crate) use crate::constants::webapi::{
     CLS_LOCAL_STORAGE, CLS_SESSION_STORAGE, KEY_COOP_LOOP_FLAG,
@@ -315,20 +317,76 @@ pub(crate) fn webapi_proto_for_non_obj(
     Ok(None)
 }
 
+pub(crate) const NODE_TYPE_CONSTS: [(&str, i32); 12] = [
+    ("ELEMENT_NODE", 1),
+    ("ATTRIBUTE_NODE", 2),
+    ("TEXT_NODE", 3),
+    ("CDATA_SECTION_NODE", 4),
+    ("ENTITY_REFERENCE_NODE", 5),
+    ("ENTITY_NODE", 6),
+    ("PROCESSING_INSTRUCTION_NODE", 7),
+    ("COMMENT_NODE", 8),
+    ("DOCUMENT_NODE", 9),
+    ("DOCUMENT_TYPE_NODE", 10),
+    ("DOCUMENT_FRAGMENT_NODE", 11),
+    ("NOTATION_NODE", 12),
+];
+
 pub(crate) fn node_type_const(name: &str) -> Option<JsWord> {
-    let v = match name {
-        "ELEMENT_NODE" => 1,
-        "ATTRIBUTE_NODE" => 2,
-        "TEXT_NODE" => 3,
-        "CDATA_SECTION_NODE" => 4,
-        "PROCESSING_INSTRUCTION_NODE" => 7,
-        "COMMENT_NODE" => 8,
-        "DOCUMENT_NODE" => 9,
-        "DOCUMENT_TYPE_NODE" => 10,
-        "DOCUMENT_FRAGMENT_NODE" => 11,
-        _ => return None,
+    NODE_TYPE_CONSTS
+        .iter()
+        .find(|&&(k, _)| k == name)
+        .map(|&(_, v)| JsWord::from_int(v))
+}
+
+pub(crate) fn is_node_class(vm: &RegVm, cid: u32) -> bool {
+    let mut cur = Some(cid);
+    for _ in 0..16 {
+        let Some(c) = cur else { break };
+        let Some(spec) = vm.classes.get(c as usize) else { break };
+        let raw = vm.syms.resolve(spec.name);
+        let iface = raw.strip_prefix('\x01').unwrap_or(raw);
+        if webidl_table::dag_inherits(iface, "Node") {
+            return true;
+        }
+        cur = spec
+            .parent_name
+            .and_then(|ps| vm.globals.get(&ps).copied())
+            .and_then(|w| w.as_class_id());
+    }
+    false
+}
+
+pub(crate) fn class_node_type_const(vm: &RegVm, cid: u32, name: &str) -> Option<JsWord> {
+    let val = node_type_const(name)?;
+    is_node_class(vm, cid).then_some(val)
+}
+
+pub(crate) fn populate_node_proto_consts(vm: &mut RegVm, poid: u32) -> Result<(), JsTrap> {
+    if let Some(sym) = vm.syms.get("ELEMENT_NODE") {
+        if let Some(o) = vm.objects.get(poid as usize) {
+            if vm.shapes.lookup(o.shape, sym).is_some() {
+                return Ok(());
+            }
+        }
+    }
+    for &(k, v) in &NODE_TYPE_CONSTS {
+        let sym = vm.syms.intern(k);
+        vm.set_sealed_proto_slot(poid, sym, JsWord::from_int(v))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_node_proto_consts_if_materialized(vm: &mut RegVm) -> bool {
+    let Some(node_cid) = class_id_by_name(vm, "Node") else {
+        return false;
     };
-    Some(JsWord::from_int(v))
+    let key = SLOT_HIGH_BIT | (node_cid & SLOT_LEN_MASK);
+    let Some(&poid) = vm.builtin_protos.get(&key) else {
+        return false;
+    };
+    let _ = populate_node_proto_consts(vm, poid);
+    true
 }
 
 
@@ -427,6 +485,17 @@ fn ensure_inst_proto(vm: &mut RegVm, inst: JsWord) -> Result<(), JsTrap> {
     {
         if let Some(o) = vm.objects.get_mut(oid as usize) {
             o.proto = Some(poid);
+        }
+        if is_node_class(vm, cid) {
+            if let Some(node_cid) = class_id_by_name(vm, "Node") {
+                if let Some(npoid) = vm
+                    .resolve_proto_prop_mut(JsWord::from_class_id(node_cid))?
+                    .and_then(|w| w.as_obj_id())
+                {
+                    populate_node_proto_consts(vm, npoid)?;
+                }
+            }
+            populate_node_proto_consts(vm, poid)?;
         }
     }
     Ok(())

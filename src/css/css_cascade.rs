@@ -23,7 +23,18 @@ fn empty_custom_vars() -> Arc<BTreeMap<String, String>> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DisplayV2 { Block, Inline, InlineBlock, Flex, Grid, Table, TableRow, TableCell, None }
+pub enum DisplayV2 {
+    Block,
+    Inline,
+    InlineBlock,
+    Flex,
+    Grid,
+    Table,
+    TableRow,
+    TableCell,
+    Contents,
+    None,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PositionV2 { Static, Relative, Absolute, Fixed, Sticky }
@@ -130,6 +141,7 @@ pub struct StyleV2 {
     pub bg_clip_text: bool,
     pub color: ColorRgba,
     pub border_color: Option<ColorRgba>,
+    pub border_width: u32,
     pub border_radius: u32,
     pub font_size: u32,
     pub line_height: u32,
@@ -165,7 +177,7 @@ impl Default for StyleV2 {
             overflow_hidden: false, text_ellipsis: false, transform_tx: 0, transform_ty: 0,
             transform_tx_pct: 0, transform_ty_pct: 0, has_transform: false,
             background: ColorRgba::TRANSPARENT, bg_clip_text: false, color: ColorRgba::BLACK,
-            border_color: None, border_radius: 0, font_size: 16, line_height: 22,
+            border_color: None, border_width: 0, border_radius: 0, font_size: 16, line_height: 22,
             line_height_mult: None, font_bold: false, font_mono: false,
             has_important_color: false, has_important_bg: false,
             text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
@@ -448,10 +460,17 @@ pub(crate) fn compute_style_v2_full_indexed(
             );
         }
     }
+    let mut eff_env_buf = None;
+    if tag == "html" && st.font_size != env.root_font_px {
+        let mut cloned = env.clone();
+        cloned.root_font_px = st.font_size;
+        eff_env_buf = Some(cloned);
+    }
+    let eff_env = eff_env_buf.as_ref().unwrap_or(env);
     let eff_ph = match st.position {
-        PositionV2::Fixed => Some(env.viewport_h),
+        PositionV2::Fixed => Some(eff_env.viewport_h),
         PositionV2::Absolute => pos_cb_h,
-        _ if tag == "html" => Some(env.viewport_h),
+        _ if tag == "html" => Some(eff_env.viewport_h),
         _ => ph_opt,
     };
     for d in &ordered {
@@ -469,7 +488,8 @@ pub(crate) fn compute_style_v2_full_indexed(
                 Cow::Borrowed(d.val.as_str())
             };
             apply_decl_v2(
-                &mut st, &d.prop, &val, pw, eff_ph, parent.font_size, parent.visibility_hidden, env,
+                &mut st, &d.prop, &val, pw, eff_ph, parent.font_size, parent.visibility_hidden,
+                eff_env,
             );
         }
     }
@@ -543,9 +563,27 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
             st.padding = [4, 8, 4, 8];
             if tag == "th" { st.font_bold = true; }
         }
-        "h1" => { st.font_size = 26; st.line_height = 32; st.line_height_mult = None; st.font_bold = true; }
-        "h2" => { st.font_size = 20; st.line_height = 26; st.line_height_mult = None; st.font_bold = true; }
-        "h3" => { st.font_size = 17; st.line_height = 23; st.line_height_mult = None; st.font_bold = true; }
+        "h1" => {
+            let fs = p.font_size.saturating_mul(2).max(1);
+            st.font_size = fs;
+            st.line_height = ((fs as f32 * 1.32).round() as u32).max(fs.saturating_add(4));
+            st.line_height_mult = None;
+            st.font_bold = true;
+        }
+        "h2" => {
+            let fs = ((p.font_size as f32 * 1.5).round() as u32).max(1);
+            st.font_size = fs;
+            st.line_height = ((fs as f32 * 1.32).round() as u32).max(fs.saturating_add(4));
+            st.line_height_mult = None;
+            st.font_bold = true;
+        }
+        "h3" => {
+            let fs = ((p.font_size as f32 * 1.17).round() as u32).max(1);
+            st.font_size = fs;
+            st.line_height = ((fs as f32 * 1.32).round() as u32).max(fs.saturating_add(4));
+            st.line_height_mult = None;
+            st.font_bold = true;
+        }
         "button" => {
             st.display = DisplayV2::InlineBlock;
             st.padding = [6, 12, 6, 12];
@@ -553,12 +591,19 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
             st.border_radius = 6;
         }
         "input" | "textarea" | "select" => {
+            if tag == "input"
+                && doc
+                    .get_attr(id, "type")
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"))
+            {
+                st.display = DisplayV2::None;
+                return st;
+            }
             st.display = DisplayV2::InlineBlock;
             st.padding = [6, 8, 6, 8];
-            st.width = Some(220);
-            st.height = Some(30);
             st.background = ColorRgba::WHITE;
             st.border_color = Some(ColorRgba { r: 148, g: 163, b: 184, a: 255 });
+            st.border_width = 1;
         }
         _ => {}
     }

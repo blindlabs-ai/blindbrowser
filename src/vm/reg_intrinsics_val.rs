@@ -6,10 +6,11 @@ use crate::html_dom::{Document, NodeKind};
 use crate::nanbox::{HostBuiltin, JsWord, SymId};
 use crate::reg_intrinsics::reg_storage::get_document_cookie_str;
 use crate::reg_intrinsics::reg_webapi::{
-    format_webapi_obj, get_class_singleton_prop, get_typed_array_index, is_singleton_class,
-    make_dom_token_list, make_named_node_map, make_or_get_css_style, make_or_get_current_script_stub,
-    make_or_get_dom_implementation, make_or_get_dom_string_map, make_or_get_font_face_set,
-    node_type_const, set_typed_array_index, webapi_u8a_ctor_prop, webapi_u8a_prop,
+    class_node_type_const, format_webapi_obj, get_class_singleton_prop, get_typed_array_index,
+    is_node_class, is_singleton_class, make_dom_token_list, make_named_node_map,
+    make_or_get_css_style, make_or_get_current_script_stub, make_or_get_dom_implementation,
+    make_or_get_dom_string_map, make_or_get_font_face_set, node_type_const,
+    populate_node_proto_consts, set_typed_array_index, webapi_u8a_ctor_prop, webapi_u8a_prop,
 };
 use crate::reg_intrinsics::set_non_obj_prop;
 use crate::reg_intrinsics_std::resolve_page_url;
@@ -28,6 +29,12 @@ impl RegVm {
         self.check_prop_read_guard(obj, &name)?;
         if name == "prototype" {
             if let Some(p) = self.resolve_proto_prop_mut(obj)? {
+                if let (Some(cid), Some(poid)) = (obj.as_class_id(), p.as_obj_id()) {
+                    if is_node_class(self, cid) {
+                        self.maybe_sync_node_proto_consts();
+                        populate_node_proto_consts(self, poid)?;
+                    }
+                }
                 return Ok(p);
             }
         }
@@ -89,9 +96,12 @@ impl RegVm {
                     return Ok(match name.as_str() {
                         "innerWidth" | "outerWidth" => JsWord::from_int(self.viewport_w as i32),
                         "innerHeight" | "outerHeight" => JsWord::from_int(self.viewport_h as i32),
-                        "devicePixelRatio" => JsWord::from_int(1),
-                        "scrollX" | "scrollY" | "pageXOffset" | "pageYOffset" | "screenX"
-                        | "screenY" | "screenLeft" | "screenTop" | "length" => JsWord::from_int(0),
+                        "devicePixelRatio" => JsWord::from_num(self.host_env.device_pixel_ratio),
+                        "scrollX" | "pageXOffset" => JsWord::from_num(self.host_env.scroll_x),
+                        "scrollY" | "pageYOffset" => JsWord::from_num(self.host_env.scroll_y),
+                        "screenX" | "screenY" | "screenLeft" | "screenTop" | "length" => {
+                            JsWord::from_int(0)
+                        }
                         "closed" => JsWord::FALSE,
                         "origin" => return Ok(self.get_location_prop("origin")),
                         "history" => return crate::reg_intrinsics::reg_webapi::make_or_get_history(self),
@@ -124,17 +134,23 @@ impl RegVm {
                     }
                 }
                 HostBuiltin::Navigator => match name.as_str() {
-                    "userAgent" => return Ok(self.alloc_str("BlindBrowser/2.0 (BlindOS)".to_string())),
-                    "language" => return Ok(self.alloc_str("en-US".to_string())),
-                    "platform" => return Ok(self.alloc_str("Linux x86_64".to_string())),
-                    "vendor" => return Ok(self.alloc_str("BlindLabs".to_string())),
-                    "hardwareConcurrency" => return Ok(JsWord::from_int(4)),
+                    "userAgent" => return Ok(self.alloc_str(self.host_env.user_agent())),
+                    "language" => return Ok(self.alloc_str(self.host_env.language.clone())),
+                    "platform" => return Ok(self.alloc_str(self.host_env.platform())),
+                    "vendor" => return Ok(self.alloc_str(String::new())),
+                    "hardwareConcurrency" => {
+                        return Ok(JsWord::from_int(self.host_env.hardware_concurrency as i32));
+                    }
                     "maxTouchPoints" => return Ok(JsWord::from_int(0)),
                     "onLine" | "cookieEnabled" => return Ok(JsWord::TRUE),
                     "languages" => {
-                        let a = self.alloc_str("en-US".to_string());
-                        let b = self.alloc_str("en".to_string());
-                        return self.alloc_arr(vec![a, b]);
+                        let langs: Vec<JsWord> = self
+                            .host_env
+                            .languages()
+                            .into_iter()
+                            .map(|l| self.alloc_str(l))
+                            .collect();
+                        return self.alloc_arr(langs);
                     }
                     _ => {}
                 },
@@ -158,8 +174,70 @@ impl RegVm {
                             let (_, host, _, _, _) = parse_location_parts(self.page_url.trim());
                             return Ok(self.alloc_str(host));
                         }
-                        "scripts" | "styleSheets" | "anchors" | "links" | "embeds"
-                        | "plugins" => return self.alloc_arr(Vec::new()),
+                        "scripts" => {
+                            let els = doc.map_or_else(Vec::new, |d| {
+                                d.query_selector_all("script")
+                                    .into_iter()
+                                    .map(|id| JsWord::from_elem_id(id as u32))
+                                    .collect()
+                            });
+                            return self.alloc_arr(els);
+                        }
+                        "styleSheets" => {
+                            let mut sheets = Vec::new();
+                            if let Some(d) = doc {
+                                for css in &d.styles {
+                                    if !css.trim().is_empty() {
+                                        sheets.push(alloc_css_sheet(self, JsWord::NULL)?);
+                                    }
+                                }
+                                for id in d.query_selector_all("style, link") {
+                                    let is_sheet = d.element(id).is_some_and(|e| {
+                                        e.tag == "style"
+                                            || (e.tag == "link"
+                                                && d.get_attr(id, "rel").is_some_and(|r| {
+                                                    r.split_whitespace().any(|w| {
+                                                        w.eq_ignore_ascii_case("stylesheet")
+                                                    })
+                                                }))
+                                    });
+                                    if is_sheet {
+                                        let owner = JsWord::from_elem_id(id as u32);
+                                        sheets.push(alloc_css_sheet(self, owner)?);
+                                    }
+                                }
+                            }
+                            return self.alloc_arr(sheets);
+                        }
+                        "links" => {
+                            let els = doc.map_or_else(Vec::new, |d| {
+                                d.query_selector_all("a, area")
+                                    .into_iter()
+                                    .filter(|&id| d.has_attr(id, "href"))
+                                    .map(|id| JsWord::from_elem_id(id as u32))
+                                    .collect()
+                            });
+                            return self.alloc_arr(els);
+                        }
+                        "anchors" => {
+                            let els = doc.map_or_else(Vec::new, |d| {
+                                d.query_selector_all("a")
+                                    .into_iter()
+                                    .filter(|&id| d.has_attr(id, "name"))
+                                    .map(|id| JsWord::from_elem_id(id as u32))
+                                    .collect()
+                            });
+                            return self.alloc_arr(els);
+                        }
+                        "embeds" | "plugins" => {
+                            let els = doc.map_or_else(Vec::new, |d| {
+                                d.query_selector_all("embed")
+                                    .into_iter()
+                                    .map(|id| JsWord::from_elem_id(id as u32))
+                                    .collect()
+                            });
+                            return self.alloc_arr(els);
+                        }
                         "adoptedStyleSheets" => {
                             if let Some(w) = self
                                 .syms
@@ -171,7 +249,25 @@ impl RegVm {
                             }
                             return self.alloc_arr(Vec::new());
                         }
-                        "doctype" => return Ok(JsWord::NULL),
+                        "doctype" => {
+                            if doc.is_some_and(|d| d.query_selector("html").is_some()) {
+                                let dt = self.alloc_obj(None)?;
+                                let nm = self.alloc_str("html".to_string());
+                                let empty = self.alloc_str(String::new());
+                                self.set_obj_prop_name(dt, "name", nm)?;
+                                self.set_obj_prop_name(dt, "nodeName", nm)?;
+                                self.set_obj_prop_name(dt, "nodeType", JsWord::from_int(10))?;
+                                self.set_obj_prop_name(dt, "publicId", empty)?;
+                                self.set_obj_prop_name(dt, "systemId", empty)?;
+                                self.set_obj_prop_name(
+                                    dt,
+                                    "ownerDocument",
+                                    JsWord::from_host(HostBuiltin::Document),
+                                )?;
+                                return Ok(dt);
+                            }
+                            return Ok(JsWord::NULL);
+                        }
                         "compatMode" => return Ok(self.alloc_str("CSS1Compat".to_string())),
                         "characterSet" | "charset" | "inputEncoding" => {
                             return Ok(self.alloc_str("UTF-8".to_string()));
@@ -262,6 +358,9 @@ impl RegVm {
                 }
             }
             if let Some(val) = get_class_singleton_prop(self, cid, &name) {
+                return Ok(val);
+            }
+            if let Some(val) = class_node_type_const(self, cid, &name) {
                 return Ok(val);
             }
         }
@@ -404,7 +503,9 @@ impl RegVm {
                             Some(Ok(self.alloc_str(s.to_string())))
                         }
                     }
-                    "localName" => Some(Ok(self.alloc_str(d.element(id).map_or_else(String::new, |e| e.tag.to_ascii_lowercase())))),
+                    "localName" => Some(Ok(d.element(id).map_or(JsWord::UNDEFINED, |e| {
+                        self.alloc_str(e.tag.to_ascii_lowercase())
+                    }))),
                     "nodeType" => {
                         let t = if d.element(id).is_some() {
                             1
@@ -496,6 +597,8 @@ impl RegVm {
                 if let Some(res) = found {
                     return res;
                 }
+            } else if let Some(c) = node_type_const(&name) {
+                return Ok(c);
             }
         }
         if name != "prototype" {
@@ -1359,6 +1462,18 @@ fn parse_location_parts(url: &str) -> (String, String, String, String, String) {
         ),
     };
     (protocol, hostname, origin, pathname, search)
+}
+
+fn alloc_css_sheet(vm: &mut RegVm, owner: JsWord) -> Result<JsWord, JsTrap> {
+    let sheet = vm.alloc_obj(None)?;
+    let rules = vm.alloc_arr(Vec::new())?;
+    let ty = vm.alloc_str("text/css".to_string());
+    vm.set_obj_prop_name(sheet, "ownerNode", owner)?;
+    vm.set_obj_prop_name(sheet, "cssRules", rules)?;
+    vm.set_obj_prop_name(sheet, "rules", rules)?;
+    vm.set_obj_prop_name(sheet, "type", ty)?;
+    vm.set_obj_prop_name(sheet, "disabled", JsWord::FALSE)?;
+    Ok(sheet)
 }
 
 fn anchor_url_part(page_url: &str, raw: &str, prop: &str) -> String {

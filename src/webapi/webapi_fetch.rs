@@ -1,15 +1,27 @@
 //! Async `fetch()` promise queue, `Request`, `Response`, and browser egress resolution.
 
-use crate::constants::webapi::{KEY_ASYNC_FETCH_FLAG, KEY_FETCH_WAITERS, KEY_HDR_ENTRIES, KEY_KIND, KEY_PENDING_FETCH_Q, KEY_PENDING_FETCH_SEQ, KEY_RESP_U8A, KEY_RESP_USED, KEY_TA_ARR, KEY_XHR_RESP_HEADERS};
+use crate::constants::codec_util::{decode_base64_bounded, decode_percent_bounded};
+use crate::constants::webapi::{
+    KEY_ASYNC_FETCH_FLAG, KEY_FETCH_WAITERS, KEY_HDR_ENTRIES, KEY_KIND, KEY_PENDING_FETCH_Q,
+    KEY_PENDING_FETCH_SEQ, KEY_RESP_U8A, KEY_RESP_USED, KEY_TA_ARR, KEY_XHR_RESP_HEADERS,
+};
 use crate::reg_intrinsics_std::resolve_page_url;
 use super::webapi_crypto_text::obj_view_span;
 use super::webapi_events::{alloc_web_obj, get_obj_str_prop};
-use super::webapi_headers_usp::{push_header_entry, read_headers_init, read_kv_entries, write_kv_entries};
+use super::webapi_headers_usp::{
+    push_header_entry, read_headers_init, read_kv_entries, serialize_usp_obj, write_kv_entries,
+};
 use super::webapi_xhr::fire_xhr_handler;
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
+
+const KEY_REQ_URL: &str = "\x01req_url";
+const KEY_REQ_METHOD: &str = "\x01req_method";
+const KEY_REQ_HEADERS: &str = "\x01req_headers";
+const KEY_REQ_BODY: &str = "\x01req_body";
+const MAX_DATA_URL_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) fn is_async_fetch_mode(vm: &RegVm) -> bool {
     vm.syms
@@ -35,13 +47,22 @@ pub(super) fn word_to_body_bytes(vm: &RegVm, w: JsWord) -> Vec<u8> {
     }
     if let Some(oid) = w.as_obj_id() {
         if let Some((uid, lo, hi)) = obj_view_span(vm, oid) {
-            return vm.u8arrays.get(uid as usize).and_then(|v| v.get(lo..hi)).unwrap_or(&[]).to_vec();
+            return vm
+                .u8arrays
+                .get(uid as usize)
+                .and_then(|v| v.get(lo..hi))
+                .unwrap_or(&[])
+                .to_vec();
         }
         if let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_TA_ARR).and_then(|v| v.as_arr_id()) {
             if let Some(arr) = vm.arrays.get(aid as usize) {
                 return arr.iter().map(|&x| (vm.to_num(x) as i64 & 0xFF) as u8).collect();
             }
         }
+        if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() == Some("URLSearchParams") {
+            return serialize_usp_obj(vm, oid).into_bytes();
+        }
+        return Vec::new();
     }
     vm.format_word(w).into_bytes()
 }
@@ -111,43 +132,34 @@ pub(super) fn enqueue_fetch_request(
 }
 
 fn extract_request_fields(
-    vm: &mut RegVm,
-    input: JsWord,
+    vm: &RegVm,
     oid: u32,
-    mut doc: Option<&mut Document>,
-) -> Result<(Option<String>, String, Vec<(String, String)>, Vec<u8>), JsTrap> {
-    let url_w = vm.get_prop_by_name_val(input, "url", doc.as_deref_mut())?;
-    let url = if url_w.is_nullish() {
-        None
-    } else {
-        Some(vm.to_string_word(url_w, doc.as_deref_mut())?)
-    };
-    let meth_w = vm.get_prop_by_name_val(input, "method", doc.as_deref_mut())?;
-    let method = if meth_w.is_nullish() {
-        "GET".to_string()
-    } else {
-        vm.to_string_word(meth_w, doc.as_deref_mut())?.trim().to_ascii_uppercase()
-    };
-    let hdr_w = vm.get_prop_by_name_val(input, "headers", doc)?;
-    let headers = hdr_w
-        .as_obj_id()
-        .map_or_else(Vec::new, |ho| {
+) -> (Option<String>, String, Vec<(String, String)>, Vec<u8>) {
+    let url = get_obj_str_prop(vm, oid, KEY_REQ_URL);
+    let method = get_obj_str_prop(vm, oid, KEY_REQ_METHOD)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "GET".to_string());
+    let headers = vm
+        .get_obj_prop_by_name(oid, KEY_REQ_HEADERS)
+        .and_then(|w| w.as_obj_id().map(|ho| (w, ho)))
+        .map_or_else(Vec::new, |(hw, ho)| {
             let entries = read_kv_entries(vm, ho, KEY_HDR_ENTRIES);
-            if entries.is_empty() { read_headers_init(vm, hdr_w) } else { entries }
+            if entries.is_empty() { read_headers_init(vm, hw) } else { entries }
         });
     let body = vm
-        .get_obj_prop_by_name(oid, KEY_RESP_U8A)
+        .get_obj_prop_by_name(oid, KEY_REQ_BODY)
         .and_then(|w| w.as_u8a_id())
         .and_then(|uid| vm.u8arrays.get(uid as usize))
         .cloned()
         .unwrap_or_default();
-    Ok((url, method, headers, body))
+    (url, method, headers, body)
 }
 
 pub(crate) fn extract_fetch_request_url(
     vm: &mut RegVm,
     input: JsWord,
-    mut doc: Option<&mut Document>,
+    _doc: Option<&mut Document>,
 ) -> Result<Option<String>, JsTrap> {
     let Some(oid) = input.as_obj_id() else {
         return Ok(None);
@@ -155,11 +167,72 @@ pub(crate) fn extract_fetch_request_url(
     if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() != Some("Request") {
         return Ok(None);
     }
-    let url_w = vm.get_prop_by_name_val(input, "url", doc.as_deref_mut())?;
-    if url_w.is_nullish() {
+    Ok(get_obj_str_prop(vm, oid, KEY_REQ_URL))
+}
+
+pub(crate) fn try_eval_data_url_fetch(
+    vm: &mut RegVm,
+    raw_url: &str,
+) -> Result<Option<JsWord>, JsTrap> {
+    let trimmed = raw_url.trim();
+    if !trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
         return Ok(None);
     }
-    Ok(Some(vm.to_string_word(url_w, doc)?))
+    let rest = trimmed.get(5..).unwrap_or("");
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let Some((meta_raw, data_raw)) = without_frag.split_once(',') else {
+        let ew = vm.alloc_str("TypeError: malformed data URL".to_string());
+        return Ok(Some(vm.make_rejected_promise(ew)?));
+    };
+    let meta_trimmed = meta_raw.trim();
+    let mut parts: Vec<&str> = if meta_trimmed.is_empty() {
+        Vec::new()
+    } else {
+        meta_trimmed.split(';').map(str::trim).collect()
+    };
+    let is_base64 = parts
+        .last()
+        .is_some_and(|last| last.eq_ignore_ascii_case("base64"));
+    if is_base64 {
+        parts.pop();
+    }
+    let mime = if parts.is_empty() {
+        "text/plain;charset=US-ASCII".to_string()
+    } else if parts.first().copied() == Some("") {
+        let mut out = String::from("text/plain");
+        for p in parts.into_iter().skip(1) {
+            if !p.is_empty() {
+                out.push(';');
+                out.push_str(p);
+            }
+        }
+        out
+    } else {
+        let joined: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+        if joined.is_empty() { "text/plain;charset=US-ASCII".to_string() } else { joined.join(";") }
+    };
+    let pct_decoded = match decode_percent_bounded(data_raw, MAX_DATA_URL_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            let ew = vm.trap_err_word(&e);
+            return Ok(Some(vm.make_rejected_promise(ew)?));
+        }
+    };
+    let body = if is_base64 {
+        let s = String::from_utf8_lossy(&pct_decoded);
+        match decode_base64_bounded(&s, MAX_DATA_URL_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                let ew = vm.trap_err_word(&e);
+                return Ok(Some(vm.make_rejected_promise(ew)?));
+            }
+        }
+    } else {
+        pct_decoded
+    };
+    let headers = [("content-type".to_string(), mime)];
+    let resp = make_response_obj(vm, trimmed, 200, &headers, body)?;
+    Ok(Some(vm.make_resolved_promise(resp)?))
 }
 
 pub(crate) fn queue_async_fetch_promise(
@@ -167,11 +240,11 @@ pub(crate) fn queue_async_fetch_promise(
     url: &str,
     input: Option<JsWord>,
     init: Option<JsWord>,
-    mut doc: Option<&mut Document>,
+    _doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
-    let (mut method, mut headers, mut body) = match input.and_then(|w| w.as_obj_id().map(|oid| (w, oid))) {
-        Some((in_w, in_oid)) if get_obj_str_prop(vm, in_oid, KEY_KIND).as_deref() == Some("Request") => {
-            let (_, m, h, b) = extract_request_fields(vm, in_w, in_oid, doc.as_deref_mut())?;
+    let (mut method, mut headers, mut body) = match input.and_then(|w| w.as_obj_id()) {
+        Some(in_oid) if get_obj_str_prop(vm, in_oid, KEY_KIND).as_deref() == Some("Request") => {
+            let (_, m, h, b) = extract_request_fields(vm, in_oid);
             (m, h, b)
         }
         _ => ("GET".to_string(), Vec::new(), Vec::new()),
@@ -392,7 +465,7 @@ pub(super) fn init_request_obj(
     let init_oid = args.get(1).and_then(|w| w.as_obj_id());
     let (raw_url, base_method, base_headers, base_body) = if let Some(in_oid) = input.as_obj_id() {
         if get_obj_str_prop(vm, in_oid, KEY_KIND).as_deref() == Some("Request") {
-            let (u, m, h, b) = extract_request_fields(vm, input, in_oid, doc.as_deref_mut())?;
+            let (u, m, h, b) = extract_request_fields(vm, in_oid);
             let url_s = match u {
                 Some(s) => s,
                 None => vm.to_string_word(input, doc.as_deref_mut())?,
@@ -437,6 +510,10 @@ pub(super) fn init_request_obj(
     let u8w = alloc_u8a_word(vm, body)?;
     for (k, v) in [
         (KEY_KIND, kw),
+        (KEY_REQ_URL, uw),
+        (KEY_REQ_METHOD, mw),
+        (KEY_REQ_HEADERS, headers_w),
+        (KEY_REQ_BODY, u8w),
         ("url", uw),
         ("method", mw),
         ("headers", headers_w),
@@ -458,34 +535,33 @@ pub(super) fn call_request_method(
     _args: &[JsWord],
     _doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
-    let bytes = vm
-        .get_obj_prop_by_name(oid, KEY_RESP_U8A)
-        .and_then(|w| w.as_u8a_id())
-        .and_then(|uid| vm.u8arrays.get(uid as usize))
-        .cloned()
-        .unwrap_or_default();
+    let (_, _, _, bytes) = extract_request_fields(vm, oid);
     match name {
         "clone" => {
             let cloned = alloc_web_obj(vm, "Request", "Request")?;
-            let url = get_obj_str_prop(vm, oid, "url").unwrap_or_default();
-            let method = get_obj_str_prop(vm, oid, "method").unwrap_or_else(|| "GET".to_string());
-            let headers = vm
-                .get_obj_prop_by_name(oid, "headers")
-                .and_then(|w| w.as_obj_id())
-                .map_or_else(Vec::new, |h| read_kv_entries(vm, h, KEY_HDR_ENTRIES));
+            let (url_opt, method, headers, body_bytes) = extract_request_fields(vm, oid);
+            let url = url_opt.unwrap_or_default();
             let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
             if let Some(h_oid) = headers_w.as_obj_id() {
                 write_kv_entries(vm, headers_w, h_oid, KEY_HDR_ENTRIES, &headers, true)?;
             }
             let uw = vm.alloc_str(url);
             let mw = vm.alloc_str(method);
-            let u8w = alloc_u8a_word(vm, bytes)?;
-            vm.set_obj_prop_name(cloned, "url", uw)?;
-            vm.set_obj_prop_name(cloned, "method", mw)?;
-            vm.set_obj_prop_name(cloned, "headers", headers_w)?;
-            vm.set_obj_prop_name(cloned, "bodyUsed", JsWord::FALSE)?;
-            vm.set_obj_prop_name(cloned, KEY_RESP_U8A, u8w)?;
-            vm.set_obj_prop_name(cloned, KEY_RESP_USED, JsWord::FALSE)?;
+            let u8w = alloc_u8a_word(vm, body_bytes)?;
+            for (k, v) in [
+                (KEY_REQ_URL, uw),
+                (KEY_REQ_METHOD, mw),
+                (KEY_REQ_HEADERS, headers_w),
+                (KEY_REQ_BODY, u8w),
+                ("url", uw),
+                ("method", mw),
+                ("headers", headers_w),
+                ("bodyUsed", JsWord::FALSE),
+                (KEY_RESP_U8A, u8w),
+                (KEY_RESP_USED, JsWord::FALSE),
+            ] {
+                vm.set_obj_prop_name(cloned, k, v)?;
+            }
             Ok(cloned)
         }
         "text" | "json" | "arrayBuffer" | "bytes" | "blob" => consume_body_method(vm, recv, bytes, name),

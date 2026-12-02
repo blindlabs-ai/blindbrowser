@@ -123,7 +123,8 @@ pub(super) fn call_font_face_set_method(
             let arr = vm.alloc_arr(Vec::new())?;
             vm.make_resolved_promise(arr)
         }
-        "check" | "dispatchEvent" => Ok(JsWord::TRUE),
+        "check" => Ok(JsWord::FALSE),
+        "dispatchEvent" => Ok(JsWord::TRUE),
         "add" => Ok(recv),
         "delete" | "has" => Ok(JsWord::FALSE),
         "clear" | "forEach" | "addEventListener" | "removeEventListener" => Ok(JsWord::UNDEFINED),

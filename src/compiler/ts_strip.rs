@@ -217,7 +217,20 @@ fn strip_inner(
                 i = skip_type_expr(b, i, out, false);
                 continue;
             }
-            if matches!(word, "let" | "const" | "var") {
+            let next_after_kw = next_non_ws(b, i);
+            let starts_var_decl = matches!(word, "let" | "const" | "var")
+                && !matches!(prev_punct, b'.' | b'#')
+                && !matches!(
+                    prev_word.as_str(),
+                    "var" | "let" | "const" | "function" | "class" | "return"
+                        | "typeof" | "void" | "delete" | "new" | "throw" | "case"
+                        | "in" | "of" | "instanceof" | "yield"
+                )
+                && matches!(
+                    next_after_kw,
+                    Some(nxt) if is_id_start(nxt) || nxt >= 0x80 || matches!(nxt, b'{' | b'[')
+                );
+            if starts_var_decl {
                 in_var_decl = true;
                 var_brace_depth = brace_depth;
             } else if matches!(word, "in" | "of") && brace_depth == var_brace_depth {
@@ -285,6 +298,7 @@ fn strip_inner(
                 && !matches!(
                     prev_word.as_str(),
                     "case" | "default" | "return" | "throw" | "yield" | "await"
+                        | "let" | "const" | "var"
                 );
             if is_ret_type {
                 i = skip_type_expr(b, i.saturating_add(1), out, true);
@@ -365,6 +379,8 @@ mod tests {
             "(N=>{\"use strict\";var a=N?.x??0;return a?N.b:N.c;})",
             ";/*FB_PKG_DELIM*/__d(\"Foo\",[],(function(a,b,c,d,e,f){\"use strict\";e.exports=1;}),null);",
             "!function(e){var t=e&&e.__esModule?()=>e.default:()=>e;return t;}(this);",
+            "var d,e;a.ga(\"slrre\",{rej:b,let:(e=this.Ub)==null?void 0:e.endTimeMs});",
+            "const o={const:(a)==null,var:(b)==null,let:(c=1)==null};",
         ];
         for js in pure_js {
             let out = strip_typescript(js).expect("strip pure js");

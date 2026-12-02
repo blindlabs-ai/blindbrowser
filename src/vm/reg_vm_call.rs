@@ -879,9 +879,14 @@ impl RegVm {
             .filter(|&w| w != JsWord::UNDEFINED)
             .map(|w| self.format_word(w))
             .unwrap_or_default();
+        let stack = if msg.is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind}: {msg}")
+        };
         let name_w = self.alloc_str(kind.to_string());
         let msg_w = self.alloc_str(msg);
-        let stack_w = self.alloc_str(String::new());
+        let stack_w = self.alloc_str(stack);
         self.set_obj_prop_name(obj, "name", name_w)?;
         self.set_obj_prop_name(obj, "message", msg_w)?;
         self.set_obj_prop_name(obj, "stack", stack_w)?;

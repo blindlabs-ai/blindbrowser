@@ -25,9 +25,36 @@ pub fn normalize_omnibox_url(input: &str) -> String {
     }
     if !raw.contains(' ') && raw.contains('.') {
         format!("https://{raw}")
+    } else if let Ok(tpl) = std::env::var("BLINDBROWSER_SEARCH_URL_TEMPLATE") {
+        let tpl = tpl.trim();
+        if tpl.is_empty() {
+            "about:blank".to_string()
+        } else {
+            let encoded = encode_search_query(raw);
+            if tpl.contains("{query}") {
+                tpl.replace("{query}", &encoded)
+            } else {
+                format!("{tpl}{encoded}")
+            }
+        }
     } else {
-        format!("https://search.blindos.local/?q={}", raw.replace(' ', "+"))
+        "about:blank".to_string()
     }
+}
+
+fn encode_search_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b == b' ' {
+            out.push('+');
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 pub fn extract_origin(url: &str) -> String {

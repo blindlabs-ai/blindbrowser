@@ -102,8 +102,15 @@ fn media_source_source_buffer_signed_timestamp_offset_and_object_url_counterfact
             r#"
 const okMime = MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"');
 const badMime = MediaSource.isTypeSupported('video/invalid');
+const webmMime = MediaSource.isTypeSupported('video/webm');
 const ms = new MediaSource();
+const beforeAttach = ms.readyState;
 const blobUrl = URL.createObjectURL(ms);
+const video = document.createElement("video");
+video.src = blobUrl;
+const afterAttach = ms.readyState;
+let webmErr = "";
+try { ms.addSourceBuffer('video/webm'); } catch (e) { webmErr = e.name; }
 const sb = ms.addSourceBuffer('video/mp4');
 sb.timestampOffset = -0.25;
 let updateEndFired = false;
@@ -112,11 +119,14 @@ const ab = new ArrayBuffer(8);
 const sliced = ab.slice(2, 6);
 sb.appendBuffer(ab);
 URL.revokeObjectURL(blobUrl);
-okMime + "|" + badMime + "|" + blobUrl.startsWith("blob:") + "|" + sliced.byteLength + "|" + updateEndFired
+okMime + "|" + badMime + "|" + webmMime + "|" + beforeAttach + "|" + afterAttach
+  + "|" + webmErr + "|" + blobUrl.startsWith("blob:") + "|" + sliced.byteLength
+  + "|" + updateEndFired
 "#,
         )
         .expect("MSE script");
-    assert_eq!(out, JsVal::Str("true|false|true|4|true".to_string()));
+    let expected_mse = "true|false|false|closed|open|NotSupportedError|true|4|true".to_string();
+    assert_eq!(out, JsVal::Str(expected_mse));
     let chunks_neg = tab_neg.take_media_append_chunks();
     assert_eq!(chunks_neg.len(), 1);
     assert_eq!(chunks_neg[0].mime, "video/mp4");
@@ -133,7 +143,9 @@ okMime + "|" + badMime + "|" + blobUrl.startsWith("blob:") + "|" + sliced.byteLe
         .eval_zerojs(
             r#"
 const ms = new MediaSource();
-const sb = ms.addSourceBuffer('video/webm');
+const v = document.createElement("video");
+v.src = URL.createObjectURL(ms);
+const sb = ms.addSourceBuffer('video/mp4');
 sb.timestampOffset = 0.25;
 sb.appendBuffer(new ArrayBuffer(4));
 ms.endOfStream();
@@ -814,13 +826,9 @@ const te = new TextEncoder();
 const td = new TextDecoder();
 const encoded = te.encode("abc");
 
-const ws = new WritableStream();
-const writer = ws.getWriter();
-const wasLocked = ws.locked;
-writer.releaseLock();
-
-const oc = new OffscreenCanvas(320, 240);
-const ff = new FontFace("Inter", "url(inter.woff2)");
+const wsAbsent = typeof WritableStream === "undefined";
+const ocAbsent = typeof OffscreenCanvas === "undefined";
+const ffAbsent = typeof FontFace === "undefined";
 
 [
   pe instanceof PointerEvent && pe instanceof MouseEvent && pe instanceof UIEvent && pe instanceof Event,
@@ -834,8 +842,8 @@ const ff = new FontFace("Inter", "url(inter.woff2)");
   exc.name === "SyntaxError" && exc.code === 12,
   frLoaded === "hello" && fr.readyState === 2,
   td.decode(encoded) === "abc",
-  wasLocked === true && ws.locked === false,
-  oc instanceof EventTarget && oc.width === 320 && ff.family === "Inter" && ff.status === "loaded",
+  wsAbsent,
+  ocAbsent && ffAbsent,
   CSS.supports("display", "grid") && !CSS.supports("") && CSS.escape("1a:b") === "\\31 a\\:b",
   Intl.getCanonicalLocales("en-us").join(",") === "en-US" && new Intl.NumberFormat("en-us").format(42) === "42"
 ].join("|")
@@ -880,15 +888,18 @@ fn intl_supported_locales_of_counterfactual() {
 const ctors = [
   Intl.DateTimeFormat,
   Intl.NumberFormat,
-  Intl.PluralRules,
-  Intl.Collator,
-  Intl.DisplayNames,
   Intl.ListFormat,
-  Intl.RelativeTimeFormat,
 ];
+const unimplAbsent = [
+  Intl.Collator,
+  Intl.PluralRules,
+  Intl.DisplayNames,
+  Intl.RelativeTimeFormat,
+  Intl.Segmenter,
+].every((v) => typeof v === "undefined");
 const fnRef = Intl.DateTimeFormat.supportedLocalesOf;
 ctors.map((C) => C.supportedLocalesOf(["en-us", "fr-fr"]).join(",")).join("|")
-  + "#" + fnRef("de-de").join(",")
+  + "#" + fnRef("de-de").join(",") + "#" + unimplAbsent
 "##,
             Some(&mut doc),
         )
@@ -899,7 +910,7 @@ ctors.map((C) => C.supportedLocalesOf(["en-us", "fr-fr"]).join(",")).join("|")
 [
   Intl.DateTimeFormat.supportedLocalesOf([]).length,
   Intl.NumberFormat.supportedLocalesOf(undefined).length,
-  Intl.PluralRules.supportedLocalesOf({}).length,
+  Intl.ListFormat.supportedLocalesOf({}).length,
 ].join(",")
 "#,
             Some(&mut doc),
@@ -909,7 +920,7 @@ ctors.map((C) => C.supportedLocalesOf(["en-us", "fr-fr"]).join(",")).join("|")
     let empty_val = vm.word_to_jsval(empty);
     assert_eq!(
         non_empty_val,
-        JsVal::Str("en-US,fr-FR|en-US,fr-FR|en-US,fr-FR|en-US,fr-FR|en-US,fr-FR|en-US,fr-FR|en-US,fr-FR#de-DE".to_string())
+        JsVal::Str("en-US,fr-FR|en-US,fr-FR|en-US,fr-FR#de-DE#true".to_string())
     );
     assert_eq!(empty_val, JsVal::Str("0,0,0".to_string()));
     assert_ne!(non_empty_val, empty_val);

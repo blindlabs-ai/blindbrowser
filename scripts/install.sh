@@ -6,7 +6,7 @@
 set -euo pipefail
 
 REPO="${BLINDBROWSER_REPO:-blindlabs-ai/blindbrowser}"
-VERSION="${BLINDBROWSER_VERSION:-v0.0.2.4}"
+VERSION="${BLINDBROWSER_VERSION:-v0.0.2.5}"
 TAR_VER="${BLINDBROWSER_TAR_VER:-}"
 PREFIX="${BLINDBROWSER_PREFIX:-$HOME/.local/bin}"
 INSTALL_DESKTOP=1
@@ -20,7 +20,7 @@ Install or uninstall BlindBrowser static Linux binaries and desktop launcher.
 
 Options:
   --prefix <dir>     Install binaries into <dir> (default: $HOME/.local/bin)
-  --version <ver>    Release tag to download (default: v0.0.2.4)
+  --version <ver>    Release tag to download (default: v0.0.2.5)
   --no-desktop       Skip installing the .desktop entry and SVG icon (CI/headless)
   --uninstall        Remove installed binaries, .desktop entry, and SVG icon
   -h, --help         Show this help message and exit

@@ -10,6 +10,7 @@ case "$ARCH" in
 esac
 UPPER_TARGET="$(printf '%s' "$TARGET" | tr 'a-z-' 'A-Z_')"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
+VERSION="${BLINDBROWSER_VERSION:-v0.0.2.5}"
 DIST_DIR="$ROOT/dist"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -123,8 +124,8 @@ PY
 fi
 
 mkdir -p "$DIST_DIR"
-TAR_OUT="$DIST_DIR/blindbrowser-v0.0.2.4-${ARCH}.tar.zst"
+TAR_OUT="$DIST_DIR/blindbrowser-${VERSION}-${ARCH}.tar.zst"
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
   -C "$STAGE" -cf - zerorun cosmic_bridge blindbrowser bb_media_kernels_zcc | zstd -19 -T0 -q -f -o "$TAR_OUT"
-(cd "$DIST_DIR" && sha256sum blindbrowser-v0.0.2.4-*.tar.zst) > "$DIST_DIR/SHA256SUMS.txt"
+(cd "$DIST_DIR" && sha256sum "blindbrowser-${VERSION}"-*.tar.zst) > "$DIST_DIR/SHA256SUMS.txt"
 echo "OK: $TAR_OUT (zcc=${ZCC_SZ}B in ${DT_MS}ms, blindbrowser=${BB_SZ}B)"

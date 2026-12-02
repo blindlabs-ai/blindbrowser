@@ -287,6 +287,25 @@ pub(crate) fn place_grid_items(ctx: &Ctx<'_>, st: &StyleV2, kids: &[NodeId]) -> 
     GridPlacement { cols, rows, items }
 }
 
+const GRID_INF_LIMIT: u32 = u32::MAX / 2;
+
+fn can_maximize_grid_track(
+    tracks: &[GridTrack],
+    limit: &[u32],
+    flex: &[u32],
+    has_fr: bool,
+    i: usize,
+) -> bool {
+    if flex.get(i).copied().unwrap_or(0) != 0 {
+        return false;
+    }
+    if has_fr && matches!(tracks.get(i), Some(GridTrack::Auto)) {
+        return false;
+    }
+    let lim = limit.get(i).copied().unwrap_or(0);
+    !has_fr || lim < GRID_INF_LIMIT
+}
+
 fn finalize_grid_tracks_into(
     tracks: &[GridTrack],
     base: &mut Vec<u32>,
@@ -297,13 +316,15 @@ fn finalize_grid_tracks_into(
     let cols = tracks.len();
     let used_init: u32 = base.iter().copied().sum();
     let mut free = usable.saturating_sub(used_init);
-    for _ in 0..cols {
+    let has_fr = flex.iter().any(|&f| f > 0);
+    let max_iters = cols.saturating_mul(2).max(1);
+    for _ in 0..max_iters {
         if free == 0 {
             break;
         }
         let grow_cnt = (0..cols)
             .filter(|&i| {
-                flex.get(i).copied().unwrap_or(0) == 0
+                can_maximize_grid_track(tracks, limit, flex, has_fr, i)
                     && base.get(i).copied().unwrap_or(0) < limit.get(i).copied().unwrap_or(0)
             })
             .count() as u32;
@@ -316,7 +337,7 @@ fn finalize_grid_tracks_into(
             if free == 0 {
                 break;
             }
-            if flex.get(i).copied().unwrap_or(0) == 0 {
+            if can_maximize_grid_track(tracks, limit, flex, has_fr, i) {
                 let cur = base.get(i).copied().unwrap_or(0);
                 let lim = limit.get(i).copied().unwrap_or(0);
                 if cur < lim {
@@ -403,7 +424,6 @@ fn finalize_grid_tracks_into(
 }
 
 fn init_track_arrays(tracks: &[GridTrack], usable: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-    const INF_LIMIT: u32 = u32::MAX / 2;
     let mut base = vec![0u32; tracks.len()];
     let mut limit = vec![0u32; tracks.len()];
     let mut flex = vec![0u32; tracks.len()];
@@ -419,7 +439,7 @@ fn init_track_arrays(tracks: &[GridTrack], usable: u32) -> (Vec<u32>, Vec<u32>, 
                 limit[idx] = px;
             }
             GridTrack::Fr(f) => {
-                limit[idx] = INF_LIMIT;
+                limit[idx] = GRID_INF_LIMIT;
                 flex[idx] = f.max(1);
             }
             GridTrack::MinMaxPx(mn, mx) => {
@@ -428,7 +448,7 @@ fn init_track_arrays(tracks: &[GridTrack], usable: u32) -> (Vec<u32>, Vec<u32>, 
             }
             GridTrack::MinMaxFr(mn, f) => {
                 base[idx] = mn;
-                limit[idx] = INF_LIMIT;
+                limit[idx] = GRID_INF_LIMIT;
                 flex[idx] = f.max(1);
             }
             GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent => {}
@@ -458,18 +478,32 @@ pub(crate) fn resolve_grid_tracks_intrinsic_into(
     let usable = avail_w.saturating_sub(gaps);
     let (mut base, mut limit, flex) = init_track_arrays(&eff_tracks, usable);
 
-    let needs_intrinsic = eff_tracks
-        .iter()
-        .any(|t| matches!(t, GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent));
+    let mut has_inf_px = false;
+    let mut inf_px_cols = vec![false; cols];
+    for (c, tr) in eff_tracks.iter().enumerate() {
+        if let GridTrack::MinMaxPx(mn, mx) = *tr {
+            if mx >= GRID_INF_LIMIT {
+                has_inf_px = true;
+                inf_px_cols[c] = true;
+                limit[c] = mn;
+            }
+        }
+    }
+
+    let needs_intrinsic = has_inf_px
+        || eff_tracks
+            .iter()
+            .any(|t| matches!(t, GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent));
     if needs_intrinsic {
         let next_d = depth.saturating_add(1);
         for item in &placement.items {
             let end_c = item.col.saturating_add(item.col_span).min(cols);
             let touches_intrinsic = (item.col..end_c).any(|c| {
-                matches!(
-                    eff_tracks.get(c),
-                    Some(GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent)
-                )
+                inf_px_cols.get(c).copied().unwrap_or(false)
+                    || matches!(
+                        eff_tracks.get(c),
+                        Some(GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent)
+                    )
             });
             if !touches_intrinsic {
                 continue;
@@ -478,6 +512,16 @@ pub(crate) fn resolve_grid_tracks_intrinsic_into(
             let hm = cst.margin[1].saturating_add(cst.margin[3]);
             if item.col_span == 1 {
                 let c = item.col;
+                if inf_px_cols.get(c).copied().unwrap_or(false) {
+                    let mx = measure_v2_ex(ctx, item.cid, usable, next_d, true)
+                        .0
+                        .saturating_add(hm)
+                        .max(base.get(c).copied().unwrap_or(0));
+                    if let Some(l) = limit.get_mut(c) {
+                        *l = (*l).max(mx);
+                    }
+                    continue;
+                }
                 match eff_tracks.get(c) {
                     Some(GridTrack::MinContent) => {
                         let mw = measure_min_content_w_ro(ctx, item.cid, next_d).saturating_add(hm);
@@ -645,7 +689,7 @@ struct CachedScopeRules {
 
 struct StyleWalk<'a> {
     doc: &'a Document,
-    env: &'a MediaEnv,
+    env: MediaEnv,
     out: &'a mut [StyleV2],
     slot_parents: BTreeMap<NodeId, (StyleV2, (u32, Option<u32>), Option<u32>)>,
     cand_scratch: Vec<usize>,
@@ -658,14 +702,14 @@ impl StyleWalk<'_> {
         if !self.scoped_owners.contains(&scope_id) {
             return None;
         }
-        let css = collect_scoped_css_for_env(self.doc, scope_id, self.env);
+        let css = collect_scoped_css_for_env(self.doc, scope_id, &self.env);
         if css.trim().is_empty() {
             return None;
         }
         if let Some(cached) = self.scope_cache.get(&css) {
             return Some(Arc::clone(cached));
         }
-        let sr_rules = parse_stylesheet_v2(&css, self.env);
+        let sr_rules = parse_stylesheet_v2(&css, &self.env);
         if sr_rules.is_empty() {
             return None;
         }
@@ -707,12 +751,66 @@ fn inherit_non_element(parent_st: &StyleV2) -> StyleV2 {
 }
 
 fn next_inner_size(st: &StyleV2, sz: (u32, Option<u32>)) -> (u32, Option<u32>) {
+    if st.display == DisplayV2::Contents {
+        return sz;
+    }
     let mut eff_w = st.width.unwrap_or(sz.0);
     if let Some(mx) = st.max_width { eff_w = eff_w.min(mx); }
     (
         eff_w.saturating_sub(st.padding[1]).saturating_sub(st.padding[3]),
         st.height.map(|h| h.saturating_sub(st.padding[0]).saturating_sub(st.padding[2])),
     )
+}
+
+fn next_cb_size(
+    is_elem: bool,
+    st: &StyleV2,
+    sz: (u32, Option<u32>),
+    pos_cb_h: Option<u32>,
+) -> ((u32, Option<u32>), Option<u32>) {
+    if !is_elem {
+        return (sz, pos_cb_h);
+    }
+    let ns = next_inner_size(st, sz);
+    let ncb = if st.display != DisplayV2::Contents
+        && (st.position != PositionV2::Static || st.has_transform)
+    {
+        ns.1
+    } else {
+        pos_cb_h
+    };
+    (ns, ncb)
+}
+
+fn push_flattened_children(
+    doc: &Document,
+    styles: &[StyleV2],
+    id: NodeId,
+    depth: usize,
+    out: &mut Vec<NodeId>,
+) {
+    if depth > 32 {
+        return;
+    }
+    for cid in composed_children(doc, id) {
+        let is_contents = doc.element(cid).is_some()
+            && styles.get(cid).is_some_and(|s| s.display == DisplayV2::Contents);
+        if is_contents {
+            push_flattened_children(doc, styles, cid, depth.saturating_add(1), out);
+        } else {
+            out.push(cid);
+        }
+    }
+}
+
+pub(crate) fn collect_flattened_children(
+    doc: &Document,
+    styles: &[StyleV2],
+    id: NodeId,
+) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    push_flattened_children(doc, styles, id, 0, &mut out);
+    out
 }
 
 pub(crate) fn parse_doc_rules_and_index(
@@ -752,7 +850,7 @@ pub fn compute_box_styles_with_rules(
     let scoped_owners = collect_scoped_style_owners(doc);
     let mut walk = StyleWalk {
         doc,
-        env,
+        env: env.clone(),
         out: &mut styles,
         slot_parents: BTreeMap::new(),
         cand_scratch: Vec::new(),
@@ -801,18 +899,13 @@ fn fill_styles(
         };
         let st = if is_elem {
             compute_style_v2_full_indexed(
-                w.doc, id, parent_st, sr_rules, &[], slotted, sz, pos_cb_h, w.env, Some(id), sr_index, &mut w.cand_scratch,
+                w.doc, id, parent_st, sr_rules, &[], slotted, sz, pos_cb_h, &w.env, Some(id),
+                sr_index, &mut w.cand_scratch,
             )
         } else {
             compute_non_elem(parent_st)
         };
-        let (next_sz, next_pos_cb_h) = if is_elem {
-            let ns = next_inner_size(&st, sz);
-            let ncb = if st.position != PositionV2::Static || st.has_transform { ns.1 } else { pos_cb_h };
-            (ns, ncb)
-        } else {
-            (sz, pos_cb_h)
-        };
+        let (next_sz, next_pos_cb_h) = next_cb_size(is_elem, &st, sz, pos_cb_h);
         if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
         if let Some(node) = w.doc.node(id) {
             for &cid in &node.children {
@@ -837,19 +930,19 @@ fn fill_styles(
         };
         let st = if is_elem {
             compute_style_v2_full_indexed(
-                w.doc, id, parent_st, rules, host_rules, slotted, sz, pos_cb_h, w.env, scope_root, index, &mut w.cand_scratch,
+                w.doc, id, parent_st, rules, host_rules, slotted, sz, pos_cb_h, &w.env,
+                scope_root, index, &mut w.cand_scratch,
             )
         } else {
             compute_non_elem(parent_st)
         };
-        let (next_sz, next_pos_cb_h) = if is_elem {
-            let ns = next_inner_size(&st, sz);
-            let ncb = if st.position != PositionV2::Static || st.has_transform { ns.1 } else { pos_cb_h };
-            (ns, ncb)
-        } else {
-            (sz, pos_cb_h)
-        };
+        let (next_sz, next_pos_cb_h) = next_cb_size(is_elem, &st, sz, pos_cb_h);
         if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
+        let is_html = w.doc.element(id).is_some_and(|e| e.tag == "html");
+        let prev_root_px = w.env.root_font_px;
+        if is_html {
+            w.env.root_font_px = st.font_size.max(1);
+        }
         let sr_st = inherit_non_element(&st);
         if let Some(slot) = w.out.get_mut(sr_id) { *slot = sr_st.clone(); }
         if let Some(sr_node) = w.doc.node(sr_id) {
@@ -880,10 +973,13 @@ fn fill_styles(
                 fill_styles(w, cid, p_ref, rules, index, scope_root, c_slotted, (c_sz, c_pcb_h, nd));
             }
         }
+        if is_html {
+            w.env.root_font_px = prev_root_px;
+        }
         return;
     }
     let scoped = if w.scoped_owners.contains(&id) {
-        collect_scoped_rules(w.doc, id, w.env)
+        collect_scoped_rules(w.doc, id, &w.env)
     } else {
         Vec::new()
     };
@@ -898,26 +994,29 @@ fn fill_styles(
     };
     let st = if is_elem {
         compute_style_v2_full_indexed(
-            w.doc, id, parent_st, active_rules, &[], slotted, sz, pos_cb_h, w.env, scope_root, active_index, &mut w.cand_scratch,
+            w.doc, id, parent_st, active_rules, &[], slotted, sz, pos_cb_h, &w.env,
+            scope_root, active_index, &mut w.cand_scratch,
         )
     } else {
         compute_non_elem(parent_st)
     };
-    let (next_sz, next_pos_cb_h) = if is_elem {
-        let ns = next_inner_size(&st, sz);
-        let ncb = if st.position != PositionV2::Static || st.has_transform { ns.1 } else { pos_cb_h };
-        (ns, ncb)
-    } else {
-        (sz, pos_cb_h)
-    };
+    let (next_sz, next_pos_cb_h) = next_cb_size(is_elem, &st, sz, pos_cb_h);
     if w.doc.element(id).is_some_and(|e| e.tag == "slot") {
         w.slot_parents.insert(id, (st.clone(), next_sz, next_pos_cb_h));
     }
     if let Some(slot) = w.out.get_mut(id) { *slot = st.clone(); }
+    let is_html = w.doc.element(id).is_some_and(|e| e.tag == "html");
+    let prev_root_px = w.env.root_font_px;
+    if is_html {
+        w.env.root_font_px = st.font_size.max(1);
+    }
     if let Some(node) = w.doc.node(id) {
         for &cid in &node.children {
             fill_styles(w, cid, &st, active_rules, active_index, scope_root, None, (next_sz, next_pos_cb_h, nd));
         }
+    }
+    if is_html {
+        w.env.root_font_px = prev_root_px;
     }
 }
 
@@ -1073,8 +1172,45 @@ fn measure_leaf_or_frame(
         NodeKind::Element(el) => el,
     };
     if st.display == DisplayV2::None { return Ok((0, 0)); }
+    let collect_flow_kids = || -> Vec<NodeId> {
+        collect_flattened_children(ctx.doc, &ctx.styles, id)
+            .into_iter()
+            .filter(|&cid| {
+                let cst = ctx.style(cid);
+                cst.display != DisplayV2::None
+                    && !matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed)
+            })
+            .collect()
+    };
+    if st.display == DisplayV2::Contents {
+        let mode = MeasureMode::BlockCol {
+            is_col_flex: false,
+            kid_shrink: shrink,
+            vis: 0,
+            row_gap: 0,
+            ix: 0,
+            lh: 0,
+            pending_space: false,
+        };
+        let kids = collect_flow_kids();
+        return Err(MeasureFrame {
+            id, aw, d, bw: aw, hp: 0, vp: 0, iw: aw, kids, kid_idx: 0, cw: 0, ch: 0, mode,
+        });
+    }
+    let pct_px = |px_opt: Option<u32>, pct_opt: Option<f32>| -> Option<u32> {
+        match pct_opt {
+            Some(p) => Some(((f64::from(aw) * f64::from(p)) / 100.0).round().max(0.0) as u32),
+            None => px_opt,
+        }
+    };
+    let eff_w = pct_px(st.width, st.width_pct);
+    let eff_max_w = pct_px(st.max_width, st.max_width_pct);
+    let eff_min_w = pct_px(st.min_width, st.min_width_pct);
     if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
-        return Ok((st.width.unwrap_or(220).min(aw), st.height.unwrap_or(30)));
+        let mut w = eff_w.unwrap_or(220).min(aw);
+        if let Some(mx) = eff_max_w { w = w.min(mx); }
+        if let Some(mn) = eff_min_w { w = w.max(mn).min(aw); }
+        return Ok((w, st.height.unwrap_or(30)));
     }
     if el.tag == "img" {
         return Ok(measure_img(ctx, id, st, aw));
@@ -1083,11 +1219,12 @@ fn measure_leaf_or_frame(
         return Ok(measure_svg_or_canvas(ctx, id, &el.tag, st, aw));
     }
     let (hp, vp) = (st.padding[1].saturating_add(st.padding[3]), st.padding[0].saturating_add(st.padding[2]));
-    let mut bw = st.width.unwrap_or_else(|| aw.saturating_sub(st.margin[1]).saturating_sub(st.margin[3]));
-    if let Some(mx) = st.max_width { bw = bw.min(mx); }
-    if let Some(mn) = st.min_width { bw = bw.max(mn).min(aw); }
+    let mut bw = eff_w
+        .unwrap_or_else(|| aw.saturating_sub(st.margin[1]).saturating_sub(st.margin[3]));
+    if let Some(mx) = eff_max_w { bw = bw.min(mx); }
+    if let Some(mn) = eff_min_w { bw = bw.max(mn).min(aw); }
     let iw = bw.saturating_sub(hp);
-    let self_shrink = st.width.is_none()
+    let self_shrink = eff_w.is_none()
         && (shrink
             || st.fit_content
             || matches!(
@@ -1098,10 +1235,7 @@ fn measure_leaf_or_frame(
     let kids: Vec<NodeId> = if st.display == DisplayV2::Table {
         Vec::new()
     } else {
-        composed_children(ctx.doc, id).into_iter().filter(|&cid| {
-            let cst = ctx.style(cid);
-            cst.display != DisplayV2::None && !matches!(cst.position, PositionV2::Absolute | PositionV2::Fixed)
-        }).collect()
+        collect_flow_kids()
     };
     let (mode, kids) = if st.display == DisplayV2::Grid {
         let placement = place_grid_items(ctx, st, &kids);
@@ -1364,7 +1498,15 @@ fn next_child_call(ctx: &Ctx<'_>, frame: &mut MeasureFrame) -> Option<(NodeId, u
 
 fn finish_container_frame(ctx: &Ctx<'_>, frame: MeasureFrame, shrink: bool) -> (u32, u32) {
     let st = ctx.style(frame.id);
-    let mut fw = if let Some(ew) = st.width { ew.min(frame.bw) }
+    if st.display == DisplayV2::Contents {
+        let fw = if shrink { frame.cw.min(frame.bw) } else { frame.bw };
+        return (fw, frame.ch);
+    }
+    let eff_w = if st.width_pct.is_some() { Some(frame.bw) } else { st.width };
+    let eff_min_w = st.min_width_pct.map_or(st.min_width, |p| {
+        Some(((f64::from(frame.aw) * f64::from(p)) / 100.0).round().max(0.0) as u32)
+    });
+    let mut fw = if let Some(ew) = eff_w { ew.min(frame.bw) }
         else if shrink
             || st.fit_content
             || matches!(
@@ -1375,7 +1517,7 @@ fn finish_container_frame(ctx: &Ctx<'_>, frame: MeasureFrame, shrink: bool) -> (
         {
             frame.cw.saturating_add(frame.hp).min(frame.bw)
         } else { frame.bw };
-    if let Some(mn) = st.min_width { fw = fw.max(mn).min(frame.bw); }
+    if let Some(mn) = eff_min_w { fw = fw.max(mn).min(frame.bw); }
     let ch_vp = frame.ch.saturating_add(frame.vp);
     let fh = st.height.unwrap_or(ch_vp).max(st.min_height.unwrap_or(0));
     apply_aspect_ratio(st, fw, fh, ch_vp, frame.aw, frame.bw)
@@ -1415,6 +1557,55 @@ pub(crate) fn measure_min_content_w_ro(ctx: &Ctx<'_>, id: NodeId, depth: usize) 
     measure_min_content_w_impl(ctx.doc, &ctx.styles, ctx.env, &ctx.min_content_cache, None, id, depth)
 }
 
+fn style_at(styles: &[StyleV2], nid: NodeId) -> &StyleV2 {
+    static DEFAULT_STYLE: std::sync::OnceLock<StyleV2> = std::sync::OnceLock::new();
+    styles
+        .get(nid)
+        .or_else(|| styles.first())
+        .unwrap_or_else(|| DEFAULT_STYLE.get_or_init(StyleV2::default))
+}
+
+fn measure_flow_children_min_w(
+    doc: &Document,
+    styles: &[StyleV2],
+    env: &MediaEnv,
+    ro_cache: &[Option<u32>],
+    mut mut_cache: Option<&mut Vec<Option<u32>>>,
+    id: NodeId,
+    next_d: usize,
+    is_flex_row: bool,
+    is_nowrap_row: bool,
+    col_gap: u32,
+) -> u32 {
+    let mut sum_or_max = 0u32;
+    let mut vis = 0u32;
+    for cid in collect_flattened_children(doc, styles, id) {
+        let (c_disp, c_pos, hm) = {
+            let cst = style_at(styles, cid);
+            (cst.display, cst.position, cst.margin[1].saturating_add(cst.margin[3]))
+        };
+        if c_disp == DisplayV2::None
+            || matches!(c_pos, PositionV2::Absolute | PositionV2::Fixed)
+        {
+            continue;
+        }
+        let kw = measure_min_content_w_impl(
+            doc, styles, env, ro_cache, mut_cache.as_deref_mut(), cid, next_d,
+        )
+        .saturating_add(hm);
+        if is_nowrap_row {
+            if vis > 0 && is_flex_row {
+                sum_or_max = sum_or_max.saturating_add(col_gap);
+            }
+            sum_or_max = sum_or_max.saturating_add(kw);
+        } else {
+            sum_or_max = sum_or_max.max(kw);
+        }
+        vis = vis.saturating_add(1);
+    }
+    sum_or_max
+}
+
 fn measure_min_content_w_impl(
     doc: &Document,
     styles: &[StyleV2],
@@ -1437,20 +1628,17 @@ fn measure_min_content_w_impl(
     let Some(node_kind) = doc.node(id).map(|n| &n.kind) else {
         return 0;
     };
-    let style_of = |nid: NodeId| -> &StyleV2 {
-        static DEFAULT_STYLE: std::sync::OnceLock<StyleV2> = std::sync::OnceLock::new();
-        styles.get(nid).or_else(|| styles.first()).unwrap_or_else(|| DEFAULT_STYLE.get_or_init(StyleV2::default))
-    };
     let res = match node_kind {
         NodeKind::Document | NodeKind::Comment(_) => 0,
-        NodeKind::Text(t) => text_min_content_w(t, style_of(id)),
+        NodeKind::Text(t) => text_min_content_w(t, style_at(styles, id)),
         NodeKind::Element(el) => {
-            let st = style_of(id);
+            let st = style_at(styles, id);
             let display = st.display;
             let overflow_hidden = st.overflow_hidden;
-            let width = st.width;
-            let max_width = st.max_width;
-            let min_width = st.min_width;
+            let width_pct = st.width_pct.is_some();
+            let width = if width_pct { None } else { st.width };
+            let max_width = if st.max_width_pct.is_some() { None } else { st.max_width };
+            let min_width = if st.min_width_pct.is_some() { None } else { st.min_width };
             let flex_dir = st.flex_dir;
             let flex_wrap = st.flex_wrap;
             let nowrap = st.nowrap;
@@ -1458,19 +1646,42 @@ fn measure_min_content_w_impl(
             let hp = st.padding[1].saturating_add(st.padding[3]);
             if display == DisplayV2::None {
                 0
+            } else if display == DisplayV2::Contents {
+                measure_flow_children_min_w(
+                    doc, styles, env, ro_cache, mut_cache.as_deref_mut(),
+                    id, depth.saturating_add(1), false, false, 0,
+                )
             } else if overflow_hidden && width.is_none() {
                 min_width.unwrap_or(0)
             } else if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
-                let mut w = width.unwrap_or(220);
+                let mut w = if width_pct { min_width.unwrap_or(0) } else { width.unwrap_or(220) };
                 if let Some(mx) = max_width { w = w.min(mx); }
                 if let Some(mn) = min_width { w = w.max(mn); }
                 w
             } else if el.tag == "img" {
-                let aw_attr = doc.get_attr(id, "width").and_then(|v| eval_length_px(v, env.viewport_w, st.font_size, env)).map(|n| n.max(0) as u32);
-                width.or(aw_attr).unwrap_or(300).min(max_width.unwrap_or(env.viewport_w)).min(env.viewport_w)
+                if width_pct {
+                    min_width.unwrap_or(0)
+                } else {
+                    let aw_attr = doc
+                        .get_attr(id, "width")
+                        .and_then(|v| eval_length_px(v, env.viewport_w, st.font_size, env))
+                        .map(|n| n.max(0) as u32);
+                    width
+                        .or(aw_attr)
+                        .unwrap_or(300)
+                        .min(max_width.unwrap_or(env.viewport_w))
+                        .min(env.viewport_w)
+                }
             } else if el.tag == "svg" || el.tag == "canvas" {
-                let aw_attr = doc.get_attr(id, "width").and_then(|v| eval_length_px(v, env.viewport_w, st.font_size, env)).map(|n| n.max(0) as u32);
-                width.or(aw_attr).unwrap_or(0).min(max_width.unwrap_or(env.viewport_w))
+                if width_pct {
+                    min_width.unwrap_or(0)
+                } else {
+                    let aw_attr = doc
+                        .get_attr(id, "width")
+                        .and_then(|v| eval_length_px(v, env.viewport_w, st.font_size, env))
+                        .map(|n| n.max(0) as u32);
+                    width.or(aw_attr).unwrap_or(0).min(max_width.unwrap_or(env.viewport_w))
+                }
             } else if let Some(ew) = width {
                 let mut w = ew;
                 if let Some(mx) = max_width { w = w.min(mx); }
@@ -1497,32 +1708,10 @@ fn measure_min_content_w_impl(
                 } else {
                     let is_flex_row = display == DisplayV2::Flex && flex_dir == FlexDirV2::Row;
                     let is_nowrap_row = (is_flex_row && !flex_wrap) || nowrap;
-                    let mut sum_or_max = 0u32;
-                    let mut vis = 0u32;
-                    for cid in composed_children(doc, id) {
-                        let (c_disp, c_pos, hm) = {
-                            let cst = style_of(cid);
-                            (cst.display, cst.position, cst.margin[1].saturating_add(cst.margin[3]))
-                        };
-                        if c_disp == DisplayV2::None
-                            || matches!(c_pos, PositionV2::Absolute | PositionV2::Fixed)
-                        {
-                            continue;
-                        }
-                        let kw = measure_min_content_w_impl(
-                            doc, styles, env, ro_cache, mut_cache.as_deref_mut(), cid, next_d,
-                        ).saturating_add(hm);
-                        if is_nowrap_row {
-                            if vis > 0 && is_flex_row {
-                                sum_or_max = sum_or_max.saturating_add(col_gap);
-                            }
-                            sum_or_max = sum_or_max.saturating_add(kw);
-                        } else {
-                            sum_or_max = sum_or_max.max(kw);
-                        }
-                        vis = vis.saturating_add(1);
-                    }
-                    sum_or_max
+                    measure_flow_children_min_w(
+                        doc, styles, env, ro_cache, mut_cache.as_deref_mut(),
+                        id, next_d, is_flex_row, is_nowrap_row, col_gap,
+                    )
                 };
                 let mut w = cw.saturating_add(hp);
                 if let Some(mx) = max_width { w = w.min(mx); }

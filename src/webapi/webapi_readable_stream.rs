@@ -1,8 +1,7 @@
-//! WHATWG `ReadableStream`, controller, reader, and `TransformStream` stubs.
+//! WHATWG `ReadableStream`, controller, and reader.
 
 use crate::constants::webapi::{KEY_KIND, KEY_RS_CLOSED, KEY_RS_CTRL, KEY_RS_ERRORED, KEY_RS_ERR_VAL, KEY_RS_QUEUE, KEY_RS_STREAM};
 use super::webapi_events::{alloc_web_obj, class_id_by_name};
-use super::webapi_platform::set_obj_props;
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
@@ -192,22 +191,4 @@ pub(super) fn call_rs_reader_method(
         _ => Err(JsTrap::TypeError(format!("unknown ReadableStreamDefaultReader.{name}"))),
     }
 }
-
-
-pub(super) fn init_transform_stream(
-    vm: &mut RegVm,
-    inst: JsWord,
-    _args: &[JsWord],
-    _doc: Option<&mut Document>,
-) -> Result<JsWord, JsTrap> {
-    let readable = alloc_web_obj(vm, "ReadableStream", "ReadableStream")?;
-    let _ = init_rs_state(vm, readable, Vec::new())?;
-    let writable = vm.alloc_obj(None)?;
-    set_obj_props(vm, writable, &[("locked", JsWord::FALSE)])?;
-    set_obj_props(vm, inst, &[("readable", readable), ("writable", writable)])
-}
-
-// =========================================================================
-// Async Fetch Airlock, Response, History, TrustedTypes, Observers & EventLoop Hooks
-// =========================================================================
 
