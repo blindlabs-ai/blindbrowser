@@ -18,12 +18,12 @@ pub(super) fn try_invoke_ce_method(
     recv: JsWord,
     name: &str,
     args: &[JsWord],
-    doc: &mut Document,
+    mut doc: Option<&mut Document>,
 ) -> Result<Option<JsWord>, JsTrap> {
     if let Some(cid) = ctor.as_class_id() {
         let sym = vm.syms.intern(name);
         if let Some(pid) = vm.lookup_class_method(cid, sym) {
-            return Ok(Some(vm.exec_class_frame(pid, recv, args, Some(doc))?));
+            return Ok(Some(vm.exec_class_frame(pid, recv, args, doc)?));
         }
     }
     let mut cur = vm.resolve_proto_prop_mut(ctor)?.and_then(|w| w.as_obj_id());
@@ -39,7 +39,7 @@ pub(super) fn try_invoke_ce_method(
                 matches!(vm.native_fns.get(nid as usize), Some(crate::reg_vm::NativeFn::ProtoTearOff { .. }))
             });
             if !is_tearoff && is_callable_word(m) {
-                return Ok(Some(vm.call_word(m, recv, args, Some(doc))?));
+                return Ok(Some(vm.call_word(m, recv, args, doc.as_deref_mut())?));
             }
         }
         cur = next_proto;
@@ -47,10 +47,15 @@ pub(super) fn try_invoke_ce_method(
     Ok(None)
 }
 
-pub(crate) fn flush_ce_reactions(vm: &mut RegVm, doc: &mut Document) -> Result<usize, JsTrap> {
+pub(crate) fn flush_ce_reactions_opt(
+    vm: &mut RegVm,
+    mut doc: Option<&mut Document>,
+) -> Result<usize, JsTrap> {
     let mut total: usize = 0;
     for _ in 0..32 {
-        let events = doc.custom_elements.take_events();
+        let events = vm.with_doc_mut(doc.as_deref_mut(), |_vm, d| {
+            Ok(d.custom_elements.take_events())
+        })?;
         if events.is_empty() {
             break;
         }
@@ -63,31 +68,89 @@ pub(crate) fn flush_ce_reactions(vm: &mut RegVm, doc: &mut Document) -> Result<u
             match ev.kind {
                 crate::html_dom::dom_shadow::CustomElementEventKind::Upgraded => {
                     total = total.saturating_add(1);
-                    let _ = vm.construct_custom_element(ctor, elem_w, doc)?;
-                    if let Some(obs_attrs) = doc.custom_elements.get(&ev.tag).map(|d| d.observed_attrs.clone()) {
-                        for attr_name in obs_attrs {
-                            if let Some(cur_val) = doc.get_attr(ev.node_id, &attr_name).map(str::to_string) {
-                                let aw = vm.alloc_str(attr_name);
-                                let vw = vm.alloc_str(cur_val);
-                                let _ = try_invoke_ce_method(vm, ctor, elem_w, "attributeChangedCallback", &[aw, JsWord::NULL, vw], doc)?;
+                    match doc.as_deref_mut() {
+                        Some(d) => {
+                            let _ = vm.construct_custom_element(ctor, elem_w, d)?;
+                        }
+                        None => {
+                            if ctor.as_class_id().is_some() {
+                                let prev_len = vm.ce_construct_stack.len();
+                                vm.ce_construct_stack.push(elem_w);
+                                let res = vm.new_call(ctor, &[], None);
+                                vm.ce_construct_stack.truncate(prev_len);
+                                let _ = res?;
+                            } else if is_callable_word(ctor) {
+                                let _ = vm.call_word(ctor, elem_w, &[], None)?;
                             }
                         }
+                    }
+                    let pairs = vm.with_doc_ref(doc.as_deref(), |_vm, d| {
+                        let mut out = Vec::new();
+                        if let Some(obs_attrs) =
+                            d.custom_elements.get(&ev.tag).map(|def| def.observed_attrs.clone())
+                        {
+                            for attr_name in obs_attrs {
+                                if let Some(cur_val) =
+                                    d.get_attr(ev.node_id, &attr_name).map(str::to_string)
+                                {
+                                    out.push((attr_name, cur_val));
+                                }
+                            }
+                        }
+                        Ok(out)
+                    })?;
+                    for (attr_name, cur_val) in pairs {
+                        let aw = vm.alloc_str(attr_name);
+                        let vw = vm.alloc_str(cur_val);
+                        let _ = try_invoke_ce_method(
+                            vm,
+                            ctor,
+                            elem_w,
+                            "attributeChangedCallback",
+                            &[aw, JsWord::NULL, vw],
+                            doc.as_deref_mut(),
+                        )?;
                     }
                 }
                 crate::html_dom::dom_shadow::CustomElementEventKind::Connected => {
                     total = total.saturating_add(1);
-                    let _ = try_invoke_ce_method(vm, ctor, elem_w, "connectedCallback", &[], doc)?;
+                    let _ = try_invoke_ce_method(
+                        vm,
+                        ctor,
+                        elem_w,
+                        "connectedCallback",
+                        &[],
+                        doc.as_deref_mut(),
+                    )?;
                 }
                 crate::html_dom::dom_shadow::CustomElementEventKind::Disconnected => {
                     total = total.saturating_add(1);
-                    let _ = try_invoke_ce_method(vm, ctor, elem_w, "disconnectedCallback", &[], doc)?;
+                    let _ = try_invoke_ce_method(
+                        vm,
+                        ctor,
+                        elem_w,
+                        "disconnectedCallback",
+                        &[],
+                        doc.as_deref_mut(),
+                    )?;
                 }
-                crate::html_dom::dom_shadow::CustomElementEventKind::AttributeChanged { name, old_value, new_value } => {
+                crate::html_dom::dom_shadow::CustomElementEventKind::AttributeChanged {
+                    name,
+                    old_value,
+                    new_value,
+                } => {
                     total = total.saturating_add(1);
                     let nw = vm.alloc_str(name);
                     let ow = old_value.map_or(JsWord::NULL, |s| vm.alloc_str(s));
                     let vw = new_value.map_or(JsWord::NULL, |s| vm.alloc_str(s));
-                    let _ = try_invoke_ce_method(vm, ctor, elem_w, "attributeChangedCallback", &[nw, ow, vw], doc)?;
+                    let _ = try_invoke_ce_method(
+                        vm,
+                        ctor,
+                        elem_w,
+                        "attributeChangedCallback",
+                        &[nw, ow, vw],
+                        doc.as_deref_mut(),
+                    )?;
                 }
             }
         }
@@ -162,7 +225,7 @@ pub(super) fn call_custom_elements_method(
                     *arr = remaining;
                 }
             }
-            if let Some(d) = doc {
+            vm.with_doc_mut(doc.as_deref_mut(), |_vm, d| {
                 let _ = d.define_custom_element(crate::html_dom::dom_shadow::CustomElementDef {
                     name: tag.clone(),
                     ctor_tag: tag,
@@ -170,8 +233,9 @@ pub(super) fn call_custom_elements_method(
                     shadow_template_html: None,
                     shadow_mode: None,
                 })?;
-                let _ = flush_ce_reactions(vm, d)?;
-            }
+                Ok(())
+            })?;
+            let _ = flush_ce_reactions_opt(vm, doc)?;
             Ok(JsWord::UNDEFINED)
         }
         "get" => {
@@ -185,9 +249,10 @@ pub(super) fn call_custom_elements_method(
             if let Some(val) = vm.syms.get(&key).and_then(|s| vm.globals.get(&s)).copied() {
                 return vm.make_resolved_promise(val);
             }
-            if let Some(d) = doc {
+            vm.with_doc_mut(doc, |_vm, d| {
                 let _ = d.when_custom_element_defined(&tag)?;
-            }
+                Ok(())
+            })?;
             let pid = vm.make_pending_promise()?;
             let w_aid = ensure_global_arr_id(vm, KEY_CE_WAITERS)?;
             let entry = vm.alloc_obj(None)?;
@@ -200,9 +265,12 @@ pub(super) fn call_custom_elements_method(
             Ok(JsWord::from_prom_id(pid))
         }
         "upgrade" => {
-            if let (Some(d), Some(eid)) = (doc, args.first().and_then(|w| w.as_elem_id())) {
-                crate::html_dom::dom_shadow::upgrade_subtree_custom_elements(d, eid as usize);
-                let _ = flush_ce_reactions(vm, d)?;
+            if let Some(eid) = args.first().and_then(|w| w.as_elem_id()) {
+                vm.with_doc_mut(doc.as_deref_mut(), |_vm, d| {
+                    crate::html_dom::dom_shadow::upgrade_subtree_custom_elements(d, eid as usize);
+                    Ok(())
+                })?;
+                let _ = flush_ce_reactions_opt(vm, doc)?;
             }
             Ok(JsWord::UNDEFINED)
         }

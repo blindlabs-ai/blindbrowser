@@ -1,6 +1,6 @@
 //! Box model, positioning, overflow, transform, visibility, and clip declarations.
 
-use crate::css_cascade::{DisplayV2, PositionV2, StyleV2};
+use crate::css_cascade::{BoxSizingV2, ClearV2, DisplayV2, FloatV2, PositionV2, StyleV2};
 use crate::css_props::{parse_aspect_ratio, parse_transform_translate};
 use crate::css_values::{eval_length_px, eval_length_px_opt, parse_edges_v2, split_top_level};
 
@@ -157,6 +157,40 @@ fn apply_display_position(
                 Some(false)
             }
         }
+        "float" => match low {
+            "none" => {
+                st.float_mode = FloatV2::None;
+                Some(true)
+            }
+            "left" | "inline-start" => {
+                st.float_mode = FloatV2::Left;
+                Some(true)
+            }
+            "right" | "inline-end" => {
+                st.float_mode = FloatV2::Right;
+                Some(true)
+            }
+            _ => Some(false),
+        },
+        "clear" => match low {
+            "none" => {
+                st.clear_mode = ClearV2::None;
+                Some(true)
+            }
+            "left" | "inline-start" => {
+                st.clear_mode = ClearV2::Left;
+                Some(true)
+            }
+            "right" | "inline-end" => {
+                st.clear_mode = ClearV2::Right;
+                Some(true)
+            }
+            "both" => {
+                st.clear_mode = ClearV2::Both;
+                Some(true)
+            }
+            _ => Some(false),
+        },
         _ => None,
     }
 }
@@ -277,6 +311,17 @@ fn apply_margin_padding(st: &mut StyleV2, k: &str, low: &str, ctx: &ApplyCtx<'_>
 
 fn apply_sizing(st: &mut StyleV2, k: &str, low: &str, ctx: &ApplyCtx<'_>) -> Option<bool> {
     match k {
+        "box-sizing" => match low {
+            "content-box" => {
+                st.box_sizing = BoxSizingV2::ContentBox;
+                Some(true)
+            }
+            "border-box" => {
+                st.box_sizing = BoxSizingV2::BorderBox;
+                Some(true)
+            }
+            _ => Some(false),
+        },
         "width" => Some(apply_width_prop(st, low, ctx)),
         "height" => {
             if matches!(low, "auto" | "fit-content" | "max-content" | "min-content") {

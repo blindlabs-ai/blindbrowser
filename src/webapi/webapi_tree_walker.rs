@@ -76,16 +76,14 @@ fn tw_filter_res(
     root_word: JsWord,
 ) -> Result<i32, JsTrap> {
     let mask = {
-        let Some(d) = doc.as_deref() else {
-            return Ok(2);
-        };
+        let d = doc.as_deref().unwrap_or(&vm.detached_dom);
         let ntype: u32 = if d.element(id).is_some() {
             1
         } else if d.is_comment(id) {
             8
         } else if d.is_document_fragment(id) {
             11
-        } else if matches!(d.node(id).map(|n| &n.kind), Some(crate::html_dom::NodeKind::Document)) {
+        } else if d.is_document_node(id) {
             9
         } else {
             3
@@ -144,9 +142,7 @@ fn tw_step_filtered(
     let mut n = cur_id;
     for _ in 0..8_192 {
         let next_step = {
-            let Some(d) = doc.as_deref() else {
-                return Ok(None);
-            };
+            let d = doc.as_deref().unwrap_or(&vm.detached_dom);
             let child = if enter_child {
                 d.node(n).and_then(|nd| {
                     if forward { nd.children.first() } else { nd.children.last() }.copied()
@@ -206,7 +202,9 @@ fn tw_prev_node(
         if !climbing {
             let last_opt = doc
                 .as_deref()
-                .and_then(|d| d.node(n).and_then(|nd| nd.children.last().copied()));
+                .unwrap_or(&vm.detached_dom)
+                .node(n)
+                .and_then(|nd| nd.children.last().copied());
             if let Some(last) = last_opt {
                 let r = tw_filter_res(vm, what, filter, doc, last, root_id, root_w)?;
                 n = last;
@@ -216,7 +214,8 @@ fn tw_prev_node(
                 }
                 let has_kids = doc
                     .as_deref()
-                    .and_then(|d| d.node(n))
+                    .unwrap_or(&vm.detached_dom)
+                    .node(n)
                     .is_some_and(|nd| !nd.children.is_empty());
                 if has_kids {
                     continue;
@@ -231,7 +230,7 @@ fn tw_prev_node(
         if n == root_id {
             return Ok(None);
         }
-        let sib_opt = doc.as_deref().and_then(|d| tw_sibling_of(d, n, false));
+        let sib_opt = tw_sibling_of(doc.as_deref().unwrap_or(&vm.detached_dom), n, false);
         if let Some(sib) = sib_opt {
             let r = tw_filter_res(vm, what, filter, doc, sib, root_id, root_w)?;
             n = sib;
@@ -241,7 +240,8 @@ fn tw_prev_node(
             }
             let has_kids = doc
                 .as_deref()
-                .and_then(|d| d.node(n))
+                .unwrap_or(&vm.detached_dom)
+                .node(n)
                 .is_some_and(|nd| !nd.children.is_empty());
             if has_kids {
                 climbing = false;
@@ -255,7 +255,9 @@ fn tw_prev_node(
         }
         let p_opt = doc
             .as_deref()
-            .and_then(|d| d.node(n).and_then(|nd| nd.parent));
+            .unwrap_or(&vm.detached_dom)
+            .node(n)
+            .and_then(|nd| nd.parent);
         let Some(p) = p_opt else {
             return Ok(None);
         };
@@ -283,7 +285,12 @@ fn tw_parent(
         if n == root_id {
             return Ok(None);
         }
-        let Some(p) = doc.as_deref().and_then(|d| d.node(n).and_then(|nd| nd.parent)) else {
+        let Some(p) = doc
+            .as_deref()
+            .unwrap_or(&vm.detached_dom)
+            .node(n)
+            .and_then(|nd| nd.parent)
+        else {
             return Ok(None);
         };
         n = p;
@@ -310,10 +317,11 @@ pub(super) fn call_tree_walker_method(
         .and_then(|w| w.as_int().or_else(|| w.as_f64().map(|f| f as i64 as i32)))
         .unwrap_or(-1) as u32;
     let filter = vm.get_obj_prop_by_name(oid, "filter").unwrap_or(JsWord::NULL);
-    let (Some(cur_id), Some(root_id)) = (
-        doc.as_deref().and_then(|d| tw_resolve_node_id(vm, cur_w, d)),
-        doc.as_deref().and_then(|d| tw_resolve_node_id(vm, root_w, d)),
-    ) else {
+    let (cur_id_opt, root_id_opt) = {
+        let d = doc.as_deref().unwrap_or(&vm.detached_dom);
+        (tw_resolve_node_id(vm, cur_w, d), tw_resolve_node_id(vm, root_w, d))
+    };
+    let (Some(cur_id), Some(root_id)) = (cur_id_opt, root_id_opt) else {
         return match name {
             "nextNode" | "previousNode" | "firstChild" | "lastChild" | "parentNode"
             | "nextSibling" | "previousSibling" => Ok(JsWord::NULL),

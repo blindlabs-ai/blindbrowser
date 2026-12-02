@@ -6,13 +6,16 @@ use super::grid::{
 };
 use super::shadow::{collect_composed_children, collect_flattened_children};
 use super::types::{MeasureFrame, MeasureMode};
-use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, MediaEnv, PositionV2, StyleV2};
+use crate::css_cascade::{
+    AlignV2, BoxSizingV2, ClearV2, DisplayV2, FlexDirV2, FloatV2, MediaEnv, PositionV2, StyleV2,
+};
 use crate::css_grid_table::css_stack::apply_aspect_ratio;
 use crate::css_grid_table::Ctx;
 use crate::css_text::{
     measure_text_single_line_fast, space_width_px, text_width_px_styled, wrap_text_lines_v2,
 };
 use crate::css_values::eval_length_px;
+use crate::css::float_shelf::{establishes_bfc, step_text_ifc, FloatRect, FloatShelf, IfcState};
 use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::svg_parse::parse_viewbox;
 
@@ -33,14 +36,28 @@ fn measure_img(ctx: &Ctx<'_>, id: NodeId, st: &StyleV2, aw: u32) -> (u32, u32) {
         .map(|n| n.max(0) as u32);
     let cap_w = st.max_width.map_or(aw, |mx| aw.min(mx));
     let has_w = st.width.is_some() || aw_attr.is_some();
-    let fw = st.width.or(aw_attr).unwrap_or_else(|| 300.min(cap_w)).min(cap_w);
+    let has_h = st.height.is_some() || ah_attr.is_some();
     let fh = match (st.height, aw_attr, ah_attr) {
         (Some(eh), _, _) => eh,
-        (None, Some(aw0), Some(ah0)) if aw0 > 0 => fw.saturating_mul(ah0) / aw0,
+        (None, Some(aw0), Some(ah0)) if aw0 > 0 => {
+            let raw_fw = st.width.or(aw_attr).unwrap_or(300).min(cap_w);
+            raw_fw.saturating_mul(ah0) / aw0
+        }
         (None, _, Some(ah0)) => ah0,
-        _ if has_w => fw.saturating_mul(9) / 16,
+        _ if has_w => st.width.or(aw_attr).unwrap_or(300).min(cap_w).saturating_mul(9) / 16,
         _ => if cap_w == 0 { 0 } else { 150 },
     };
+    let fw = st
+        .width
+        .or(aw_attr)
+        .unwrap_or_else(|| {
+            if has_h && st.aspect_ratio.is_none() {
+                fh.saturating_mul(2).min(300).min(cap_w)
+            } else {
+                300.min(cap_w)
+            }
+        })
+        .min(cap_w);
     let (rw, rh) = apply_aspect_ratio(st, fw, fh, 0, cap_w, cap_w);
     (rw, rh.max(st.min_height.unwrap_or(0)))
 }
@@ -154,12 +171,14 @@ fn measure_leaf_or_frame(
     if st.display == DisplayV2::Contents {
         let mode = MeasureMode::BlockCol {
             is_col_flex: false,
+            is_bfc: false,
             kid_shrink: shrink,
             vis: 0,
             row_gap: 0,
             ix: 0,
             lh: 0,
             pending_space: false,
+            shelf: FloatShelf::new(),
         };
         let kids = collect_flow_kids();
         return Err(MeasureFrame {
@@ -168,17 +187,20 @@ fn measure_leaf_or_frame(
     }
     let pct_px = |px_opt: Option<u32>, pct_opt: Option<f32>| -> Option<u32> {
         match pct_opt {
-            Some(p) => Some(((f64::from(aw) * f64::from(p)) / 100.0).round().max(0.0) as u32),
+            Some(p) if !shrink => {
+                Some(((f64::from(aw) * f64::from(p)) / 100.0).round().max(0.0) as u32)
+            }
+            Some(_) => None,
             None => px_opt,
         }
     };
-    let eff_w = pct_px(st.width, st.width_pct);
-    let eff_max_w = pct_px(st.max_width, st.max_width_pct);
-    let eff_min_w = pct_px(st.min_width, st.min_width_pct);
+    let eff_raw_w = pct_px(st.width, st.width_pct);
+    let eff_raw_max_w = pct_px(st.max_width, st.max_width_pct);
+    let eff_raw_min_w = pct_px(st.min_width, st.min_width_pct);
     if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
-        let mut w = eff_w.unwrap_or(220).min(aw);
-        if let Some(mx) = eff_max_w { w = w.min(mx); }
-        if let Some(mn) = eff_min_w { w = w.max(mn).min(aw); }
+        let mut w = eff_raw_w.unwrap_or(220).min(aw);
+        if let Some(mx) = eff_raw_max_w { w = w.min(mx); }
+        if let Some(mn) = eff_raw_min_w { w = w.max(mn).min(aw); }
         return Ok((w, st.height.unwrap_or(30)));
     }
     if el.tag == "img" {
@@ -188,6 +210,11 @@ fn measure_leaf_or_frame(
         return Ok(measure_svg_or_canvas(ctx, id, &el.tag, st, aw));
     }
     let (hp, vp) = (st.padding[1].saturating_add(st.padding[3]), st.padding[0].saturating_add(st.padding[2]));
+    let is_cb = st.box_sizing == BoxSizingV2::ContentBox;
+    let add_hp = |w: u32| if is_cb { w.saturating_add(hp) } else { w };
+    let eff_w = eff_raw_w.map(add_hp);
+    let eff_max_w = eff_raw_max_w.map(add_hp);
+    let eff_min_w = eff_raw_min_w.map(add_hp);
     let mut bw = eff_w
         .unwrap_or_else(|| aw.saturating_sub(st.margin[1]).saturating_sub(st.margin[3]));
     if let Some(mx) = eff_max_w { bw = bw.min(mx); }
@@ -244,12 +271,14 @@ fn measure_leaf_or_frame(
         (
             MeasureMode::BlockCol {
                 is_col_flex,
+                is_bfc: establishes_bfc(st, &el.tag),
                 kid_shrink,
                 vis: 0,
                 row_gap: st.row_gap,
                 ix: 0,
                 lh: 0,
                 pending_space: false,
+                shelf: FloatShelf::new(),
             },
             kids,
         )
@@ -261,57 +290,26 @@ fn measure_text_ifc(
     t: &str,
     st: &StyleV2,
     iw: u32,
+    shelf: &FloatShelf,
     cw: &mut u32,
     ch: &mut u32,
     ix: &mut u32,
     lh: &mut u32,
     pending_space: &mut bool,
 ) {
-    if t.is_empty() {
-        return;
-    }
-    let sp = space_width_px(st.font_size, st.font_bold, st.font_mono);
-    if !st.nowrap {
-        let need_sp = if *pending_space && *ix > 0 { sp } else { 0 };
-        let rem_w = iw.saturating_sub(*ix).saturating_sub(need_sp);
-        if rem_w >= st.font_size.max(8) {
-            if let Some((w, 1)) = measure_text_single_line_fast(
-                t, st.font_size, st.font_bold, rem_w, false, false, st.font_mono,
-            ) {
-                *ix = ix.saturating_add(need_sp).saturating_add(w);
-                *lh = (*lh).max(st.line_height);
-                *cw = (*cw).max(*ix);
-                *pending_space = false;
-                return;
-            }
-        }
-    }
-    let has_lead_ws = t.chars().next().is_some_and(char::is_whitespace);
-    let has_trail_ws = t.chars().last().is_some_and(char::is_whitespace);
-    if has_lead_ws && *ix > 0 {
-        *pending_space = true;
-    }
-    let mut had_word = false;
-    for word in t.split_whitespace() {
-        had_word = true;
-        let ww = text_width_px_styled(word, st.font_size, st.font_bold, st.font_mono);
-        let need_sp = if *pending_space && *ix > 0 { sp } else { 0 };
-        if !st.nowrap && *ix > 0 && ix.saturating_add(need_sp).saturating_add(ww) > iw {
-            *cw = (*cw).max(*ix);
-            *ch = ch.saturating_add(*lh);
-            *ix = 0;
-            *lh = 0;
-            *pending_space = false;
-        }
-        let sp_add = if *pending_space && *ix > 0 { sp } else { 0 };
-        *ix = ix.saturating_add(sp_add).saturating_add(ww);
-        *lh = (*lh).max(st.line_height);
-        *cw = (*cw).max(*ix);
-        *pending_space = true;
-    }
-    if had_word {
-        *pending_space = has_trail_ws;
-    }
+    let mut state = IfcState {
+        cy: *ch,
+        ix: *ix,
+        lh: *lh,
+        max_x: *cw,
+        pending_space: *pending_space,
+    };
+    step_text_ifc(t, st, 0, iw, 0, shelf, &mut state, false, |_, _, _, _| {});
+    *ch = state.cy;
+    *ix = state.ix;
+    *lh = state.lh;
+    *cw = (*cw).max(state.max_x);
+    *pending_space = state.pending_space;
 }
 
 fn apply_child_measurement(ctx: &Ctx<'_>, frame: &mut MeasureFrame, w: u32, h: u32) {
@@ -359,28 +357,59 @@ fn apply_child_measurement(ctx: &Ctx<'_>, frame: &mut MeasureFrame, w: u32, h: u
             }
             frame.kid_idx = frame.kid_idx.saturating_add(1);
         }
-        MeasureMode::BlockCol { is_col_flex, vis, row_gap, ix, lh, pending_space, .. } => {
+        MeasureMode::BlockCol { is_col_flex, vis, row_gap, ix, lh, pending_space, shelf, .. } => {
             if let Some(&cid) = frame.kids.get(frame.kid_idx) {
                 let cst = ctx.style(cid);
                 let mh = h.saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
-                let is_inline_elem = !*is_col_flex
-                    && (matches!(cst.display, DisplayV2::Inline | DisplayV2::InlineBlock) || cst.inline_flex)
-                    && ctx.doc.element(cid).is_some();
-                if is_inline_elem {
-                    let wm = w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
-                    let sp = if *pending_space && *ix > 0 {
-                        space_width_px(cst.font_size, cst.font_bold, cst.font_mono)
-                    } else {
-                        0
-                    };
-                    if !cst.nowrap && *ix > 0 && ix.saturating_add(sp).saturating_add(wm) > frame.iw {
+                let wm = w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
+                if !*is_col_flex && cst.float_mode != FloatV2::None {
+                    if *lh > 0 {
                         frame.cw = frame.cw.max(*ix);
                         frame.ch = frame.ch.saturating_add(*lh);
                         *ix = 0;
                         *lh = 0;
+                    }
+                    *pending_space = false;
+                    let start_y = frame.ch.max(shelf.clear_y(cst.clear_mode));
+                    let (fx, fy) = shelf.place_float(cst.float_mode, start_y, 0, frame.iw, wm);
+                    shelf.push(FloatRect {
+                        side: cst.float_mode,
+                        x: fx,
+                        y: fy,
+                        w: wm,
+                        bottom: fy.saturating_add(mh),
+                    });
+                    frame.cw = frame.cw.max(fx.saturating_add(wm));
+                    frame.kid_idx = frame.kid_idx.saturating_add(1);
+                    return;
+                }
+                let is_inline_elem = !*is_col_flex
+                    && (matches!(cst.display, DisplayV2::Inline | DisplayV2::InlineBlock) || cst.inline_flex)
+                    && ctx.doc.element(cid).is_some();
+                if is_inline_elem {
+                    let (mut band_l, band_r) = shelf.band_at(frame.ch, 0, frame.iw);
+                    if *ix < band_l {
+                        *ix = band_l;
+                    }
+                    let sp = if *pending_space && *ix > band_l {
+                        space_width_px(cst.font_size, cst.font_bold, cst.font_mono)
+                    } else {
+                        0
+                    };
+                    if !cst.nowrap
+                        && *ix > band_l
+                        && ix.saturating_add(sp).saturating_add(wm) > band_r
+                    {
+                        frame.cw = frame.cw.max(*ix);
+                        frame.ch = frame.ch.saturating_add(*lh);
+                        let (nl, nr) = shelf.band_at(frame.ch, 0, frame.iw);
+                        band_l = nl;
+                        let _ = nr;
+                        *ix = band_l;
+                        *lh = 0;
                         *pending_space = false;
                     }
-                    let sp_add = if *pending_space && *ix > 0 { sp } else { 0 };
+                    let sp_add = if *pending_space && *ix > band_l { sp } else { 0 };
                     *ix = ix.saturating_add(sp_add).saturating_add(wm);
                     *lh = (*lh).max(mh);
                     frame.cw = frame.cw.max(*ix);
@@ -393,9 +422,17 @@ fn apply_child_measurement(ctx: &Ctx<'_>, frame: &mut MeasureFrame, w: u32, h: u
                         *lh = 0;
                     }
                     *pending_space = false;
+                    let eff_clear = if cst.clear_mode != ClearV2::None {
+                        cst.clear_mode
+                    } else {
+                        cst.clear_before
+                    };
+                    if !*is_col_flex && eff_clear != ClearV2::None {
+                        frame.ch = frame.ch.max(shelf.clear_y(eff_clear));
+                    }
                     if *is_col_flex && *vis > 0 { frame.ch = frame.ch.saturating_add(*row_gap); }
                     *vis = vis.saturating_add(1);
-                    frame.cw = frame.cw.max(w.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]));
+                    frame.cw = frame.cw.max(wm);
                     frame.ch = frame.ch.saturating_add(mh);
                 }
             }
@@ -468,26 +505,38 @@ fn next_child_call(ctx: &Ctx<'_>, frame: &mut MeasureFrame) -> Option<(NodeId, u
                 None
             }
         }
-        MeasureMode::BlockCol { is_col_flex, kid_shrink, ix, lh, pending_space, .. } => {
+        MeasureMode::BlockCol {
+            is_col_flex,
+            is_bfc,
+            kid_shrink,
+            ix,
+            lh,
+            pending_space,
+            shelf,
+            ..
+        } => {
             while let Some(&cid) = frame.kids.get(frame.kid_idx) {
                 if !*is_col_flex {
                     if let Some(NodeKind::Text(t)) = ctx.doc.node(cid).map(|n| &n.kind) {
                         let cst = ctx.style(cid);
-                        if !cst.preserve_newlines {
-                            measure_text_ifc(
-                                t,
-                                cst,
-                                frame.iw,
-                                &mut frame.cw,
-                                &mut frame.ch,
-                                ix,
-                                lh,
-                                pending_space,
-                            );
-                            frame.kid_idx = frame.kid_idx.saturating_add(1);
-                            continue;
-                        }
+                        measure_text_ifc(
+                            t,
+                            cst,
+                            frame.iw,
+                            shelf,
+                            &mut frame.cw,
+                            &mut frame.ch,
+                            ix,
+                            lh,
+                            pending_space,
+                        );
+                        frame.kid_idx = frame.kid_idx.saturating_add(1);
+                        continue;
                     }
+                }
+                let cst = ctx.style(cid);
+                if !*is_col_flex && cst.float_mode != FloatV2::None {
+                    return Some((cid, frame.iw, next_d, true));
                 }
                 return Some((cid, frame.iw, next_d, *kid_shrink));
             }
@@ -496,6 +545,9 @@ fn next_child_call(ctx: &Ctx<'_>, frame: &mut MeasureFrame) -> Option<(NodeId, u
                 frame.ch = frame.ch.saturating_add(*lh);
                 *ix = 0;
                 *lh = 0;
+            }
+            if *is_bfc {
+                frame.ch = frame.ch.max(shelf.max_bottom());
             }
             *pending_space = false;
             None
@@ -509,10 +561,24 @@ fn finish_container_frame(ctx: &Ctx<'_>, frame: MeasureFrame, shrink: bool) -> (
         let fw = if shrink { frame.cw.min(frame.bw) } else { frame.bw };
         return (fw, frame.ch);
     }
-    let eff_w = if st.width_pct.is_some() { Some(frame.bw) } else { st.width };
-    let eff_min_w = st.min_width_pct.map_or(st.min_width, |p| {
-        Some(((f64::from(frame.aw) * f64::from(p)) / 100.0).round().max(0.0) as u32)
-    });
+    let is_cb = st.box_sizing == BoxSizingV2::ContentBox;
+    let eff_w = if st.width_pct.is_some() {
+        if shrink { None } else { Some(frame.bw) }
+    } else {
+        st.width.map(|w| if is_cb { w.saturating_add(frame.hp) } else { w })
+    };
+    let eff_min_w = if st.min_width_pct.is_some() {
+        if shrink {
+            None
+        } else {
+            st.min_width_pct.map(|p| {
+                let raw = ((f64::from(frame.aw) * f64::from(p)) / 100.0).round().max(0.0) as u32;
+                if is_cb { raw.saturating_add(frame.hp) } else { raw }
+            })
+        }
+    } else {
+        st.min_width.map(|w| if is_cb { w.saturating_add(frame.hp) } else { w })
+    };
     let mut fw = if let Some(ew) = eff_w { ew.min(frame.bw) }
         else if shrink
             || st.fit_content
@@ -526,7 +592,9 @@ fn finish_container_frame(ctx: &Ctx<'_>, frame: MeasureFrame, shrink: bool) -> (
         } else { frame.bw };
     if let Some(mn) = eff_min_w { fw = fw.max(mn).min(frame.bw); }
     let ch_vp = frame.ch.saturating_add(frame.vp);
-    let fh = st.height.unwrap_or(ch_vp).max(st.min_height.unwrap_or(0));
+    let spec_h = st.height.map(|h| if is_cb { h.saturating_add(frame.vp) } else { h });
+    let min_h = st.min_height.map_or(0, |h| if is_cb { h.saturating_add(frame.vp) } else { h });
+    let fh = spec_h.unwrap_or(ch_vp).max(min_h);
     apply_aspect_ratio(st, fw, fh, ch_vp, frame.aw, frame.bw)
 }
 
@@ -673,11 +741,22 @@ fn measure_min_content_w_impl(
                         .get_attr(id, "width")
                         .and_then(|v| eval_length_px(v, env.viewport_w, st.font_size, env))
                         .map(|n| n.max(0) as u32);
+                    let ah_attr = doc
+                        .get_attr(id, "height")
+                        .and_then(|v| eval_length_px(v, env.viewport_h, st.font_size, env))
+                        .map(|n| n.max(0) as u32);
+                    let cap_w = max_width.unwrap_or(env.viewport_w).min(env.viewport_w);
                     width
                         .or(aw_attr)
-                        .unwrap_or(300)
-                        .min(max_width.unwrap_or(env.viewport_w))
-                        .min(env.viewport_w)
+                        .unwrap_or_else(|| {
+                            if let Some(eh) = st.height.or(ah_attr) {
+                                if st.aspect_ratio.is_none() {
+                                    return eh.saturating_mul(2).min(300);
+                                }
+                            }
+                            300
+                        })
+                        .min(cap_w)
                 }
             } else if el.tag == "svg" || el.tag == "canvas" {
                 if width_pct {
@@ -690,9 +769,10 @@ fn measure_min_content_w_impl(
                     width.or(aw_attr).unwrap_or(0).min(max_width.unwrap_or(env.viewport_w))
                 }
             } else if let Some(ew) = width {
-                let mut w = ew;
-                if let Some(mx) = max_width { w = w.min(mx); }
-                if let Some(mn) = min_width { w = w.max(mn); }
+                let extra = if st.box_sizing == BoxSizingV2::ContentBox { hp } else { 0 };
+                let mut w = ew.saturating_add(extra);
+                if let Some(mx) = max_width { w = w.min(mx.saturating_add(extra)); }
+                if let Some(mn) = min_width { w = w.max(mn.saturating_add(extra)); }
                 w
             } else {
                 let next_d = depth.saturating_add(1);
@@ -731,9 +811,10 @@ fn measure_min_content_w_impl(
                         id, next_d, is_flex_row, is_nowrap_row, col_gap,
                     )
                 };
+                let extra = if st.box_sizing == BoxSizingV2::ContentBox { hp } else { 0 };
                 let mut w = cw.saturating_add(hp);
-                if let Some(mx) = max_width { w = w.min(mx); }
-                if let Some(mn) = min_width { w = w.max(mn); }
+                if let Some(mx) = max_width { w = w.min(mx.saturating_add(extra)); }
+                if let Some(mn) = min_width { w = w.max(mn.saturating_add(extra)); }
                 w
             }
         }

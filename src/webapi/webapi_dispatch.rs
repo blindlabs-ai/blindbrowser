@@ -23,6 +23,11 @@ use super::webapi_dataview::is_array_buffer_view;
 use super::webapi_geom::{make_dom_matrix_from_arg, make_dom_rect_from_obj};
 use super::webapi_media::{deliver_message_port_msg, finish_animation_microtask, is_mse_type_supported};
 use super::webapi_file_css::{css_escape_impl, css_supports_impl};
+use super::webapi_intl_extra::{
+    call_collator_cmp_hook, init_intl_collator_obj, CLS_INTL_COLLATOR, CLS_INTL_LOCALE,
+    CLS_INTL_RTF, HOOK_CTOR_INTL_COL, HOOK_CTOR_INTL_LOC, HOOK_CTOR_INTL_RTF, HOOK_INTL_COL_CMP,
+    KEY_INTL_COL_CTOR, KEY_INTL_LOC_CTOR, KEY_INTL_RTF_CTOR,
+};
 use super::webapi_streams_intl::{
     init_intl_fmt_obj, intl_canonical_locales, intl_supported_locales_of, make_intl_formatter,
 };
@@ -153,10 +158,28 @@ pub(crate) fn get_class_singleton_prop(vm: &mut RegVm, cid: u32, name: &str) -> 
                 HOOK_CTOR_INTL_NF,
             )),
             "ListFormat" => Some(get_or_install_intl_lf_ctor(vm)),
+            "Collator" => Some(get_or_install_intl_ctor(
+                vm,
+                KEY_INTL_COL_CTOR,
+                CLS_INTL_COLLATOR,
+                HOOK_CTOR_INTL_COL,
+            )),
+            "RelativeTimeFormat" => Some(get_or_install_intl_ctor(
+                vm,
+                KEY_INTL_RTF_CTOR,
+                CLS_INTL_RTF,
+                HOOK_CTOR_INTL_RTF,
+            )),
+            "Locale" => Some(get_or_install_intl_ctor(
+                vm,
+                KEY_INTL_LOC_CTOR,
+                CLS_INTL_LOCALE,
+                HOOK_CTOR_INTL_LOC,
+            )),
             "getCanonicalLocales" => Some(get_or_install_sys_fn(vm, KEY_INTL_GCL_FN, HOOK_INTL_GCL, 1)),
             _ => None,
         },
-        CLS_INTL_DTF | CLS_INTL_NF | CLS_INTL_LF => match name {
+        CLS_INTL_DTF | CLS_INTL_NF | CLS_INTL_LF | CLS_INTL_COLLATOR | CLS_INTL_RTF => match name {
             "supportedLocalesOf" => Some(get_or_install_sys_fn(vm, KEY_INTL_SLO_FN, HOOK_INTL_SLO, 1)),
             _ => None,
         },
@@ -252,9 +275,13 @@ pub(super) fn try_call_webapi_class(
             "DateTimeFormat" | "NumberFormat" | "ListFormat" => {
                 Some(make_intl_formatter(vm, args, name))
             }
+            "Collator" => Some((|| -> Result<JsWord, JsTrap> {
+                let inst = vm.alloc_obj(None)?;
+                init_intl_collator_obj(vm, inst, args)
+            })()),
             _ => None,
         },
-        CLS_INTL_DTF | CLS_INTL_NF | CLS_INTL_LF => match name {
+        CLS_INTL_DTF | CLS_INTL_NF | CLS_INTL_LF | CLS_INTL_COLLATOR | CLS_INTL_RTF => match name {
             "supportedLocalesOf" => Some(intl_supported_locales_of(vm, args.first().copied())),
             _ => None,
         },
@@ -384,6 +411,7 @@ pub(super) fn dispatch_sys_call(
             args.get(1..).unwrap_or(&[]),
             "ListFormat",
         ),
+        HOOK_INTL_COL_CMP => call_collator_cmp_hook(vm, args),
         HOOK_MC_DELIVER => deliver_message_port_msg(vm, args, doc),
         HOOK_ANIM_FINISH_CB => finish_animation_microtask(vm, args, doc),
         _ if name.starts_with(super::webapi_dom_proto::DOM_GET_PREFIX) => {

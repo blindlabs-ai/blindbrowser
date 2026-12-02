@@ -412,8 +412,8 @@ fn compile_svg_node(
         ..parent
     };
     let hidden = is_svg_visibility_hidden(doc, cid);
-    let eff_fill = ctx.fill.map(|c| scale_color_alpha(c, ctx.opacity));
-    let eff_stroke = ctx.stroke.map(|c| scale_color_alpha(c, ctx.opacity));
+    let eff_fill = ctx.fill.map(|c| scale_color_alpha(c, ctx.opacity)).filter(|c| c.a > 0);
+    let eff_stroke = ctx.stroke.map(|c| scale_color_alpha(c, ctx.opacity)).filter(|c| c.a > 0);
 
     match el.tag.as_str() {
         "g" => compile_svg_children(
@@ -622,13 +622,50 @@ pub(crate) fn raster_line(
     c: ColorRgba,
     clip: RectU32,
 ) {
+    if c.a == 0
+        || clip.w == 0
+        || clip.h == 0
+        || !p0.0.is_finite()
+        || !p0.1.is_finite()
+        || !p1.0.is_finite()
+        || !p1.1.is_finite()
+    {
+        return;
+    }
+    let thick = w.max(1);
+    let half = (thick as f32) * 0.5;
+    let (min_x, max_x) = (p0.0.min(p1.0), p0.0.max(p1.0));
+    let (min_y, max_y) = (p0.1.min(p1.1), p0.1.max(p1.1));
+    if max_x - half + (thick as f32) <= clip.x as f32
+        || min_x - half >= clip.x.saturating_add(clip.w) as f32
+        || max_y - half + (thick as f32) <= clip.y as f32
+        || min_y - half >= clip.y.saturating_add(clip.h) as f32
+    {
+        return;
+    }
+    if (p1.0 - p0.0).abs() < 0.5 || (p1.1 - p0.1).abs() < 0.5 {
+        let x0 = to_u32(min_x - half);
+        let x1 = to_u32(max_x - half).saturating_add(thick);
+        let y0 = to_u32(min_y - half);
+        let y1 = to_u32(max_y - half).saturating_add(thick);
+        let raw = RectU32 {
+            x: x0,
+            y: y0,
+            w: x1.saturating_sub(x0).max(thick),
+            h: y1.saturating_sub(y0).max(thick),
+        };
+        if let Some(rect) = clip_rect_u32(raw, clip) {
+            out.push(PaintCmd::FillRect { rect, color: c, radius: 0 });
+        }
+        return;
+    }
     let steps = ((p1.0 - p0.0).abs().max((p1.1 - p0.1).abs()).ceil() as u32)
         .min(clip.w.max(clip.h).max(1))
         .max(1);
-    let (stride, thick, mut s) = ((steps >> 7).max(1), w.max(1), 0u32);
+    let (stride, mut s) = ((steps >> 7).max(1), 0u32);
     let step_x = (p1.0 - p0.0) / (steps.max(1) as f32);
     let step_y = (p1.1 - p0.1) / (steps.max(1) as f32);
-    let half = (thick as f32) * 0.5;
+    let mut prev: Option<RectU32> = None;
     while s <= steps {
         let raw = RectU32 {
             x: to_u32(p0.0 + step_x * (s as f32) - half),
@@ -637,7 +674,10 @@ pub(crate) fn raster_line(
             h: thick,
         };
         if let Some(rect) = clip_rect_u32(raw, clip) {
-            out.push(PaintCmd::FillRect { rect, color: c, radius: 0 });
+            if prev != Some(rect) {
+                out.push(PaintCmd::FillRect { rect, color: c, radius: 0 });
+                prev = Some(rect);
+            }
         }
         s = s.saturating_add(stride);
     }
@@ -669,24 +709,64 @@ pub(crate) fn raster_fill_poly(
     raster_fill_subpaths(out, &[pts.to_vec()], FillRule::NonZero, c, clip);
 }
 
-fn push_scanline_span(
-    out: &mut Vec<PaintCmd>,
-    lx: f32,
-    rx: f32,
-    y: u32,
-    step: u32,
-    c: ColorRgba,
-    clip: RectU32,
-) {
+fn push_row_span(spans: &mut Vec<(u32, u32)>, lx: f32, rx: f32, clip: RectU32) {
     let sx = to_u32(lx).max(clip.x);
     let ex = to_u32(rx).min(clip.x.saturating_add(clip.w));
     if ex > sx {
+        if let Some(last) = spans.last_mut() {
+            if sx <= last.1 {
+                last.1 = last.1.max(ex);
+                return;
+            }
+        }
+        spans.push((sx, ex));
+    }
+}
+
+fn coalesce_scanline_rows(
+    out: &mut Vec<PaintCmd>,
+    active: &mut Vec<(u32, u32, u32)>,
+    next_active: &mut Vec<(u32, u32, u32)>,
+    row_spans: &[(u32, u32)],
+    y: u32,
+    c: ColorRgba,
+) {
+    next_active.clear();
+    let (mut ai, mut ri) = (0usize, 0usize);
+    while ai < active.len() && ri < row_spans.len() {
+        let (ax, ae, ay0) = active[ai];
+        let (rx, re) = row_spans[ri];
+        if (ax, ae) == (rx, re) {
+            next_active.push((ax, ae, ay0));
+            ai = ai.saturating_add(1);
+            ri = ri.saturating_add(1);
+        } else if (ax, ae) < (rx, re) {
+            out.push(PaintCmd::FillRect {
+                rect: RectU32 { x: ax, y: ay0, w: ae.saturating_sub(ax), h: y.saturating_sub(ay0) },
+                color: c,
+                radius: 0,
+            });
+            ai = ai.saturating_add(1);
+        } else {
+            next_active.push((rx, re, y));
+            ri = ri.saturating_add(1);
+        }
+    }
+    while ai < active.len() {
+        let (ax, ae, ay0) = active[ai];
         out.push(PaintCmd::FillRect {
-            rect: RectU32 { x: sx, y, w: ex.saturating_sub(sx), h: step },
+            rect: RectU32 { x: ax, y: ay0, w: ae.saturating_sub(ax), h: y.saturating_sub(ay0) },
             color: c,
             radius: 0,
         });
+        ai = ai.saturating_add(1);
     }
+    while ri < row_spans.len() {
+        let (rx, re) = row_spans[ri];
+        next_active.push((rx, re, y));
+        ri = ri.saturating_add(1);
+    }
+    core::mem::swap(active, next_active);
 }
 
 pub(crate) fn raster_fill_subpaths(
@@ -699,6 +779,7 @@ pub(crate) fn raster_fill_subpaths(
     if c.a == 0 || clip.w == 0 || clip.h == 0 {
         return;
     }
+    let (mut min_x, mut max_x) = (clip.x.saturating_add(clip.w) as f32, clip.x as f32);
     let (mut min_y, mut max_y) = (clip.y.saturating_add(clip.h) as f32, clip.y as f32);
     let mut has_poly = false;
     for pts in subpaths {
@@ -706,12 +787,14 @@ pub(crate) fn raster_fill_subpaths(
             continue;
         }
         has_poly = true;
-        for &(_, py) in pts {
+        for &(px, py) in pts {
+            min_x = min_x.min(px);
+            max_x = max_x.max(px);
             min_y = min_y.min(py);
             max_y = max_y.max(py);
         }
     }
-    if !has_poly {
+    if !has_poly || max_x <= clip.x as f32 || min_x >= clip.x.saturating_add(clip.w) as f32 {
         return;
     }
     let y0 = to_u32(min_y).max(clip.y);
@@ -720,9 +803,13 @@ pub(crate) fn raster_fill_subpaths(
         return;
     }
     let mut crossings: Vec<(f32, i8)> = Vec::new();
+    let mut row_spans: Vec<(u32, u32)> = Vec::new();
+    let mut active: Vec<(u32, u32, u32)> = Vec::new();
+    let mut next_active: Vec<(u32, u32, u32)> = Vec::new();
     for y in y0..y1 {
         let fy = y as f32 + 0.5;
         crossings.clear();
+        row_spans.clear();
         for pts in subpaths {
             if pts.len() < 3 {
                 continue;
@@ -747,7 +834,7 @@ pub(crate) fn raster_fill_subpaths(
             FillRule::EvenOdd => {
                 for pair in crossings.chunks_exact(2) {
                     if let (Some(&(lx, _)), Some(&(rx, _))) = (pair.first(), pair.get(1)) {
-                        push_scanline_span(out, lx, rx, y, 1, c, clip);
+                        push_row_span(&mut row_spans, lx, rx, clip);
                     }
                 }
             }
@@ -760,10 +847,18 @@ pub(crate) fn raster_fill_subpaths(
                     if prev == 0 && winding != 0 {
                         span_start = x;
                     } else if prev != 0 && winding == 0 {
-                        push_scanline_span(out, span_start, x, y, 1, c, clip);
+                        push_row_span(&mut row_spans, span_start, x, clip);
                     }
                 }
             }
         }
+        coalesce_scanline_rows(out, &mut active, &mut next_active, &row_spans, y, c);
+    }
+    for (ax, ae, ay0) in active {
+        out.push(PaintCmd::FillRect {
+            rect: RectU32 { x: ax, y: ay0, w: ae.saturating_sub(ax), h: y1.saturating_sub(ay0) },
+            color: c,
+            radius: 0,
+        });
     }
 }

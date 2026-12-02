@@ -1,12 +1,12 @@
-# BlindBrowser + ZeroRun V2 (`v0.0.2.7` Alpha)
+# BlindBrowser + ZeroRun V2 (`v0.0.2.8` Alpha)
 
-**Release `v0.0.2.7` (Cargo package `0.0.2-rev.7`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
+**Release `v0.0.2.8` (Cargo package `0.0.2-rev.8`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
 
 Live demo running inside the isolated BlindOS desktop: **https://blindlabs.ai/os/**
 
 ## Honest Versioning Covenant (`v0.0.2.x -> v0.0.3`)
 
-We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.7`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
+We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.8`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
 
 - **`v0.0.2.x` (Current):** Core HTML5/CSS2.1/CSS3/ES2022 engine, W^X memory & dynamic-code isolation, `< 25 ms` startup, dual-mode live/offline rendering verification, and transparent known gaps.
 - **`v0.0.3` Gate:** Earned **only** when flagship mega-SPAs all render `100%` cleanly without missing async bundles or bundler runtime faults.
@@ -39,7 +39,39 @@ zerorun eval "const o = {}; Object.defineProperty(o, 'x', { get: () => 42 }); o.
 zerorun bench
 ```
 
-## What's New in `v0.0.2.7`
+## What's New in `v0.0.2.8`
+
+- **Unified Multi-Document `DomArena`, Strict XML 1.0 & WebIDL Interface Carrier Split (`src/dom/`, `src/webapi/`, `src/vm/`):**
+  - Introduced unified `DomArena` (`src/dom/dom_arena.rs`, `DocId`/`DomRef`) and strict XML 1.0 parser alongside declarative `WEBIDL_DAG` inheritance (`src/webapi/webidl_table.rs`), closing `Document` vs `DocumentFragment` vs `Element` tearoff boundaries and preserving `<template>.content` and `ownerDocument` provenance across `DOMParser`, `createHTMLDocument`, `innerHTML`, and `cloneNode`.
+  - Added ECMA-402 `Intl.Collator`, `Intl.RelativeTimeFormat`, and `Intl.Locale` (`src/webapi/webapi_intl_extra.rs`), retired `webapi_dom_query.rs`, and modularized `src/vm/reg_vm/`, `src/vm/reg_intrinsics_std/`, and `src/vm/reg_intrinsics_val/` into sub-`40 KiB` files (`ripwire 0/0`).
+- **CSS 2.1 Float Shelf, Visibility Inheritance & `ZeroRun V2` Hot-Path Dispatch (`src/css/`, `src/render/`, `src/vm/`):**
+  - Added CSS 2.1 float shelf geometry and BFC containment (`src/css/float_shelf.rs`), `visibility` inheritance fixes, SVG rasterization updates (`src/render/svg_raster.rs`), and an opt-in zero-production-overhead `UseCounter` (`src/vm/use_counter.rs`).
+  - Kept `RegVm::exec_frame` compact (`<= 72 B` frame, `exec_frame_inner <= 120 B`) and `v007_dom_setter_perf_laws` at `p99 = 3.11 ms` (`< 5.0 ms`) while holding `258/258` strict live Node/V8 ES2022 differential parity (`0` regressions).
+- **104 Formal Lean 4.36.0 Theorems (`proofs/`):**
+  - Expanded machine-checked Init-only Lean 4.36.0 theorems to **`104`** (`30` in `proofs/BlindBrowserKernelLaws.lean` + `74` in `proofs/BlindBrowserSeamConfluence.lean`) with zero external imports and zero `sorry`/`axiom`/`native_decide`.
+
+## Verified `v0.0.2.8` Top-25, Blind-15 & Holdout Visual Scorecard
+
+Verified across `365/365` `blindbrowser` release tests (`0` warnings) + `120/120` `cosmic_bridge` release tests (`0` warnings) = **`485/485` release tests**, **`258/258` strict live Node/V8 ES2022 parity (`0` regressions)**, `104` Lean 4.36.0 proofs, `ripwire 0/0` (`0` duplicate code groups, `0` lint findings), `0` external crates (`Cargo.lock "source =" == 0`), and calibrated `1280x720` live HTTPS visual comparison against Chromium 144:
+
+- **15-Site Blind Sub-Pages (`Blind-15`):** `J_legacy = 1.4141` (**`-50.5%`** vs `v0.0.2.7`), `J_cal = 1.1141` (**`-56.5%`** vs `v0.0.2.7`), `15/15` `occ_clean`, `0/15` silent blanks (`SIL_BLK`), `0/15` hydration collapses (`HYD_COL`).
+- **15-Site Unseen Holdout (`Holdout_2`):** `J_legacy = 2.0517` (**`-46.0%`** vs `v0.0.2.7`), `J_cal = 1.8517` (**`-48.6%`** vs `v0.0.2.7`), `14/15` `occ_clean`, `0/15 SIL_BLK`, `0/15 HYD_COL`.
+- **15-Site Single-Shot Unsealed Holdout (`Holdout_3`):** `J_legacy = 3.4902`, `J_cal = 3.4902`, **`15/15` (`100%`) `occ_clean`**, `0/15 SIL_BLK`, `0/15 HYD_COL`, `11/15` fault-free.
+- **Top-25 Reachable (`23/25`):** `J_legacy_reachable = 2.0318`, `J_cal_reachable = 1.6405`, `21/23` fault-free, `21/23` `occ_clean`.
+
+| Site / Suite | `v0.0.2.8` Verified Result | Visual / Functional Notes |
+| :--- | :--- | :--- |
+| `Blind-15` (15 sub-pages) | `J_cal = 1.1141` (`-56.5%` vs `v0.0.2.7`), `15/15` `occ_clean` | `0/15` silent blanks, `0/15` hydration collapses, `14/15` fault-free |
+| `Holdout_2` (15 unseen sites) | `J_cal = 1.8517` (`-48.6%` vs `v0.0.2.7`), `14/15` `occ_clean` | `0/15 SIL_BLK`, `0/15 HYD_COL`, `13/15` fault-free |
+| `Holdout_3` (15 single-shot unseen) | `J_cal = 3.4902`, `15/15` `occ_clean`, `0/15 SIL_BLK` | `csswg_flexbox` (`J=0.035`), `pkg_go_json` (`J=0.040`), `rust_std_vec` (`J=0.041`), `lit_components` (`J=0.100`) |
+| `es2022_diff_oracle` + Formal | `258/258` V8 parity, `104` Lean 4.36.0 theorems, `<= 72 B` `exec_frame` | `485/485` release tests (`365/365` `blindbrowser` + `120/120` `cosmic_bridge`), `ripwire 0/0` |
+
+## Honest Remaining Frontier for `v0.0.2.9 -> v0.0.3`
+
+1. **Unseen Site & Micro-Visual Polish:** Remaining non-security JS edges on `Holdout_3` (`angular_components` template literal parse, `kernel_proc_doc` array length/`noConflict`) plus minor inline `<code>` surface contrast and SVG text-anchor overhang polish remain queued for `v0.0.2.9`.
+2. **Anti-Bot Gates & Post-`v0.0.2.x` Scope:** Cloudflare Turnstile challenges are never bypassed. CSS subgrid, WebGL/WebGPU, WebRTC, and ServiceWorker/IndexedDB remain post-`v0.0.2.x` milestones.
+
+## What's New in `v0.0.2.7` (Historical)
 
 - **Iterative Detached `CallFrame` Stack & `ZeroRun V2` Runtime (`src/vm/`):**
   - Replaced recursive Rust VM call frames with an iterative detached `CallFrame` stack (`src/vm/reg_vm_call/`), shrinking `RegVm::exec_frame` stack usage to **`120 B`** (down from `680 B`) while keeping `depth = 2048` recursion green and trapping `depth = 5000` with `CallDepthExceeded`.
@@ -50,7 +82,7 @@ zerorun bench
 - **77 Formal Lean 4.36.0 Proofs & Monotonic Headless Budget (`proofs/`, `cosmic_bridge`):**
   - Expanded machine-checked Init-only Lean 4.36.0 theorems to **`77`** (`30` in `proofs/BlindBrowserKernelLaws.lean` + `47` in `proofs/BlindBrowserSeamConfluence.lean`) with zero external imports, zero `sorry`/`axiom`/`native_decide`, and monotonic `<= 22s` headless wall-time bounding in `cosmic_bridge`.
 
-## Verified `v0.0.2.7` Top-25 Live Visual & Test Scorecard
+## Verified `v0.0.2.7` Top-25 Live Visual & Test Scorecard (Historical)
 
 Verified across `331/331` `blindbrowser` release tests (`0` warnings) + `120/120` `cosmic_bridge` release tests (`0` warnings in `cosmic_bridge`) = **`451/451` release tests**, **`258/258` strict live Node/V8 ES2022 parity (`0` regressions)**, `77` Lean 4.36.0 proofs, `ripwire 0/0` (`0` duplicate code groups, `0` lint findings), `0` external crates (`Cargo.lock "source =" == 0`), and calibrated Top-25 `1280x720` live HTTPS visual comparison against Chromium 144:
 
@@ -66,7 +98,7 @@ Verified across `331/331` `blindbrowser` release tests (`0` warnings) + `120/120
 | `Holdout_2` (15 unseen sites) | `J_cal = 3.6006`, `0/15 SIL_BLK`, `0/15 HYD_COL` | First-shot blind generalization across 15 deep sub-pages |
 | `es2022_diff_oracle` + Formal | `258/258` V8 parity, `77` Lean 4.36.0 theorems, `120 B` `exec_frame` | `451/451` total release tests (`331/331` `blindbrowser` + `120/120` `cosmic_bridge`), `ripwire 0/0` |
 
-## Honest Remaining Frontier for `v0.0.2.8 -> v0.0.3`
+## Honest Remaining Frontier for `v0.0.2.8 -> v0.0.3` (Historical)
 
 1. **Deep Hydration Edge Cases:** Remaining late async hydration edge cases (such as `github_serde_pr` `HYD_COL` in `Blind-15`) and complex dynamic media frames remain active improvement areas.
 2. **Anti-Bot Gates & Post-`v0.0.2.x` Scope:** Cloudflare Turnstile challenges are never bypassed. CSS subgrid, WebGL/WebGPU, WebRTC, and ServiceWorker/IndexedDB remain post-`v0.0.2.x` milestones.

@@ -7,6 +7,8 @@
 //!   5. Post-Canonical CanonicalHttpUrl specificity (`../_static/` vs SSRF/`%2e%2e` & knockout)
 //!   6. Hydration Entropy Collapse (`text_0>=50 && 4*text_f<text_0` vs fault-only gate knockout)
 //!   7. Bounded Detached CallFrame stack (`O(1)` native stack & bounded trap vs native overflow)
+//!   8. Stratified 4-Phase Event Loop (`Turn -> Microtask -> Timer -> Render` + knockout)
+//!   9. Single-Arena Functorial Equivalence (`DomArena` live/detached identity + knockout)
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +21,7 @@ use blindbrowser::{
 };
 
 pub const BLINDBROWSER_SEAM_CONFLUENCE_SHA256: &str =
-    "db98e2f01d899d87ff7776484d3e00a2c94fe6123219355612b424bd9aee3265";
+    "a2a86e0ee4faed41de324e58f4bf44eb1f31321b6cb5a4672cd833077309a807";
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -166,8 +168,8 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         .filter(|line| line.trim_start().starts_with("theorem "))
         .count();
     assert!(
-        theorem_count >= 40,
-        "expected >= 40 Lean theorems in BlindBrowserSeamConfluence.lean, got {theorem_count}"
+        theorem_count >= 65,
+        "expected >= 65 Lean theorems in BlindBrowserSeamConfluence.lean, got {theorem_count}"
     );
 
     for theorem in [
@@ -203,6 +205,33 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         "detached_overflow_traps_cleanly",
         "detached_call_return_roundtrip",
         "native_recursion_exceeds_max_native_frames",
+        "nextPhase_four_cycle",
+        "drainMicrotaskStep_preserves_timers",
+        "drainMicrotaskStep_preserves_cache",
+        "microtaskCheckpoint_preserves_timers",
+        "microtaskCheckpoint_preserves_cache",
+        "microtaskCheckpoint_preserves_nowMs",
+        "microtaskCheckpoint_preserves_renderCount",
+        "microtaskCheckpoint_bounded_completes",
+        "microtaskCheckpoint_runaway_traps_cleanly",
+        "processTimerList_preserves_future",
+        "processTimerList_false_stays_false",
+        "stratified_cycle_preserves_cache_across_await",
+        "macrotaskTimer_evicts_cache_at_deadline",
+        "premature_timer_drain_during_await_evicts_cache",
+        "dispatchArena_functorial_equiv",
+        "embedLive_isConnected",
+        "embedDetached_not_connected",
+        "isConnected_separates_live_from_detached",
+        "embedLive_find_parent",
+        "embedDetached_find_parent",
+        "embedLive_find_child",
+        "embedDetached_find_child",
+        "dispatch_live_eq_detached_all_non_conn",
+        "dispatch_live_eq_detached_url_utils",
+        "dispatch_live_eq_detached_selector",
+        "dual_repr_diverges_on_detached_url_utils",
+        "dual_repr_diverges_on_detached_selector",
     ] {
         assert!(code_only.contains(theorem), "missing Lean theorem {theorem}");
     }
@@ -1111,4 +1140,521 @@ fn seam7_bounded_detached_callframe_stack_and_native_knockout() {
     let overflow = run_live_depth(5000, s1, JsPolicy::browser_default());
     assert_eq!(overflow, Err(JsTrap::CallDepthExceeded));
     assert_ne!(overflow, Ok(ok1));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventLoopPhase {
+    Turn,
+    MicrotaskCheckpoint,
+    MacrotaskTimer,
+    Render,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimerModel {
+    timer_id: u64,
+    due_ms: u64,
+    evicts_cache: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StratifiedLoopModel {
+    phase: EventLoopPhase,
+    now_ms: u64,
+    hydrated_cache: Option<u64>,
+    notify_count: usize,
+    microtasks: usize,
+    microtask_trapped: bool,
+    timers: Vec<TimerModel>,
+    render_count: usize,
+}
+
+impl StratifiedLoopModel {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            phase: EventLoopPhase::Turn,
+            now_ms,
+            hydrated_cache: None,
+            notify_count: 0,
+            microtasks: 0,
+            microtask_trapped: false,
+            timers: Vec::new(),
+            render_count: 0,
+        }
+    }
+
+    fn turn_hydrate_and_await(&mut self, cache_tag: u64, gc_delay_ms: u64, extra_micros: usize) {
+        self.hydrated_cache = Some(cache_tag);
+        self.timers.push(TimerModel {
+            timer_id: cache_tag,
+            due_ms: self.now_ms + gc_delay_ms,
+            evicts_cache: true,
+        });
+        self.microtasks += 1 + extra_micros;
+        self.phase = EventLoopPhase::MicrotaskCheckpoint;
+    }
+
+    fn run_microtask_checkpoint(&mut self, guard: usize) {
+        let mut rem = guard;
+        while self.microtasks > 0 {
+            if rem == 0 {
+                self.microtask_trapped = true;
+                self.microtasks = 0;
+                break;
+            }
+            rem -= 1;
+            self.microtasks -= 1;
+            self.notify_count += 1;
+        }
+        self.phase = EventLoopPhase::MacrotaskTimer;
+    }
+
+    fn step_macrotask_timer(&mut self) {
+        let now = self.now_ms;
+        let mut kept = Vec::new();
+        for t in self.timers.drain(..) {
+            if t.due_ms <= now {
+                if t.evicts_cache {
+                    self.hydrated_cache = None;
+                }
+            } else {
+                kept.push(t);
+            }
+        }
+        self.timers = kept;
+        self.phase = EventLoopPhase::Render;
+    }
+
+    fn step_render(&mut self) {
+        self.render_count += 1;
+        self.phase = EventLoopPhase::Turn;
+    }
+
+    fn run_stratified_cycle(&mut self, guard: usize) {
+        self.run_microtask_checkpoint(guard);
+        self.step_macrotask_timer();
+        self.step_render();
+    }
+
+    fn premature_await_drain(&mut self, guard: usize) {
+        self.run_microtask_checkpoint(guard);
+        for t in self.timers.drain(..) {
+            if t.evicts_cache {
+                self.hydrated_cache = None;
+            }
+        }
+    }
+}
+
+#[test]
+fn seam8_stratified_four_phase_event_loop_and_premature_knockout() {
+    let mut rng = 0x5EA8_2028_0001_0001u64;
+
+    // 1. Stratified 4-phase model counterfactuals across 16 SplitMix64 seeds.
+    for _ in 0..16 {
+        let x1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let x2 = x1 ^ 0x3C3C_5A5A;
+        assert_ne!(x1, x2);
+
+        let mut s1 = StratifiedLoopModel::new(0);
+        s1.turn_hydrate_and_await(x1, 300_000, 3);
+        s1.run_stratified_cycle(1024);
+
+        let mut s2 = StratifiedLoopModel::new(0);
+        s2.turn_hydrate_and_await(x2, 300_000, 3);
+        s2.run_stratified_cycle(1024);
+
+        assert_eq!(s1.hydrated_cache, Some(x1));
+        assert_eq!(s2.hydrated_cache, Some(x2));
+        assert_ne!(s1.hydrated_cache, s2.hydrated_cache);
+        assert_eq!(s1.timers.len(), 1);
+        assert_eq!(s1.notify_count, 4);
+        assert_eq!(s1.microtasks, 0);
+        assert!(!s1.microtask_trapped);
+        assert_eq!(s1.render_count, 1);
+        assert_eq!(s1.phase, EventLoopPhase::Turn);
+
+        // Constructive knockout: premature timer drain during await evicts cache synchronously.
+        let mut ko = StratifiedLoopModel::new(0);
+        ko.turn_hydrate_and_await(x1, 300_000, 3);
+        ko.premature_await_drain(1024);
+        assert_eq!(ko.hydrated_cache, None);
+        assert!(ko.timers.is_empty());
+        assert_ne!(ko.hydrated_cache, s1.hydrated_cache);
+
+        // Deadline advance (>= 300_000ms) evicts cache cleanly in MacrotaskTimer phase.
+        s1.now_ms = 300_000;
+        s1.step_macrotask_timer();
+        assert_eq!(s1.hydrated_cache, None);
+        assert!(s1.timers.is_empty());
+
+        // Bounded microtask checkpoint traps cleanly on runaway queue (> guard).
+        let mut runaway = StratifiedLoopModel::new(0);
+        runaway.turn_hydrate_and_await(x1, 300_000, 2000);
+        runaway.run_microtask_checkpoint(1024);
+        assert_eq!(runaway.microtasks, 0);
+        assert!(runaway.microtask_trapped);
+        assert_eq!(runaway.hydrated_cache, Some(x1));
+    }
+
+    // 2. Live BrowserTab counterfactual: cooperative 4-phase loop preserves 300s cache across
+    // notify -> await, whereas non-cooperative premature drain evicts it synchronously.
+    let run_live_cache_probe = |cooperative: bool, tag: u64| -> (String, String) {
+        let mut tab = BrowserTab::new(800, 600);
+        tab.set_cooperative_event_loop(cooperative);
+        let html = format!(
+            r#"<!doctype html><html><body><script>
+            window.__qCache = "CACHE:{tag:08x}";
+            setTimeout(function() {{ window.__qCache = null; }}, 300000);
+            async function notify() {{
+                await Promise.resolve();
+                window.__seenAfterAwait = window.__qCache === null ? "EVICTED" : window.__qCache;
+            }}
+            notify();
+            </script></body></html>"#
+        );
+        tab.load_page("https://loop.test/", &html, "", JsPolicy::default())
+            .expect("load loop page");
+        if cooperative {
+            let _ = tab.tick_event_loop(16, 800.0, 600.0, 100_000);
+            let _ = tab.settle_universal_frame(4);
+        }
+        let seen = eval_string(&mut tab, "window.__seenAfterAwait");
+        let after = eval_string(
+            &mut tab,
+            "window.__qCache === null ? 'EVICTED' : window.__qCache",
+        );
+        (seen, after)
+    };
+
+    let t1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+    let t2 = t1 ^ 0x6A6A_1919;
+    assert_ne!(t1, t2);
+    let coop_1 = run_live_cache_probe(true, t1);
+    let coop_2 = run_live_cache_probe(true, t2);
+    let ko_live = run_live_cache_probe(false, t1);
+    assert_eq!(coop_1, (format!("CACHE:{t1:08x}"), format!("CACHE:{t1:08x}")));
+    assert_eq!(coop_2, (format!("CACHE:{t2:08x}"), format!("CACHE:{t2:08x}")));
+    assert_ne!(coop_1, coop_2);
+    assert_eq!(ko_live.1, "EVICTED");
+    assert_ne!(ko_live, coop_1);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArenaNodeModel {
+    doc_id: u64,
+    node_id: u64,
+    tag: String,
+    id_attr: String,
+    parent: Option<u64>,
+    children: Vec<u64>,
+    href_path: String,
+}
+
+#[derive(Clone, Debug)]
+struct DomArenaModel {
+    root_doc_id: u64,
+    root_node_id: u64,
+    nodes: Vec<ArenaNodeModel>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ArenaOp {
+    TagName,
+    GetAttributeId,
+    ChildCount,
+    QueryByTag(String),
+    QueryById(String),
+    UrlPathname,
+    AppendChildTag(String),
+    IsConnected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ArenaResult {
+    Str(String),
+    Nat(usize),
+    Bool(bool),
+    Matched(Option<(String, String)>),
+    Missing,
+}
+
+impl DomArenaModel {
+    fn find(&self, doc_id: u64, node_id: u64) -> Option<&ArenaNodeModel> {
+        self.nodes
+            .iter()
+            .find(|n| n.doc_id == doc_id && n.node_id == node_id)
+    }
+
+    fn is_connected(&self, doc_id: u64, node_id: u64) -> bool {
+        if doc_id != self.root_doc_id {
+            return false;
+        }
+        let mut cur = node_id;
+        for _ in 0..=self.nodes.len() {
+            if cur == self.root_node_id {
+                return true;
+            }
+            match self.find(doc_id, cur).and_then(|n| n.parent) {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn dispatch(&self, doc_id: u64, node_id: u64, op: &ArenaOp) -> ArenaResult {
+        if matches!(op, ArenaOp::IsConnected) {
+            return ArenaResult::Bool(self.is_connected(doc_id, node_id));
+        }
+        let Some(node) = self.find(doc_id, node_id) else {
+            return ArenaResult::Missing;
+        };
+        match op {
+            ArenaOp::TagName => ArenaResult::Str(node.tag.clone()),
+            ArenaOp::GetAttributeId => ArenaResult::Str(node.id_attr.clone()),
+            ArenaOp::ChildCount => ArenaResult::Nat(node.children.len()),
+            ArenaOp::QueryByTag(qt) => ArenaResult::Matched(
+                node.children
+                    .iter()
+                    .filter_map(|&cid| self.find(doc_id, cid))
+                    .find(|c| c.tag == *qt)
+                    .map(|c| (c.tag.clone(), c.id_attr.clone())),
+            ),
+            ArenaOp::QueryById(qi) => ArenaResult::Matched(
+                node.children
+                    .iter()
+                    .filter_map(|&cid| self.find(doc_id, cid))
+                    .find(|c| c.id_attr == *qi)
+                    .map(|c| (c.tag.clone(), c.id_attr.clone())),
+            ),
+            ArenaOp::UrlPathname => ArenaResult::Str(node.href_path.clone()),
+            ArenaOp::AppendChildTag(ct) => {
+                if ct.is_empty() {
+                    ArenaResult::Nat(node.children.len())
+                } else {
+                    ArenaResult::Nat(node.children.len() + 1)
+                }
+            }
+            ArenaOp::IsConnected => unreachable!(),
+        }
+    }
+}
+
+fn build_arena_pair(
+    det_doc_id: u64,
+    tag_seed: u64,
+) -> (DomArenaModel, (u64, u64), (u64, u64), String, String) {
+    let parent_id = format!("nav-{tag_seed:08x}");
+    let child_id = format!("badge-{tag_seed:08x}");
+    let href_path = format!("/docs/{tag_seed:08x}");
+    let arena = DomArenaModel {
+        root_doc_id: 0,
+        root_node_id: 0,
+        nodes: vec![
+            ArenaNodeModel {
+                doc_id: 0,
+                node_id: 0,
+                tag: "#document".to_string(),
+                id_attr: String::new(),
+                parent: None,
+                children: vec![1],
+                href_path: String::new(),
+            },
+            ArenaNodeModel {
+                doc_id: 0,
+                node_id: 1,
+                tag: "A".to_string(),
+                id_attr: parent_id.clone(),
+                parent: Some(0),
+                children: vec![2],
+                href_path: href_path.clone(),
+            },
+            ArenaNodeModel {
+                doc_id: 0,
+                node_id: 2,
+                tag: "SPAN".to_string(),
+                id_attr: child_id.clone(),
+                parent: Some(1),
+                children: Vec::new(),
+                href_path: String::new(),
+            },
+            ArenaNodeModel {
+                doc_id: det_doc_id,
+                node_id: 10,
+                tag: "A".to_string(),
+                id_attr: parent_id,
+                parent: None,
+                children: vec![20],
+                href_path,
+            },
+            ArenaNodeModel {
+                doc_id: det_doc_id,
+                node_id: 20,
+                tag: "SPAN".to_string(),
+                id_attr: child_id.clone(),
+                parent: Some(10),
+                children: Vec::new(),
+                href_path: String::new(),
+            },
+        ],
+    };
+    (arena, (0, 1), (det_doc_id, 10), child_id, format!("SPAN"))
+}
+
+fn dual_repr_obj_id_knockout(
+    arena: &DomArenaModel,
+    doc_id: u64,
+    node_id: u64,
+    op: &ArenaOp,
+) -> ArenaResult {
+    match op {
+        ArenaOp::UrlPathname | ArenaOp::QueryById(_) => ArenaResult::Missing,
+        _ => arena.dispatch(doc_id, node_id, op),
+    }
+}
+
+#[test]
+fn seam9_single_arena_functorial_equivalence_and_dual_repr_knockout() {
+    let mut rng = 0x5EA9_2028_0002_0002u64;
+
+    // 1. Unified DomArena functorial equivalence across SplitMix64 seeds and detached DocIds.
+    for round in 0..16 {
+        let x1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let x2 = x1 ^ 0x7171_2929;
+        assert_ne!(x1, x2);
+        let det_doc_id = if (round & 1) == 0 { 0 } else { (round as u64) + 1 };
+
+        let (arena1, live1, det1, child_id1, child_tag) = build_arena_pair(det_doc_id, x1);
+        let (arena2, live2, det2, child_id2, _) = build_arena_pair(det_doc_id, x2);
+
+        let ops = [
+            ArenaOp::TagName,
+            ArenaOp::GetAttributeId,
+            ArenaOp::ChildCount,
+            ArenaOp::QueryByTag(child_tag),
+            ArenaOp::QueryById(child_id1.clone()),
+            ArenaOp::UrlPathname,
+            ArenaOp::AppendChildTag("EM".to_string()),
+        ];
+
+        for op in &ops {
+            let l_res = arena1.dispatch(live1.0, live1.1, op);
+            let d_res = arena1.dispatch(det1.0, det1.1, op);
+            assert_eq!(l_res, d_res, "live vs detached diverged on {op:?}");
+        }
+
+        // Counterfactual sensitivity: distinct seeds produce distinct id/pathname results.
+        assert_eq!(
+            arena2.dispatch(live2.0, live2.1, &ArenaOp::UrlPathname),
+            arena2.dispatch(det2.0, det2.1, &ArenaOp::UrlPathname)
+        );
+        assert_ne!(
+            arena1.dispatch(det1.0, det1.1, &ArenaOp::UrlPathname),
+            arena2.dispatch(det2.0, det2.1, &ArenaOp::UrlPathname)
+        );
+        assert_ne!(
+            arena1.dispatch(det1.0, det1.1, &ArenaOp::GetAttributeId),
+            arena2.dispatch(det2.0, det2.1, &ArenaOp::GetAttributeId)
+        );
+        assert_ne!(child_id1, child_id2);
+
+        // isConnected is the sole connectivity separator between live and detached handles.
+        assert_eq!(
+            arena1.dispatch(live1.0, live1.1, &ArenaOp::IsConnected),
+            ArenaResult::Bool(true)
+        );
+        assert_eq!(
+            arena1.dispatch(det1.0, det1.1, &ArenaOp::IsConnected),
+            ArenaResult::Bool(false)
+        );
+        assert_ne!(
+            arena1.dispatch(live1.0, live1.1, &ArenaOp::IsConnected),
+            arena1.dispatch(det1.0, det1.1, &ArenaOp::IsConnected)
+        );
+
+        // Constructive knockout: dual ObjId dispatch drops URLUtils and ID selector lookups.
+        let ko_url = dual_repr_obj_id_knockout(&arena1, det1.0, det1.1, &ArenaOp::UrlPathname);
+        let ok_url = arena1.dispatch(det1.0, det1.1, &ArenaOp::UrlPathname);
+        assert_eq!(ko_url, ArenaResult::Missing);
+        assert_ne!(ko_url, ok_url);
+
+        let ko_sel = dual_repr_obj_id_knockout(
+            &arena1,
+            det1.0,
+            det1.1,
+            &ArenaOp::QueryById(child_id1),
+        );
+        let ok_sel = arena1.dispatch(
+            det1.0,
+            det1.1,
+            &ArenaOp::QueryById(format!("badge-{x1:08x}")),
+        );
+        assert_eq!(ko_sel, ArenaResult::Missing);
+        assert_ne!(ko_sel, ok_sel);
+    }
+
+    // 2. Live BrowserTab counterfactual verifying live vs detached anchor + selector identity.
+    let run_live_vs_detached = |tag: u64| -> (String, String, String, String) {
+        let mut tab = BrowserTab::new(800, 600);
+        tab.load_page(
+            "https://arena.test/",
+            r#"<!doctype html><html><body><div id="mount"></div></body></html>"#,
+            "",
+            JsPolicy::default(),
+        )
+        .expect("load arena page");
+        let out = eval_string(
+            &mut tab,
+            &format!(
+                r##"
+                const a = document.createElement("a");
+                a.setAttribute("id", "link-{tag:08x}");
+                a.href = "https://arena.test/docs/{tag:08x}";
+                const sp = document.createElement("span");
+                sp.setAttribute("id", "badge-{tag:08x}");
+                sp.textContent = "T:{tag:08x}";
+                a.appendChild(sp);
+                const detSnap = [
+                    a.tagName,
+                    a.getAttribute("id"),
+                    a.pathname,
+                    a.querySelector("#badge-{tag:08x}").textContent
+                ].join("|");
+                const detConn = String(a.isConnected);
+                document.getElementById("mount").appendChild(a);
+                const liveSnap = [
+                    a.tagName,
+                    a.getAttribute("id"),
+                    a.pathname,
+                    a.querySelector("#badge-{tag:08x}").textContent
+                ].join("|");
+                const liveConn = String(a.isConnected);
+                [detSnap, detConn, liveSnap, liveConn].join("::")
+                "##
+            ),
+        );
+        let parts: Vec<&str> = out.split("::").collect();
+        assert_eq!(parts.len(), 4);
+        (
+            parts[0].to_string(),
+            parts[1].to_string(),
+            parts[2].to_string(),
+            parts[3].to_string(),
+        )
+    };
+
+    let s1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+    let s2 = s1 ^ 0x4B4B_8D8D;
+    assert_ne!(s1, s2);
+    let (det1, det_conn1, live1, live_conn1) = run_live_vs_detached(s1);
+    let (det2, det_conn2, live2, live_conn2) = run_live_vs_detached(s2);
+    assert_eq!(det1, live1);
+    assert_eq!(det2, live2);
+    assert_eq!(det_conn1, "false");
+    assert_eq!(live_conn1, "true");
+    assert_eq!(det_conn2, "false");
+    assert_eq!(live_conn2, "true");
+    assert_ne!(det_conn1, live_conn1);
+    assert_ne!(live1, live2);
 }

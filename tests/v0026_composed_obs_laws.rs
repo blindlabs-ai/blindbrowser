@@ -244,12 +244,41 @@ fn html_table_presentational_attrs_counterfactual_laws() {
         let c1_ba = s_a.bounds_of(c1_a).expect("c1_a bounds");
         let c1_bb = s_b.bounds_of(c1_b).expect("c1_b bounds");
 
+        let doc_wide = parse_html5(&mk_html(pct_b, pad_a, "#f6f6ef"));
+        let s_wide = layout_document_v2(&doc_wide, "", &env);
+        let c1_wide = doc_wide.get_element_by_id("c1").expect("c1_wide");
+        let c1_bw = s_wide.bounds_of(c1_wide).expect("c1_wide bounds");
+
         assert_eq!(b_a.2, pct_a * 10);
         assert_eq!(b_b.2, pct_b * 10);
         assert!(b_a.0 > 0, "centered <table width=pct%> must have x > 0, got {}", b_a.0);
         assert_ne!(b_a.2, b_b.2);
         assert!(c1_bb.3 > c1_ba.3, "larger cellpadding must increase cell height");
-        assert_eq!(c1_ba.2, 20, "fixed td width=20 must not stretch with table");
+        assert_eq!(
+            c1_ba.2,
+            20 + pad_a * 2,
+            "td content-box width=20 + 2*cellpadding must match Blink/CSS"
+        );
+        assert_eq!(
+            c1_bb.2,
+            20 + pad_b * 2,
+            "td content-box width=20 + 2*cellpadding must match Blink/CSS"
+        );
+        assert_eq!(
+            c1_bw.2,
+            c1_ba.2,
+            "fixed td width=20 must not stretch when table widens"
+        );
+
+        let ua_styles = compute_box_styles(&doc_a, "", &env);
+        assert_eq!(
+            ua_styles[tbl_a].box_sizing,
+            blindbrowser::css_cascade::BoxSizingV2::BorderBox
+        );
+        assert_eq!(
+            ua_styles[c1_a].box_sizing,
+            blindbrowser::css_cascade::BoxSizingV2::ContentBox
+        );
 
         let bg_a = ColorRgba { r: 0xf6, g: 0xf6, b: 0xef, a: 255 };
         let bg_b = ColorRgba { r: 0xe0, g: 0xe8, b: 0xff, a: 255 };

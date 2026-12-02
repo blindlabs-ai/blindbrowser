@@ -1,5 +1,6 @@
 //! Arena DOM, Shadow DOM, HTML5 parser, selector matcher, sanitizer, and forms.
 
+pub mod dom_arena;
 pub mod dom_shadow;
 pub mod html5_entities;
 pub mod html5_forms;

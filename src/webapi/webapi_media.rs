@@ -100,7 +100,8 @@ pub(crate) fn on_media_src_assigned(
 ) -> Result<(), JsTrap> {
     let is_media = doc
         .as_deref()
-        .and_then(|d| d.element(eid))
+        .unwrap_or(&vm.detached_dom)
+        .element(eid)
         .is_some_and(|e| matches!(e.tag.as_str(), "video" | "audio"));
     if !is_media {
         return Ok(());

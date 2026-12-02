@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::css_cascade::{CssRuleV2, MediaEnv, RuleIndex, StyleV2};
+use crate::css::float_shelf::FloatShelf;
 use crate::html_dom::{Document, NodeId};
 
 pub(crate) const GRID_INF_LIMIT: u32 = u32::MAX / 2;
@@ -66,12 +67,14 @@ pub(crate) enum MeasureMode {
     },
     BlockCol {
         is_col_flex: bool,
+        is_bfc: bool,
         kid_shrink: bool,
         vis: u32,
         row_gap: u32,
         ix: u32,
         lh: u32,
         pending_space: bool,
+        shelf: FloatShelf,
     },
 }
 

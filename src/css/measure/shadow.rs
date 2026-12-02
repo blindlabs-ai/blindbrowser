@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use super::types::{CachedScopeRules, StyleWalk};
 use crate::css_cascade::{
-    compute_style_v2_full_indexed, is_closed_details_child, parse_stylesheet_v2, CssRuleV2,
-    DisplayV2, MediaEnv, PositionV2, RuleIndex, StyleV2,
+    compute_style_v2_full_indexed, is_closed_details_child, parse_stylesheet_v2, BoxSizingV2,
+    CssRuleV2, DisplayV2, MediaEnv, PositionV2, RuleIndex, StyleV2,
 };
 use crate::css_grid_table::css_stack::{
     collect_doc_style_nodes_for_env, collect_host_rules, collect_scoped_css_for_env,
@@ -71,12 +71,20 @@ fn next_inner_size(st: &StyleV2, sz: (u32, Option<u32>)) -> (u32, Option<u32>) {
     if st.display == DisplayV2::Contents {
         return sz;
     }
-    let mut eff_w = st.width.unwrap_or(sz.0);
-    if let Some(mx) = st.max_width { eff_w = eff_w.min(mx); }
-    (
-        eff_w.saturating_sub(st.padding[1]).saturating_sub(st.padding[3]),
-        st.height.map(|h| h.saturating_sub(st.padding[0]).saturating_sub(st.padding[2])),
-    )
+    let is_cb = st.box_sizing == BoxSizingV2::ContentBox;
+    let hp = st.padding[1].saturating_add(st.padding[3]);
+    let vp = st.padding[0].saturating_add(st.padding[2]);
+    let mut eff_w = if is_cb {
+        st.width.unwrap_or_else(|| sz.0.saturating_sub(hp))
+    } else {
+        st.width.unwrap_or(sz.0).saturating_sub(hp)
+    };
+    if let Some(mx) = st.max_width {
+        let mx_in = if is_cb { mx } else { mx.saturating_sub(hp) };
+        eff_w = eff_w.min(mx_in);
+    }
+    let eff_h = st.height.map(|h| if is_cb { h } else { h.saturating_sub(vp) });
+    (eff_w, eff_h)
 }
 
 fn next_cb_size(

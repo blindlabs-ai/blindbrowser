@@ -10,7 +10,8 @@ pub use crate::css_measure::{
 use std::sync::OnceLock;
 
 use crate::css_cascade::{
-    CssRuleV2, DisplayV2, MediaEnv, PositionV2, RuleIndex, StyleV2, TextAlign,
+    BoxSizingV2, ClearV2, CssRuleV2, DisplayV2, FloatV2, MediaEnv, PositionV2, RuleIndex,
+    StyleV2, TextAlign,
 };
 use crate::css_flex_table::{layout_flex, layout_grid, layout_table};
 use crate::css_grid_table::css_stack::{
@@ -24,9 +25,9 @@ use crate::css_measure::{
     measure_v2, measure_v2_ex, parse_doc_rules_and_index,
 };
 use crate::css_text::{
-    measure_text_single_line_fast, space_width_px, text_width_px_styled, truncate_text_ellipsis,
-    wrap_text_lines_v2,
+    space_width_px, text_width_px_styled, truncate_text_ellipsis, wrap_text_lines_v2,
 };
+use crate::css::float_shelf::{establishes_bfc, step_text_ifc, FloatRect, FloatShelf, IfcState};
 use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::svg_canvas::compile_svg_element_with_color;
 
@@ -254,7 +255,12 @@ pub(crate) fn layout_out_of_flow(
         }
     }
     if let Some(ew) = cst.width {
-        amw = ew;
+        let hp = if cst.box_sizing == BoxSizingV2::ContentBox {
+            cst.padding[1].saturating_add(cst.padding[3])
+        } else {
+            0
+        };
+        amw = ew.saturating_add(hp);
     }
     let ax_i = if let Some(l) = cst.left {
         (base.x as i32).saturating_add(l)
@@ -351,13 +357,6 @@ fn push_packed_text_run(
     }
 }
 
-struct IfcCursor {
-    cy: u32,
-    ix: u32,
-    lh: u32,
-    pending_space: bool,
-}
-
 fn emit_text_ifc(
     ctx: &mut Ctx<'_>,
     id: NodeId,
@@ -365,7 +364,8 @@ fn emit_text_ifc(
     area: RectU32,
     st: &StyleV2,
     frame: &FrameCtx,
-    cur: &mut IfcCursor,
+    shelf: &FloatShelf,
+    cur: &mut IfcState,
     next_inline_on_line: bool,
 ) {
     if t.is_empty() {
@@ -381,109 +381,18 @@ fn emit_text_ifc(
     } else {
         None
     };
-    let sp = space_width_px(st.font_size, st.font_bold, st.font_mono);
     let area_right = area.x.saturating_add(area.w);
-    if !st.nowrap {
-        let need_sp = if cur.pending_space && cur.ix > area.x { sp } else { 0 };
-        let rem_w = area_right.saturating_sub(cur.ix).saturating_sub(need_sp);
-        if rem_w >= st.font_size.max(8) {
-            if let Some((w, 1)) = measure_text_single_line_fast(
-                t, st.font_size, st.font_bold, rem_w, false, false, st.font_mono,
-            ) {
-                cur.ix = cur.ix.saturating_add(need_sp);
-                if let Some(col) = text_color {
-                    let tx = if cur.ix == area.x && !next_inline_on_line {
-                        align_text_x(area, w, st.text_align)
-                    } else {
-                        cur.ix
-                    };
-                    let args = TextEmitArgs {
-                        id,
-                        paint_path: &paint_path,
-                        st,
-                        frame,
-                        use_ellipsis,
-                        text_color: col,
-                    };
-                    push_packed_text_run(ctx, &args, t.to_string(), tx, cur.cy, area_right.saturating_sub(tx));
-                }
-                cur.ix = cur.ix.saturating_add(w);
-                cur.lh = cur.lh.max(st.line_height);
-                cur.pending_space = false;
-                return;
-            }
-        }
-    }
-    let has_lead_ws = t.chars().next().is_some_and(char::is_whitespace);
-    let has_trail_ws = t.chars().last().is_some_and(char::is_whitespace);
-    if has_lead_ws && cur.ix > area.x {
-        cur.pending_space = true;
-    }
-    let mut cur_line = String::new();
-    let mut line_x = cur.ix;
-    let mut line_w = 0u32;
-    let mut had_word = false;
-    for word in t.split_whitespace() {
-        had_word = true;
-        let ww = text_width_px_styled(word, st.font_size, st.font_bold, st.font_mono);
-        let sp_w = if cur.pending_space && cur.ix > area.x { sp } else { 0 };
-        if !st.nowrap && cur.ix > area.x && cur.ix.saturating_add(sp_w).saturating_add(ww) > area_right {
-            if !cur_line.is_empty() {
-                if let Some(col) = text_color {
-                    let tx = if line_x == area.x {
-                        align_text_x(area, line_w, st.text_align)
-                    } else {
-                        line_x
-                    };
-                    let args = TextEmitArgs {
-                        id,
-                        paint_path: &paint_path,
-                        st,
-                        frame,
-                        use_ellipsis,
-                        text_color: col,
-                    };
-                    push_packed_text_run(
-                        ctx,
-                        &args,
-                        core::mem::take(&mut cur_line),
-                        tx,
-                        cur.cy,
-                        area_right.saturating_sub(tx),
-                    );
-                } else {
-                    cur_line.clear();
-                }
-                line_w = 0;
-            }
-            cur.cy = cur.cy.saturating_add(cur.lh);
-            cur.ix = area.x;
-            cur.lh = 0;
-            cur.pending_space = false;
-        }
-        if cur_line.is_empty() {
-            let sp_add = if cur.pending_space && cur.ix > area.x { sp } else { 0 };
-            cur.ix = cur.ix.saturating_add(sp_add);
-            line_x = cur.ix;
-            cur_line.push_str(word);
-            line_w = ww;
-            cur.ix = cur.ix.saturating_add(ww);
-        } else {
-            cur_line.push(' ');
-            cur_line.push_str(word);
-            line_w = line_w.saturating_add(sp).saturating_add(ww);
-            cur.ix = cur.ix.saturating_add(sp).saturating_add(ww);
-        }
-        cur.lh = cur.lh.max(st.line_height);
-        cur.pending_space = true;
-    }
-    if !cur_line.is_empty() {
+    step_text_ifc(
+        t,
+        st,
+        area.x,
+        area_right,
+        area.y,
+        shelf,
+        cur,
+        next_inline_on_line,
+        |run, tx, ty, mw| {
         if let Some(col) = text_color {
-            let tx = if line_x == area.x && !next_inline_on_line {
-                align_text_x(area, line_w, st.text_align)
-            } else {
-                line_x
-            };
             let args = TextEmitArgs {
                 id,
                 paint_path: &paint_path,
@@ -492,86 +401,174 @@ fn emit_text_ifc(
                 use_ellipsis,
                 text_color: col,
             };
-            push_packed_text_run(ctx, &args, cur_line, tx, cur.cy, area_right.saturating_sub(tx));
+            push_packed_text_run(ctx, &args, run, tx, ty, mw);
         }
-    }
-    if had_word {
-        cur.pending_space = has_trail_ws;
-    }
+    });
 }
 
 fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, frame: &FrameCtx) -> u32 {
+    layout_block_with_shelf(ctx, pid, area, cb, frame, None)
+}
+
+fn layout_block_with_shelf(
+    ctx: &mut Ctx<'_>,
+    pid: NodeId,
+    area: RectU32,
+    cb: RectU32,
+    frame: &FrameCtx,
+    parent_shelf: Option<&mut FloatShelf>,
+) -> u32 {
     if frame.depth > 48 { return 0; }
+    let mut own_shelf = FloatShelf::new();
+    let (pst_clear_before, is_bfc) = {
+        let pst = ctx.style(pid);
+        let tag = ctx.doc.element(pid).map(|e| e.tag.as_str()).unwrap_or("");
+        (pst.clear_before, parent_shelf.is_none() || establishes_bfc(pst, tag))
+    };
+    let shelf: &mut FloatShelf = match parent_shelf {
+        Some(outer) if !is_bfc => outer,
+        _ => &mut own_shelf,
+    };
     let children = collect_composed_children(ctx.doc, &ctx.styles, pid);
     let child_frame = frame.next_depth();
-    let mut cur = IfcCursor { cy: area.y, ix: area.x, lh: 0, pending_space: false };
     let area_right = area.x.saturating_add(area.w);
+    let mut cur = IfcState {
+        cy: area.y,
+        ix: shelf.band_at(area.y, area.x, area_right).0,
+        lh: 0,
+        max_x: area.x,
+        pending_space: false,
+    };
+    if pst_clear_before != ClearV2::None {
+        cur.cy = cur.cy.max(shelf.clear_y(pst_clear_before));
+        cur.ix = shelf.band_at(cur.cy, area.x, area_right).0;
+    }
     for (idx, &cid) in children.iter().enumerate() {
-        let (display, position, inline_flex) = {
+        let (display, position, inline_flex, float_mode, clear_mode, clear_before) = {
             let cst = ctx.style(cid);
-            (cst.display, cst.position, cst.inline_flex)
+            (
+                cst.display,
+                cst.position,
+                cst.inline_flex,
+                cst.float_mode,
+                cst.clear_mode,
+                cst.clear_before,
+            )
         };
         if display == DisplayV2::None { continue; }
         if matches!(position, PositionV2::Absolute | PositionV2::Fixed) {
             layout_out_of_flow(ctx, cid, area, cb, frame);
             continue;
         }
+        if float_mode != FloatV2::None {
+            if cur.lh > 0 {
+                cur.cy = cur.cy.saturating_add(cur.lh);
+                cur.lh = 0;
+            }
+            cur.pending_space = false;
+            let start_y = cur.cy.max(shelf.clear_y(clear_mode));
+            let (fw, fh) = measure_v2_ex(ctx, cid, area.w, child_frame.depth, true);
+            let cst = ctx.style(cid).clone();
+            let fmw = fw.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
+            let (fx, fy) = shelf.place_float(float_mode, start_y, area.x, area_right, fmw);
+            let slot = RectU32 { x: fx, y: fy, w: fw, h: fh };
+            let used_h =
+                layout_node_with_shelf(ctx, cid, slot, cb, Some((fw, fh)), &child_frame, None);
+            shelf.push(FloatRect {
+                side: float_mode,
+                x: fx,
+                y: fy,
+                w: fmw,
+                bottom: fy.saturating_add(used_h),
+            });
+            cur.ix = shelf.band_at(cur.cy, area.x, area_right).0;
+            continue;
+        }
         if let Some(NodeKind::Text(t)) = ctx.doc.node(cid).map(|n| &n.kind) {
             let cst = ctx.style(cid).clone();
-            if !cst.preserve_newlines {
-                let next_inline_on_line = children.get(idx + 1..).is_some_and(|rest| {
-                    rest.iter().any(|&nid| {
-                        let nst = ctx.style(nid);
-                        nst.display != DisplayV2::None
-                            && !matches!(nst.position, PositionV2::Absolute | PositionV2::Fixed)
-                            && (matches!(nst.display, DisplayV2::Inline | DisplayV2::InlineBlock)
-                                || nst.inline_flex
-                                || ctx.doc.element(nid).is_none())
-                    })
-                });
-                emit_text_ifc(ctx, cid, t, area, &cst, &child_frame, &mut cur, next_inline_on_line);
-                continue;
-            }
+            let next_inline_on_line = children.get(idx + 1..).is_some_and(|rest| {
+                rest.iter().any(|&nid| {
+                    let nst = ctx.style(nid);
+                    nst.display != DisplayV2::None
+                        && nst.float_mode == FloatV2::None
+                        && !matches!(nst.position, PositionV2::Absolute | PositionV2::Fixed)
+                        && (matches!(nst.display, DisplayV2::Inline | DisplayV2::InlineBlock)
+                            || nst.inline_flex
+                            || ctx.doc.element(nid).is_none())
+                })
+            });
+            emit_text_ifc(
+                ctx,
+                cid,
+                t,
+                area,
+                &cst,
+                &child_frame,
+                shelf,
+                &mut cur,
+                next_inline_on_line,
+            );
+            continue;
         }
-        let (mw, mh) = measure_v2(ctx, cid, area.w, child_frame.depth);
-        if (matches!(display, DisplayV2::Inline | DisplayV2::InlineBlock) || inline_flex)
-            && ctx.doc.element(cid).is_some()
-        {
+        let is_inline_elem = (matches!(display, DisplayV2::Inline | DisplayV2::InlineBlock)
+            || inline_flex)
+            && ctx.doc.element(cid).is_some();
+        if is_inline_elem {
+            let (mw, mh) = measure_v2(ctx, cid, area.w, child_frame.depth);
             let cst = ctx.style(cid);
             let wm = mw.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
-            let sp = if cur.pending_space && cur.ix > area.x {
+            let (mut band_l, band_r) = shelf.band_at(cur.cy, area.x, area_right);
+            if cur.ix < band_l {
+                cur.ix = band_l;
+            }
+            let sp = if cur.pending_space && cur.ix > band_l {
                 space_width_px(cst.font_size, cst.font_bold, cst.font_mono)
             } else {
                 0
             };
             let nowrap = cst.nowrap;
-            if !nowrap && cur.ix > area.x && cur.ix.saturating_add(sp).saturating_add(wm) > area_right {
+            if !nowrap && cur.ix > band_l && cur.ix.saturating_add(sp).saturating_add(wm) > band_r {
                 cur.cy = cur.cy.saturating_add(cur.lh);
-                cur.ix = area.x;
+                let (nl, _) = shelf.band_at(cur.cy, area.x, area_right);
+                band_l = nl;
+                cur.ix = band_l;
                 cur.lh = 0;
                 cur.pending_space = false;
             }
-            if cur.pending_space && cur.ix > area.x {
+            if cur.pending_space && cur.ix > band_l {
                 cur.ix = cur.ix.saturating_add(sp);
             }
             let slot = RectU32 { x: cur.ix, y: cur.cy, w: mw, h: mh };
-            let h = layout_node(ctx, cid, slot, cb, Some((mw, mh)), &child_frame);
+            let h = layout_node_with_shelf(ctx, cid, slot, cb, Some((mw, mh)), &child_frame, None);
             cur.ix = cur.ix.saturating_add(wm);
             cur.lh = cur.lh.max(h);
             cur.pending_space = false;
         } else {
             if cur.lh > 0 {
                 cur.cy = cur.cy.saturating_add(cur.lh);
-                cur.ix = area.x;
                 cur.lh = 0;
             }
             cur.pending_space = false;
-            let slot = RectU32 { x: area.x, y: cur.cy, w: area.w, h: area.h };
-            let h = layout_node(ctx, cid, slot, cb, None, &child_frame);
+            if clear_mode != ClearV2::None {
+                cur.cy = cur.cy.max(shelf.clear_y(clear_mode));
+            }
+            let cid_tag = ctx.doc.element(cid).map(|e| e.tag.as_str()).unwrap_or("");
+            let cid_bfc = establishes_bfc(ctx.style(cid), cid_tag) || clear_before != ClearV2::None;
+            let slot = if cid_bfc && !shelf.is_empty() {
+                let (bl, br) = shelf.band_at(cur.cy, area.x, area_right);
+                RectU32 { x: bl, y: cur.cy, w: br.saturating_sub(bl), h: area.h }
+            } else {
+                RectU32 { x: area.x, y: cur.cy, w: area.w, h: area.h }
+            };
+            let pass_shelf = if !cid_bfc && !shelf.is_empty() { Some(&mut *shelf) } else { None };
+            let h = layout_node_with_shelf(ctx, cid, slot, cb, None, &child_frame, pass_shelf);
             cur.cy = cur.cy.saturating_add(h);
+            cur.ix = shelf.band_at(cur.cy, area.x, area_right).0;
         }
     }
-    cur.cy.saturating_add(cur.lh).saturating_sub(area.y)
+    let flow_end = cur.cy.saturating_add(cur.lh);
+    let end_y = if is_bfc { flow_end.max(shelf.max_bottom()) } else { flow_end };
+    end_y.saturating_sub(area.y)
 }
 
 fn emit_text_node(
@@ -683,6 +680,18 @@ pub(crate) fn layout_node(
     forced: Option<(u32, u32)>,
     frame: &FrameCtx,
 ) -> u32 {
+    layout_node_with_shelf(ctx, id, area, cb, forced, frame, None)
+}
+
+fn layout_node_with_shelf(
+    ctx: &mut Ctx<'_>,
+    id: NodeId,
+    area: RectU32,
+    cb: RectU32,
+    forced: Option<(u32, u32)>,
+    frame: &FrameCtx,
+    parent_shelf: Option<&mut FloatShelf>,
+) -> u32 {
     if frame.depth > 48 { return 0; }
     let Some(node) = ctx.doc.node(id) else { return 0 };
     let st = ctx.style(id).clone();
@@ -692,7 +701,7 @@ pub(crate) fn layout_node(
         NodeKind::Element(el) => {
             if st.display == DisplayV2::None { return 0; }
             if st.display == DisplayV2::Contents {
-                return layout_block(ctx, id, area, cb, frame);
+                return layout_block_with_shelf(ctx, id, area, cb, frame, parent_shelf);
             }
             let (bw, bh) = forced.unwrap_or_else(|| measure_v2(ctx, id, area.w, frame.depth));
             let mut bx = if st.margin_auto_x && bw < area.w {
@@ -864,10 +873,12 @@ pub(crate) fn layout_node(
             } else if el.tag == "svg" {
                 if can_paint {
                     if let Some(ir) = screen_inner.filter(|r| r.w > 0 && r.h > 0) {
-                        for cmd in compile_svg_element_with_color(ctx.doc, id, ir, st.color) {
-                            ctx.push_paint_opacity(
-                                id, &own_path, child_clip, child_ellipsis, node_opacity, cmd,
-                            );
+                        if frame.clip.is_none_or(|c| rect_intersect(ir, c).is_some()) {
+                            for cmd in compile_svg_element_with_color(ctx.doc, id, ir, st.color) {
+                                ctx.push_paint_opacity(
+                                    id, &own_path, child_clip, child_ellipsis, node_opacity, cmd,
+                                );
+                            }
                         }
                     }
                 }
@@ -914,7 +925,17 @@ pub(crate) fn layout_node(
                     DisplayV2::Flex => layout_flex(ctx, id, &st, inner, ncb, &child_frame),
                     DisplayV2::Grid => layout_grid(ctx, id, &st, inner, ncb, &child_frame),
                     DisplayV2::Table => layout_table(ctx, id, inner, ncb, &child_frame),
-                    _ => layout_block(ctx, id, inner, ncb, &child_frame),
+                    _ => {
+                        let pass = if st.position == PositionV2::Static
+                            && !st.has_transform
+                            && !establishes_bfc(&st, &el.tag)
+                        {
+                            parent_shelf
+                        } else {
+                            None
+                        };
+                        layout_block_with_shelf(ctx, id, inner, ncb, &child_frame, pass)
+                    }
                 }
             };
             let actual_bh = if st.height.is_some() || hard_clip || st.aspect_ratio.is_some() {

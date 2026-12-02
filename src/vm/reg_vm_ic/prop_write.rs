@@ -28,19 +28,22 @@ impl RegVm {
         &mut self,
         eid: usize,
         val: JsWord,
-        doc: Option<&mut Document>,
+        mut doc: Option<&mut Document>,
     ) -> Result<(), JsTrap> {
-        let Some(d) = doc else {
-            return Ok(());
-        };
         if let Some(sid) = val.as_str_id() {
-            let s = self.strings.get(sid as usize).map_or("", String::as_str);
-            let _ = d.set_text_content_fast(eid, s);
-        } else {
-            let s = self.format_word(val);
-            let _ = d.set_text_content_fast(eid, &s);
+            if !self.sym_descs.contains_key(&sid) {
+                return self.with_doc_mut(doc, |vm, d| {
+                    let s = vm.strings.get(sid as usize).map_or("", String::as_str);
+                    let _ = d.set_text_content_fast(eid, s);
+                    Ok(())
+                });
+            }
         }
-        Ok(())
+        let s = self.to_string_word(val, doc.as_deref_mut())?;
+        self.with_doc_mut(doc, |_vm, d| {
+            let _ = d.set_text_content_fast(eid, &s);
+            Ok(())
+        })
     }
 
     pub(crate) fn set_elem_prop(
@@ -99,27 +102,40 @@ impl RegVm {
         ];
         self.check_prop_write_guard_val(JsWord::from_elem_id(eid as u32), prop, val)?;
         if matches!(prop, "data" | "nodeValue") {
-            if let Some(d) = doc.as_deref_mut() {
-                if d.is_comment(eid) {
-                    let s = if val == JsWord::NULL { String::new() } else { self.format_word(val) };
+            let (is_comment, is_text) = {
+                let d = doc.as_deref().unwrap_or(&self.detached_dom);
+                (
+                    d.is_comment(eid),
+                    matches!(
+                        d.node(eid).map(|n| &n.kind),
+                        Some(crate::html_dom::NodeKind::Text(_))
+                    ),
+                )
+            };
+            if is_comment {
+                let s = if val == JsWord::NULL {
+                    String::new()
+                } else {
+                    self.to_string_word(val, doc.as_deref_mut())?
+                };
+                self.with_doc_mut(doc, |_vm, d| {
                     let _ = d.set_comment_data(eid, &s);
-                    return Ok(());
-                }
-                if matches!(d.node(eid).map(|n| &n.kind), Some(crate::html_dom::NodeKind::Text(_))) {
-                    if val == JsWord::NULL {
+                    Ok(())
+                })?;
+                return Ok(());
+            }
+            if is_text {
+                if val == JsWord::NULL {
+                    self.with_doc_mut(doc, |_vm, d| {
                         let _ = d.set_text_content_fast(eid, "");
-                    } else if let Some(sid) = val.as_str_id() {
-                        let s = self.strings.get(sid as usize).map_or("", String::as_str);
-                        let _ = d.set_text_content_fast(eid, s);
-                    } else {
-                        let s = self.format_word(val);
-                        let _ = d.set_text_content_fast(eid, &s);
-                    }
+                        Ok(())
+                    })?;
                     return Ok(());
                 }
-                if prop == "nodeValue" {
-                    return Ok(());
-                }
+                return self.set_elem_text_content_word(eid, val, doc);
+            }
+            if prop == "nodeValue" {
+                return Ok(());
             }
         }
         if let Some(ev) = crate::html_dom::event_prop_to_type(prop) {
@@ -134,10 +150,11 @@ impl RegVm {
                         once: false,
                     });
                     Some("fn".to_string())
-                } else { Some(self.format_word(val)) };
-            if let Some(d) = doc {
+                } else { Some(self.to_string_word(val, doc.as_deref_mut())?) };
+            self.with_doc_mut(doc, |_vm, d| {
                 let _ = d.set_inline_event_handler(eid, prop, tag.as_deref());
-            }
+                Ok(())
+            })?;
             return Ok(());
         }
         let sym = self.syms.intern(prop);
@@ -152,16 +169,22 @@ impl RegVm {
         }
         let check_ce_acc = !self.accessors.is_empty()
             || self.elem_expandos.contains_key(&eid_u32)
-            || doc.as_deref().and_then(|d| d.element(eid)).is_some_and(|e| e.tag.contains('-'));
+            || doc
+                .as_deref()
+                .unwrap_or(&self.detached_dom)
+                .element(eid)
+                .is_some_and(|e| e.tag.contains('-'));
         if check_ce_acc && self.try_set_ce_elem_prop(recv, eid_u32, sym, prop, val, doc.as_deref_mut())? {
             return Ok(());
         }
-        let is_shadow_adopted = prop == "adoptedStyleSheets"
-            && doc.as_deref().is_some_and(|d| d.is_shadow_root(eid));
-        let is_anchor_url_prop = crate::webapi::webapi_dom_proto::is_url_utils_prop(prop)
-            && doc.as_deref().is_some_and(|d| {
-                d.element(eid).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area"))
-            });
+        let (is_shadow_adopted, is_anchor_url_prop) = {
+            let d = doc.as_deref().unwrap_or(&self.detached_dom);
+            (
+                prop == "adoptedStyleSheets" && d.is_shadow_root(eid),
+                crate::webapi::webapi_dom_proto::is_url_utils_prop(prop)
+                    && d.element(eid).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area")),
+            )
+        };
         if is_shadow_adopted || is_anchor_url_prop {
             return crate::webapi::webapi_dom_proto::set_live_elem_proto_prop(
                 self, eid_u32, prop, val, doc,
@@ -173,18 +196,25 @@ impl RegVm {
                     self.set_elem_text_content_word(eid, val, doc)?;
                 }
                 ElemPropKind::InnerHtml => {
-                    let s = self.format_word(val);
-                    if let Some(d) = doc { let _ = d.set_inner_html(eid, &s)?; }
+                    let s = self.to_string_word(val, doc.as_deref_mut())?;
+                    self.with_doc_mut(doc, |_vm, d| {
+                        let _ = d.set_inner_html(eid, &s)?;
+                        Ok(())
+                    })?;
                 }
                 ElemPropKind::Value => {
-                    let s = self.format_word(val);
-                    if let Some(d) = doc { let _ = d.set_value(eid, &s); }
+                    let s = self.to_string_word(val, doc.as_deref_mut())?;
+                    self.with_doc_mut(doc, |_vm, d| {
+                        let _ = d.set_value(eid, &s);
+                        Ok(())
+                    })?;
                 }
                 ElemPropKind::Attr(attr) => {
-                    let s = self.format_word(val);
-                    if let Some(d) = doc.as_deref_mut() {
+                    let s = self.to_string_word(val, doc.as_deref_mut())?;
+                    self.with_doc_mut(doc.as_deref_mut(), |_vm, d| {
                         let _ = d.set_attr(eid, attr, &s);
-                    }
+                        Ok(())
+                    })?;
                     if attr.eq_ignore_ascii_case("src") {
                         crate::webapi::webapi_media::on_media_src_assigned(self, eid, &s, doc)?;
                     }
@@ -200,16 +230,18 @@ impl RegVm {
                     let iv = if n.is_finite() { n.trunc() } else { 0.0 };
                     let oid = self.ensure_elem_expando_oid(eid_u32)?;
                     self.set_obj_slot_sym(oid, sym, JsWord::from_num(iv))?;
-                    if let Some(d) = doc.as_deref_mut() {
+                    self.with_doc_mut(doc, |_vm, d| {
                         let _ = d.set_attr(eid, attr, &format!("{}", iv as i64));
-                    }
+                        Ok(())
+                    })?;
                 }
                 ElemPropKind::BoolAttr(attr) => {
                     let b = self.is_truthy(val);
-                    if let Some(d) = doc.as_deref_mut() {
+                    self.with_doc_mut(doc, |_vm, d| {
                         if b { let _ = d.set_attr(eid, attr, ""); }
                         else { let _ = d.remove_attr(eid, attr); }
-                    }
+                        Ok(())
+                    })?;
                 }
             }
             return Ok(());

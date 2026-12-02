@@ -1,5 +1,6 @@
 //! Detached/inert DOM `Node`, `Element`, `Text`, and `Comment` WebAPI instances.
 
+use crate::constants::vm_sentinels::MAX_DOM_NODES;
 use crate::constants::webapi::{KEY_ABORT_LISTENERS, KEY_KIND, KEY_WEB_ATTRS, RECT_KEYS};
 use crate::reg_intrinsics_std::apply_char_data_method;
 use super::webapi_events::{alloc_web_obj, class_id_by_name, get_obj_str_prop};
@@ -80,7 +81,7 @@ pub(super) fn init_web_kind(vm: &mut RegVm, inst: JsWord, kind: &str) -> Result<
     }
 }
 
-fn init_char_data_common(
+pub(super) fn init_char_data_common(
     vm: &mut RegVm,
     inst: JsWord,
     kind: &str,
@@ -112,19 +113,30 @@ fn init_char_data_common(
     )
 }
 
-pub(super) fn init_audio_obj(
+pub(super) fn init_doc_fragment(
     vm: &mut RegVm,
-    inst: JsWord,
-    args: &[JsWord],
+    _inst: JsWord,
+    _args: &[JsWord],
     doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
-    let _ = init_web_kind(vm, inst, "HTMLElement")?;
-    let raw_src = args
-        .first()
-        .copied()
-        .filter(|&w| !w.is_nullish())
-        .map(|w| vm.format_word(w))
-        .unwrap_or_default();
+    vm.with_doc_mut(doc, |_vm, d| {
+        if d.nodes.len() >= MAX_DOM_NODES {
+            return Err(JsTrap::HeapLimitExceeded);
+        }
+        Ok(JsWord::from_elem_id(d.create_document_fragment() as u32))
+    })
+}
+
+pub(super) fn init_audio_obj(
+    vm: &mut RegVm,
+    _inst: JsWord,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let raw_src = match args.first().copied().filter(|&w| !w.is_nullish()) {
+        Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,
+        None => String::new(),
+    };
     let trimmed_src = raw_src.trim();
     let resolved_src = if trimmed_src.is_empty() {
         String::new()
@@ -133,40 +145,59 @@ pub(super) fn init_audio_obj(
     } else {
         crate::reg_intrinsics_std::resolve_page_url(&vm.page_url, trimmed_src)
     };
-    let audio_tag = vm.alloc_str("AUDIO".to_string());
-    let src_w = vm.alloc_str(resolved_src.clone());
-    let auto_w = vm.alloc_str("auto".to_string());
-    let out = init_tagged_props(
-        vm,
-        inst,
-        "HTMLAudioElement",
-        &[
-            ("tagName", audio_tag),
-            ("nodeName", audio_tag),
-            ("src", src_w),
-            ("currentSrc", src_w),
-            ("paused", JsWord::TRUE),
-            ("ended", JsWord::FALSE),
-            ("currentTime", JsWord::from_int(0)),
-            ("duration", JsWord::from_f64(f64::NAN)),
-            ("readyState", JsWord::from_int(0)),
-            ("volume", JsWord::from_int(1)),
-            ("muted", JsWord::FALSE),
-            ("loop", JsWord::FALSE),
-            ("autoplay", JsWord::FALSE),
-            ("preload", auto_w),
-        ],
-    )?;
+    let eid = vm.with_doc_mut(doc.as_deref_mut(), |_vm, d| {
+        if d.nodes.len() >= MAX_DOM_NODES {
+            return Err(JsTrap::HeapLimitExceeded);
+        }
+        let id = d.create_element("audio");
+        if !resolved_src.is_empty() {
+            let _ = d.set_attr(id, "src", &resolved_src);
+        }
+        Ok(id as u32)
+    })?;
     super::webapi_media::attach_media_source_to_url(vm, &resolved_src, doc)?;
-    Ok(out)
+    Ok(JsWord::from_elem_id(eid))
 }
 
-pub(super) fn init_char_data_text(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
-    init_char_data_common(vm, inst, "Text", "#text", 3, args)
+fn init_char_data_arena(
+    vm: &mut RegVm,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+    is_comment: bool,
+) -> Result<JsWord, JsTrap> {
+    let data = match args.first().copied().filter(|&w| w != JsWord::UNDEFINED) {
+        Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,
+        None => String::new(),
+    };
+    vm.with_doc_mut(doc, |_vm, d| {
+        if d.nodes.len() >= MAX_DOM_NODES {
+            return Err(JsTrap::HeapLimitExceeded);
+        }
+        let id = if is_comment {
+            d.create_comment(&data)
+        } else {
+            d.create_text(&data)
+        };
+        Ok(JsWord::from_elem_id(id as u32))
+    })
 }
 
-pub(super) fn init_char_data_comment(vm: &mut RegVm, inst: JsWord, args: &[JsWord], _doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
-    init_char_data_common(vm, inst, "Comment", "#comment", 8, args)
+pub(super) fn init_char_data_text(
+    vm: &mut RegVm,
+    _inst: JsWord,
+    args: &[JsWord],
+    doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    init_char_data_arena(vm, args, doc, false)
+}
+
+pub(super) fn init_char_data_comment(
+    vm: &mut RegVm,
+    _inst: JsWord,
+    args: &[JsWord],
+    doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    init_char_data_arena(vm, args, doc, true)
 }
 
 
@@ -509,9 +540,6 @@ pub(super) fn call_web_node_elem_method(
     if let Some(res) = web_elem_event_op(vm, recv, oid, name, args, doc)? {
         return Ok(res);
     }
-    if let Some(res) = super::webapi_dom_query::try_js_dom_query_method(vm, recv, name, args)? {
-        return Ok(res);
-    }
     if let Some(res) = call_detached_parent_mutation(vm, recv, oid, name, args)? {
         return Ok(res);
     }
@@ -608,15 +636,51 @@ pub(super) fn call_web_node_elem_method(
         "isSameNode" | "isEqualNode" => Ok(JsWord::from_bool(args.first().copied() == Some(recv))),
         "contains" => {
             let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-            let found = target == recv
-                || vm
-                    .get_obj_prop_by_name(oid, "childNodes")
-                    .and_then(|w| w.as_arr_id())
-                    .and_then(|aid| vm.arrays.get(aid as usize))
-                    .is_some_and(|a| a.contains(&target));
+            if target.is_nullish() {
+                return Ok(JsWord::FALSE);
+            }
+            let mut found = target == recv;
+            let mut stack = read_child_nodes(vm, oid);
+            let mut steps: usize = 0;
+            while !found && !stack.is_empty() && steps < crate::dom::dom_shadow::MAX_DOM_NODES {
+                steps = steps.saturating_add(1);
+                let cur = stack.pop().unwrap_or(JsWord::UNDEFINED);
+                if cur == target {
+                    found = true;
+                    break;
+                }
+                if let Some(coid) = cur.as_obj_id() {
+                    stack.extend(read_child_nodes(vm, coid));
+                }
+            }
             Ok(JsWord::from_bool(found))
         }
-        "getRootNode" => Ok(recv),
+        "getRootNode" => {
+            let composed = args
+                .first()
+                .and_then(|w| w.as_obj_id())
+                .and_then(|o| vm.get_obj_prop_by_name(o, "composed"))
+                .is_some_and(|w| vm.is_truthy(w));
+            let mut cur = recv;
+            let mut hops: usize = 0;
+            while hops < crate::dom::dom_shadow::MAX_DOM_DEPTH {
+                let Some(coid) = cur.as_obj_id() else { break };
+                let parent = vm.get_obj_prop_by_name(coid, "parentNode").unwrap_or(JsWord::NULL);
+                let next = if !parent.is_nullish() {
+                    parent
+                } else if composed {
+                    vm.get_obj_prop_by_name(coid, "host").unwrap_or(JsWord::NULL)
+                } else {
+                    JsWord::NULL
+                };
+                if next.is_nullish() || next == cur {
+                    break;
+                }
+                cur = next;
+                hops = hops.saturating_add(1);
+            }
+            Ok(cur)
+        }
         "attachInternals" => {
             if vm.get_obj_prop_by_name(oid, "\x01elem_internals").is_some_and(|w| !w.is_nullish()) {
                 return Err(super::webapi_media::throw_dom_exception(

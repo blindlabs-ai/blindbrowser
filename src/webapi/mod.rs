@@ -12,7 +12,6 @@ pub(crate) mod webapi_dispatch;
 pub(crate) mod webapi_doc;
 pub(crate) mod webapi_dom_nodes;
 pub(crate) mod webapi_dom_parser;
-pub(crate) mod webapi_dom_query;
 pub(crate) mod webapi_dom_proto;
 pub(crate) mod webapi_elem;
 pub(crate) mod webapi_events;
@@ -20,6 +19,7 @@ pub(crate) mod webapi_fetch;
 pub(crate) mod webapi_file_css;
 pub(crate) mod webapi_geom;
 pub(crate) mod webapi_headers_usp;
+pub(crate) mod webapi_intl_extra;
 pub(crate) mod webapi_media;
 pub(crate) mod webapi_observers;
 pub use webapi_observers::deliver_intersection_observers;
@@ -35,7 +35,7 @@ pub mod webapi_url;
 pub(crate) mod webapi_weak;
 pub(crate) mod webapi_window;
 pub(crate) mod webapi_xhr;
-pub(crate) mod webidl_table;
+pub mod webidl_table;
 
 #[cfg(test)]
 mod reg_storage_tests;

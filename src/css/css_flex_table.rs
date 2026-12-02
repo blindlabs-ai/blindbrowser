@@ -1,6 +1,8 @@
 //! Flexbox, CSS Grid, and HTML Table layout solvers for the V2 layout engine.
 
-use crate::css_cascade::{AlignV2, DisplayV2, FlexDirV2, JustifyV2, PositionV2, StyleV2};
+use crate::css_cascade::{
+    AlignV2, BoxSizingV2, DisplayV2, FlexDirV2, JustifyV2, PositionV2, StyleV2,
+};
 use crate::css_grid_table::css_stack::{clip_signed_rect_to_u32, scale_color_opacity, FrameCtx};
 use crate::css_grid_table::{layout_node, layout_out_of_flow, Ctx};
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
@@ -70,7 +72,13 @@ fn rebase_subtree_pct_widths(ctx: &mut Ctx<'_>, item_id: NodeId, item_inner_w: u
                 let eff_w = st.max_width.map_or(st.width.unwrap_or(cur_pw), |mx| {
                     st.width.unwrap_or(cur_pw).min(mx)
                 });
-                eff_w.saturating_sub(st.padding[1]).saturating_sub(st.padding[3])
+                if st.box_sizing == BoxSizingV2::ContentBox
+                    && (st.width.is_some() || st.max_width.is_some())
+                {
+                    eff_w
+                } else {
+                    eff_w.saturating_sub(st.padding[1]).saturating_sub(st.padding[3])
+                }
             }
         };
         if changed {
@@ -266,17 +274,22 @@ pub(crate) fn layout_flex(
             ) = {
                 let cst = ctx.style(cid);
                 let [mt, mr, mb, ml] = cst.margin;
+                let hp = if cst.box_sizing == BoxSizingV2::ContentBox {
+                    cst.padding[1].saturating_add(cst.padding[3])
+                } else {
+                    0
+                };
                 (
-                    cst.flex_basis,
+                    cst.flex_basis.map(|b| b.saturating_add(hp)),
                     mr.saturating_add(ml),
                     mt.saturating_add(mb),
-                    cst.width,
+                    cst.width.map(|w| w.saturating_add(hp)),
                     cst.fit_content,
                     cst.flex_grow,
                     cst.flex_shrink,
-                    cst.min_width,
+                    cst.min_width.map(|w| w.saturating_add(hp)),
                     cst.overflow_hidden,
-                    cst.max_width,
+                    cst.max_width.map(|w| w.saturating_add(hp)),
                     cst.margin_left_auto,
                     cst.margin_right_auto,
                 )

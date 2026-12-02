@@ -411,20 +411,18 @@ pub(super) fn call_xml_serializer_method(
         return Ok(vm.alloc_str(String::new()));
     };
     let s = if let Some(eid) = node.as_elem_id() {
-        if let Some(d) = doc.as_deref() {
-            let id = eid as usize;
-            if let Some(e) = d.element(id) {
-                format!("<{}>{}</{}>", e.tag, d.get_inner_html(id), e.tag)
-            } else {
-                d.text_content(id)
-            }
+        let d = doc.as_deref().unwrap_or(&vm.detached_dom);
+        let id = eid as usize;
+        if d.is_document_node(id) {
+            d.get_inner_html(id)
+        } else if let Some(e) = d.element(id) {
+            format!("<{}>{}</{}>", e.tag, d.get_inner_html(id), e.tag)
         } else {
-            String::new()
+            d.text_content(id)
         }
     } else if node.as_host() == Some(HostBuiltin::Document) {
-        doc.as_deref()
-            .map(|d| d.get_inner_html(d.root))
-            .unwrap_or_default()
+        let d = doc.as_deref().unwrap_or(&vm.detached_dom);
+        d.get_inner_html(d.root)
     } else if let Some(oid) = node.as_obj_id() {
         get_obj_str_prop(vm, oid, "outerHTML")
             .or_else(|| get_obj_str_prop(vm, oid, "innerHTML"))

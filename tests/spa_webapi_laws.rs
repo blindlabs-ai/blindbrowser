@@ -889,17 +889,18 @@ const ctors = [
   Intl.DateTimeFormat,
   Intl.NumberFormat,
   Intl.ListFormat,
+  Intl.Collator,
+  Intl.RelativeTimeFormat,
 ];
 const unimplAbsent = [
-  Intl.Collator,
   Intl.PluralRules,
   Intl.DisplayNames,
-  Intl.RelativeTimeFormat,
   Intl.Segmenter,
 ].every((v) => typeof v === "undefined");
+const ctorsOk = ctors.every((C) => typeof C === "function") && typeof Intl.Locale === "function";
 const fnRef = Intl.DateTimeFormat.supportedLocalesOf;
 ctors.map((C) => C.supportedLocalesOf(["en-us", "fr-fr"]).join(",")).join("|")
-  + "#" + fnRef("de-de").join(",") + "#" + unimplAbsent
+  + "#" + fnRef("de-de").join(",") + "#" + ctorsOk + "#" + unimplAbsent
 "##,
             Some(&mut doc),
         )
@@ -911,6 +912,8 @@ ctors.map((C) => C.supportedLocalesOf(["en-us", "fr-fr"]).join(",")).join("|")
   Intl.DateTimeFormat.supportedLocalesOf([]).length,
   Intl.NumberFormat.supportedLocalesOf(undefined).length,
   Intl.ListFormat.supportedLocalesOf({}).length,
+  Intl.Collator.supportedLocalesOf([]).length,
+  Intl.RelativeTimeFormat.supportedLocalesOf(undefined).length,
 ].join(",")
 "#,
             Some(&mut doc),
@@ -920,9 +923,15 @@ ctors.map((C) => C.supportedLocalesOf(["en-us", "fr-fr"]).join(",")).join("|")
     let empty_val = vm.word_to_jsval(empty);
     assert_eq!(
         non_empty_val,
-        JsVal::Str("en-US,fr-FR|en-US,fr-FR|en-US,fr-FR#de-DE#true".to_string())
+        JsVal::Str(
+            concat!(
+                "en-US,fr-FR|en-US,fr-FR|en-US,fr-FR|en-US,fr-FR|en-US,fr-FR",
+                "#de-DE#true#true"
+            )
+            .to_string()
+        )
     );
-    assert_eq!(empty_val, JsVal::Str("0,0,0".to_string()));
+    assert_eq!(empty_val, JsVal::Str("0,0,0,0,0".to_string()));
     assert_ne!(non_empty_val, empty_val);
     let bad = vm.eval_ts_with_doc(r#"Intl.DateTimeFormat.supportedLocalesOf("bad_tag")"#, Some(&mut doc));
     assert!(bad.is_err(), "invalid locale tag must trap RangeError: {bad:?}");

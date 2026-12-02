@@ -3,7 +3,7 @@
 use crate::constants::webapi::{KEY_IO_INSTANCES, KEY_KIND, KEY_MO_INSTANCES, KEY_PO_INSTANCES, KEY_RO_INSTANCES};
 use super::reg_webapi::{KEY_OBS_CB, KEY_OBS_DOC_ID, KEY_OBS_KIND, KEY_OBS_QUEUE, KEY_OBS_TARGETS};
 use super::webapi_cssom::sync_dirty_css_styles;
-use super::webapi_custom_elements::{flush_ce_reactions, is_callable_word};
+use super::webapi_custom_elements::{flush_ce_reactions_opt, is_callable_word};
 use super::webapi_events::get_obj_str_prop;
 use super::webapi_fetch::ensure_global_arr_id;
 use super::webapi_geom::make_dom_rect_obj;
@@ -108,7 +108,7 @@ pub(super) fn init_observer_kind(
     vm: &mut RegVm,
     inst: JsWord,
     args: &[JsWord],
-    mut doc: Option<&mut Document>,
+    doc: Option<&mut Document>,
     obs_kind: &str,
 ) -> Result<JsWord, JsTrap> {
     let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
@@ -132,10 +132,8 @@ pub(super) fn init_observer_kind(
     }
     let list_key = match obs_kind {
         "MutationObserver" => {
-            if let Some(d) = doc.as_deref_mut() {
-                let obs_id = d.create_mutation_observer();
-                vm.set_obj_prop_name(inst, KEY_OBS_DOC_ID, JsWord::from_int(obs_id as i32))?;
-            }
+            let obs_id = vm.with_doc_mut(doc, |_vm, d| Ok(d.create_mutation_observer()))?;
+            vm.set_obj_prop_name(inst, KEY_OBS_DOC_ID, JsWord::from_int(obs_id as i32))?;
             KEY_MO_INSTANCES
         }
         "IntersectionObserver" => {
@@ -234,7 +232,7 @@ pub(super) fn call_observer_method(
     oid: u32,
     name: &str,
     args: &[JsWord],
-    mut doc: Option<&mut Document>,
+    doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     let obs_kind = get_obj_str_prop(vm, oid, KEY_OBS_KIND).unwrap_or_default();
     match name {
@@ -242,23 +240,25 @@ pub(super) fn call_observer_method(
             let target_w = args.first().copied().unwrap_or(JsWord::UNDEFINED);
             if obs_kind == "MutationObserver" {
                 let init = parse_mo_init(vm, args.get(1).copied())?;
-                if let Some(d) = doc.as_deref_mut() {
+                let cur_id = vm
+                    .get_obj_prop_by_name(oid, KEY_OBS_DOC_ID)
+                    .and_then(|w| w.as_int())
+                    .filter(|&id| id >= 0)
+                    .map(|id| id as usize);
+                let new_id = vm.with_doc_mut(doc, |_vm, d| {
                     let nid = if let Some(eid) = target_w.as_elem_id() {
                         eid as usize
                     } else if target_w.as_host() == Some(HostBuiltin::Document) {
                         d.root
                     } else {
-                        return Ok(JsWord::UNDEFINED);
+                        return Ok(None);
                     };
-                    let obs_id = match vm.get_obj_prop_by_name(oid, KEY_OBS_DOC_ID).and_then(|w| w.as_int()) {
-                        Some(id) if id >= 0 => id as usize,
-                        _ => {
-                            let id = d.create_mutation_observer();
-                            vm.set_obj_prop_name(recv, KEY_OBS_DOC_ID, JsWord::from_int(id as i32))?;
-                            id
-                        }
-                    };
+                    let obs_id = cur_id.unwrap_or_else(|| d.create_mutation_observer());
                     d.observe_mutations(obs_id, nid, init)?;
+                    Ok(if cur_id.is_none() { Some(obs_id) } else { None })
+                })?;
+                if let Some(id) = new_id {
+                    vm.set_obj_prop_name(recv, KEY_OBS_DOC_ID, JsWord::from_int(id as i32))?;
                 }
             } else if target_w.as_elem_id().is_some() {
                 if let Some(t_aid) = vm.get_obj_prop_by_name(oid, KEY_OBS_TARGETS).and_then(|w| w.as_arr_id()) {
@@ -314,13 +314,14 @@ pub(super) fn call_observer_method(
         }
         "disconnect" => {
             if obs_kind == "MutationObserver" {
-                if let (Some(d), Some(id)) = (
-                    doc.as_deref_mut(),
-                    vm.get_obj_prop_by_name(oid, KEY_OBS_DOC_ID).and_then(|w| w.as_int()),
-                ) {
-                    if id >= 0 {
+                let id_opt = vm
+                    .get_obj_prop_by_name(oid, KEY_OBS_DOC_ID)
+                    .and_then(|w| w.as_int());
+                if let Some(id) = id_opt.filter(|&id| id >= 0) {
+                    vm.with_doc_mut(doc, |_vm, d| {
                         d.disconnect_mutation_observer(id as usize);
-                    }
+                        Ok(())
+                    })?;
                 }
             }
             if let Some(t_aid) = vm.get_obj_prop_by_name(oid, KEY_OBS_TARGETS).and_then(|w| w.as_arr_id()) {
@@ -342,14 +343,15 @@ pub(super) fn call_observer_method(
                 .and_then(|q_aid| vm.arrays.get_mut(q_aid as usize).map(std::mem::take))
                 .unwrap_or_default();
             if obs_kind == "MutationObserver" {
-                if let (Some(d), Some(id)) = (
-                    doc.as_deref_mut(),
-                    vm.get_obj_prop_by_name(oid, KEY_OBS_DOC_ID).and_then(|w| w.as_int()),
-                ) {
-                    if id >= 0 {
-                        for rec in d.take_mutation_records(id as usize) {
-                            out.push(mutation_record_to_js(vm, &rec)?);
-                        }
+                let id_opt = vm
+                    .get_obj_prop_by_name(oid, KEY_OBS_DOC_ID)
+                    .and_then(|w| w.as_int());
+                if let Some(id) = id_opt.filter(|&id| id >= 0) {
+                    let recs = vm.with_doc_mut(doc, |_vm, d| {
+                        Ok(d.take_mutation_records(id as usize))
+                    })?;
+                    for rec in recs {
+                        out.push(mutation_record_to_js(vm, &rec)?);
                     }
                 }
             }
@@ -376,20 +378,28 @@ pub(crate) fn flush_microtask_observers_counted(
     mut doc: Option<&mut Document>,
 ) -> Result<ObserverFlushStats, JsTrap> {
     let mut stats = ObserverFlushStats::default();
-    let Some(d) = doc.as_deref_mut() else {
-        return Ok(stats);
-    };
-    sync_dirty_css_styles(vm, d)?;
+    vm.with_doc_mut(doc.as_deref_mut(), |vm, d| sync_dirty_css_styles(vm, d))?;
     for _ in 0..16 {
         let mut did_work = false;
-        if !d.custom_elements.events().is_empty() {
-            let ce_n = flush_ce_reactions(vm, d)?;
+        let has_ce = !doc
+            .as_deref()
+            .unwrap_or(&vm.detached_dom)
+            .custom_elements
+            .events()
+            .is_empty();
+        if has_ce {
+            let ce_n = flush_ce_reactions_opt(vm, doc.as_deref_mut())?;
             stats.ce_reactions = stats.ce_reactions.saturating_add(ce_n);
             if ce_n > 0 {
                 did_work = true;
             }
         }
-        if d.mutation_observers.has_pending_records() {
+        let has_mo = doc
+            .as_deref()
+            .unwrap_or(&vm.detached_dom)
+            .mutation_observers
+            .has_pending_records();
+        if has_mo {
             let mos = vm
                 .syms
                 .get(KEY_MO_INSTANCES)
@@ -397,18 +407,28 @@ pub(crate) fn flush_microtask_observers_counted(
                 .and_then(|w| w.as_arr_id())
                 .and_then(|aid| vm.arrays.get(aid as usize).cloned())
                 .unwrap_or_default();
-            for mo in mos {
-                let Some(oid) = mo.as_obj_id() else { continue };
-                let Some(obs_id) = vm.get_obj_prop_by_name(oid, KEY_OBS_DOC_ID).and_then(|w| w.as_int()) else {
-                    continue;
-                };
-                if obs_id < 0 {
-                    continue;
+            let mo_ids: Vec<(JsWord, u32, usize)> = mos
+                .into_iter()
+                .filter_map(|mo| {
+                    let oid = mo.as_obj_id()?;
+                    let obs_id = vm
+                        .get_obj_prop_by_name(oid, KEY_OBS_DOC_ID)
+                        .and_then(|w| w.as_int())
+                        .filter(|&id| id >= 0)?;
+                    Some((mo, oid, obs_id as usize))
+                })
+                .collect();
+            let batches = vm.with_doc_mut(doc.as_deref_mut(), |_vm, d| {
+                let mut out = Vec::new();
+                for (mo, oid, obs_id) in mo_ids {
+                    let recs = d.take_mutation_records(obs_id);
+                    if !recs.is_empty() {
+                        out.push((mo, oid, recs));
+                    }
                 }
-                let recs = d.take_mutation_records(obs_id as usize);
-                if recs.is_empty() {
-                    continue;
-                }
+                Ok(out)
+            })?;
+            for (mo, oid, recs) in batches {
                 did_work = true;
                 stats.mutations = stats.mutations.saturating_add(recs.len());
                 let mut js_recs = Vec::with_capacity(recs.len());
@@ -416,8 +436,11 @@ pub(crate) fn flush_microtask_observers_counted(
                     js_recs.push(mutation_record_to_js(vm, rec)?);
                 }
                 let arr_w = vm.alloc_arr(js_recs)?;
-                if let Some(cb) = vm.get_obj_prop_by_name(oid, KEY_OBS_CB).filter(|&w| is_callable_word(w)) {
-                    let _ = vm.call_word(cb, mo, &[arr_w, mo], Some(d))?;
+                if let Some(cb) = vm
+                    .get_obj_prop_by_name(oid, KEY_OBS_CB)
+                    .filter(|&w| is_callable_word(w))
+                {
+                    let _ = vm.call_word(cb, mo, &[arr_w, mo], doc.as_deref_mut())?;
                 }
             }
         }

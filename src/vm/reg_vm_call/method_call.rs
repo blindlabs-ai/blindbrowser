@@ -177,16 +177,15 @@ impl RegVm {
             }
         } else if recv.as_class_id().is_none() {
             if let Some(poid) = self.get_callable_props_oid(recv) {
-                if self.accessor_syms.contains(&sym.0) {
-                    if let Some(f) = self.try_get_accessor_prop(recv, poid, sym, doc.as_deref_mut())? {
-                        return self.call_word_inner_impl(f, recv, args, doc, defer);
-                    }
-                }
-                if let Some(o) = self.objects.get(poid as usize) {
-                    if let Some(slot) = self.shapes.lookup(o.shape, sym) {
-                        let f = o.slots.get(usize::from(slot)).copied().unwrap_or(JsWord::UNDEFINED);
-                        return self.call_word_inner_impl(f, recv, args, doc, defer);
-                    }
+                let prop_name = self.syms.resolve(sym).to_string();
+                if let Some(f) = self.lookup_callable_props_chain(
+                    recv,
+                    poid,
+                    sym,
+                    &prop_name,
+                    doc.as_deref_mut(),
+                )? {
+                    return self.call_word_inner_impl(f, recv, args, doc, defer);
                 }
             }
         }
@@ -378,10 +377,16 @@ impl RegVm {
                 }
             }
         }
-        if let Some(oid) = self.get_callable_props_oid(recv) {
-            if let Some(o) = self.objects.get(oid as usize) {
-                if let Some(slot) = self.shapes.lookup(o.shape, sym) {
-                    let f = o.slots.get(usize::from(slot)).copied().unwrap_or(JsWord::UNDEFINED);
+        if recv.as_class_id().is_some() {
+            if let Some(oid) = self.get_callable_props_oid(recv) {
+                let prop_name = self.syms.resolve(sym).to_string();
+                if let Some(f) = self.lookup_callable_props_chain(
+                    recv,
+                    oid,
+                    sym,
+                    &prop_name,
+                    doc.as_deref_mut(),
+                )? {
                     return self.call_word_inner_impl(f, recv, args, doc, defer);
                 }
             }

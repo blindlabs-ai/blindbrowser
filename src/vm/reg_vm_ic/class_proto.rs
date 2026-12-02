@@ -1,12 +1,12 @@
 use crate::constants::vm_sentinels::{
-    CLS_WEBSOCKET, PROM_ID_TAG_LIMIT, SENTINEL_CHAR,
-    SENTINEL_PROTO, SLOT_HIGH_BIT, SLOT_LEN_MASK, SLOT_TAG_ARR, SLOT_TAG_MAP, SLOT_TAG_MASK,
-    SLOT_TAG_SET, SLOT_TAG_U8A, U31_MAX,
+    CLS_WEBSOCKET, PREFIX_GET, PROM_ID_TAG_LIMIT, SENTINEL_CHAR, SENTINEL_PROTO, SLOT_HIGH_BIT,
+    SLOT_LEN_MASK, SLOT_TAG_ARR, SLOT_TAG_MAP, SLOT_TAG_MASK, SLOT_TAG_SET, SLOT_TAG_U8A, U31_MAX,
 };
 use crate::html_dom::Document;
-use crate::nanbox::{HostBuiltin, JsWord};
+use crate::nanbox::{HostBuiltin, JsWord, SymId};
 use crate::reg_bytecode::ClassSpec;
 use crate::reg_vm::{BuiltInProtoKind, NativeFn, RegVm};
+use crate::reg_vm_call::ClassStaticLookup;
 use crate::zero_js_ast::JsTrap;
 
 impl RegVm {
@@ -171,6 +171,75 @@ impl RegVm {
             cur = self.objects.get(id as usize).and_then(|o| o.proto);
         }
         None
+    }
+
+    pub(crate) fn lookup_callable_props_chain(
+        &mut self,
+        recv: JsWord,
+        start_poid: u32,
+        sym: SymId,
+        prop_name: &str,
+        mut doc: Option<&mut Document>,
+    ) -> Result<Option<JsWord>, JsTrap> {
+        let mut cur = Some(start_poid);
+        for _ in 0..32 {
+            let Some(oid) = cur else { break; };
+            if self.objects.get(oid as usize).map_or(true, |o| o.sealed_proto) {
+                break;
+            }
+            if !self.accessors.is_empty() && self.accessors.contains_key(&(oid, sym.0)) {
+                if let Some(v) = self.try_get_accessor_prop(recv, oid, sym, doc.as_deref_mut())? {
+                    return Ok(Some(v));
+                }
+            }
+            let (slot_val, next_proto) = match self.objects.get(oid as usize) {
+                Some(o) => (
+                    self.shapes.lookup(o.shape, sym).map(|s| {
+                        o.slots.get(usize::from(s)).copied().unwrap_or(JsWord::UNDEFINED)
+                    }),
+                    o.proto,
+                ),
+                None => break,
+            };
+            if let Some(val) = slot_val {
+                return Ok(Some(val));
+            }
+            if let Some(val) = self.backing_arr_prop(oid, prop_name) {
+                return Ok(Some(val));
+            }
+            if let Some(cid) = self.user_proto_class_id(oid) {
+                if let Some(pid) = self.lookup_class_method(cid, sym) {
+                    return Ok(Some(self.alloc_method_closure(pid)?));
+                }
+                if let Some(gsym) = self.syms.get(&format!("{PREFIX_GET}{prop_name}")) {
+                    if let Some(pid) = self.lookup_class_method(cid, gsym) {
+                        return Ok(Some(self.exec_class_frame(pid, recv, &[], doc)?));
+                    }
+                }
+            }
+            if oid != start_poid && prop_name != "prototype" {
+                if let Some(cid) = self.fn_props_back.get(&oid).and_then(|w| w.as_class_id()) {
+                    match self.lookup_class_static_prop(cid, sym) {
+                        Some(ClassStaticLookup::Prop(val)) => return Ok(Some(val)),
+                        Some(ClassStaticLookup::Method(pid)) => {
+                            return Ok(Some(self.alloc_method_closure(pid)?));
+                        }
+                        None => {
+                            let getter = format!("{PREFIX_GET}{prop_name}");
+                            if let Some(gsym) = self.syms.get(&getter) {
+                                if let Some(ClassStaticLookup::Method(pid)) =
+                                    self.lookup_class_static_prop(cid, gsym)
+                                {
+                                    return Ok(Some(self.exec_class_frame(pid, recv, &[], doc)?));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur = next_proto;
+        }
+        Ok(None)
     }
 
     pub(crate) fn ensure_callable_props_oid(&mut self, w: JsWord) -> Result<Option<u32>, JsTrap> {

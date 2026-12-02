@@ -1,6 +1,6 @@
 //! Geometry and selection APIs: DOMRectReadOnly, DOMRect, DOMMatrixReadOnly, DOMMatrix, Range.
 
-use super::reg_webapi::{alloc_web_obj, init_web_kind};
+use super::reg_webapi::alloc_web_obj;
 use super::webapi_platform::{init_tagged_obj, init_tagged_props, set_uniform_prop};
 use crate::constants::vm_sentinels::MAX_DOM_NODES;
 use crate::constants::webapi::RANGE_KEYS;
@@ -156,7 +156,7 @@ pub(super) fn call_range_method(
     oid: u32,
     name: &str,
     args: &[JsWord],
-    doc: Option<&mut Document>,
+    mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     let update_collapsed = |vm: &mut RegVm| -> Result<(), JsTrap> {
         let sc = vm.get_obj_prop_by_name(oid, "startContainer");
@@ -224,8 +224,11 @@ pub(super) fn call_range_method(
         }
         "deleteContents" => Ok(JsWord::UNDEFINED),
         "extractContents" | "createContextualFragment" => {
-            let html = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-            if let Some(d) = doc {
+            let html = match args.first().copied() {
+                Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,
+                None => String::new(),
+            };
+            vm.with_doc_mut(doc, |_vm, d| {
                 if d.nodes.len() >= MAX_DOM_NODES {
                     return Err(JsTrap::HeapLimitExceeded);
                 }
@@ -234,10 +237,7 @@ pub(super) fn call_range_method(
                     let _ = d.set_inner_html(fid, &html);
                 }
                 Ok(JsWord::from_elem_id(fid as u32))
-            } else {
-                let frag = alloc_web_obj(vm, "DocumentFragment", "DocumentFragment")?;
-                init_web_kind(vm, frag, "DocumentFragment")
-            }
+            })
         }
         "getBoundingClientRect" => make_dom_rect_obj(vm, 0.0, 0.0, 0.0, 0.0),
         "getClientRects" => vm.alloc_arr(Vec::new()),

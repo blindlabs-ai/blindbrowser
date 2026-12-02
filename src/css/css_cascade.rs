@@ -52,6 +52,30 @@ pub enum JustifyV2 { Start, Center, End, SpaceBetween, SpaceAround }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlignV2 { Start, Center, End, Stretch }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoxSizingV2 {
+    #[default]
+    ContentBox,
+    BorderBox,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FloatV2 {
+    #[default]
+    None,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClearV2 {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridTrack {
     Px(u32),
@@ -157,6 +181,11 @@ pub struct StyleV2 {
     pub opacity: f32,
     pub visibility_hidden: bool,
     pub sr_clip_hidden: bool,
+    pub box_sizing: BoxSizingV2,
+    pub float_mode: FloatV2,
+    pub clear_mode: ClearV2,
+    pub clear_before: ClearV2,
+    pub clear_after: ClearV2,
     pub custom_vars: Arc<BTreeMap<String, String>>,
 }
 
@@ -183,9 +212,77 @@ impl Default for StyleV2 {
             has_important_color: false, has_important_bg: false,
             text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
             opacity: 1.0, visibility_hidden: false, sr_clip_hidden: false,
+            box_sizing: BoxSizingV2::ContentBox,
+            float_mode: FloatV2::None,
+            clear_mode: ClearV2::None,
+            clear_before: ClearV2::None,
+            clear_after: ClearV2::None,
             custom_vars: empty_custom_vars(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PseudoClearKind {
+    Before,
+    After,
+}
+
+#[derive(Clone, Debug)]
+struct PseudoClearRule {
+    sel: CompiledSelector,
+    kind: PseudoClearKind,
+    clear: ClearV2,
+}
+
+fn strip_ascii_suffix_ci<'a>(s: &'a str, suf: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let fb = suf.as_bytes();
+    if sb.len() < fb.len() {
+        return None;
+    }
+    let split = sb.len() - fb.len();
+    if sb[split..].eq_ignore_ascii_case(fb) && s.is_char_boundary(split) {
+        Some(&s[..split])
+    } else {
+        None
+    }
+}
+
+fn parse_pseudo_clear_rule(r: &CssRuleV2) -> Option<(&str, PseudoClearKind, ClearV2)> {
+    let trim_sel = r.selector.trim();
+    let (base, kind) = if let Some(b) = strip_ascii_suffix_ci(trim_sel, "::before") {
+        (b, PseudoClearKind::Before)
+    } else if let Some(b) = strip_ascii_suffix_ci(trim_sel, ":before") {
+        (b, PseudoClearKind::Before)
+    } else if let Some(b) = strip_ascii_suffix_ci(trim_sel, "::after") {
+        (b, PseudoClearKind::After)
+    } else if let Some(b) = strip_ascii_suffix_ci(trim_sel, ":after") {
+        (b, PseudoClearKind::After)
+    } else {
+        return None;
+    };
+    let mut clear_val = ClearV2::None;
+    let mut disp_ok = true;
+    for d in &r.decls {
+        if d.prop == "clear" {
+            clear_val = match d.val.trim().to_ascii_lowercase().as_str() {
+                "left" | "inline-start" => ClearV2::Left,
+                "right" | "inline-end" => ClearV2::Right,
+                "both" => ClearV2::Both,
+                "none" => ClearV2::None,
+                _ => clear_val,
+            };
+        } else if d.prop == "display" {
+            let dv = d.val.trim().to_ascii_lowercase();
+            disp_ok = !matches!(dv.as_str(), "none" | "inline" | "contents");
+        }
+    }
+    if clear_val == ClearV2::None || !disp_ok {
+        return None;
+    }
+    let eff_base = if base.trim().is_empty() { "*" } else { base.trim() };
+    Some((eff_base, kind, clear_val))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -195,6 +292,7 @@ pub struct RuleIndex {
     by_class: HashMap<String, Vec<usize>>,
     by_tag: HashMap<String, Vec<usize>>,
     universal: Vec<usize>,
+    pseudo_clears: Vec<PseudoClearRule>,
 }
 
 impl RuleIndex {
@@ -205,6 +303,7 @@ impl RuleIndex {
             by_class: HashMap::new(),
             by_tag: HashMap::new(),
             universal: Vec::new(),
+            pseudo_clears: Vec::new(),
         };
         for (ord, r) in rules.iter().enumerate() {
             let cs = CompiledSelector::parse(&r.selector);
@@ -213,6 +312,13 @@ impl RuleIndex {
                 BucketKey::Class(cls) => idx.by_class.entry(cls.to_string()).or_default().push(ord),
                 BucketKey::Tag(tag) => idx.by_tag.entry(tag).or_default().push(ord),
                 BucketKey::Universal => idx.universal.push(ord),
+            }
+            if let Some((base, kind, clear)) = parse_pseudo_clear_rule(r) {
+                idx.pseudo_clears.push(PseudoClearRule {
+                    sel: CompiledSelector::parse(base),
+                    kind,
+                    clear,
+                });
             }
             idx.compiled.push(cs);
         }
@@ -469,6 +575,10 @@ pub(crate) fn compute_style_v2_full_indexed(
         eff_env_buf = Some(cloned);
     }
     let eff_env = eff_env_buf.as_ref().unwrap_or(env);
+    let eff_pw = match st.position {
+        PositionV2::Fixed => eff_env.viewport_w,
+        _ => pw,
+    };
     let eff_ph = match st.position {
         PositionV2::Fixed => Some(eff_env.viewport_h),
         PositionV2::Absolute => pos_cb_h,
@@ -490,10 +600,34 @@ pub(crate) fn compute_style_v2_full_indexed(
                 Cow::Borrowed(d.val.as_str())
             };
             apply_decl_v2(
-                &mut st, &d.prop, &val, pw, eff_ph, parent.font_size, parent.visibility_hidden,
+                &mut st, &d.prop, &val, eff_pw, eff_ph, parent.font_size, parent.visibility_hidden,
                 eff_env,
             );
         }
+    }
+    if let Some(idx) = index.filter(|ix| ix.len() == rules.len()) {
+        for pr in &idx.pseudo_clears {
+            if selector_matches_compiled(doc, id, &pr.sel, env, scope_root) {
+                match pr.kind {
+                    PseudoClearKind::Before => st.clear_before = pr.clear,
+                    PseudoClearKind::After => st.clear_after = pr.clear,
+                }
+            }
+        }
+    } else {
+        for r in rules {
+            if let Some((base, kind, clear)) = parse_pseudo_clear_rule(r) {
+                if selector_matches_in_scope(doc, id, base, env, scope_root) {
+                    match kind {
+                        PseudoClearKind::Before => st.clear_before = clear,
+                        PseudoClearKind::After => st.clear_after = clear,
+                    }
+                }
+            }
+        }
+    }
+    if st.float_mode != FloatV2::None && st.display == DisplayV2::Inline {
+        st.display = DisplayV2::Block;
     }
     let sr_tiny = st.width.is_some_and(|w| w <= 1)
         && st.height.is_some_and(|h| h <= 1)
@@ -539,7 +673,27 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
         st.display = DisplayV2::None;
         return st;
     }
-    if INLINE_HTML_TAGS.contains(&tag) {
+    let is_inline_tag = INLINE_HTML_TAGS.contains(&tag)
+        || matches!(
+            tag,
+            "var"
+                | "samp"
+                | "cite"
+                | "dfn"
+                | "mark"
+                | "q"
+                | "s"
+                | "sub"
+                | "sup"
+                | "u"
+                | "tt"
+                | "data"
+                | "bdi"
+                | "bdo"
+                | "del"
+                | "ins"
+        );
+    if is_inline_tag {
         st.display = if ua_hidden { DisplayV2::None } else { DisplayV2::Inline };
         return st;
     }
@@ -560,7 +714,10 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
             st.display = DisplayV2::Block;
             st.preserve_newlines = true;
         }
-        "table" => st.display = DisplayV2::Table,
+        "table" => {
+            st.display = DisplayV2::Table;
+            st.box_sizing = BoxSizingV2::BorderBox;
+        }
         "tr" => st.display = DisplayV2::TableRow,
         "td" | "th" => {
             st.display = DisplayV2::TableCell;

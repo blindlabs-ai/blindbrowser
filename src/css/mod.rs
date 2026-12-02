@@ -10,6 +10,7 @@ pub mod css_grid_table;
 #[cfg(test)]
 mod css_k3_tests;
 pub mod css_layout;
+pub(crate) mod float_shelf;
 #[path = "measure/mod.rs"]
 pub mod css_measure;
 pub(crate) mod css_parse;

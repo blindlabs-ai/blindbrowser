@@ -313,13 +313,13 @@ const purgedGone = [
   typeof DecompressionStream,
   typeof OffscreenCanvas,
   typeof FontFace,
-  typeof Intl.Collator,
   typeof Intl.PluralRules,
   typeof Intl.DisplayNames,
-  typeof Intl.RelativeTimeFormat,
   typeof Intl.Segmenter
 ].every((t) => t === "undefined");
-fontsFalse && purgedGone
+const intlImpl = typeof Intl.Collator === "function"
+  && typeof Intl.RelativeTimeFormat === "function";
+fontsFalse && purgedGone && intlImpl
 "#
             ),
             Some(&mut doc),

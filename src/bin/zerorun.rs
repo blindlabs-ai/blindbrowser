@@ -39,6 +39,10 @@ fn main() -> ExitCode {
             }
         }
         "bench" => { run_live_bench(); ExitCode::SUCCESS }
+        "-V" | "--version" => {
+            println!("zerorun {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         _ => {
             println!("zerorun v2 (ZeroJS/ZeroTS 64-bit NaN-boxed Register VM)");
             println!("  zerorun run <script.ts|script.js>");

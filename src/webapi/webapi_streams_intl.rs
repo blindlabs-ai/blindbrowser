@@ -28,12 +28,13 @@ const SUPPORTED_LOCALES: &[&str] = &[
     "en-US", "en-GB", "en", "de-DE", "de", "fr-FR", "fr", "es-ES", "es", "ja-JP", "ja",
 ];
 
-fn canonicalize_locale_tag(tag: &str) -> Option<String> {
+pub(super) fn canonicalize_locale_tag(tag: &str) -> Option<String> {
     let trimmed = tag.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
     }
     let mut parts: Vec<String> = Vec::new();
+    let mut in_ext = false;
     for (idx, part) in trimmed.split('-').enumerate() {
         if part.is_empty() || part.len() > 8 {
             return None;
@@ -45,9 +46,14 @@ fn canonicalize_locale_tag(tag: &str) -> Option<String> {
             parts.push(part.to_ascii_lowercase());
             continue;
         }
-        let canon = if part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+        if part.len() == 1 {
+            in_ext = true;
+            parts.push(part.to_ascii_lowercase());
+            continue;
+        }
+        let canon = if !in_ext && part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
             part.to_ascii_uppercase()
-        } else if part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+        } else if !in_ext && part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
             let mut c = part.to_ascii_lowercase();
             if let Some(first) = c.get_mut(0..1) {
                 first.make_ascii_uppercase();
@@ -61,7 +67,10 @@ fn canonicalize_locale_tag(tag: &str) -> Option<String> {
     Some(parts.join("-"))
 }
 
-fn parse_locale_list(vm: &mut RegVm, arg: Option<JsWord>) -> Result<Vec<String>, JsTrap> {
+pub(super) fn parse_locale_list(
+    vm: &mut RegVm,
+    arg: Option<JsWord>,
+) -> Result<Vec<String>, JsTrap> {
     let mut tags = Vec::new();
     if let Some(w) = arg {
         if w == JsWord::NULL {
@@ -89,7 +98,7 @@ fn parse_locale_list(vm: &mut RegVm, arg: Option<JsWord>) -> Result<Vec<String>,
     Ok(tags)
 }
 
-fn match_supported_locale(canon: &str) -> Option<&'static str> {
+pub(super) fn match_supported_locale(canon: &str) -> Option<&'static str> {
     if let Some(&exact) = SUPPORTED_LOCALES.iter().find(|&&loc| loc == canon) {
         return Some(exact);
     }
@@ -133,7 +142,7 @@ pub(super) fn make_intl_formatter(
     init_intl_fmt_obj(vm, inst, args, kind)
 }
 
-fn read_opt_str(vm: &RegVm, opt_oid: u32, key: &str) -> Option<String> {
+pub(super) fn read_opt_str(vm: &RegVm, opt_oid: u32, key: &str) -> Option<String> {
     let w = vm.get_obj_prop_by_name(opt_oid, key)?;
     if w == JsWord::UNDEFINED || w == JsWord::NULL {
         None
@@ -142,7 +151,7 @@ fn read_opt_str(vm: &RegVm, opt_oid: u32, key: &str) -> Option<String> {
     }
 }
 
-fn read_opt_bool(vm: &RegVm, opt_oid: u32, key: &str) -> Option<bool> {
+pub(super) fn read_opt_bool(vm: &RegVm, opt_oid: u32, key: &str) -> Option<bool> {
     let w = vm.get_obj_prop_by_name(opt_oid, key)?;
     if w == JsWord::UNDEFINED {
         None
@@ -170,7 +179,12 @@ fn read_opt_u32(
     Ok(Some(n.floor() as u32))
 }
 
-fn set_str_prop(vm: &mut RegVm, obj: JsWord, key: &str, val: &str) -> Result<(), JsTrap> {
+pub(super) fn set_str_prop(
+    vm: &mut RegVm,
+    obj: JsWord,
+    key: &str,
+    val: &str,
+) -> Result<(), JsTrap> {
     let w = vm.alloc_str(val.to_string());
     vm.set_obj_prop_name(obj, key, w)
 }

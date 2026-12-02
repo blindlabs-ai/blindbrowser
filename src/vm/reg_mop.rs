@@ -306,22 +306,34 @@ impl RegVm {
     }
 
     pub(crate) fn elem_webidl_iface_name(&self, eid: u32, doc: Option<&Document>) -> &'static str {
-        match doc {
-            Some(d) if d.is_shadow_root(eid as usize) => "ShadowRoot",
-            Some(d) if d.is_document_fragment(eid as usize) => "DocumentFragment",
-            Some(d) => match d.element(eid as usize) {
-                Some(el) => match el.tag.as_str() {
-                    "template" => "HTMLTemplateElement",
-                    "slot" => "HTMLSlotElement",
-                    "script" => "HTMLScriptElement",
-                    "video" | "audio" => "HTMLMediaElement",
-                    _ => "HTMLElement",
-                },
-                None if d.comment_data(eid as usize).is_some() => "Comment",
-                None if matches!(d.node(eid as usize).map(|n| &n.kind), Some(crate::html_dom::NodeKind::Text(_))) => "Text",
-                None => "Node",
+        let d = doc.unwrap_or(&self.detached_dom);
+        let id = eid as usize;
+        if d.is_shadow_root(id) {
+            return "ShadowRoot";
+        }
+        if d.is_document_fragment(id) {
+            return "DocumentFragment";
+        }
+        if d.is_document_node(id) {
+            return if d.is_xml_node(id) { "XMLDocument" } else { "HTMLDocument" };
+        }
+        match d.element(id) {
+            Some(el) => match el.tag.as_str() {
+                "template" => "HTMLTemplateElement",
+                "slot" => "HTMLSlotElement",
+                "script" => "HTMLScriptElement",
+                "video" | "audio" => "HTMLMediaElement",
+                _ => "HTMLElement",
             },
-            None => "HTMLElement",
+            None if d.comment_data(id).is_some() => "Comment",
+            None if matches!(
+                d.node(id).map(|n| &n.kind),
+                Some(crate::html_dom::NodeKind::Text(_))
+            ) =>
+            {
+                "Text"
+            }
+            None => "Node",
         }
     }
 
@@ -543,6 +555,20 @@ impl RegVm {
         obj: JsWord,
         sym: SymId,
         prop_name: &str,
+        doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        let out = self.get_non_obj_prop_inner(obj, sym, prop_name, doc)?;
+        if out == JsWord::UNDEFINED && self.use_counter.is_some() {
+            self.record_usecounter_non_obj_undefined(obj, prop_name, sym);
+        }
+        Ok(out)
+    }
+
+    fn get_non_obj_prop_inner(
+        &mut self,
+        obj: JsWord,
+        sym: SymId,
+        prop_name: &str,
         mut doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
         if let Some(eid) = obj.as_elem_id() {
@@ -564,8 +590,16 @@ impl RegVm {
             }
             let res = self.get_prop_non_obj(obj, sym, doc.as_deref())?;
             if res != JsWord::UNDEFINED { return Ok(res); }
-            if let Some(v) = self.try_get_ce_elem_prop(obj, eid, sym, prop_name, doc)? { return Ok(v); }
-            if let Some(tear) = self.get_proto_tearoff_for_non_obj(obj, prop_name)? { return Ok(tear); }
+            if let Some(v) =
+                self.try_get_ce_elem_prop(obj, eid, sym, prop_name, doc.as_deref_mut())?
+            {
+                return Ok(v);
+            }
+            if let Some(tear) =
+                self.get_proto_tearoff_for_non_obj(obj, prop_name, doc.as_deref())?
+            {
+                return Ok(tear);
+            }
             return Ok(JsWord::UNDEFINED);
         }
         if prop_name != "prototype" {
@@ -583,15 +617,14 @@ impl RegVm {
                 }
             }
             if let Some(oid) = self.get_callable_props_oid(obj) {
-                if !self.accessors.is_empty() {
-                    if let Some(v) = self.try_get_accessor_prop(obj, oid, sym, doc.as_deref_mut())? {
-                        return Ok(v);
-                    }
-                }
-                if let Some(o) = self.objects.get(oid as usize) {
-                    if let Some(slot) = self.shapes.lookup(o.shape, sym) {
-                        return Ok(o.slots.get(usize::from(slot)).copied().unwrap_or(JsWord::UNDEFINED));
-                    }
+                if let Some(v) = self.lookup_callable_props_chain(
+                    obj,
+                    oid,
+                    sym,
+                    prop_name,
+                    doc.as_deref_mut(),
+                )? {
+                    return Ok(v);
                 }
             }
         }

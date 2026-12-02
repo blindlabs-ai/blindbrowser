@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod browser;
 pub mod compiler;
 pub mod constants;

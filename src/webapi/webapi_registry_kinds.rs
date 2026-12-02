@@ -24,6 +24,7 @@ use super::webapi_fetch::{call_request_method, call_response_method};
 use super::webapi_file_css::call_file_reader_method;
 use super::webapi_geom::{call_dom_rect_method, call_range_method};
 use super::webapi_headers_usp::call_kv_pair_list_method;
+use super::webapi_intl_extra::call_intl_extra_method;
 use super::webapi_media::{
     call_animation_method, call_media_source_method, call_message_channel_method,
     call_message_port_method, call_source_buffer_method,
@@ -146,5 +147,8 @@ pub(super) const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "Range", call: call_range_method },
     WebApiKindDesc { kind: "FileReader", call: call_file_reader_method },
     WebApiKindDesc { kind: "IntlFormatter", call: call_intl_fmt_method },
+    WebApiKindDesc { kind: "IntlCollator", call: call_intl_extra_method },
+    WebApiKindDesc { kind: "IntlRelativeTimeFormat", call: call_intl_extra_method },
+    WebApiKindDesc { kind: "IntlLocale", call: call_intl_extra_method },
 ];
 

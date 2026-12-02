@@ -8,6 +8,8 @@
     5. Post-Canonical CanonicalHttpUrl Specificity (RFC 3986 resolve + pre-canonical knockout)
     6. Hydration Entropy Collapse Law (SSR erasure classification + fault-only gate knockout)
     7. Bounded Detached CallFrame Stack Law (O(1) native stack + native recursion knockout)
+    8. Stratified 4-Phase HTML Event-Loop Law (Turn -> Microtask -> Timer -> Render + knockout)
+    9. Single-Arena Functorial Equivalence Law (DomArena live/detached identity + knockout)
   Pure 7-bit ASCII, <= 100 cols, zero external imports, zero sorry, zero axiom, zero native_decide.
 -/
 
@@ -1040,5 +1042,690 @@ theorem native_recursion_exceeds_max_native_frames :
   { rw [native_rec_pushChain_height]
     decide }
   { exact detached_bounded_depth_never_traps 2048 4096 (by decide) }
+
+-- ============================================================================
+-- 8. Stratified 4-Phase HTML Event-Loop Law
+-- ============================================================================
+
+inductive EventLoopPhase where
+  | turn
+  | microtaskCheckpoint
+  | macrotaskTimer
+  | render
+  deriving DecidableEq, Repr
+
+def nextPhase : EventLoopPhase -> EventLoopPhase
+  | EventLoopPhase.turn => EventLoopPhase.microtaskCheckpoint
+  | EventLoopPhase.microtaskCheckpoint => EventLoopPhase.macrotaskTimer
+  | EventLoopPhase.macrotaskTimer => EventLoopPhase.render
+  | EventLoopPhase.render => EventLoopPhase.turn
+
+structure TimerEntry where
+  timerId : Nat
+  dueMs : Nat
+  evictsCache : Bool
+  deriving DecidableEq, Repr
+
+structure HtmlLoopState where
+  phase : EventLoopPhase
+  nowMs : Nat
+  hydratedCache : Bool
+  notifyCount : Nat
+  microtasks : Nat
+  microtaskTrapped : Bool
+  timers : List TimerEntry
+  renderCount : Nat
+  awaitSuspended : Bool
+  deriving DecidableEq, Repr
+
+def allFutureTimers (nowMs : Nat) : List TimerEntry -> Prop
+  | [] => True
+  | t :: ts => nowMs < t.dueMs /\ allFutureTimers nowMs ts
+
+def anyEvictingTimer : List TimerEntry -> Bool
+  | [] => false
+  | t :: ts => t.evictsCache || anyEvictingTimer ts
+
+def stepTurnHydrateAndAwait (gcDelayMs : Nat) (s : HtmlLoopState) : HtmlLoopState :=
+  let gcTimer : TimerEntry :=
+    { timerId := 1, dueMs := s.nowMs + gcDelayMs, evictsCache := true }
+  { s with
+    phase := EventLoopPhase.microtaskCheckpoint
+    hydratedCache := true
+    timers := gcTimer :: s.timers
+    microtasks := s.microtasks + 1
+    awaitSuspended := true }
+
+def drainMicrotaskStep (s : HtmlLoopState) : HtmlLoopState :=
+  if s.microtasks == 0 then s
+  else
+    { s with
+      microtasks := s.microtasks - 1
+      notifyCount := s.notifyCount + 1 }
+
+def runMicrotaskCheckpoint : Nat -> HtmlLoopState -> HtmlLoopState
+  | 0, s =>
+    { s with
+      microtasks := 0
+      microtaskTrapped := s.microtaskTrapped || (s.microtasks > 0)
+      phase := EventLoopPhase.macrotaskTimer }
+  | g + 1, s =>
+    if s.microtasks == 0 then
+      { s with phase := EventLoopPhase.macrotaskTimer }
+    else
+      runMicrotaskCheckpoint g (drainMicrotaskStep s)
+
+def processTimerList (nowMs : Nat) (cache : Bool) :
+    List TimerEntry -> Prod Bool (List TimerEntry)
+  | [] => (cache, [])
+  | t :: ts =>
+    if t.dueMs <= nowMs then
+      let nextCache := if t.evictsCache then false else cache
+      processTimerList nowMs nextCache ts
+    else
+      let rest := processTimerList nowMs cache ts
+      (rest.1, t :: rest.2)
+
+def stepMacrotaskTimer (s : HtmlLoopState) : HtmlLoopState :=
+  let res := processTimerList s.nowMs s.hydratedCache s.timers
+  { s with
+    phase := EventLoopPhase.render
+    hydratedCache := res.1
+    timers := res.2 }
+
+def stepRenderPhase (s : HtmlLoopState) : HtmlLoopState :=
+  { s with
+    phase := EventLoopPhase.turn
+    renderCount := s.renderCount + 1 }
+
+def runStratifiedCycle (guard : Nat) (s : HtmlLoopState) : HtmlLoopState :=
+  stepRenderPhase (stepMacrotaskTimer (runMicrotaskCheckpoint guard s))
+
+-- Constructive negative knockout model: premature timer drain during await ignores
+-- future deadlines (dueMs > nowMs) and fires pending timers inside microtask drain.
+def prematureAwaitDrain (guard : Nat) (s : HtmlLoopState) : HtmlLoopState :=
+  let afterMicro := runMicrotaskCheckpoint guard s
+  let evicted := anyEvictingTimer afterMicro.timers
+  { afterMicro with
+    hydratedCache := if evicted then false else afterMicro.hydratedCache
+    timers := [] }
+
+theorem nextPhase_four_cycle (p : EventLoopPhase) :
+    nextPhase (nextPhase (nextPhase (nextPhase p))) = p := by
+  cases p <;> rfl
+
+theorem drainMicrotaskStep_preserves_timers (s : HtmlLoopState) :
+    (drainMicrotaskStep s).timers = s.timers := by
+  unfold drainMicrotaskStep
+  split <;> rfl
+
+theorem drainMicrotaskStep_preserves_cache (s : HtmlLoopState) :
+    (drainMicrotaskStep s).hydratedCache = s.hydratedCache := by
+  unfold drainMicrotaskStep
+  split <;> rfl
+
+theorem microtaskCheckpoint_preserves_timers (guard : Nat) (s : HtmlLoopState) :
+    (runMicrotaskCheckpoint guard s).timers = s.timers := by
+  induction guard generalizing s with
+  | zero => rfl
+  | succ g ih =>
+    unfold runMicrotaskCheckpoint
+    split
+    { rfl }
+    { rw [ih (drainMicrotaskStep s), drainMicrotaskStep_preserves_timers s] }
+
+theorem microtaskCheckpoint_preserves_cache (guard : Nat) (s : HtmlLoopState) :
+    (runMicrotaskCheckpoint guard s).hydratedCache = s.hydratedCache := by
+  induction guard generalizing s with
+  | zero => rfl
+  | succ g ih =>
+    unfold runMicrotaskCheckpoint
+    split
+    { rfl }
+    { rw [ih (drainMicrotaskStep s), drainMicrotaskStep_preserves_cache s] }
+
+theorem microtaskCheckpoint_preserves_nowMs (guard : Nat) (s : HtmlLoopState) :
+    (runMicrotaskCheckpoint guard s).nowMs = s.nowMs := by
+  induction guard generalizing s with
+  | zero => rfl
+  | succ g ih =>
+    unfold runMicrotaskCheckpoint
+    split
+    { rfl }
+    { have hdn : (drainMicrotaskStep s).nowMs = s.nowMs := by
+        unfold drainMicrotaskStep
+        split <;> rfl
+      rw [ih (drainMicrotaskStep s), hdn] }
+
+theorem microtaskCheckpoint_preserves_renderCount (guard : Nat) (s : HtmlLoopState) :
+    (runMicrotaskCheckpoint guard s).renderCount = s.renderCount := by
+  induction guard generalizing s with
+  | zero => rfl
+  | succ g ih =>
+    unfold runMicrotaskCheckpoint
+    split
+    { rfl }
+    { have hdr : (drainMicrotaskStep s).renderCount = s.renderCount := by
+        unfold drainMicrotaskStep
+        split <;> rfl
+      rw [ih (drainMicrotaskStep s), hdr] }
+
+theorem microtaskCheckpoint_bounded_completes (guard : Nat) (s : HtmlLoopState)
+    (hle : s.microtasks <= guard)
+    (htrap : s.microtaskTrapped = false) :
+    let res := runMicrotaskCheckpoint guard s
+    res.microtasks = 0 /\
+    res.microtaskTrapped = false /\
+    res.notifyCount = s.notifyCount + s.microtasks /\
+    res.phase = EventLoopPhase.macrotaskTimer := by
+  induction guard generalizing s with
+  | zero =>
+    have hzero : s.microtasks = 0 := by omega
+    simp [runMicrotaskCheckpoint, hzero, htrap]
+  | succ g ih =>
+    by_cases hdone : s.microtasks = 0
+    { simp [runMicrotaskCheckpoint, hdone, htrap] }
+    { have hne : (s.microtasks == 0) = false := beq_false_of_ne hdone
+      have hstep : drainMicrotaskStep s =
+          { s with microtasks := s.microtasks - 1, notifyCount := s.notifyCount + 1 } := by
+        unfold drainMicrotaskStep
+        simp [hne]
+      have hih := ih (drainMicrotaskStep s) (by rw [hstep]; dsimp; omega)
+        (by rw [hstep]; exact htrap)
+      have hrun : runMicrotaskCheckpoint (g + 1) s =
+          runMicrotaskCheckpoint g (drainMicrotaskStep s) := by
+        conv => lhs; unfold runMicrotaskCheckpoint
+        simp [hne]
+      rw [hrun]
+      refine And.intro hih.1 (And.intro hih.2.1 (And.intro ?_ hih.2.2.2))
+      rw [hih.2.2.1, hstep]
+      dsimp
+      omega }
+
+theorem microtaskCheckpoint_runaway_traps_cleanly (guard : Nat) (s : HtmlLoopState)
+    (hgt : guard < s.microtasks) :
+    let res := runMicrotaskCheckpoint guard s
+    res.microtasks = 0 /\
+    res.microtaskTrapped = true /\
+    res.phase = EventLoopPhase.macrotaskTimer := by
+  induction guard generalizing s with
+  | zero =>
+    simp [runMicrotaskCheckpoint, hgt]
+  | succ g ih =>
+    have hne : (s.microtasks == 0) = false := beq_false_of_ne (by omega)
+    have hstep : drainMicrotaskStep s =
+        { s with microtasks := s.microtasks - 1, notifyCount := s.notifyCount + 1 } := by
+      unfold drainMicrotaskStep
+      simp [hne]
+    have hih := ih (drainMicrotaskStep s) (by rw [hstep]; dsimp; omega)
+    have hrun : runMicrotaskCheckpoint (g + 1) s =
+        runMicrotaskCheckpoint g (drainMicrotaskStep s) := by
+      conv => lhs; unfold runMicrotaskCheckpoint
+      simp [hne]
+    rw [hrun]
+    exact hih
+
+theorem processTimerList_preserves_future (nowMs : Nat) (cache : Bool) (ts : List TimerEntry)
+    (hfut : allFutureTimers nowMs ts) :
+    processTimerList nowMs cache ts = (cache, ts) := by
+  induction ts with
+  | nil => rfl
+  | cons t rest ih =>
+    simp [allFutureTimers] at hfut
+    have hnot : Not (t.dueMs <= nowMs) := by omega
+    unfold processTimerList
+    simp [hnot, ih hfut.2]
+
+theorem processTimerList_false_stays_false (nowMs : Nat) (ts : List TimerEntry) :
+    (processTimerList nowMs false ts).1 = false := by
+  induction ts with
+  | nil => rfl
+  | cons t rest ih =>
+    unfold processTimerList
+    split
+    { have hnext : (if t.evictsCache then false else false) = false := by
+        cases t.evictsCache <;> rfl
+      rw [hnext]
+      exact ih }
+    { exact ih }
+
+theorem stratified_cycle_preserves_cache_across_await (guard gcDelayMs : Nat)
+    (s : HtmlLoopState)
+    (hpos : 0 < gcDelayMs)
+    (hfut : allFutureTimers s.nowMs s.timers)
+    (hle : s.microtasks + 1 <= guard)
+    (htrap : s.microtaskTrapped = false) :
+    let afterTurn := stepTurnHydrateAndAwait gcDelayMs s
+    let res := runStratifiedCycle guard afterTurn
+    res.hydratedCache = true /\
+    res.notifyCount = s.notifyCount + s.microtasks + 1 /\
+    res.microtaskTrapped = false /\
+    res.renderCount = s.renderCount + 1 /\
+    res.phase = EventLoopPhase.turn := by
+  let afterTurn := stepTurnHydrateAndAwait gcDelayMs s
+  have hm := microtaskCheckpoint_bounded_completes guard afterTurn
+    (by simp [afterTurn, stepTurnHydrateAndAwait, hle])
+    (by simp [afterTurn, stepTurnHydrateAndAwait, htrap])
+  have hmc : (runMicrotaskCheckpoint guard afterTurn).hydratedCache = true := by
+    rw [microtaskCheckpoint_preserves_cache]
+    rfl
+  have hmt : (runMicrotaskCheckpoint guard afterTurn).timers = afterTurn.timers :=
+    microtaskCheckpoint_preserves_timers guard afterTurn
+  have hfutAfter : allFutureTimers afterTurn.nowMs afterTurn.timers := by
+    simp [afterTurn, stepTurnHydrateAndAwait, allFutureTimers]
+    exact And.intro (by omega) hfut
+  have hnowEq : (runMicrotaskCheckpoint guard afterTurn).nowMs = afterTurn.nowMs :=
+    microtaskCheckpoint_preserves_nowMs guard afterTurn
+  have hproc : processTimerList (runMicrotaskCheckpoint guard afterTurn).nowMs
+      (runMicrotaskCheckpoint guard afterTurn).hydratedCache
+      (runMicrotaskCheckpoint guard afterTurn).timers = (true, afterTurn.timers) := by
+    rw [hnowEq, hmc, hmt]
+    exact processTimerList_preserves_future afterTurn.nowMs true afterTurn.timers hfutAfter
+  have hmacCache : (stepMacrotaskTimer (runMicrotaskCheckpoint guard afterTurn)).hydratedCache =
+      true := by
+    unfold stepMacrotaskTimer
+    rw [hproc]
+  have hmacNotify : (stepMacrotaskTimer (runMicrotaskCheckpoint guard afterTurn)).notifyCount =
+      s.notifyCount + s.microtasks + 1 := by
+    unfold stepMacrotaskTimer
+    dsimp
+    rw [hm.2.2.1]
+    simp [afterTurn, stepTurnHydrateAndAwait, Nat.add_assoc]
+  have hmacTrap : (stepMacrotaskTimer (runMicrotaskCheckpoint guard afterTurn)).microtaskTrapped =
+      false := by
+    unfold stepMacrotaskTimer
+    exact hm.2.1
+  have hmacRender : (stepMacrotaskTimer (runMicrotaskCheckpoint guard afterTurn)).renderCount =
+      s.renderCount := by
+    unfold stepMacrotaskTimer
+    dsimp
+    exact microtaskCheckpoint_preserves_renderCount guard afterTurn
+  unfold runStratifiedCycle stepRenderPhase
+  refine And.intro hmacCache (And.intro hmacNotify (And.intro hmacTrap (And.intro ?_ rfl)))
+  dsimp
+  rw [hmacRender]
+
+theorem macrotaskTimer_evicts_cache_at_deadline (nowMs : Nat) (t : TimerEntry)
+    (rest : List TimerEntry)
+    (hdue : t.dueMs <= nowMs)
+    (hev : t.evictsCache = true) :
+    (processTimerList nowMs true (t :: rest)).1 = false := by
+  unfold processTimerList
+  simp [hdue, hev]
+  exact processTimerList_false_stays_false nowMs rest
+
+-- Constructive negative knockout: premature timer drain during await synchronously fires
+-- the 300000ms GC timer and evicts the hydrated query cache mid-turn.
+theorem premature_timer_drain_during_await_evicts_cache :
+    let init : HtmlLoopState :=
+      { phase := EventLoopPhase.turn, nowMs := 0, hydratedCache := false,
+        notifyCount := 1, microtasks := 0, microtaskTrapped := false,
+        timers := [], renderCount := 0, awaitSuspended := false }
+    let afterTurn := stepTurnHydrateAndAwait 300000 init
+    let stratified := runStratifiedCycle 1024 afterTurn
+    let premature := prematureAwaitDrain 1024 afterTurn
+    stratified.hydratedCache = true /\
+    stratified.timers.length = 1 /\
+    premature.hydratedCache = false /\
+    premature.timers.length = 0 /\
+    Not (stratified.hydratedCache = premature.hydratedCache) := by
+  decide
+
+-- ============================================================================
+-- 9. Single-Arena Functorial Equivalence Law
+-- ============================================================================
+
+structure ArenaHandle where
+  docId : Nat
+  nodeId : Nat
+  deriving DecidableEq, Repr
+
+inductive ArenaNodeKind where
+  | document
+  | documentFragment
+  | element
+  | text
+  deriving DecidableEq, Repr
+
+structure ArenaNode where
+  docId : Nat
+  nodeId : Nat
+  kind : ArenaNodeKind
+  tag : String
+  idAttr : String
+  parent : Option Nat
+  children : List Nat
+  hrefPath : String
+  deriving DecidableEq, Repr
+
+structure DomArena where
+  rootDocId : Nat
+  rootNodeId : Nat
+  nodes : List ArenaNode
+  deriving DecidableEq, Repr
+
+def findArenaNode (nodes : List ArenaNode) (docId nodeId : Nat) : Option ArenaNode :=
+  match nodes with
+  | [] => none
+  | n :: rest =>
+    if n.docId == docId && n.nodeId == nodeId then some n
+    else findArenaNode rest docId nodeId
+
+def isConnectedFuel (arena : DomArena) : Nat -> ArenaHandle -> Bool
+  | 0, _ => false
+  | fuel + 1, h =>
+    if h.docId != arena.rootDocId then false
+    else if h.nodeId == arena.rootNodeId then true
+    else
+      match findArenaNode arena.nodes h.docId h.nodeId with
+      | none => false
+      | some n =>
+        match n.parent with
+        | none => false
+        | some pid => isConnectedFuel arena fuel { docId := h.docId, nodeId := pid }
+
+def isConnectedArena (arena : DomArena) (h : ArenaHandle) : Bool :=
+  isConnectedFuel arena (arena.nodes.length + 1) h
+
+inductive WebIdlOp where
+  | tagName
+  | getAttributeId
+  | childCount
+  | queryByTag (qTag : String)
+  | queryById (qId : String)
+  | urlPathname
+  | appendChildTag (childTag : String)
+  | isConnected
+  deriving DecidableEq, Repr
+
+inductive WebIdlResult where
+  | str (v : String)
+  | nat (v : Nat)
+  | bool (v : Bool)
+  | optNode (v : Option Nat)
+  | missing
+  deriving DecidableEq, Repr
+
+def findChildByTag (nodes : List ArenaNode) (docId : Nat)
+    (cids : List Nat) (qTag : String) : Option Nat :=
+  match cids with
+  | [] => none
+  | cid :: rest =>
+    match findArenaNode nodes docId cid with
+    | some ch =>
+      if ch.tag == qTag then some cid
+      else findChildByTag nodes docId rest qTag
+    | none => findChildByTag nodes docId rest qTag
+
+def findChildById (nodes : List ArenaNode) (docId : Nat)
+    (cids : List Nat) (qId : String) : Option Nat :=
+  match cids with
+  | [] => none
+  | cid :: rest =>
+    match findArenaNode nodes docId cid with
+    | some ch =>
+      if ch.idAttr == qId then some cid
+      else findChildById nodes docId rest qId
+    | none => findChildById nodes docId rest qId
+
+def dispatchArena (arena : DomArena) (op : WebIdlOp) (h : ArenaHandle) : WebIdlResult :=
+  match op with
+  | WebIdlOp.isConnected => WebIdlResult.bool (isConnectedArena arena h)
+  | _ =>
+    match findArenaNode arena.nodes h.docId h.nodeId with
+    | none => WebIdlResult.missing
+    | some n =>
+      match op with
+      | WebIdlOp.tagName => WebIdlResult.str n.tag
+      | WebIdlOp.getAttributeId => WebIdlResult.str n.idAttr
+      | WebIdlOp.childCount => WebIdlResult.nat n.children.length
+      | WebIdlOp.queryByTag qt =>
+        WebIdlResult.optNode (findChildByTag arena.nodes h.docId n.children qt)
+      | WebIdlOp.queryById qi =>
+        WebIdlResult.optNode (findChildById arena.nodes h.docId n.children qi)
+      | WebIdlOp.urlPathname => WebIdlResult.str n.hrefPath
+      | WebIdlOp.appendChildTag ctag =>
+        if ctag == "" then WebIdlResult.nat n.children.length
+        else WebIdlResult.nat (n.children.length + 1)
+      | WebIdlOp.isConnected => WebIdlResult.bool (isConnectedArena arena h)
+
+structure NodeSpec where
+  tag : String
+  idAttr : String
+  hrefPath : String
+  childTag : String
+  childId : String
+  deriving DecidableEq, Repr
+
+def embedLive (spec : NodeSpec) : Prod DomArena ArenaHandle :=
+  let root : ArenaNode :=
+    { docId := 0, nodeId := 0, kind := ArenaNodeKind.document,
+      tag := "#document", idAttr := "", parent := none,
+      children := [1], hrefPath := "" }
+  let parentElem : ArenaNode :=
+    { docId := 0, nodeId := 1, kind := ArenaNodeKind.element,
+      tag := spec.tag, idAttr := spec.idAttr, parent := some 0,
+      children := [2], hrefPath := spec.hrefPath }
+  let childElem : ArenaNode :=
+    { docId := 0, nodeId := 2, kind := ArenaNodeKind.element,
+      tag := spec.childTag, idAttr := spec.childId, parent := some 1,
+      children := [], hrefPath := "" }
+  ({ rootDocId := 0, rootNodeId := 0, nodes := [root, parentElem, childElem] },
+   { docId := 0, nodeId := 1 })
+
+def embedDetached (detDocId : Nat) (spec : NodeSpec) : Prod DomArena ArenaHandle :=
+  let root : ArenaNode :=
+    { docId := 0, nodeId := 0, kind := ArenaNodeKind.document,
+      tag := "#document", idAttr := "", parent := none,
+      children := [], hrefPath := "" }
+  let parentElem : ArenaNode :=
+    { docId := detDocId, nodeId := 1, kind := ArenaNodeKind.element,
+      tag := spec.tag, idAttr := spec.idAttr, parent := none,
+      children := [2], hrefPath := spec.hrefPath }
+  let childElem : ArenaNode :=
+    { docId := detDocId, nodeId := 2, kind := ArenaNodeKind.element,
+      tag := spec.childTag, idAttr := spec.childId, parent := some 1,
+      children := [], hrefPath := "" }
+  ({ rootDocId := 0, rootNodeId := 0, nodes := [root, parentElem, childElem] },
+   { docId := detDocId, nodeId := 1 })
+
+def dispatchLive (op : WebIdlOp) (spec : NodeSpec) : WebIdlResult :=
+  let pair := embedLive spec
+  dispatchArena pair.1 op pair.2
+
+def dispatchDetached (detDocId : Nat) (op : WebIdlOp) (spec : NodeSpec) : WebIdlResult :=
+  let pair := embedDetached detDocId spec
+  dispatchArena pair.1 op pair.2
+
+def ChildSlotMatch (arena : DomArena) (h1 h2 : ArenaHandle)
+    (cids1 cids2 : List Nat) : Prop :=
+  cids1.length = cids2.length /\
+  (forall qt, findChildByTag arena.nodes h1.docId cids1 qt =
+              findChildByTag arena.nodes h2.docId cids2 qt) /\
+  (forall qi, findChildById arena.nodes h1.docId cids1 qi =
+              findChildById arena.nodes h2.docId cids2 qi)
+
+def SubtreePayloadEquiv (arena : DomArena) (h1 h2 : ArenaHandle) : Prop :=
+  exists n1 n2 : ArenaNode,
+    findArenaNode arena.nodes h1.docId h1.nodeId = some n1 /\
+    findArenaNode arena.nodes h2.docId h2.nodeId = some n2 /\
+    n1.tag = n2.tag /\
+    n1.idAttr = n2.idAttr /\
+    n1.hrefPath = n2.hrefPath /\
+    ChildSlotMatch arena h1 h2 n1.children n2.children
+
+theorem dispatchArena_functorial_equiv (arena : DomArena) (h1 h2 : ArenaHandle)
+    (op : WebIdlOp)
+    (hnon : Not (op = WebIdlOp.isConnected))
+    (heq : SubtreePayloadEquiv arena h1 h2) :
+    dispatchArena arena op h1 = dispatchArena arena op h2 := by
+  cases heq with
+  | intro n1 hr1 =>
+    cases hr1 with
+    | intro n2 hr2 =>
+      have hf1 := hr2.1
+      have hf2 := hr2.2.1
+      have htag := hr2.2.2.1
+      have hid := hr2.2.2.2.1
+      have hhref := hr2.2.2.2.2.1
+      have hlen := hr2.2.2.2.2.2.1
+      have hqt := hr2.2.2.2.2.2.2.1
+      have hqi := hr2.2.2.2.2.2.2.2
+      cases op with
+      | tagName => simp [dispatchArena, hf1, hf2, htag]
+      | getAttributeId => simp [dispatchArena, hf1, hf2, hid]
+      | childCount => simp [dispatchArena, hf1, hf2, hlen]
+      | queryByTag qt => simp [dispatchArena, hf1, hf2, hqt qt]
+      | queryById qi => simp [dispatchArena, hf1, hf2, hqi qi]
+      | urlPathname => simp [dispatchArena, hf1, hf2, hhref]
+      | appendChildTag ctag => simp [dispatchArena, hf1, hf2, hlen]
+      | isConnected => exact False.elim (hnon rfl)
+
+theorem embedLive_isConnected (spec : NodeSpec) :
+    dispatchLive WebIdlOp.isConnected spec = WebIdlResult.bool true := by
+  rfl
+
+theorem embedDetached_not_connected (detDocId : Nat) (spec : NodeSpec) :
+    dispatchDetached detDocId WebIdlOp.isConnected spec = WebIdlResult.bool false := by
+  cases detDocId with
+  | zero => rfl
+  | succ k =>
+    unfold dispatchDetached embedDetached dispatchArena isConnectedArena isConnectedFuel
+    simp
+
+theorem isConnected_separates_live_from_detached (detDocId : Nat) (spec : NodeSpec) :
+    Not (dispatchLive WebIdlOp.isConnected spec =
+         dispatchDetached detDocId WebIdlOp.isConnected spec) := by
+  rw [embedLive_isConnected, embedDetached_not_connected]
+  intro h
+  cases h
+
+theorem embedLive_find_parent (spec : NodeSpec) :
+    findArenaNode (embedLive spec).1.nodes (embedLive spec).2.docId
+      (embedLive spec).2.nodeId =
+      some { docId := 0, nodeId := 1, kind := ArenaNodeKind.element,
+             tag := spec.tag, idAttr := spec.idAttr, parent := some 0,
+             children := [2], hrefPath := spec.hrefPath } := by
+  rfl
+
+theorem embedDetached_find_parent (detDocId : Nat) (spec : NodeSpec) :
+    findArenaNode (embedDetached detDocId spec).1.nodes
+      (embedDetached detDocId spec).2.docId
+      (embedDetached detDocId spec).2.nodeId =
+      some { docId := detDocId, nodeId := 1, kind := ArenaNodeKind.element,
+             tag := spec.tag, idAttr := spec.idAttr, parent := none,
+             children := [2], hrefPath := spec.hrefPath } := by
+  simp [embedDetached, findArenaNode]
+
+theorem embedLive_find_child (spec : NodeSpec) :
+    findArenaNode (embedLive spec).1.nodes (embedLive spec).2.docId 2 =
+      some { docId := 0, nodeId := 2, kind := ArenaNodeKind.element,
+             tag := spec.childTag, idAttr := spec.childId, parent := some 1,
+             children := [], hrefPath := "" } := by
+  rfl
+
+theorem embedDetached_find_child (detDocId : Nat) (spec : NodeSpec) :
+    findArenaNode (embedDetached detDocId spec).1.nodes
+      (embedDetached detDocId spec).2.docId 2 =
+      some { docId := detDocId, nodeId := 2, kind := ArenaNodeKind.element,
+             tag := spec.childTag, idAttr := spec.childId, parent := some 1,
+             children := [], hrefPath := "" } := by
+  simp [embedDetached, findArenaNode]
+
+theorem dispatch_live_eq_detached_all_non_conn
+    (detDocId : Nat) (op : WebIdlOp) (spec : NodeSpec)
+    (hnon : Not (op = WebIdlOp.isConnected)) :
+    dispatchLive op spec = dispatchDetached detDocId op spec := by
+  have hpLive := embedLive_find_parent spec
+  have hpDet := embedDetached_find_parent detDocId spec
+  have hcLive := embedLive_find_child spec
+  have hcDet := embedDetached_find_child detDocId spec
+  cases op with
+  | tagName =>
+    dsimp [dispatchLive, dispatchDetached, dispatchArena]
+    rw [hpLive, hpDet]
+  | getAttributeId =>
+    dsimp [dispatchLive, dispatchDetached, dispatchArena]
+    rw [hpLive, hpDet]
+  | childCount =>
+    dsimp [dispatchLive, dispatchDetached, dispatchArena]
+    rw [hpLive, hpDet]
+  | queryByTag qt =>
+    dsimp [dispatchLive, dispatchDetached, dispatchArena]
+    rw [hpLive, hpDet]
+    dsimp [findChildByTag]
+    rw [hcLive, hcDet]
+  | queryById qi =>
+    dsimp [dispatchLive, dispatchDetached, dispatchArena]
+    rw [hpLive, hpDet]
+    dsimp [findChildById]
+    rw [hcLive, hcDet]
+  | urlPathname =>
+    dsimp [dispatchLive, dispatchDetached, dispatchArena]
+    rw [hpLive, hpDet]
+  | appendChildTag ctag =>
+    dsimp [dispatchLive, dispatchDetached, dispatchArena]
+    rw [hpLive, hpDet]
+  | isConnected => exact False.elim (hnon rfl)
+
+theorem dispatch_live_eq_detached_url_utils (detDocId : Nat) (spec : NodeSpec) :
+    dispatchLive WebIdlOp.urlPathname spec =
+    dispatchDetached detDocId WebIdlOp.urlPathname spec :=
+  dispatch_live_eq_detached_all_non_conn detDocId WebIdlOp.urlPathname spec (by
+    intro h; cases h)
+
+theorem dispatch_live_eq_detached_selector
+    (detDocId : Nat) (qt qi : String) (spec : NodeSpec) :
+    dispatchLive (WebIdlOp.queryByTag qt) spec =
+      dispatchDetached detDocId (WebIdlOp.queryByTag qt) spec /\
+    dispatchLive (WebIdlOp.queryById qi) spec =
+      dispatchDetached detDocId (WebIdlOp.queryById qi) spec :=
+  And.intro
+    (dispatch_live_eq_detached_all_non_conn detDocId (WebIdlOp.queryByTag qt) spec (by
+      intro h; cases h))
+    (dispatch_live_eq_detached_all_non_conn detDocId (WebIdlOp.queryById qi) spec (by
+      intro h; cases h))
+
+-- Constructive negative knockout: dual-representation dispatch (ElemId vs detached ObjId)
+-- diverges on detached URLUtils and selector lookups that unified DomArena handles identically.
+inductive DualRepr where
+  | elemId
+  | objId
+  deriving DecidableEq, Repr
+
+def dualDispatch (repr : DualRepr) (op : WebIdlOp) (spec : NodeSpec) : WebIdlResult :=
+  match repr with
+  | DualRepr.elemId => dispatchLive op spec
+  | DualRepr.objId =>
+    match op with
+    | WebIdlOp.urlPathname => WebIdlResult.missing
+    | WebIdlOp.queryById _ => WebIdlResult.missing
+    | _ => dispatchDetached 1 op spec
+
+theorem dual_repr_diverges_on_detached_url_utils :
+    let anchorSpec : NodeSpec :=
+      { tag := "A", idAttr := "nav-link", hrefPath := "/docs/guide",
+        childTag := "SPAN", childId := "badge" }
+    dispatchLive WebIdlOp.urlPathname anchorSpec = WebIdlResult.str "/docs/guide" /\
+    dispatchDetached 1 WebIdlOp.urlPathname anchorSpec = WebIdlResult.str "/docs/guide" /\
+    dualDispatch DualRepr.objId WebIdlOp.urlPathname anchorSpec = WebIdlResult.missing /\
+    Not (dualDispatch DualRepr.elemId WebIdlOp.urlPathname anchorSpec =
+         dualDispatch DualRepr.objId WebIdlOp.urlPathname anchorSpec) := by
+  refine And.intro rfl (And.intro rfl (And.intro rfl ?_))
+  intro h
+  cases h
+
+theorem dual_repr_diverges_on_detached_selector :
+    let cardSpec : NodeSpec :=
+      { tag := "DIV", idAttr := "card", hrefPath := "",
+        childTag := "SPAN", childId := "badge" }
+    dispatchLive (WebIdlOp.queryById "badge") cardSpec = WebIdlResult.optNode (some 2) /\
+    dispatchDetached 1 (WebIdlOp.queryById "badge") cardSpec = WebIdlResult.optNode (some 2) /\
+    dualDispatch DualRepr.objId (WebIdlOp.queryById "badge") cardSpec = WebIdlResult.missing /\
+    Not (dualDispatch DualRepr.elemId (WebIdlOp.queryById "badge") cardSpec =
+         dualDispatch DualRepr.objId (WebIdlOp.queryById "badge") cardSpec) := by
+  refine And.intro rfl (And.intro rfl (And.intro rfl ?_))
+  intro h
+  cases h
 
 end BlindBrowserSeamConfluence

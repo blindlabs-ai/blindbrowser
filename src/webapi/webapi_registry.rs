@@ -25,7 +25,7 @@ use crate::constants::webapi::{
     CLS_TRUSTED_SCRIPT, CLS_TRUSTED_SCRIPT_URL, CLS_TRUSTED_TYPES, CLS_U16_ARR, CLS_U32_ARR,
     CLS_U8C_ARR, CLS_UI_EVENT, CLS_URL, CLS_URL_SEARCH_PARAMS, CLS_WEAK_MAP, CLS_WEAK_REF,
     CLS_WEAK_SET, CLS_WHEEL_EVENT, CLS_WINDOW, CLS_XHR, CLS_XML_SERIALIZER, METHODS_ABORT_CTRL,
-    METHODS_ANIMATION, METHODS_ARRAY_BUF, METHODS_BLOB, METHODS_CHARACTER_DATA, METHODS_CSS_STYLE,
+    METHODS_ANIMATION, METHODS_ARRAY_BUF, METHODS_BLOB, METHODS_CSS_STYLE,
     METHODS_CSS_STYLE_SHEET, METHODS_CUSTOM_ELEM_REG, METHODS_DATA_VIEW,
     METHODS_DOM_PARSER, METHODS_DOM_RECT, METHODS_DOM_TOKEN_LIST,
     METHODS_EVENT_TARGET, METHODS_FILE_READER, METHODS_FONT_FACE_SET, METHODS_FORM_DATA,
@@ -38,12 +38,16 @@ use crate::constants::webapi::{
     METHODS_TYPED_ARR, METHODS_URL, METHODS_WEAK_MAP, METHODS_WEAK_REF,
     METHODS_WEAK_SET, METHODS_WINDOW, METHODS_XHR, METHODS_XML_SERIALIZER,
 };
+use super::webidl_table::{
+    METHODS_CHARACTER_DATA_FULL, METHODS_DOCUMENT_FULL, METHODS_DOCUMENT_TYPE,
+    METHODS_DOC_FRAGMENT, METHODS_ELEMENT_FULL, METHODS_SHADOW_ROOT_FULL, METHODS_URL_UTILS,
+};
 use super::webapi_abort_ws::init_abort_ctrl;
 use super::webapi_crypto_text::{init_text_decoder, init_text_encoder};
 use super::webapi_cssom::init_css_style_sheet_obj;
 use super::webapi_dataview::{init_array_buffer, init_data_view};
 use super::webapi_dom_nodes::{
-    init_audio_obj, init_char_data_comment, init_char_data_text, init_web_kind,
+    init_audio_obj, init_char_data_comment, init_char_data_text, init_doc_fragment, init_web_kind,
 };
 use super::webapi_events::{init_event_obj, init_ui_event_obj};
 use super::webapi_fetch::{init_request_obj, init_response_obj};
@@ -81,36 +85,7 @@ pub(super) struct WebApiCtorDesc {
 }
 
 
-const METHODS_ELEMENT_FULL: &[&str] = &[
-    "getAttribute", "setAttribute", "hasAttribute", "removeAttribute", "toggleAttribute",
-    "getAttributeNames", "hasAttributes", "matches", "closest", "querySelector",
-    "querySelectorAll", "getElementsByTagName", "getElementsByClassName", "remove",
-    "prepend", "append", "replaceChildren", "before", "after", "replaceWith",
-    "insertAdjacentHTML", "insertAdjacentElement", "insertAdjacentText", "scrollIntoView",
-    "scrollTo", "scroll", "getBoundingClientRect", "getClientRects", "setText", "getText",
-    "setValue", "getValue", "setStyle", "animate", "attachShadow",
-];
-const METHODS_DOCUMENT_FULL: &[&str] = &[
-    "getElementById", "querySelector", "querySelectorAll", "getElementsByTagName",
-    "getElementsByClassName", "getElementsByName", "createElement", "createElementNS",
-    "createTextNode", "createDocumentFragment", "createComment", "createTreeWalker",
-    "createRange", "createEvent", "hasFocus", "getSelection", "elementFromPoint",
-    "elementsFromPoint", "getAnimations", "write", "writeln", "importNode", "adoptNode",
-    "prepend", "append", "replaceChildren",
-];
-const METHODS_SHADOW_ROOT_FULL: &[&str] = &[
-    "getElementById", "querySelector", "querySelectorAll",
-    "elementFromPoint", "elementsFromPoint", "getSelection", "getAnimations",
-];
 const METHODS_HTML_ELEM_EXT: &[&str] = &["focus", "blur", "click", "attachInternals"];
-const METHODS_DOC_FRAGMENT: &[&str] = &[
-    "querySelector",
-    "querySelectorAll",
-    "getElementById",
-    "prepend",
-    "append",
-    "replaceChildren",
-];
 const METHODS_ELEMENT_INTERNALS: &[&str] = &[
     "setFormValue",
     "setValidity",
@@ -191,7 +166,7 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
         argc: 0,
         check_absent: false,
         subclass_only: false,
-        init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "DocumentFragment")),
+        init: Some(init_doc_fragment),
         proto_methods: METHODS_DOC_FRAGMENT,
     },
     WebApiCtorDesc {
@@ -214,9 +189,19 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
         check_absent: true,
         subclass_only: false,
         init: None,
-        proto_methods: &["before", "after", "replaceWith", "remove"],
+        proto_methods: METHODS_DOCUMENT_TYPE,
     },
-    WebApiCtorDesc { global_name: "CharacterData", internal_tag: CLS_CHARACTER_DATA, parent_global: Some("Node"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_CHARACTER_DATA },
+    WebApiCtorDesc {
+        global_name: "CharacterData",
+        internal_tag: CLS_CHARACTER_DATA,
+        parent_global: Some("Node"),
+        hook_name: HOOK_ILLEGAL_CTOR,
+        argc: 0,
+        check_absent: false,
+        subclass_only: false,
+        init: None,
+        proto_methods: METHODS_CHARACTER_DATA_FULL,
+    },
     WebApiCtorDesc { global_name: "Text", internal_tag: CLS_TEXT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_text", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_text), proto_methods: &[] },
     WebApiCtorDesc { global_name: "Comment", internal_tag: CLS_COMMENT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_comment", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_comment), proto_methods: &[] },
     WebApiCtorDesc { global_name: "CDATASection", internal_tag: CLS_CDATA_SECTION, parent_global: Some("CharacterData"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
@@ -234,7 +219,7 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
         check_absent: true,
         subclass_only: false,
         init: None,
-        proto_methods: &["toString"],
+        proto_methods: METHODS_URL_UTILS,
     },
     WebApiCtorDesc {
         global_name: "HTMLAreaElement",
@@ -245,7 +230,7 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
         check_absent: true,
         subclass_only: false,
         init: None,
-        proto_methods: &["toString"],
+        proto_methods: METHODS_URL_UTILS,
     },
     WebApiCtorDesc {
         global_name: "Document",

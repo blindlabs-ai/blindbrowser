@@ -141,12 +141,13 @@ pub(crate) fn parse_html_with_mode(html: &str, mode: HtmlParseMode) -> Document 
             apply_implicit_close(&doc, &mut stack, &tag);
         }
         let eid = append_parsed_element(&mut doc, &mut stack, &tag, parsed_attrs, mode);
-        if !self_close {
-            if tag == "template" {
-                stack.push(doc.ensure_template_content(eid).unwrap_or(eid));
-            } else if !mode.is_void(&tag) {
-                stack.push(eid);
+        if tag == "template" {
+            let frag = doc.ensure_template_content(eid).unwrap_or(eid);
+            if !self_close {
+                stack.push(frag);
             }
+        } else if !self_close && !mode.is_void(&tag) {
+            stack.push(eid);
         }
     }
     if mode.is_html5() {

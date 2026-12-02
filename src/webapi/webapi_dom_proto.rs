@@ -3,9 +3,7 @@
 
 use super::reg_webapi::ensure_sys_dispatch_class;
 use super::webapi_dispatch::unwrap_webapi_obj_proto;
-use super::webapi_dom_nodes::{
-    init_char_data_comment, init_char_data_text, init_web_kind,
-};
+use super::webapi_dom_nodes::{init_char_data_common, init_web_kind};
 use super::webapi_events::{alloc_web_obj, class_id_by_name, get_obj_str_prop};
 use super::webapi_headers_usp::{read_kv_entries, write_kv_entries};
 use super::webapi_platform::set_own_prop_slot;
@@ -13,6 +11,7 @@ use super::webapi_url::{
     compute_anchor_updated_href, get_detached_anchor_url_prop, get_url_prop,
     set_detached_anchor_url_prop, set_url_prop,
 };
+use super::webidl_table::DOM_IFACE_ACCESSORS;
 use crate::constants::vm_sentinels::{SLOT_HIGH_BIT, SLOT_LEN_MASK};
 use crate::constants::webapi::{KEY_KIND, KEY_WEB_ATTRS};
 use crate::html_dom::{dom_shadow, Document, DomNodeRole};
@@ -24,151 +23,6 @@ use std::sync::Arc;
 
 pub(crate) const DOM_GET_PREFIX: &str = "\x01dom_get:";
 pub(crate) const DOM_SET_PREFIX: &str = "\x01dom_set:";
-
-const NODE_ACCESSORS: &[(&str, bool)] = &[
-    ("nodeType", false),
-    ("nodeName", false),
-    ("isConnected", false),
-    ("ownerDocument", false),
-    ("parentNode", false),
-    ("parentElement", false),
-    ("childNodes", false),
-    ("firstChild", false),
-    ("lastChild", false),
-    ("previousSibling", false),
-    ("nextSibling", false),
-    ("nodeValue", true),
-    ("textContent", true),
-];
-
-const ELEMENT_ACCESSORS: &[(&str, bool)] = &[
-    ("tagName", false),
-    ("localName", false),
-    ("children", false),
-    ("firstElementChild", false),
-    ("lastElementChild", false),
-    ("previousElementSibling", false),
-    ("nextElementSibling", false),
-    ("childElementCount", false),
-    ("attributes", false),
-    ("classList", false),
-    ("shadowRoot", false),
-    ("id", true),
-    ("className", true),
-    ("innerHTML", true),
-    ("outerHTML", true),
-    ("slot", true),
-];
-
-const HTML_ELEMENT_ACCESSORS: &[(&str, bool)] = &[
-    ("style", false),
-    ("dataset", false),
-    ("offsetWidth", false),
-    ("offsetHeight", false),
-    ("offsetLeft", false),
-    ("offsetTop", false),
-    ("clientWidth", false),
-    ("clientHeight", false),
-    ("scrollWidth", false),
-    ("scrollHeight", false),
-    ("title", true),
-    ("hidden", true),
-    ("tabIndex", true),
-    ("innerText", true),
-];
-
-const CHARACTER_DATA_ACCESSORS: &[(&str, bool)] = &[
-    ("length", false),
-    ("data", true),
-    ("previousElementSibling", false),
-    ("nextElementSibling", false),
-];
-
-const HTML_TEMPLATE_ACCESSORS: &[(&str, bool)] = &[
-    ("content", false),
-];
-
-const DOCUMENT_ACCESSORS: &[(&str, bool)] = &[
-    ("documentElement", false),
-    ("head", false),
-    ("body", false),
-    ("URL", false),
-    ("documentURI", false),
-    ("readyState", false),
-    ("children", false),
-    ("firstElementChild", false),
-    ("lastElementChild", false),
-    ("childElementCount", false),
-    ("activeElement", false),
-    ("styleSheets", false),
-    ("adoptedStyleSheets", true),
-    ("fullscreenElement", false),
-    ("pointerLockElement", false),
-    ("title", true),
-    ("cookie", true),
-];
-
-const DOCUMENT_FRAGMENT_ACCESSORS: &[(&str, bool)] = &[
-    ("children", false),
-    ("firstElementChild", false),
-    ("lastElementChild", false),
-    ("childElementCount", false),
-];
-
-const SHADOW_ROOT_ACCESSORS: &[(&str, bool)] = &[
-    ("host", false),
-    ("mode", false),
-    ("delegatesFocus", false),
-    ("slotAssignment", false),
-    ("activeElement", false),
-    ("styleSheets", false),
-    ("adoptedStyleSheets", true),
-    ("fullscreenElement", false),
-    ("pointerLockElement", false),
-];
-
-const URL_UTILS_ACCESSORS: &[(&str, bool)] = &[
-    ("href", true),
-    ("origin", false),
-    ("protocol", true),
-    ("username", true),
-    ("password", true),
-    ("host", true),
-    ("hostname", true),
-    ("port", true),
-    ("pathname", true),
-    ("search", true),
-    ("hash", true),
-];
-
-const URL_OBJ_ACCESSORS: &[(&str, bool)] = &[
-    ("href", true),
-    ("origin", false),
-    ("protocol", true),
-    ("username", true),
-    ("password", true),
-    ("host", true),
-    ("hostname", true),
-    ("port", true),
-    ("pathname", true),
-    ("search", true),
-    ("hash", true),
-    ("searchParams", false),
-];
-
-const DOM_IFACE_ACCESSORS: &[(&str, &[(&str, bool)])] = &[
-    ("Node", NODE_ACCESSORS),
-    ("Element", ELEMENT_ACCESSORS),
-    ("HTMLElement", HTML_ELEMENT_ACCESSORS),
-    ("HTMLAnchorElement", URL_UTILS_ACCESSORS),
-    ("HTMLAreaElement", URL_UTILS_ACCESSORS),
-    ("CharacterData", CHARACTER_DATA_ACCESSORS),
-    ("HTMLTemplateElement", HTML_TEMPLATE_ACCESSORS),
-    ("Document", DOCUMENT_ACCESSORS),
-    ("DocumentFragment", DOCUMENT_FRAGMENT_ACCESSORS),
-    ("ShadowRoot", SHADOW_ROOT_ACCESSORS),
-    ("URL", URL_OBJ_ACCESSORS),
-];
 
 fn alloc_dom_accessor_fn(
     vm: &mut RegVm,
@@ -292,28 +146,28 @@ fn get_host_doc_prop(
     doc: Option<&Document>,
 ) -> Result<JsWord, JsTrap> {
     match prop {
-        "firstChild" => Ok(doc
-            .and_then(|d| doc_root_children(d, false).into_iter().next())
-            .unwrap_or(JsWord::NULL)),
-        "lastChild" => Ok(doc
-            .and_then(|d| doc_root_children(d, false).into_iter().last())
-            .unwrap_or(JsWord::NULL)),
+        "firstChild" => vm.with_doc_ref(doc, |_vm, d| {
+            Ok(doc_root_children(d, false).into_iter().next().unwrap_or(JsWord::NULL))
+        }),
+        "lastChild" => vm.with_doc_ref(doc, |_vm, d| {
+            Ok(doc_root_children(d, false).into_iter().last().unwrap_or(JsWord::NULL))
+        }),
         "childNodes" => {
-            let kids = doc.map_or_else(Vec::new, |d| doc_root_children(d, false));
+            let kids = vm.with_doc_ref(doc, |_vm, d| Ok(doc_root_children(d, false)))?;
             vm.alloc_arr(kids)
         }
         "children" => {
-            let kids = doc.map_or_else(Vec::new, |d| doc_root_children(d, true));
+            let kids = vm.with_doc_ref(doc, |_vm, d| Ok(doc_root_children(d, true)))?;
             vm.alloc_arr(kids)
         }
-        "firstElementChild" => Ok(doc
-            .and_then(|d| doc_root_children(d, true).into_iter().next())
-            .unwrap_or(JsWord::NULL)),
-        "lastElementChild" => Ok(doc
-            .and_then(|d| doc_root_children(d, true).into_iter().last())
-            .unwrap_or(JsWord::NULL)),
+        "firstElementChild" => vm.with_doc_ref(doc, |_vm, d| {
+            Ok(doc_root_children(d, true).into_iter().next().unwrap_or(JsWord::NULL))
+        }),
+        "lastElementChild" => vm.with_doc_ref(doc, |_vm, d| {
+            Ok(doc_root_children(d, true).into_iter().last().unwrap_or(JsWord::NULL))
+        }),
         "childElementCount" => {
-            let n = doc.map_or(0, |d| doc_root_children(d, true).len());
+            let n = vm.with_doc_ref(doc, |_vm, d| Ok(doc_root_children(d, true).len()))?;
             Ok(JsWord::from_int(n as i32))
         }
         "pointerLockElement" => Ok(JsWord::NULL),
@@ -367,28 +221,30 @@ pub(crate) fn get_elem_extra_prop(
     doc: Option<&Document>,
 ) -> Result<JsWord, JsTrap> {
     let id = eid as usize;
-    if doc.is_some_and(|d| d.is_shadow_root(id)) {
+    let is_shadow = vm.with_doc_ref(doc, |_vm, d| Ok(d.is_shadow_root(id)))?;
+    if is_shadow {
         match prop {
             "host" => {
-                let h = doc
-                    .and_then(|d| dom_shadow::shadow_host_of_node(d, id))
-                    .map_or(JsWord::NULL, |hid| JsWord::from_elem_id(hid as u32));
-                return Ok(h);
+                return vm.with_doc_ref(doc, |_vm, d| {
+                    Ok(dom_shadow::shadow_host_of_node(d, id)
+                        .map_or(JsWord::NULL, |hid| JsWord::from_elem_id(hid as u32)))
+                });
             }
             "mode" => {
-                let mode_s = doc
-                    .and_then(|d| d.node(id))
-                    .and_then(|n| match n.node_role {
-                        DomNodeRole::ShadowRoot { mode, .. } => Some(
-                            if matches!(mode, dom_shadow::ShadowMode::Open) {
-                                "open"
-                            } else {
-                                "closed"
-                            },
-                        ),
-                        _ => None,
-                    })
-                    .unwrap_or("open");
+                let mode_s = vm.with_doc_ref(doc, |_vm, d| {
+                    Ok(d.node(id)
+                        .and_then(|n| match n.node_role {
+                            DomNodeRole::ShadowRoot { mode, .. } => Some(
+                                if matches!(mode, dom_shadow::ShadowMode::Open) {
+                                    "open"
+                                } else {
+                                    "closed"
+                                },
+                            ),
+                            _ => None,
+                        })
+                        .unwrap_or("open"))
+                })?;
                 return Ok(vm.alloc_str(mode_s.to_string()));
             }
             "delegatesFocus" => return Ok(JsWord::FALSE),
@@ -410,28 +266,27 @@ pub(crate) fn get_elem_extra_prop(
     }
     match prop {
         "previousElementSibling" => {
-            Ok(doc.map_or(JsWord::NULL, |d| live_elem_sibling(d, id, true)))
+            vm.with_doc_ref(doc, |_vm, d| Ok(live_elem_sibling(d, id, true)))
         }
         "nextElementSibling" => {
-            Ok(doc.map_or(JsWord::NULL, |d| live_elem_sibling(d, id, false)))
+            vm.with_doc_ref(doc, |_vm, d| Ok(live_elem_sibling(d, id, false)))
         }
         "childElementCount" => {
-            let count = doc
-                .and_then(|d| d.node(id))
-                .map_or(0, |n| {
-                    n.children
-                        .iter()
-                        .filter(|&&c| doc.is_some_and(|d| d.element(c).is_some()))
-                        .count()
-                });
+            let count = vm.with_doc_ref(doc, |_vm, d| {
+                Ok(d.node(id).map_or(0, |n| {
+                    n.children.iter().filter(|&&c| d.element(c).is_some()).count()
+                }))
+            })?;
             Ok(JsWord::from_int(count as i32))
         }
         "slot" => {
-            let val = doc.and_then(|d| d.get_attr(id, "slot")).unwrap_or("");
-            Ok(vm.alloc_str(val.to_string()))
+            let val = vm.with_doc_ref(doc, |_vm, d| {
+                Ok(d.get_attr(id, "slot").unwrap_or("").to_string())
+            })?;
+            Ok(vm.alloc_str(val))
         }
         "innerText" => {
-            let txt = doc.map_or_else(String::new, |d| d.text_content(id));
+            let txt = vm.with_doc_ref(doc, |_vm, d| Ok(d.text_content(id)))?;
             Ok(vm.alloc_str(txt))
         }
         _ => {
@@ -552,8 +407,15 @@ fn get_detached_node_prop(
         "delegatesFocus" if kind == "ShadowRoot" => JsWord::FALSE,
         "slotAssignment" if kind == "ShadowRoot" => vm.alloc_str("named".to_string()),
         "isConnected" => JsWord::FALSE,
+        "ownerDocument" => {
+            if matches!(kind, "Document" | "HTMLDocument" | "XMLDocument") {
+                JsWord::NULL
+            } else {
+                JsWord::from_host(HostBuiltin::Document)
+            }
+        }
         "parentNode" | "parentElement" | "firstChild" | "lastChild" | "previousSibling"
-        | "nextSibling" | "previousElementSibling" | "nextElementSibling" | "ownerDocument"
+        | "nextSibling" | "previousElementSibling" | "nextElementSibling"
         | "shadowRoot" => JsWord::NULL,
         "childNodes" | "children" => vm.alloc_arr(Vec::new())?,
         _ => JsWord::UNDEFINED,
@@ -640,7 +502,7 @@ fn set_detached_node_prop(
         let mut nodes = Vec::new();
         if !s.is_empty() {
             let tw = alloc_web_obj(vm, "Text", "Text")?;
-            let _ = init_char_data_text(vm, tw, &[sw], None)?;
+            let _ = init_char_data_common(vm, tw, "Text", "#text", 3, &[sw])?;
             if let Some(toid) = tw.as_obj_id() {
                 let p_sym = vm.syms.intern("parentNode");
                 vm.set_obj_slot_sym(toid, p_sym, recv)?;
@@ -676,81 +538,99 @@ pub(crate) fn set_live_elem_proto_prop(
     let id = eid as usize;
     let recv = JsWord::from_elem_id(eid);
     vm.check_prop_write_guard_val(recv, prop, val)?;
-    if is_url_utils_prop(prop)
-        && doc.as_deref().is_some_and(|d| {
-            d.element(id).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area"))
-        })
-    {
+    let (is_anchor, is_shadow, is_comment, is_text) = {
+        let d = doc.as_deref().unwrap_or(&vm.detached_dom);
+        (
+            d.element(id).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area")),
+            d.is_shadow_root(id),
+            d.is_comment(id),
+            matches!(
+                d.node(id).map(|n| &n.kind),
+                Some(crate::html_dom::NodeKind::Text(_))
+            ),
+        )
+    };
+    if is_url_utils_prop(prop) && is_anchor {
         if prop == "origin" {
             return Ok(());
         }
         let raw = vm.to_string_word(val, doc.as_deref_mut())?;
-        if let Some(d) = doc {
+        vm.with_doc_mut(doc, |vm, d| {
             let cur_raw = d.get_attr(id, "href").unwrap_or("");
             if let Some(next_href) = compute_anchor_updated_href(&vm.page_url, cur_raw, prop, &raw)
             {
                 let _ = d.set_attr(id, "href", &next_href);
             }
-        }
+            Ok(())
+        })?;
         return Ok(());
     }
     match prop {
         "adoptedStyleSheets" => {
-            if doc.as_deref().is_some_and(|d| d.is_shadow_root(id)) {
+            if is_shadow {
                 let sheets = super::webapi_cssom::extract_adopted_sheet_texts(vm, val)?;
                 let oid = vm.ensure_elem_expando_oid(eid)?;
                 let sym = vm.syms.intern("adoptedStyleSheets");
                 vm.set_obj_slot_sym(oid, sym, val)?;
-                if let Some(d) = doc {
+                vm.with_doc_mut(doc, |_vm, d| {
                     d.set_shadow_adopted_stylesheets(id, sheets);
-                }
+                    Ok(())
+                })?;
             }
         }
         "slot" => {
-            if let Some(d) = doc {
-                let s = if val.is_nullish() { String::new() } else { vm.format_word(val) };
+            let s = if val.is_nullish() {
+                String::new()
+            } else {
+                vm.to_string_word(val, doc.as_deref_mut())?
+            };
+            vm.with_doc_mut(doc, |_vm, d| {
                 let _ = d.set_attr(id, "slot", &s);
-            }
+                Ok(())
+            })?;
         }
         "innerText" | "textContent" => {
             let s = if prop == "innerText" && val.is_nullish() {
                 String::new()
-            } else if let Some(sid) = val.as_str_id() {
-                vm.strings.get(sid as usize).cloned().unwrap_or_default()
             } else {
-                vm.format_word(val)
+                vm.to_string_word(val, doc.as_deref_mut())?
             };
-            if let Some(d) = doc {
+            vm.with_doc_mut(doc, |_vm, d| {
                 let _ = d.set_text_content_fast(id, &s);
-            }
+                Ok(())
+            })?;
         }
         "innerHTML" => {
-            let s = vm.format_word(val);
-            if let Some(d) = doc {
+            let s = vm.to_string_word(val, doc.as_deref_mut())?;
+            vm.with_doc_mut(doc, |_vm, d| {
                 let _ = d.set_inner_html(id, &s)?;
-            }
+                Ok(())
+            })?;
         }
         "id" | "title" => {
-            let s = vm.format_word(val);
-            if let Some(d) = doc {
+            let s = vm.to_string_word(val, doc.as_deref_mut())?;
+            vm.with_doc_mut(doc, |_vm, d| {
                 let _ = d.set_attr(id, prop, &s);
-            }
+                Ok(())
+            })?;
         }
         "className" => {
-            let s = vm.format_word(val);
-            if let Some(d) = doc {
+            let s = vm.to_string_word(val, doc.as_deref_mut())?;
+            vm.with_doc_mut(doc, |_vm, d| {
                 let _ = d.set_attr(id, "class", &s);
-            }
+                Ok(())
+            })?;
         }
         "hidden" => {
             let b = vm.is_truthy(val);
-            if let Some(d) = doc {
+            vm.with_doc_mut(doc, |_vm, d| {
                 if b {
                     let _ = d.set_attr(id, "hidden", "");
                 } else {
                     let _ = d.remove_attr(id, "hidden");
                 }
-            }
+                Ok(())
+            })?;
         }
         "tabIndex" => {
             let n = vm.to_num(val);
@@ -758,27 +638,26 @@ pub(crate) fn set_live_elem_proto_prop(
             let oid = vm.ensure_elem_expando_oid(eid)?;
             let sym = vm.syms.intern("tabIndex");
             vm.set_obj_slot_sym(oid, sym, JsWord::from_num(iv))?;
-            if let Some(d) = doc {
+            vm.with_doc_mut(doc, |_vm, d| {
                 let _ = d.set_attr(id, "tabindex", &format!("{}", iv as i64));
-            }
+                Ok(())
+            })?;
         }
         "data" | "nodeValue" => {
-            let Some(d) = doc else { return Ok(()) };
-            if d.is_comment(id) {
-                let s = if val == JsWord::NULL { String::new() } else { vm.format_word(val) };
-                let _ = d.set_comment_data(id, &s);
-            } else if matches!(
-                d.node(id).map(|n| &n.kind),
-                Some(crate::html_dom::NodeKind::Text(_))
-            ) {
+            if is_comment || is_text {
                 let s = if val == JsWord::NULL {
                     String::new()
-                } else if let Some(sid) = val.as_str_id() {
-                    vm.strings.get(sid as usize).cloned().unwrap_or_default()
                 } else {
-                    vm.format_word(val)
+                    vm.to_string_word(val, doc.as_deref_mut())?
                 };
-                let _ = d.set_text_content_fast(id, &s);
+                vm.with_doc_mut(doc, |_vm, d| {
+                    if is_comment {
+                        let _ = d.set_comment_data(id, &s);
+                    } else {
+                        let _ = d.set_text_content_fast(id, &s);
+                    }
+                    Ok(())
+                })?;
             }
         }
         _ => {}
@@ -839,11 +718,14 @@ pub(crate) fn clone_detached_dom_node(
             .get_obj_prop_by_name(oid, "data")
             .unwrap_or_else(|| vm.alloc_str(String::new()));
         if kind == "Text" {
-            return unwrap_webapi_obj_proto(init_char_data_text(vm, obj, &[dw], None), "cloneNode")
-                .map(|opt| opt.unwrap_or(obj));
+            return unwrap_webapi_obj_proto(
+                init_char_data_common(vm, obj, "Text", "#text", 3, &[dw]),
+                "cloneNode",
+            )
+            .map(|opt| opt.unwrap_or(obj));
         }
         return unwrap_webapi_obj_proto(
-            init_char_data_comment(vm, obj, &[dw], None),
+            init_char_data_common(vm, obj, "Comment", "#comment", 8, &[dw]),
             "cloneNode",
         )
         .map(|opt| opt.unwrap_or(obj));

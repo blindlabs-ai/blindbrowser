@@ -18,7 +18,7 @@ pub(crate) use super::webapi_cssom::{
     make_or_get_dom_string_map, make_or_get_font_face_set, sync_dirty_css_styles,
     update_media_query_lists, KEY_DOC_ADOPTED_SHEETS, KEY_MEDIA_VIEWPORT_READY, KEY_PREFERS_DARK,
 };
-pub(crate) use super::webapi_custom_elements::flush_ce_reactions;
+pub(crate) use super::webapi_custom_elements::flush_ce_reactions_opt;
 pub(crate) use super::webapi_dispatch::{
     dispatch_sys_call_pub, get_class_singleton_prop, webapi_singleton_method_name,
 };
@@ -26,8 +26,10 @@ pub(crate) use super::webapi_doc::{
     collect_elements_by_name, make_created_event, make_or_get_current_script_stub,
     make_or_get_dom_implementation,
 };
-pub(super) use super::webapi_dom_nodes::{init_web_kind, web_elem_event_op};
-pub(crate) use super::webapi_elem::{clone_node_and_upgrade, make_dom_token_list, make_named_node_map};
+pub(super) use super::webapi_dom_nodes::web_elem_event_op;
+pub(crate) use super::webapi_elem::{
+    clone_node_and_upgrade_opt, make_dom_token_list, make_named_node_map,
+};
 pub(super) use super::webapi_events::{
     alloc_web_obj, alloc_web_obj_props, dispatch_web_event_with_prop,
     fire_web_event_with_prop, get_obj_str_prop, has_web_event_handlers, init_event_obj,
@@ -214,14 +216,26 @@ fn register_class_global(
 
 fn push_hook_proto(vm: &mut RegVm, sys_cid: Option<u32>, hook_name: &str, param_count: u8) -> u32 {
     let sym = vm.syms.intern(hook_name);
+    let dst = param_count.saturating_add(1);
     let (ops, consts) = match sys_cid {
-        Some(cid) => {
-            let dst = param_count.saturating_add(1);
-            (vec![Inst::abx(RegOp::LoadConst, 0, 0), Inst::abc(RegOp::CallMethod, dst, 0, 0), Inst::abc(RegOp::Return, dst, 0, 0)], vec![JsWord::from_class_id(cid)])
-        }
-        None => (vec![Inst::abc(RegOp::CallMethod, 7, 0, 0), Inst::abc(RegOp::Return, 0, 0, 0)], Vec::new()),
+        Some(cid) => (
+            vec![
+                Inst::abx(RegOp::LoadConst, 0, 0),
+                Inst::abc(RegOp::CallMethod, dst, 0, 0),
+                Inst::abc(RegOp::Return, dst, 0, 0),
+            ],
+            vec![JsWord::from_class_id(cid)],
+        ),
+        None => (
+            vec![
+                Inst::abc(RegOp::CallMethod, dst, 0, 0),
+                Inst::abc(RegOp::Return, dst, 0, 0),
+            ],
+            Vec::new(),
+        ),
     };
     let mut code = RegProtoCode::empty(param_count, false, false, None);
+    code.reg_count = u16::from(dst).saturating_add(1);
     code.ops = ops;
     code.consts = consts;
     code.call_sites = vec![CallSite { sym, argc: param_count, optional: false }];
@@ -275,13 +289,51 @@ pub(crate) fn webapi_class_method_name(vm: &RegVm, cid: u32, name: &str) -> Opti
     desc.proto_methods.iter().find(|&&m| m == norm).copied()
 }
 
+/// Resolves the WebIDL interface name for an arena `ElemId` using `doc` or `vm.detached_dom`.
+pub(crate) fn webapi_elem_iface_name(
+    vm: &RegVm,
+    eid: u32,
+    doc: Option<&Document>,
+) -> &'static str {
+    let d = doc.unwrap_or(&vm.detached_dom);
+    let id = eid as usize;
+    if d.is_shadow_root(id) {
+        return "ShadowRoot";
+    }
+    if d.is_document_fragment(id) {
+        return "DocumentFragment";
+    }
+    if d.is_document_node(id) {
+        return if d.is_xml_node(id) { "XMLDocument" } else { "HTMLDocument" };
+    }
+    if let Some(el) = d.element(id) {
+        return match el.tag.as_str() {
+            "a" => "HTMLAnchorElement",
+            "area" => "HTMLAreaElement",
+            "template" => "HTMLTemplateElement",
+            "slot" => "HTMLSlotElement",
+            "script" => "HTMLScriptElement",
+            "audio" => "HTMLAudioElement",
+            "video" => "HTMLMediaElement",
+            _ => if d.is_xml_node(id) { "Element" } else { "HTMLElement" },
+        };
+    }
+    if d.is_comment(id) {
+        return "Comment";
+    }
+    if matches!(d.node(id).map(|n| &n.kind), Some(crate::html_dom::NodeKind::Text(_))) {
+        return "Text";
+    }
+    "Node"
+}
+
 pub(crate) fn webapi_instanceof(vm: &RegVm, lhs: JsWord, target_cid: u32, doc: Option<&Document>) -> bool {
     let Some(target_tag) = vm.classes.get(target_cid as usize).map(|c| vm.syms.resolve(c.name)) else {
         return false;
     };
     let target_name = target_tag.strip_prefix('\x01').unwrap_or(target_tag);
     if let Some(eid) = lhs.as_elem_id() {
-        return webidl_table::dag_inherits(vm.elem_webidl_iface_name(eid, doc), target_name);
+        return webidl_table::dag_inherits(webapi_elem_iface_name(vm, eid, doc), target_name);
     }
     if lhs.as_host() == Some(HostBuiltin::Document) {
         return webidl_table::dag_inherits("HTMLDocument", target_name);
@@ -298,7 +350,7 @@ pub(crate) fn webapi_proto_for_non_obj(
     doc: Option<&Document>,
 ) -> Result<Option<JsWord>, JsTrap> {
     let gname = if let Some(eid) = target.as_elem_id() {
-        Some(vm.elem_webidl_iface_name(eid, doc))
+        Some(webapi_elem_iface_name(vm, eid, doc))
     } else if target.as_host() == Some(HostBuiltin::Document) {
         Some("HTMLDocument")
     } else if target.as_host() == Some(HostBuiltin::Window) {
@@ -427,6 +479,7 @@ pub(crate) fn format_webapi_obj(vm: &RegVm, oid: u32) -> Option<String> {
         "TrustedHTML" | "TrustedScript" | "TrustedScriptURL" => {
             get_obj_str_prop(vm, oid, KEY_TT_VAL)
         }
+        "IntlLocale" => get_obj_str_prop(vm, oid, super::webapi_intl_extra::KEY_LOCALE_TAG),
         _ => None,
     }
 }
@@ -524,6 +577,18 @@ fn dispatch_ctor_hook(
     if name == HOOK_CTOR_INTL_NF {
         ensure_inst_proto(vm, inst)?;
         return init_intl_fmt_obj(vm, inst, args, "NumberFormat");
+    }
+    if name == super::webapi_intl_extra::HOOK_CTOR_INTL_COL {
+        ensure_inst_proto(vm, inst)?;
+        return super::webapi_intl_extra::init_intl_collator_obj(vm, inst, args);
+    }
+    if name == super::webapi_intl_extra::HOOK_CTOR_INTL_RTF {
+        ensure_inst_proto(vm, inst)?;
+        return super::webapi_intl_extra::init_intl_rtf_obj(vm, inst, args);
+    }
+    if name == super::webapi_intl_extra::HOOK_CTOR_INTL_LOC {
+        ensure_inst_proto(vm, inst)?;
+        return super::webapi_intl_extra::init_intl_locale_obj(vm, inst, args);
     }
     for desc in WEBAPI_CTORS {
         if desc.hook_name == name {

@@ -13,3 +13,4 @@ pub mod reg_vm;
 pub(crate) mod reg_vm_call;
 pub(crate) mod reg_vm_ic;
 pub(crate) mod reg_vm_ops;
+pub mod use_counter;
