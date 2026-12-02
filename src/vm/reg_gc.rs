@@ -319,6 +319,21 @@ impl RegVm {
         for sf in self.suspended_frames.iter().flatten() {
             Self::trace_suspended_frame(sf, gc, true);
         }
+        for frame in &self.call_frames {
+            if let Some(pid) = frame.ret_prom_id {
+                gc.worklist.push(GcRef::Prom(pid));
+            }
+            if let Some(w) = frame.early_reject_val {
+                GcHeapState::push_word_to(&mut gc.worklist, w);
+            }
+            if let Some((inst, prev_nt)) = frame.new_call_inst {
+                GcHeapState::push_word_to(&mut gc.worklist, inst);
+                GcHeapState::push_word_to(&mut gc.worklist, prev_nt);
+            }
+            if let Some(oid) = frame.gen_oid {
+                gc.worklist.push(GcRef::Obj(oid));
+            }
+        }
         let live_vsp = self.vsp.min(self.value_stack.len());
         GcHeapState::push_words_to(&mut gc.worklist, &self.value_stack[..live_vsp]);
         for &uid in self.upval_root_stack.iter().chain(self.frame_open_upvals.iter().map(|(_, u)| u)) {

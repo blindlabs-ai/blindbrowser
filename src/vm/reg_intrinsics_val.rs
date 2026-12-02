@@ -167,7 +167,7 @@ impl RegVm {
                         "readyState" => return Ok(self.alloc_str(self.doc_ready_state.to_string())),
                         "visibilityState" => return Ok(self.alloc_str("visible".to_string())),
                         "hidden" | "prerendering" => return Ok(JsWord::FALSE),
-                        "fullscreenElement" => return Ok(JsWord::NULL),
+                        "fullscreenElement" | "pointerLockElement" => return Ok(JsWord::NULL),
                         "referrer" => return Ok(self.alloc_str(String::new())),
                         "URL" | "documentURI" | "baseURI" => return Ok(self.alloc_str(self.page_url.clone())),
                         "domain" => {
@@ -378,23 +378,28 @@ impl RegVm {
                     }
                     return make_named_node_map(self, eid, doc);
                 }
-                "adoptedStyleSheets" => {
-                    if doc.as_deref().is_some_and(|d| d.is_shadow_root(eid as usize)) {
-                        return self.alloc_arr(Vec::new());
-                    }
-                }
                 _ => {}
+            }
+            if doc.as_deref().is_some_and(|d| d.is_shadow_root(eid as usize))
+                && matches!(
+                    name.as_str(),
+                    "host"
+                        | "mode"
+                        | "delegatesFocus"
+                        | "slotAssignment"
+                        | "activeElement"
+                        | "fullscreenElement"
+                        | "pointerLockElement"
+                        | "styleSheets"
+                        | "adoptedStyleSheets"
+                )
+            {
+                return crate::webapi::webapi_dom_proto::get_elem_extra_prop(
+                    self, obj, eid, &name, doc,
+                );
             }
             if let Some(d) = doc {
                 let id = eid as usize;
-                let sibling = |prev: bool| -> JsWord {
-                    let Some(pid) = d.node(id).and_then(|n| n.parent) else { return JsWord::NULL; };
-                    let Some(pnode) = d.node(pid) else { return JsWord::NULL; };
-                    let elems: Vec<usize> = pnode.children.iter().copied().filter(|&c| d.element(c).is_some()).collect();
-                    let Some(pos) = elems.iter().position(|&c| c == id) else { return JsWord::NULL; };
-                    let target = if prev { pos.checked_sub(1).and_then(|i| elems.get(i)) } else { elems.get(pos + 1) };
-                    target.map_or(JsWord::NULL, |&c| JsWord::from_elem_id(c as u32))
-                };
                 let node_sibling = |prev: bool| -> JsWord {
                     let Some(pid) = d.node(id).and_then(|n| n.parent) else { return JsWord::NULL; };
                     let Some(pnode) = d.node(pid) else { return JsWord::NULL; };
@@ -524,8 +529,12 @@ impl RegVm {
                     "parentNode" | "parentElement" => {
                         Some(Ok(d.node(id).and_then(|n| n.parent).map_or(JsWord::NULL, |p| JsWord::from_elem_id(p as u32))))
                     }
-                    "previousElementSibling" => Some(Ok(sibling(true))),
-                    "nextElementSibling" => Some(Ok(sibling(false))),
+                    "previousElementSibling" => {
+                        Some(Ok(crate::webapi::webapi_dom_proto::live_elem_sibling(d, id, true)))
+                    }
+                    "nextElementSibling" => {
+                        Some(Ok(crate::webapi::webapi_dom_proto::live_elem_sibling(d, id, false)))
+                    }
                     "firstElementChild" => {
                         let fc = d.node(id).and_then(|n| n.children.iter().copied().find(|&c| d.element(c).is_some()));
                         Some(Ok(fc.map_or(JsWord::NULL, |c| JsWord::from_elem_id(c as u32))))
@@ -698,7 +707,7 @@ impl RegVm {
                 "getElementById", "querySelector", "querySelectorAll",
                 "getElementsByTagName", "getElementsByClassName", "getElementsByName",
                 "createElement", "createElementNS", "createTreeWalker", "createEvent",
-                "createRange", "elementFromPoint", "getAnimations",
+                "createRange", "elementFromPoint", "elementsFromPoint", "getAnimations",
                 "createTextNode", "createDocumentFragment", "createComment",
                 "importNode", "adoptNode",
                 "addEventListener", "removeEventListener", "dispatchEvent",
@@ -871,18 +880,20 @@ impl RegVm {
                 "insertAdjacentHTML", "insertAdjacentElement", "insertAdjacentText",
                 "matches", "closest",
                 "querySelector", "querySelectorAll", "getElementsByTagName", "getElementsByClassName",
-                "attachShadow",
+                "attachShadow", "elementFromPoint", "elementsFromPoint",
+                "getSelection", "getAnimations",
                 "load", "pause", "focus", "blur", "click", "scrollIntoView", "scrollTo", "scroll",
                 "play", "getBoundingClientRect", "getClientRects", "canPlayType", "appendChild",
                 "addEventListener", "removeEventListener", "dispatchEvent",
                 "hasOwnProperty", "toString", "valueOf", "isPrototypeOf", "propertyIsEnumerable",
             ];
             if let Some(&m) = ELEM_METHODS.iter().find(|&&m| m == name) {
-                return Ok(Some(self.alloc_bound_tearoff(
-                    BuiltInProtoKind::Object,
-                    m,
-                    obj,
-                )?));
+                let kind = if m == "toString" {
+                    BuiltInProtoKind::Document
+                } else {
+                    BuiltInProtoKind::Object
+                };
+                return Ok(Some(self.alloc_bound_tearoff(kind, m, obj)?));
             }
             return Ok(None);
         }

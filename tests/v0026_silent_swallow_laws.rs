@@ -377,3 +377,184 @@ fn splitmix64_silent_blank_predicate_boundary_counterfactuals() {
         );
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HydrationCollapseAudit {
+    load_faults: usize,
+    paint_0: usize,
+    text_0: usize,
+    paint_f: usize,
+    text_f: usize,
+    hydration_collapse: bool,
+}
+
+fn is_hydration_collapse(load_faults: usize, text_0: usize, text_f: usize) -> bool {
+    load_faults == 0 && text_0 >= 50 && text_f.saturating_mul(4) < text_0
+}
+
+fn run_ssr_then_hydrate_audit(url: &str, html: &str) -> (BrowserTab, HydrationCollapseAudit) {
+    let mut tab = BrowserTab::new(1280, 720);
+    tab.set_async_fetch_enabled(true);
+    tab.set_cooperative_event_loop(true);
+    tab.load_page(url, html, "", JsPolicy::browser_default())
+        .expect("load ssr page");
+    let _ = tab.settle_universal_frame(4);
+    let paint_0 = tab.layout().paint_cmds.len();
+    let text_0 = count_text_runs(&tab.layout().paint_cmds);
+
+    for tick in 1..=4u64 {
+        let _ = tab.tick_event_loop(tick * 16, 1280.0, 720.0, 200_000);
+        let _ = tab.settle_universal_frame(4);
+    }
+    let load_faults = tab.load_page_faults().len();
+    let paint_f = tab.layout().paint_cmds.len();
+    let text_f = count_text_runs(&tab.layout().paint_cmds);
+    let hydration_collapse = is_hydration_collapse(load_faults, text_0, text_f);
+    let audit = HydrationCollapseAudit {
+        load_faults,
+        paint_0,
+        text_0,
+        paint_f,
+        text_f,
+        hydration_collapse,
+    };
+    (tab, audit)
+}
+
+fn build_ssr_hydration_html(tag: u64, item_count: u32, collapse: bool) -> String {
+    let mut items = String::new();
+    for idx in 0..item_count {
+        items.push_str(&format!(
+            "<p class=\"ssr-row\">Row {idx} payload {tag}</p>"
+        ));
+    }
+    let script = if collapse {
+        format!(
+            concat!(
+                "setTimeout(function() {{",
+                "  try {{",
+                "    var state = {{ tag: \"item_{tag}\" }};",
+                "    state.missing.mount();",
+                "  }} catch (err) {{",
+                "    var root = document.getElementById(\"app\");",
+                "    root.innerHTML = \"<p>Unable to load page {tag}.</p>\";",
+                "    window.__hyd_marker = \"boundary_{tag}\";",
+                "  }}",
+                "}}, 0);"
+            ),
+            tag = tag
+        )
+    } else {
+        format!(
+            concat!(
+                "setTimeout(function() {{",
+                "  var root = document.getElementById(\"app\");",
+                "  var extra = document.createElement(\"p\");",
+                "  extra.textContent = \"Hydrated live {tag}\";",
+                "  root.appendChild(extra);",
+                "  window.__hyd_marker = \"hydrated_{tag}\";",
+                "}}, 0);"
+            ),
+            tag = tag
+        )
+    };
+    format!(
+        concat!(
+            "<!doctype html><html><body style=\"margin:0;\">",
+            "<main id=\"app\">{items}</main>",
+            "<script>{script}</script></body></html>"
+        ),
+        items = items,
+        script = script
+    )
+}
+
+#[test]
+fn splitmix64_hydration_collapse_error_boundary_vs_healthy_dom() {
+    let mut rng = SplitMix64(0x5630_3032_375F_4843);
+
+    for round in 0..4 {
+        let x1 = (rng.next_u64() & 0xFFFF_FFFF) | 1;
+        let x2 = x1 ^ 0x2468_ACE1;
+        assert_ne!(x1, x2);
+        let item_count_1 = rng.range_u32(56, 72);
+        let item_count_2 = rng.range_u32(74, 92);
+
+        let html_col_1 = build_ssr_hydration_html(x1, item_count_1, true);
+        let html_col_2 = build_ssr_hydration_html(x2, item_count_2, true);
+        let html_ok_1 = build_ssr_hydration_html(x1, item_count_1, false);
+        let html_ok_2 = build_ssr_hydration_html(x2, item_count_2, false);
+
+        let (mut tab_col_1, audit_col_1) =
+            run_ssr_then_hydrate_audit("https://ssr.example.test/repo/1", &html_col_1);
+        let (mut tab_col_2, audit_col_2) =
+            run_ssr_then_hydrate_audit("https://ssr.example.test/repo/2", &html_col_2);
+        let (mut tab_ok_1, audit_ok_1) =
+            run_ssr_then_hydrate_audit("https://ssr.example.test/repo/ok1", &html_ok_1);
+        let (tab_ok_2, audit_ok_2) =
+            run_ssr_then_hydrate_audit("https://ssr.example.test/repo/ok2", &html_ok_2);
+
+        let marker_col_1 = tab_col_1
+            .eval_zerojs("window.__hyd_marker")
+            .expect("collapse marker 1");
+        let marker_col_2 = tab_col_2
+            .eval_zerojs("window.__hyd_marker")
+            .expect("collapse marker 2");
+        let marker_ok_1 = tab_ok_1
+            .eval_zerojs("window.__hyd_marker")
+            .expect("healthy marker 1");
+        assert_eq!(marker_col_1, JsVal::Str(format!("boundary_{x1}")));
+        assert_eq!(marker_col_2, JsVal::Str(format!("boundary_{x2}")));
+        assert_eq!(marker_ok_1, JsVal::Str(format!("hydrated_{x1}")));
+        assert_ne!(marker_col_1, marker_col_2);
+
+        assert_eq!(audit_col_1.load_faults, 0);
+        assert_eq!(audit_col_2.load_faults, 0);
+        assert!(
+            audit_col_1.text_0 >= 50,
+            "round {round}: expected text_0 >= 50, got {}",
+            audit_col_1.text_0
+        );
+        assert!(
+            audit_col_1.text_f * 4 < audit_col_1.text_0,
+            "round {round}: expected text_f*4 < text_0 ({} vs {})",
+            audit_col_1.text_f,
+            audit_col_1.text_0
+        );
+        assert!(audit_col_1.hydration_collapse);
+        assert!(audit_col_2.hydration_collapse);
+
+        assert_eq!(audit_ok_1.load_faults, 0);
+        assert!(audit_ok_1.text_0 >= 50);
+        assert!(audit_ok_1.text_f >= audit_ok_1.text_0);
+        assert!(audit_ok_1.paint_f >= audit_ok_1.paint_0);
+        assert!(!audit_ok_1.hydration_collapse);
+        assert!(!audit_ok_2.hydration_collapse);
+
+        assert_ne!(audit_col_1.hydration_collapse, audit_ok_1.hydration_collapse);
+        assert_ne!(audit_col_1, audit_ok_1);
+        assert_ne!(tab_ok_1.layout().paint_cmds, tab_ok_2.layout().paint_cmds);
+    }
+}
+
+#[test]
+fn splitmix64_hydration_collapse_predicate_boundary_counterfactuals() {
+    let mut rng = SplitMix64(0x5630_3032_375F_4842);
+
+    for _ in 0..32 {
+        let text_0_rich = rng.range_u32(50, 400) as usize;
+        let text_0_small = rng.range_u32(0, 49) as usize;
+        let collapse_cap = (text_0_rich - 1) / 4;
+        let text_f_collapsed = rng.range_u32(0, collapse_cap as u32) as usize;
+        let text_f_preserved =
+            text_0_rich.div_ceil(4) + rng.range_u32(0, 120) as usize;
+        let fault_some = rng.range_u32(1, 5) as usize;
+
+        let positive = is_hydration_collapse(0, text_0_rich, text_f_collapsed);
+        assert!(positive);
+
+        assert_ne!(positive, is_hydration_collapse(fault_some, text_0_rich, text_f_collapsed));
+        assert_ne!(positive, is_hydration_collapse(0, text_0_small, 0));
+        assert_ne!(positive, is_hydration_collapse(0, text_0_rich, text_f_preserved));
+    }
+}

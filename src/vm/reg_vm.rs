@@ -360,6 +360,7 @@ pub struct RegVm {
     pub(crate) pending_yield: Option<(u8, JsWord)>,
     pub(crate) pending_yielded_frame: Option<SuspendedAsyncFrame>,
     pub(crate) pending_resume_gen: Option<GenExecMode>,
+    pub(crate) call_frames: Vec<JsCallFrame>,
 }
 
 const HOST_GLOBALS: [(&str, HostBuiltin); 21] = [
@@ -376,24 +377,42 @@ const HOST_GLOBALS: [(&str, HostBuiltin); 21] = [
     ("queueMicrotask", HostBuiltin::QueueMicrotask),
 ];
 
-struct ExecFrameState {
-    proto_id: u32,
-    code: Arc<crate::reg_bytecode::RegProtoCode>,
-    prev_module_spec_id: Option<u32>,
-    prev_vsp: usize,
-    prev_upval_top: usize,
-    prev_open_top: usize,
-    args_base: usize,
-    args_len: usize,
-    reg_base: usize,
-    reg_len: usize,
-    upval_base: usize,
-    upval_len: usize,
-    open_base: usize,
-    try_stack: Vec<(usize, bool)>,
-    pc: usize,
-    ret_prom_id: Option<u32>,
-    early_reject_val: Option<JsWord>,
+pub(crate) struct PendingFramePush {
+    pub(crate) proto_id: u32,
+    pub(crate) this_val: JsWord,
+    pub(crate) args: crate::reg_vm_ops::SmallCallArgs,
+    pub(crate) upvals: Vec<u32>,
+    pub(crate) new_call_inst: Option<(JsWord, JsWord)>,
+    pub(crate) gen_step: Option<(u32, GenExecMode)>,
+}
+
+enum FrameStep {
+    Continue,
+    Done(Result<JsWord, JsTrap>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct JsCallFrame {
+    pub(crate) proto_id: u32,
+    pub(crate) code: Arc<crate::reg_bytecode::RegProtoCode>,
+    pub(crate) prev_module_spec_id: Option<u32>,
+    pub(crate) prev_vsp: usize,
+    pub(crate) prev_upval_top: usize,
+    pub(crate) prev_open_top: usize,
+    pub(crate) args_base: usize,
+    pub(crate) args_len: usize,
+    pub(crate) reg_base: usize,
+    pub(crate) reg_len: usize,
+    pub(crate) upval_base: usize,
+    pub(crate) upval_len: usize,
+    pub(crate) open_base: usize,
+    pub(crate) try_stack: Vec<(usize, bool)>,
+    pub(crate) pc: usize,
+    pub(crate) ret_prom_id: Option<u32>,
+    pub(crate) early_reject_val: Option<JsWord>,
+    pub(crate) ret_dst: u8,
+    pub(crate) new_call_inst: Option<(JsWord, JsWord)>,
+    pub(crate) gen_oid: Option<u32>,
 }
 
 impl RegVm {
@@ -503,6 +522,7 @@ impl RegVm {
             pending_yield: None,
             pending_yielded_frame: None,
             pending_resume_gen: None,
+            call_frames: Vec::new(),
         };
         let natives: [(&str, NativeFn); 30] = [
             ("Date", NativeFn::DateCtor),
@@ -1156,34 +1176,48 @@ impl RegVm {
     }
 
     #[inline(never)]
-    fn capture_suspended_frame(
+    fn capture_suspended_frame_at(
         &mut self,
-        st: &ExecFrameState,
+        idx: usize,
         await_dst: u8,
         ret_prom_id: u32,
     ) -> SuspendedAsyncFrame {
-        if st.open_base < self.frame_open_upvals.len() {
-            self.flush_open_upvals_stack(st.reg_base, st.open_base);
+        let (
+            proto_id, pc, open_base, reg_base, reg_len, args_base, args_len, upval_base,
+            upval_len,
+        ) = {
+            let st = &self.call_frames[idx];
+            (
+                st.proto_id,
+                st.pc,
+                st.open_base,
+                st.reg_base,
+                st.reg_len,
+                st.args_base,
+                st.args_len,
+                st.upval_base,
+                st.upval_len,
+            )
+        };
+        if open_base < self.frame_open_upvals.len() {
+            self.flush_open_upvals_stack(reg_base, open_base);
         }
-        let args = self.value_stack
-            [st.args_base..st.args_base.saturating_add(st.args_len)]
+        let args = self.value_stack[args_base..args_base.saturating_add(args_len)].to_vec();
+        let regs = self.value_stack[reg_base..reg_base.saturating_add(reg_len)].to_vec();
+        let upvals = self
+            .upval_root_stack[upval_base..upval_base.saturating_add(upval_len)]
             .to_vec();
-        let regs = self.value_stack
-            [st.reg_base..st.reg_base.saturating_add(st.reg_len)]
-            .to_vec();
-        let upvals = self.upval_root_stack
-            [st.upval_base..st.upval_base.saturating_add(st.upval_len)]
-            .to_vec();
-        let open_upvals = self.frame_open_upvals[st.open_base..].to_vec();
+        let open_upvals = self.frame_open_upvals[open_base..].to_vec();
+        let try_stack = std::mem::take(&mut self.call_frames[idx].try_stack);
         SuspendedAsyncFrame {
-            proto_id: st.proto_id,
-            pc: st.pc,
+            proto_id,
+            pc,
             await_dst,
             regs,
             args,
             upvals,
             open_upvals,
-            try_stack: st.try_stack.clone(),
+            try_stack,
             ret_prom_id,
         }
     }
@@ -1195,7 +1229,7 @@ impl RegVm {
         is_reject_or_throw: bool,
         val: JsWord,
         is_async_mode: bool,
-    ) -> Result<ExecFrameState, JsTrap> {
+    ) -> Result<JsCallFrame, JsTrap> {
         let mut try_stack = frame.try_stack;
         let rem_catches = try_stack.iter().filter(|&&(_, c)| c).count() as u32;
         self.catch_depth = self.catch_depth.saturating_add(rem_catches);
@@ -1268,7 +1302,7 @@ impl RegVm {
         if write_resumed_val {
             self.set_r(reg_base, reg_len, usize::from(frame.await_dst), val);
         }
-        Ok(ExecFrameState {
+        Ok(JsCallFrame {
             proto_id: frame.proto_id,
             code,
             prev_module_spec_id,
@@ -1286,22 +1320,25 @@ impl RegVm {
             pc,
             ret_prom_id: is_async_mode.then_some(frame.ret_prom_id),
             early_reject_val,
+            ret_dst: 0,
+            new_call_inst: None,
+            gen_oid: None,
         })
     }
 
     #[cold]
     #[inline(never)]
-    fn suspend_async_frame(
+    fn suspend_async_frame_idx(
         &mut self,
-        st: &ExecFrameState,
+        idx: usize,
         await_dst: u8,
         awaited_pid: u32,
     ) -> Result<JsWord, JsTrap> {
-        let ret_pid = match st.ret_prom_id {
+        let ret_pid = match self.call_frames[idx].ret_prom_id {
             Some(p) => p,
             None => self.make_pending_promise()?,
         };
-        let frame = self.capture_suspended_frame(st, await_dst, ret_pid);
+        let frame = self.capture_suspended_frame_at(idx, await_dst, ret_pid);
         let fid = if let Some(slot) = self.free_suspended_frames.pop() {
             if let Some(entry) = self.suspended_frames.get_mut(slot as usize) {
                 *entry = Some(frame);
@@ -1332,7 +1369,7 @@ impl RegVm {
 
     #[cold]
     #[inline(never)]
-    fn setup_resumed_frame(&mut self) -> Result<ExecFrameState, JsTrap> {
+    fn setup_resumed_frame(&mut self) -> Result<JsCallFrame, JsTrap> {
         let Some((fid, is_reject, awaited_val)) = self.pending_resume_frame.take() else {
             return Err(JsTrap::RuntimeError("missing pending resume frame".to_string()));
         };
@@ -1380,7 +1417,7 @@ impl RegVm {
     }
 
     #[inline(never)]
-    fn alloc_generator_obj(
+    pub(crate) fn alloc_generator_obj(
         &mut self,
         proto_id: u32,
         this_val: JsWord,
@@ -1404,23 +1441,23 @@ impl RegVm {
     }
 
     #[inline(never)]
-    fn suspend_generator_frame(&mut self, st: &ExecFrameState) -> Result<JsWord, JsTrap> {
+    fn suspend_generator_frame_idx(&mut self, idx: usize) -> Result<JsWord, JsTrap> {
         let Some((yield_dst, yielded_val)) = self.pending_yield.take() else {
             return Ok(JsWord::UNDEFINED);
         };
-        let frame = self.capture_suspended_frame(st, yield_dst, 0);
+        let frame = self.capture_suspended_frame_at(idx, yield_dst, 0);
         self.pending_yielded_frame = Some(frame);
         Ok(yielded_val)
     }
 
     #[inline(never)]
-    fn setup_gen_frame(&mut self) -> Result<ExecFrameState, JsTrap> {
+    fn setup_gen_frame(&mut self) -> Result<JsCallFrame, JsTrap> {
         let Some(mode) = self.pending_resume_gen.take() else {
             return Err(JsTrap::RuntimeError("missing pending generator mode".to_string()));
         };
         match mode {
             GenExecMode::Start { proto_id, this_val, args, upvals } => {
-                self.prepare_call_frame(proto_id, this_val, &args, &upvals)
+                self.prepare_call_frame(proto_id, this_val, &args, &upvals, 0, None)
             }
             GenExecMode::Resume { frame, is_throw, val } => {
                 self.restore_suspended_frame(frame, is_throw, val, false)
@@ -1484,6 +1521,7 @@ impl RegVm {
         kind: u8,
         arg: JsWord,
         doc: Option<&mut Document>,
+        defer: Option<&mut Option<PendingFramePush>>,
     ) -> Result<JsWord, JsTrap> {
         let Some(oid) = this_val.as_obj_id() else {
             return Err(JsTrap::TypeError("Generator method called on non-object".to_string()));
@@ -1508,12 +1546,24 @@ impl RegVm {
                     return self.finish_completed_gen_step(kind, arg);
                 }
                 self.gen_states.insert(oid, GenState::Executing);
-                self.pending_resume_gen = Some(GenExecMode::Start {
+                let mode = GenExecMode::Start {
                     proto_id,
                     this_val: gen_this,
                     args,
                     upvals,
-                });
+                };
+                if let Some(d) = defer {
+                    *d = Some(PendingFramePush {
+                        proto_id,
+                        this_val: gen_this,
+                        args: crate::reg_vm_ops::SmallCallArgs::from_slice(&[]),
+                        upvals: Vec::new(),
+                        new_call_inst: None,
+                        gen_step: Some((oid, mode)),
+                    });
+                    return Ok(JsWord::UNDEFINED);
+                }
+                self.pending_resume_gen = Some(mode);
                 self.finish_running_gen_step(oid, proto_id, gen_this, doc)
             }
             GenState::Suspended(frame) => {
@@ -1523,11 +1573,23 @@ impl RegVm {
                 }
                 let proto_id = frame.proto_id;
                 self.gen_states.insert(oid, GenState::Executing);
-                self.pending_resume_gen = Some(GenExecMode::Resume {
+                let mode = GenExecMode::Resume {
                     frame,
                     is_throw: kind == 2,
                     val: arg,
-                });
+                };
+                if let Some(d) = defer {
+                    *d = Some(PendingFramePush {
+                        proto_id,
+                        this_val: JsWord::UNDEFINED,
+                        args: crate::reg_vm_ops::SmallCallArgs::from_slice(&[]),
+                        upvals: Vec::new(),
+                        new_call_inst: None,
+                        gen_step: Some((oid, mode)),
+                    });
+                    return Ok(JsWord::UNDEFINED);
+                }
+                self.pending_resume_gen = Some(mode);
                 self.finish_running_gen_step(oid, proto_id, JsWord::UNDEFINED, doc)
             }
         }
@@ -1540,7 +1602,9 @@ impl RegVm {
         this_val: JsWord,
         args: &[JsWord],
         upvals: &[u32],
-    ) -> Result<ExecFrameState, JsTrap> {
+        ret_dst: u8,
+        new_call_inst: Option<(JsWord, JsWord)>,
+    ) -> Result<JsCallFrame, JsTrap> {
         if self.protos.get(proto_id as usize).is_some_and(|p| p.code.ops.is_empty()) {
             let pbase = self.protos.len() as u32;
             crate::reg_compiler::ensure_proto_compiled(self, proto_id)?;
@@ -1604,7 +1668,7 @@ impl RegVm {
         if self.probe_enabled && self.vsp > self.probe.max_vsp {
             self.probe.max_vsp = self.vsp;
         }
-        Ok(ExecFrameState {
+        Ok(JsCallFrame {
             proto_id,
             code,
             prev_module_spec_id,
@@ -1622,6 +1686,9 @@ impl RegVm {
             pc: 0,
             ret_prom_id: None,
             early_reject_val: None,
+            ret_dst,
+            new_call_inst,
+            gen_oid: None,
         })
     }
 
@@ -1662,16 +1729,20 @@ impl RegVm {
 
     #[cold]
     #[inline(never)]
-    fn handle_frame_trap(
+    fn handle_frame_trap_idx(
         &mut self,
-        st: &mut ExecFrameState,
+        idx: usize,
         op_u8: u8,
         trap: JsTrap,
         fuel: &mut u64,
         max_fuel: u64,
     ) -> Result<Option<JsWord>, JsTrap> {
+        let (is_async, reg_base, open_base, ret_prom_id) = {
+            let st = &self.call_frames[idx];
+            (st.code.is_async, st.reg_base, st.open_base, st.ret_prom_id)
+        };
         let eff_trap = if matches!(trap, JsTrap::DynamicCodeForbidden)
-            && (self.catch_depth > 0 || st.code.is_async)
+            && (self.catch_depth > 0 || is_async)
         {
             self.blocked_traps.push(trap);
             let msg_w = self.alloc_str(
@@ -1686,18 +1757,21 @@ impl RegVm {
         } else {
             trap
         };
-        if let Some(catch_pc) = self.try_catch_pc(op_u8, &eff_trap, &mut st.try_stack) {
-            st.pc = catch_pc;
+        let mut try_stack = std::mem::take(&mut self.call_frames[idx].try_stack);
+        let catch_res = self.try_catch_pc(op_u8, &eff_trap, &mut try_stack);
+        self.call_frames[idx].try_stack = try_stack;
+        if let Some(catch_pc) = catch_res {
+            self.call_frames[idx].pc = catch_pc;
             return Ok(None);
         }
-        if st.code.is_async && is_catchable(&eff_trap) {
-            if st.open_base < self.frame_open_upvals.len() {
-                self.flush_open_upvals_stack(st.reg_base, st.open_base);
+        if is_async && is_catchable(&eff_trap) {
+            if open_base < self.frame_open_upvals.len() {
+                self.flush_open_upvals_stack(reg_base, open_base);
             }
             let err_w = self.trap_err_word(&eff_trap);
             self.last_exc = JsWord::UNDEFINED;
             self.fuel_used = max_fuel.saturating_sub(*fuel);
-            let rej = if let Some(rpid) = st.ret_prom_id {
+            let rej = if let Some(rpid) = ret_prom_id {
                 self.settle_promise(rpid, true, err_w)
                     .map(|()| JsWord::from_prom_id(rpid))
             } else {
@@ -1735,23 +1809,27 @@ impl RegVm {
     #[cfg_attr(debug_assertions, inline(never))]
     fn try_exec_get_prop_ic(
         &mut self,
-        st: &mut ExecFrameState,
+        proto_id: u32,
+        code: &crate::reg_bytecode::RegProtoCode,
+        reg_base: usize,
+        reg_len: usize,
+        pc: &mut usize,
         inst: crate::reg_bytecode::Inst,
         op_u8: u8,
     ) -> bool {
         let a = inst.a();
         let is_wide = op_u8 >= 66;
         let optional = op_u8 == 43 || op_u8 == 68;
-        let obj = self.get_r(st.reg_base, st.reg_len, inst.b());
+        let obj = self.get_r(reg_base, reg_len, inst.b());
         if optional && obj.is_nullish() {
-            self.set_r(st.reg_base, st.reg_len, a, JsWord::UNDEFINED);
+            self.set_r(reg_base, reg_len, a, JsWord::UNDEFINED);
             if is_wide {
-                st.pc = st.pc.saturating_add(1);
+                *pc = pc.saturating_add(1);
             }
             return true;
         }
         let site_idx = if is_wide {
-            st.code.ops.get(st.pc).map_or(0, |i| i.0 as usize)
+            code.ops.get(*pc).map_or(0, |i| i.0 as usize)
         } else {
             inst.c()
         };
@@ -1759,7 +1837,7 @@ impl RegVm {
             if !self.accessor_oids.contains(&oid) && !self.proxy_targets.contains_key(&oid) {
                 let hit = self
                     .protos
-                    .get(st.proto_id as usize)
+                    .get(proto_id as usize)
                     .and_then(|p| p.prop_sites.get(site_idx))
                     .and_then(|site| {
                         let sym = site.sym;
@@ -1789,28 +1867,28 @@ impl RegVm {
                     });
                 if let Some((is_hit, v, shape_id, slot_idx)) = hit {
                     if is_hit {
-                        self.record_prop_ic_hit(st.proto_id, site_idx);
+                        self.record_prop_ic_hit(proto_id, site_idx);
                     } else {
-                        self.record_prop_ic_insert(st.proto_id, site_idx, shape_id, slot_idx);
+                        self.record_prop_ic_insert(proto_id, site_idx, shape_id, slot_idx);
                     }
-                    self.set_r(st.reg_base, st.reg_len, a, v);
+                    self.set_r(reg_base, reg_len, a, v);
                     if is_wide {
-                        st.pc = st.pc.saturating_add(1);
+                        *pc = pc.saturating_add(1);
                     }
                     return true;
                 }
             }
         } else if let Some(site) = self
             .protos
-            .get(st.proto_id as usize)
+            .get(proto_id as usize)
             .and_then(|p| p.prop_sites.get(site_idx))
         {
             if site.sym == self.sym_length {
                 if let Some(aid) = obj.as_arr_id() {
                     let len = self.arrays.get(aid as usize).map_or(0, Vec::len);
-                    self.set_r(st.reg_base, st.reg_len, a, JsWord::from_int(len as i32));
+                    self.set_r(reg_base, reg_len, a, JsWord::from_int(len as i32));
                     if is_wide {
-                        st.pc = st.pc.saturating_add(1);
+                        *pc = pc.saturating_add(1);
                     }
                     return true;
                 }
@@ -1820,9 +1898,9 @@ impl RegVm {
                             .strings
                             .get(sid as usize)
                             .map_or(0, |s| s.chars().count());
-                        self.set_r(st.reg_base, st.reg_len, a, JsWord::from_int(len as i32));
+                        self.set_r(reg_base, reg_len, a, JsWord::from_int(len as i32));
                         if is_wide {
-                            st.pc = st.pc.saturating_add(1);
+                            *pc = pc.saturating_add(1);
                         }
                         return true;
                     }
@@ -1835,13 +1913,17 @@ impl RegVm {
     #[cfg_attr(debug_assertions, inline(never))]
     fn try_exec_set_prop_ic(
         &mut self,
-        st: &mut ExecFrameState,
+        proto_id: u32,
+        code: &crate::reg_bytecode::RegProtoCode,
+        reg_base: usize,
+        reg_len: usize,
+        pc: &mut usize,
         inst: crate::reg_bytecode::Inst,
         op_u8: u8,
     ) -> bool {
         let a = inst.a();
         let is_wide = op_u8 == 67;
-        let obj = self.get_r(st.reg_base, st.reg_len, a);
+        let obj = self.get_r(reg_base, reg_len, a);
         let Some(oid) = obj.as_obj_id() else {
             return false;
         };
@@ -1852,17 +1934,17 @@ impl RegVm {
             return false;
         }
         let site_idx = if is_wide {
-            st.code.ops.get(st.pc).map_or(0, |i| i.0 as usize)
+            code.ops.get(*pc).map_or(0, |i| i.0 as usize)
         } else {
             inst.c()
         };
         let mut wrote = false;
         if let Some(site) = self
             .protos
-            .get(st.proto_id as usize)
+            .get(proto_id as usize)
             .and_then(|p| p.prop_sites.get(site_idx))
         {
-            let rhs_val = self.get_r(st.reg_base, st.reg_len, inst.b());
+            let rhs_val = self.get_r(reg_base, reg_len, inst.b());
             let no_class_setter_base = !self.accessor_syms.contains(&site.sym.0);
             let css_id = self.css_style_class_id;
             if let Some(o) = self.objects.get_mut(oid as usize) {
@@ -1884,23 +1966,23 @@ impl RegVm {
             }
         }
         if wrote {
-            self.record_prop_ic_hit(st.proto_id, site_idx);
+            self.record_prop_ic_hit(proto_id, site_idx);
             if is_wide {
-                st.pc = st.pc.saturating_add(1);
+                *pc = pc.saturating_add(1);
             }
             return true;
         }
         false
     }
 
-    pub(crate) fn exec_frame(
+    #[inline(never)]
+    fn enter_exec_frame(
         &mut self,
         proto_id: u32,
         this_val: JsWord,
         args: &[JsWord],
         upvals: &[u32],
-        mut doc: Option<&mut Document>,
-    ) -> Result<JsWord, JsTrap> {
+    ) -> Result<Option<usize>, JsTrap> {
         if self.call_depth >= self.policy.max_call_depth {
             self.pending_resume_frame = None;
             self.pending_resume_gen = None;
@@ -1919,291 +2001,592 @@ impl RegVm {
                 .get(proto_id as usize)
                 .is_some_and(|p| p.code.is_generator && !p.code.is_async)
         {
-            return self.alloc_generator_obj(proto_id, this_val, args, upvals);
+            return Ok(None);
         }
-        let mut st = if self.pending_resume_frame.is_some() {
+        let frame = if self.pending_resume_frame.is_some() {
             self.setup_resumed_frame()?
         } else if self.pending_resume_gen.is_some() {
             self.setup_gen_frame()?
         } else {
-            self.prepare_call_frame(proto_id, this_val, args, upvals)?
+            self.prepare_call_frame(proto_id, this_val, args, upvals, 0, None)?
         };
-        let mut fuel = max_fuel.saturating_sub(self.fuel_used);
-        let mut op_tick: u32 = 0;
-        let res = if let Some(err_w) = st.early_reject_val {
-            self.finish_async_early_reject(st.ret_prom_id, err_w)
-        } else {
-            loop {
-                let Some(&inst) = st.code.ops.get(st.pc) else {
-                    if st.code.is_async {
-                        break self.finish_async_return(
-                            st.ret_prom_id,
-                            JsWord::UNDEFINED,
-                            &mut fuel,
-                            max_fuel,
-                        );
-                    }
-                    break Ok(JsWord::UNDEFINED);
-                };
-                let prev_pc = st.pc;
-                st.pc = st.pc.saturating_add(1);
-                let op_u8 = inst.op_u8();
-                let a = inst.a();
-                if self.probe_enabled {
-                    self.probe.ops_executed = self.probe.ops_executed.saturating_add(1);
-                }
-                if op_u8 == RegOp::ForLoopRange as u8 {
-                    if fuel == 0 {
-                        self.fuel_used = max_fuel;
-                        self.record_cold_fuel_trace(st.proto_id, &st.code, prev_pc, prev_pc, op_u8);
-                        break Err(JsTrap::FuelExhausted);
-                    }
-                    fuel = fuel.saturating_sub(1);
-                    let lim = self.get_r(st.reg_base, st.reg_len, inst.b());
-                    let cur = self.get_r(st.reg_base, st.reg_len, a);
-                    if let (Some(iv), Some(lv)) = (cur.as_int(), lim.as_int()) {
-                        let next = iv.wrapping_add(1);
-                        self.set_r(st.reg_base, st.reg_len, a, JsWord::from_int(next));
-                        if next < lv {
-                            st.pc = st.pc.saturating_sub(inst.c().saturating_add(1));
-                        }
-                        continue;
-                    }
-                    let next_f = cur.to_num_lossy() + 1.0;
-                    self.set_r(st.reg_base, st.reg_len, a, JsWord::from_f64(next_f));
-                    if next_f < lim.to_num_lossy() {
-                        st.pc = st.pc.saturating_sub(inst.c().saturating_add(1));
-                    }
-                    continue;
-                }
-                op_tick = op_tick.wrapping_add(1);
-                if (op_tick & 31) == 0 {
-                    if fuel == 0 {
-                        self.fuel_used = max_fuel;
-                        self.record_cold_fuel_trace(st.proto_id, &st.code, prev_pc, prev_pc, op_u8);
-                        break Err(JsTrap::FuelExhausted);
-                    }
-                    fuel = fuel.saturating_sub(1);
-                }
-                if op_u8 == RegOp::AddInt as u8 || op_u8 == RegOp::AddNum as u8 {
-                    let l = self.get_r(st.reg_base, st.reg_len, inst.b());
-                    let r = self.get_r(st.reg_base, st.reg_len, inst.c());
-                    if let (Some(li), Some(ri)) = (l.as_int(), r.as_int()) {
-                        let v = li.checked_add(ri).map_or_else(
-                            || JsWord::from_f64(f64::from(li) + f64::from(ri)),
-                            JsWord::from_int,
-                        );
-                        self.set_r(st.reg_base, st.reg_len, a, v);
-                        continue;
-                    }
-                    if l.is_number() && r.is_number() {
-                        let sum = l.to_num_lossy() + r.to_num_lossy();
-                        self.set_r(st.reg_base, st.reg_len, a, JsWord::from_f64(sum));
-                        continue;
-                    }
-                    if let (Some(ls), Some(rs)) = (l.as_str_id(), r.as_str_id()) {
-                        if !self.sym_descs.contains_key(&ls) && !self.sym_descs.contains_key(&rs) {
-                            let w = self.concat_two_strings(ls, rs);
-                            self.set_r(st.reg_base, st.reg_len, a, w);
-                            continue;
-                        }
-                    }
-                }
-                if op_u8 == RegOp::Return as u8 {
-                    if st.open_base < self.frame_open_upvals.len() {
-                        self.flush_open_upvals_stack(st.reg_base, st.open_base);
-                    }
-                    let val = self.get_r(st.reg_base, st.reg_len, a);
-                    if st.code.is_async {
-                        break self.finish_async_return(st.ret_prom_id, val, &mut fuel, max_fuel);
-                    }
-                    break Ok(val);
-                }
-                match op_u8 {
-                    0 => {
-                        let v = st
-                            .code
-                            .consts
-                            .get(inst.bx())
-                            .copied()
-                            .unwrap_or(JsWord::UNDEFINED);
-                        self.set_r(st.reg_base, st.reg_len, a, v);
-                        continue;
-                    }
-                    1 => {
-                        self.set_r(st.reg_base, st.reg_len, a, JsWord::from_int(inst.sbx()));
-                        continue;
-                    }
-                    2 => {
-                        let v = match inst.b() {
-                            1 => JsWord::NULL,
-                            2 => JsWord::FALSE,
-                            3 => JsWord::TRUE,
-                            4 => self.current_new_target,
-                            5 => match self.current_import_meta_object() {
-                                Ok(obj) => obj,
-                                Err(t) => break Err(t),
-                            },
-                            _ => JsWord::UNDEFINED,
-                        };
-                        self.set_r(st.reg_base, st.reg_len, a, v);
-                        continue;
-                    }
-                    3 => {
-                        let rb = self.get_r(st.reg_base, st.reg_len, inst.b());
-                        self.set_r(st.reg_base, st.reg_len, a, rb);
-                        continue;
-                    }
-                    4 => {
-                        let sym = st.code.syms.get(inst.bx()).copied().unwrap_or(SymId(0));
-                        if let Some(&val) = self.globals.get(&sym) {
-                            self.set_r(st.reg_base, st.reg_len, a, val);
-                            continue;
-                        }
-                    }
-                    6 => {
-                        let bx = inst.bx();
-                        let v = if bx < st.upval_len {
-                            self.upval_root_stack
-                                .get(st.upval_base.saturating_add(bx))
-                                .and_then(|&uid| self.upvals.get(uid as usize).copied())
-                                .unwrap_or(JsWord::UNDEFINED)
-                        } else {
-                            JsWord::UNDEFINED
-                        };
-                        self.set_r(st.reg_base, st.reg_len, a, v);
-                        continue;
-                    }
-                    7 => {
-                        let bx = inst.bx();
-                        if bx < st.upval_len {
-                            if let Some(&uid) = self
-                                .upval_root_stack
-                                .get(st.upval_base.saturating_add(bx))
-                            {
-                                let va = self.get_r(st.reg_base, st.reg_len, a);
-                                if let Some(slot) = self.upvals.get_mut(uid as usize) {
-                                    *slot = va;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    24 | 25 => {
-                        let l = self.get_r(st.reg_base, st.reg_len, inst.b());
-                        let r = self.get_r(st.reg_base, st.reg_len, inst.c());
-                        let eq = self.strict_eq(l, r);
-                        let res_b = if op_u8 == 24 { eq } else { !eq };
-                        self.set_r(st.reg_base, st.reg_len, a, JsWord::from_bool(res_b));
-                        continue;
-                    }
-                    31 => {
-                        let rb = self.get_r(st.reg_base, st.reg_len, inst.b());
-                        let not_b = JsWord::from_bool(!self.is_truthy(rb));
-                        self.set_r(st.reg_base, st.reg_len, a, not_b);
-                        continue;
-                    }
-                    34 | 35 | 36 | 37 => {
-                        let take = match op_u8 {
-                            34 => true,
-                            35 => !self.is_truthy(self.get_r(st.reg_base, st.reg_len, a)),
-                            36 => self.is_truthy(self.get_r(st.reg_base, st.reg_len, a)),
-                            _ => self.get_r(st.reg_base, st.reg_len, a).is_nullish(),
-                        };
-                        if take {
-                            st.pc = ((st.pc as i32) + inst.sbx()) as usize;
-                            if st.pc < prev_pc {
-                                if fuel == 0 {
-                                    self.fuel_used = max_fuel;
-                                    self.record_cold_fuel_trace(
-                                        st.proto_id, &st.code, st.pc, prev_pc, op_u8,
-                                    );
-                                    break Err(JsTrap::FuelExhausted);
-                                }
-                                fuel = fuel.saturating_sub(1);
-                            }
-                        }
-                        continue;
-                    }
-                    41 | 43 | 66 | 68 => {
-                        if self.try_exec_get_prop_ic(&mut st, inst, op_u8) {
-                            continue;
-                        }
-                    }
-                    42 | 67 => {
-                        if self.try_exec_set_prop_ic(&mut st, inst, op_u8) {
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-                self.fuel_used = max_fuel.saturating_sub(fuel);
-                if self.probe_enabled {
-                    self.probe.slow_ops_executed = self.probe.slow_ops_executed.saturating_add(1);
-                }
-                if Self::op_can_alloc(op_u8)
-                    && self.heap_len() >= self.gc.effective_threshold(self.policy.max_heap_objects)
-                {
-                    self.maybe_collect_garbage_in_frame();
-                }
-                let mut suspend_prom: Option<(u32, u8)> = None;
-                let mut fx = FrameExec {
-                    proto_id: st.proto_id,
-                    code: &st.code,
-                    reg_base: st.reg_base,
-                    reg_len: st.reg_len,
-                    upval_base: st.upval_base,
-                    upval_len: st.upval_len,
-                    args_base: st.args_base,
-                    args_len: st.args_len,
-                    open_base: st.open_base,
-                    pc: &mut st.pc,
-                    try_stack: &mut st.try_stack,
-                    suspend_prom: &mut suspend_prom,
-                };
-                let step = self.exec_slow_op(inst, &mut fx, doc.as_deref_mut());
-                fuel = max_fuel.saturating_sub(self.fuel_used);
-                if let Some((awaited_pid, await_dst)) = suspend_prom {
-                    self.fuel_used = max_fuel.saturating_sub(fuel);
-                    break self.suspend_async_frame(&st, await_dst, awaited_pid);
-                }
-                if self.pending_yield.is_some() {
-                    self.fuel_used = max_fuel.saturating_sub(fuel);
-                    break self.suspend_generator_frame(&st);
-                }
-                if let Err(trap) = step {
-                    match self.handle_frame_trap(&mut st, op_u8, trap, &mut fuel, max_fuel) {
-                        Ok(None) => continue,
-                        Ok(Some(w)) => break Ok(w),
-                        Err(t) => break Err(t),
-                    }
-                }
-                if Self::op_can_alloc(op_u8) {
-                    self.maybe_collect_garbage_in_frame();
-                }
-                if !self.node_proto_consts_synced
-                    && matches!(op_u8, 41 | 43 | 45 | 66 | 68)
-                {
-                    self.maybe_sync_node_proto_consts();
-                }
-                if st.pc < prev_pc {
-                    if fuel == 0 {
-                        self.fuel_used = max_fuel;
-                        self.record_cold_fuel_trace(st.proto_id, &st.code, st.pc, prev_pc, op_u8);
-                        break Err(JsTrap::FuelExhausted);
-                    }
-                    fuel = fuel.saturating_sub(1);
-                }
-            }
-        };
+        let base_depth = self.call_frames.len();
+        self.call_frames.push(frame);
+        Ok(Some(base_depth))
+    }
+
+    #[inline(never)]
+    fn pop_call_frame(&mut self) -> JsCallFrame {
+        let st = self.call_frames.pop().expect("call_frames non-empty");
         let rem_catches = st.try_stack.iter().filter(|&&(_, is_catch)| is_catch).count() as u32;
         self.catch_depth = self.catch_depth.saturating_sub(rem_catches);
-        self.fuel_used = max_fuel.saturating_sub(fuel);
         self.call_depth = self.call_depth.saturating_sub(1);
         self.vsp = st.prev_vsp;
         self.upval_root_stack.truncate(st.prev_upval_top);
         self.frame_open_upvals.truncate(st.prev_open_top);
         self.current_module_spec_id = st.prev_module_spec_id;
+        if let Some((_, prev_nt)) = st.new_call_inst {
+            self.current_new_target = prev_nt;
+        }
+        st
+    }
+
+    #[inline(never)]
+    fn drain_frames_to_base(&mut self, base_depth: usize) {
+        while self.call_frames.len() > base_depth {
+            let st = self.pop_call_frame();
+            if let Some(oid) = st.gen_oid {
+                self.gen_states.insert(oid, GenState::Completed);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finish_popped_return(
+        &mut self,
+        base_depth: usize,
+        res: Result<JsWord, JsTrap>,
+    ) -> FrameStep {
+        let popped = self.pop_call_frame();
+        let has_caller = self.call_frames.len() > base_depth;
+        let out_res = if let Some(oid) = popped.gen_oid {
+            match res {
+                Ok(val) => {
+                    if has_caller {
+                        let (rb, rl) = {
+                            let c = &self.call_frames[self.call_frames.len() - 1];
+                            (c.reg_base, c.reg_len)
+                        };
+                        self.set_r(rb, rl, usize::from(popped.ret_dst), val);
+                    }
+                    if let Some(frame) = self.pending_yielded_frame.take() {
+                        self.gen_states.insert(oid, GenState::Suspended(frame));
+                        self.make_iter_result(val, false)
+                    } else {
+                        self.gen_states.insert(oid, GenState::Completed);
+                        self.make_iter_result(val, true)
+                    }
+                }
+                Err(trap) => {
+                    self.pending_yield = None;
+                    self.pending_yielded_frame = None;
+                    self.pending_resume_gen = None;
+                    self.gen_states.insert(oid, GenState::Completed);
+                    Err(trap)
+                }
+            }
+        } else {
+            res.map(|val| {
+                if let Some((inst, _)) = popped.new_call_inst {
+                    if crate::reg_vm_call::is_obj_override(val) { val } else { inst }
+                } else {
+                    val
+                }
+            })
+        };
+        if has_caller {
+            match out_res {
+                Ok(v) => {
+                    let caller_idx = self.call_frames.len() - 1;
+                    let (reg_base, reg_len, open_base) = {
+                        let c = &self.call_frames[caller_idx];
+                        (c.reg_base, c.reg_len, c.open_base)
+                    };
+                    if open_base < self.frame_open_upvals.len() {
+                        self.reload_open_upvals_stack(reg_base, open_base);
+                    }
+                    self.set_r(reg_base, reg_len, usize::from(popped.ret_dst), v);
+                    FrameStep::Continue
+                }
+                Err(e) => {
+                    self.drain_frames_to_base(base_depth);
+                    FrameStep::Done(Err(e))
+                }
+            }
+        } else {
+            FrameStep::Done(out_res)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_call_frames(
+        &mut self,
+        base_depth: usize,
+        op_u8: u8,
+        mut trap: JsTrap,
+        fuel: &mut u64,
+        max_fuel: u64,
+    ) -> FrameStep {
+        while self.call_frames.len() > base_depth {
+            let top_idx = self.call_frames.len() - 1;
+            match self.handle_frame_trap_idx(top_idx, op_u8, trap, fuel, max_fuel) {
+                Ok(None) => {
+                    let (reg_base, open_base) = {
+                        let st = &self.call_frames[top_idx];
+                        (st.reg_base, st.open_base)
+                    };
+                    if open_base < self.frame_open_upvals.len() {
+                        self.reload_open_upvals_stack(reg_base, open_base);
+                    }
+                    return FrameStep::Continue;
+                }
+                Ok(Some(w)) => {
+                    return self.finish_popped_return(base_depth, Ok(w));
+                }
+                Err(next_trap) => {
+                    let (reg_base, open_base) = {
+                        let st = &self.call_frames[top_idx];
+                        (st.reg_base, st.open_base)
+                    };
+                    if open_base < self.frame_open_upvals.len() {
+                        self.flush_open_upvals_stack(reg_base, open_base);
+                    }
+                    let popped = self.pop_call_frame();
+                    if let Some(oid) = popped.gen_oid {
+                        self.pending_yield = None;
+                        self.pending_yielded_frame = None;
+                        self.pending_resume_gen = None;
+                        self.gen_states.insert(oid, GenState::Completed);
+                    }
+                    if self.call_frames.len() > base_depth && is_catchable(&next_trap) {
+                        trap = next_trap;
+                        continue;
+                    }
+                    self.drain_frames_to_base(base_depth);
+                    return FrameStep::Done(Err(next_trap));
+                }
+            }
+        }
+        FrameStep::Done(Err(trap))
+    }
+
+    #[inline(never)]
+    fn push_pending_call_frame(
+        &mut self,
+        base_depth: usize,
+        op_u8: u8,
+        pending: PendingFramePush,
+        dst_reg: u8,
+        fuel: &mut u64,
+        max_fuel: u64,
+    ) -> FrameStep {
+        if self.call_depth >= self.policy.max_call_depth {
+            if let Some((_, prev_nt)) = pending.new_call_inst {
+                self.current_new_target = prev_nt;
+            }
+            if let Some((oid, _)) = pending.gen_step {
+                self.gen_states.insert(oid, GenState::Completed);
+            }
+            return self.unwind_call_frames(
+                base_depth,
+                op_u8,
+                JsTrap::CallDepthExceeded,
+                fuel,
+                max_fuel,
+            );
+        }
+        self.fuel_used = max_fuel.saturating_sub(*fuel);
+        if self.fuel_used >= max_fuel {
+            if let Some((_, prev_nt)) = pending.new_call_inst {
+                self.current_new_target = prev_nt;
+            }
+            if let Some((oid, _)) = pending.gen_step {
+                self.gen_states.insert(oid, GenState::Completed);
+            }
+            let top_idx = self.call_frames.len() - 1;
+            let pid = self.call_frames[top_idx].proto_id;
+            let code = self.call_frames[top_idx].code.clone();
+            let trap_pc = self.call_frames[top_idx].pc.saturating_sub(1);
+            self.record_cold_fuel_trace(pid, &code, trap_pc, trap_pc, op_u8);
+            self.drain_frames_to_base(base_depth);
+            return FrameStep::Done(Err(JsTrap::FuelExhausted));
+        }
+        let frame_res = if let Some((oid, mode)) = pending.gen_step {
+            self.pending_resume_gen = Some(mode);
+            let res = self.setup_gen_frame().map(|mut f| {
+                f.ret_dst = dst_reg;
+                f.gen_oid = Some(oid);
+                f
+            });
+            if res.is_err() {
+                self.gen_states.insert(oid, GenState::Completed);
+            }
+            res
+        } else {
+            self.prepare_call_frame(
+                pending.proto_id,
+                pending.this_val,
+                pending.args.as_slice(),
+                &pending.upvals,
+                dst_reg,
+                pending.new_call_inst,
+            )
+        };
+        match frame_res {
+            Ok(frame) => {
+                self.call_frames.push(frame);
+                *fuel = max_fuel.saturating_sub(self.fuel_used);
+                FrameStep::Continue
+            }
+            Err(trap) => {
+                if let Some((_, prev_nt)) = pending.new_call_inst {
+                    self.current_new_target = prev_nt;
+                }
+                self.unwind_call_frames(base_depth, op_u8, trap, fuel, max_fuel)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn step_top_call_frame(
+        &mut self,
+        base_depth: usize,
+        mut doc: Option<&mut Document>,
+        fuel: &mut u64,
+        max_fuel: u64,
+    ) -> FrameStep {
+        let top_idx = self.call_frames.len() - 1;
+        if let Some(err_w) = self.call_frames[top_idx].early_reject_val {
+            let rpid = self.call_frames[top_idx].ret_prom_id;
+            let res = self.finish_async_early_reject(rpid, err_w);
+            return self.finish_popped_return(base_depth, res);
+        }
+        let (
+            proto_id,
+            code,
+            reg_base,
+            reg_len,
+            upval_base,
+            upval_len,
+            args_base,
+            args_len,
+            open_base,
+            mut pc,
+            ret_prom_id,
+        ) = {
+            let st = &self.call_frames[top_idx];
+            (
+                st.proto_id,
+                st.code.clone(),
+                st.reg_base,
+                st.reg_len,
+                st.upval_base,
+                st.upval_len,
+                st.args_base,
+                st.args_len,
+                st.open_base,
+                st.pc,
+                st.ret_prom_id,
+            )
+        };
+        let mut op_tick: u32 = 0;
+        loop {
+            let Some(&inst) = code.ops.get(pc) else {
+                self.call_frames[top_idx].pc = pc;
+                let res = if code.is_async {
+                    self.finish_async_return(ret_prom_id, JsWord::UNDEFINED, fuel, max_fuel)
+                } else {
+                    Ok(JsWord::UNDEFINED)
+                };
+                return self.finish_popped_return(base_depth, res);
+            };
+            let prev_pc = pc;
+            pc = pc.saturating_add(1);
+            let op_u8 = inst.op_u8();
+            let a = inst.a();
+            if self.probe_enabled {
+                self.probe.ops_executed = self.probe.ops_executed.saturating_add(1);
+            }
+            if op_u8 == RegOp::ForLoopRange as u8 {
+                if *fuel == 0 {
+                    self.fuel_used = max_fuel;
+                    self.record_cold_fuel_trace(proto_id, &code, prev_pc, prev_pc, op_u8);
+                    self.drain_frames_to_base(base_depth);
+                    return FrameStep::Done(Err(JsTrap::FuelExhausted));
+                }
+                *fuel = fuel.saturating_sub(1);
+                let lim = self.get_r(reg_base, reg_len, inst.b());
+                let cur = self.get_r(reg_base, reg_len, a);
+                if let (Some(iv), Some(lv)) = (cur.as_int(), lim.as_int()) {
+                    let next = iv.wrapping_add(1);
+                    self.set_r(reg_base, reg_len, a, JsWord::from_int(next));
+                    if next < lv {
+                        pc = pc.saturating_sub(inst.c().saturating_add(1));
+                    }
+                    continue;
+                }
+                let next_f = cur.to_num_lossy() + 1.0;
+                self.set_r(reg_base, reg_len, a, JsWord::from_f64(next_f));
+                if next_f < lim.to_num_lossy() {
+                    pc = pc.saturating_sub(inst.c().saturating_add(1));
+                }
+                continue;
+            }
+            op_tick = op_tick.wrapping_add(1);
+            if (op_tick & 31) == 0 {
+                if *fuel == 0 {
+                    self.fuel_used = max_fuel;
+                    self.record_cold_fuel_trace(proto_id, &code, prev_pc, prev_pc, op_u8);
+                    self.drain_frames_to_base(base_depth);
+                    return FrameStep::Done(Err(JsTrap::FuelExhausted));
+                }
+                *fuel = fuel.saturating_sub(1);
+            }
+            if op_u8 == RegOp::AddInt as u8 || op_u8 == RegOp::AddNum as u8 {
+                let l = self.get_r(reg_base, reg_len, inst.b());
+                let r = self.get_r(reg_base, reg_len, inst.c());
+                if let (Some(li), Some(ri)) = (l.as_int(), r.as_int()) {
+                    let v = li.checked_add(ri).map_or_else(
+                        || JsWord::from_f64(f64::from(li) + f64::from(ri)),
+                        JsWord::from_int,
+                    );
+                    self.set_r(reg_base, reg_len, a, v);
+                    continue;
+                }
+                if l.is_number() && r.is_number() {
+                    let sum = l.to_num_lossy() + r.to_num_lossy();
+                    self.set_r(reg_base, reg_len, a, JsWord::from_f64(sum));
+                    continue;
+                }
+                if let (Some(ls), Some(rs)) = (l.as_str_id(), r.as_str_id()) {
+                    if !self.sym_descs.contains_key(&ls) && !self.sym_descs.contains_key(&rs) {
+                        let w = self.concat_two_strings(ls, rs);
+                        self.set_r(reg_base, reg_len, a, w);
+                        continue;
+                    }
+                }
+            }
+            if op_u8 == RegOp::Return as u8 {
+                if open_base < self.frame_open_upvals.len() {
+                    self.flush_open_upvals_stack(reg_base, open_base);
+                }
+                let val = self.get_r(reg_base, reg_len, a);
+                self.call_frames[top_idx].pc = pc;
+                let res = if code.is_async {
+                    self.finish_async_return(ret_prom_id, val, fuel, max_fuel)
+                } else {
+                    Ok(val)
+                };
+                return self.finish_popped_return(base_depth, res);
+            }
+            match op_u8 {
+                0 => {
+                    let v = code
+                        .consts
+                        .get(inst.bx())
+                        .copied()
+                        .unwrap_or(JsWord::UNDEFINED);
+                    self.set_r(reg_base, reg_len, a, v);
+                    continue;
+                }
+                1 => {
+                    self.set_r(reg_base, reg_len, a, JsWord::from_int(inst.sbx()));
+                    continue;
+                }
+                2 => {
+                    let v = match inst.b() {
+                        1 => JsWord::NULL,
+                        2 => JsWord::FALSE,
+                        3 => JsWord::TRUE,
+                        4 => self.current_new_target,
+                        5 => match self.current_import_meta_object() {
+                            Ok(obj) => obj,
+                            Err(t) => {
+                                self.call_frames[top_idx].pc = pc;
+                                return self.unwind_call_frames(
+                                    base_depth, op_u8, t, fuel, max_fuel,
+                                );
+                            }
+                        },
+                        _ => JsWord::UNDEFINED,
+                    };
+                    self.set_r(reg_base, reg_len, a, v);
+                    continue;
+                }
+                3 => {
+                    let rb = self.get_r(reg_base, reg_len, inst.b());
+                    self.set_r(reg_base, reg_len, a, rb);
+                    continue;
+                }
+                4 => {
+                    let sym = code.syms.get(inst.bx()).copied().unwrap_or(SymId(0));
+                    if let Some(&val) = self.globals.get(&sym) {
+                        self.set_r(reg_base, reg_len, a, val);
+                        continue;
+                    }
+                }
+                6 => {
+                    let bx = inst.bx();
+                    let v = if bx < upval_len {
+                        self.upval_root_stack
+                            .get(upval_base.saturating_add(bx))
+                            .and_then(|&uid| self.upvals.get(uid as usize).copied())
+                            .unwrap_or(JsWord::UNDEFINED)
+                    } else {
+                        JsWord::UNDEFINED
+                    };
+                    self.set_r(reg_base, reg_len, a, v);
+                    continue;
+                }
+                7 => {
+                    let bx = inst.bx();
+                    if bx < upval_len {
+                        if let Some(&uid) = self
+                            .upval_root_stack
+                            .get(upval_base.saturating_add(bx))
+                        {
+                            let va = self.get_r(reg_base, reg_len, a);
+                            if let Some(slot) = self.upvals.get_mut(uid as usize) {
+                                *slot = va;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                24 | 25 => {
+                    let l = self.get_r(reg_base, reg_len, inst.b());
+                    let r = self.get_r(reg_base, reg_len, inst.c());
+                    let eq = self.strict_eq(l, r);
+                    let res_b = if op_u8 == 24 { eq } else { !eq };
+                    self.set_r(reg_base, reg_len, a, JsWord::from_bool(res_b));
+                    continue;
+                }
+                31 => {
+                    let rb = self.get_r(reg_base, reg_len, inst.b());
+                    let not_b = JsWord::from_bool(!self.is_truthy(rb));
+                    self.set_r(reg_base, reg_len, a, not_b);
+                    continue;
+                }
+                34 | 35 | 36 | 37 => {
+                    let take = match op_u8 {
+                        34 => true,
+                        35 => !self.is_truthy(self.get_r(reg_base, reg_len, a)),
+                        36 => self.is_truthy(self.get_r(reg_base, reg_len, a)),
+                        _ => self.get_r(reg_base, reg_len, a).is_nullish(),
+                    };
+                    if take {
+                        pc = ((pc as i32) + inst.sbx()) as usize;
+                        if pc < prev_pc {
+                            if *fuel == 0 {
+                                self.fuel_used = max_fuel;
+                                self.record_cold_fuel_trace(
+                                    proto_id, &code, pc, prev_pc, op_u8,
+                                );
+                                self.drain_frames_to_base(base_depth);
+                                return FrameStep::Done(Err(JsTrap::FuelExhausted));
+                            }
+                            *fuel = fuel.saturating_sub(1);
+                        }
+                    }
+                    continue;
+                }
+                41 | 43 | 66 | 68 => {
+                    if self.try_exec_get_prop_ic(
+                        proto_id, &code, reg_base, reg_len, &mut pc, inst, op_u8,
+                    ) {
+                        continue;
+                    }
+                }
+                42 | 67 => {
+                    if self.try_exec_set_prop_ic(
+                        proto_id, &code, reg_base, reg_len, &mut pc, inst, op_u8,
+                    ) {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            self.fuel_used = max_fuel.saturating_sub(*fuel);
+            if self.probe_enabled {
+                self.probe.slow_ops_executed = self.probe.slow_ops_executed.saturating_add(1);
+            }
+            if Self::op_can_alloc(op_u8)
+                && self.heap_len() >= self.gc.effective_threshold(self.policy.max_heap_objects)
+            {
+                self.maybe_collect_garbage_in_frame();
+            }
+            self.call_frames[top_idx].pc = pc;
+            let mut try_stack = std::mem::take(&mut self.call_frames[top_idx].try_stack);
+            let mut suspend_prom: Option<(u32, u8)> = None;
+            let mut push_frame: Option<(PendingFramePush, u8)> = None;
+            let mut fx = FrameExec {
+                proto_id,
+                code: &code,
+                reg_base,
+                reg_len,
+                upval_base,
+                upval_len,
+                args_base,
+                args_len,
+                open_base,
+                pc: &mut pc,
+                try_stack: &mut try_stack,
+                suspend_prom: &mut suspend_prom,
+                push_frame: &mut push_frame,
+            };
+            let step = self.exec_slow_op(inst, &mut fx, doc.as_deref_mut());
+            self.call_frames[top_idx].pc = pc;
+            self.call_frames[top_idx].try_stack = try_stack;
+            *fuel = max_fuel.saturating_sub(self.fuel_used);
+            if let Some((awaited_pid, await_dst)) = suspend_prom {
+                self.fuel_used = max_fuel.saturating_sub(*fuel);
+                let res = self.suspend_async_frame_idx(top_idx, await_dst, awaited_pid);
+                return self.finish_popped_return(base_depth, res);
+            }
+            if self.pending_yield.is_some() {
+                self.fuel_used = max_fuel.saturating_sub(*fuel);
+                let res = self.suspend_generator_frame_idx(top_idx);
+                return self.finish_popped_return(base_depth, res);
+            }
+            if let Err(trap) = step {
+                return self.unwind_call_frames(base_depth, op_u8, trap, fuel, max_fuel);
+            }
+            if let Some((pending, dst_reg)) = push_frame {
+                return self.push_pending_call_frame(
+                    base_depth, op_u8, pending, dst_reg, fuel, max_fuel,
+                );
+            }
+            if Self::op_can_alloc(op_u8) {
+                self.maybe_collect_garbage_in_frame();
+            }
+            if !self.node_proto_consts_synced
+                && matches!(op_u8, 41 | 43 | 45 | 66 | 68)
+            {
+                self.maybe_sync_node_proto_consts();
+            }
+            if pc < prev_pc {
+                if *fuel == 0 {
+                    self.fuel_used = max_fuel;
+                    self.record_cold_fuel_trace(proto_id, &code, pc, prev_pc, op_u8);
+                    self.drain_frames_to_base(base_depth);
+                    return FrameStep::Done(Err(JsTrap::FuelExhausted));
+                }
+                *fuel = fuel.saturating_sub(1);
+            }
+        }
+    }
+
+    pub(crate) fn exec_frame(
+        &mut self,
+        proto_id: u32,
+        this_val: JsWord,
+        args: &[JsWord],
+        upvals: &[u32],
+        mut doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        let Some(base_depth) = self.enter_exec_frame(proto_id, this_val, args, upvals)? else {
+            return self.alloc_generator_obj(proto_id, this_val, args, upvals);
+        };
+        let max_fuel = self.fuel_limit;
+        let mut fuel = max_fuel.saturating_sub(self.fuel_used);
+        let res = loop {
+            match self.step_top_call_frame(base_depth, doc.as_deref_mut(), &mut fuel, max_fuel) {
+                FrameStep::Continue => {}
+                FrameStep::Done(r) => break r,
+            }
+        };
+        self.fuel_used = max_fuel.saturating_sub(fuel);
         res
     }
 

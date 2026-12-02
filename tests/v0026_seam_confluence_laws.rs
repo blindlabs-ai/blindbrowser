@@ -1,9 +1,12 @@
 //! Coupled-seam weak-commutativity, SHA-256 Lean lock, and SplitMix64 counterfactual
-//! schedule-permutation laws for BlindBrowser v0.0.2.6:
+//! schedule-permutation laws for BlindBrowser v0.0.2.6 / v0.0.2.7:
 //!   1. CanonicalUrl x ModuleGraph seam (`../` canonical quotient vs raw lookup deadlock)
 //!   2. EventLoop x AsyncAwait x MicrotaskDrain seam (arrival-swap confluence & fixed-point drain)
 //!   3. TreeScope x WebIdlMixin seam (`ParentNode` across Document / DocumentFragment / ShadowRoot)
 //!   4. SilentSwallowHazard classification (`load_faults==0 && paint_cmds<=4 && text_runs==0`)
+//!   5. Post-Canonical CanonicalHttpUrl specificity (`../_static/` vs SSRF/`%2e%2e` & knockout)
+//!   6. Hydration Entropy Collapse (`text_0>=50 && 4*text_f<text_0` vs fault-only gate knockout)
+//!   7. Bounded Detached CallFrame stack (`O(1)` native stack & bounded trap vs native overflow)
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +19,7 @@ use blindbrowser::{
 };
 
 pub const BLINDBROWSER_SEAM_CONFLUENCE_SHA256: &str =
-    "bac21606110aa778e556b38028826fe8c15bd8b8762131866e8e375facc2b580";
+    "db98e2f01d899d87ff7776484d3e00a2c94fe6123219355612b424bd9aee3265";
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -158,6 +161,15 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         assert_ne!(tok, "import", "external import forbidden in Init-only Lean proof");
     }
 
+    let theorem_count = code_only
+        .lines()
+        .filter(|line| line.trim_start().starts_with("theorem "))
+        .count();
+    assert!(
+        theorem_count >= 40,
+        "expected >= 40 Lean theorems in BlindBrowserSeamConfluence.lean, got {theorem_count}"
+    );
+
     for theorem in [
         "resolve_canonicalize_commutes_quotient",
         "non_smuggling_parent_step_matches_canonical",
@@ -174,6 +186,23 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         "hydrated_page_clears_hazard",
         "paint_swap_preserves_health",
         "fault_only_gate_misses_blank_crash",
+        "canonical_relative_parent_egress_succeeds",
+        "canonical_egress_blocks_raw_smuggling",
+        "canonical_egress_blocks_post_canonical_ssrf",
+        "canonical_egress_enforces_depth_bound",
+        "canonical_egress_preserves_valid_stack",
+        "pre_canonical_dotdot_blocks_valid_doc_subpage",
+        "hydration_collapse_classified",
+        "hydration_preservation_clears_collapse",
+        "hydration_collapse_monotone_in_erasure",
+        "hydration_collapse_fault_priority",
+        "fault_only_gate_misses_error_boundary_erasure",
+        "detached_step_preserves_native_stack",
+        "detached_run_preserves_o1_native_stack",
+        "detached_bounded_depth_never_traps",
+        "detached_overflow_traps_cleanly",
+        "detached_call_return_roundtrip",
+        "native_recursion_exceeds_max_native_frames",
     ] {
         assert!(code_only.contains(theorem), "missing Lean theorem {theorem}");
     }
@@ -715,4 +744,371 @@ fn seam4_silent_swallow_blank_page_hazard_counterfactual() {
         }
         assert_eq!(classify_page_health(0, &cmds, 1), base_health);
     }
+}
+
+fn is_blocked_ssrf_host(host: &str) -> bool {
+    let lc = host.to_ascii_lowercase();
+    lc.is_empty()
+        || lc == "127.0.0.1"
+        || lc == "localhost"
+        || lc == "169.254.169.254"
+        || lc == "[::1]"
+        || lc == "::1"
+}
+
+fn resolve_post_canonical_egress(
+    base: &str,
+    raw_rel: &str,
+    allowed_host: &str,
+) -> Result<String, &'static str> {
+    let raw_lc = raw_rel.to_ascii_lowercase();
+    if raw_rel.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || raw_rel.contains('\\')
+        || raw_lc.contains("%2e")
+        || raw_lc.contains("%5c")
+        || raw_lc.contains("%00")
+    {
+        return Err("raw_smuggling");
+    }
+    let joined = if raw_rel.starts_with("http://") || raw_rel.starts_with("https://") {
+        raw_rel.to_string()
+    } else if let Some(slash) = base.rfind('/') {
+        let dir = &base[..=slash];
+        format!("{dir}{raw_rel}")
+    } else {
+        return Err("invalid_base");
+    };
+    let canon = canonicalize_http_url(&joined).ok_or("invalid_scheme_or_url")?;
+    let rest = canon
+        .strip_prefix("https://")
+        .or_else(|| canon.strip_prefix("http://"))
+        .ok_or("scheme_denied")?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| &host_port[..=end])
+            .unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if is_blocked_ssrf_host(host) || !host.eq_ignore_ascii_case(allowed_host) {
+        return Err("ssrf_or_host_denied");
+    }
+    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
+    let depth = path.split('/').filter(|s| !s.is_empty()).count();
+    if depth > 64 {
+        return Err("depth_exceeded");
+    }
+    Ok(canon)
+}
+
+fn pre_canonical_dotdot_knockout(
+    base: &str,
+    raw_rel: &str,
+    allowed_host: &str,
+) -> Result<String, &'static str> {
+    if raw_rel.split(['/', '\\']).any(|s| s == "..") {
+        return Err("pre_canonical_dotdot_blocked");
+    }
+    resolve_post_canonical_egress(base, raw_rel, allowed_host)
+}
+
+#[test]
+fn seam5_post_canonical_http_url_specificity_and_precanonical_knockout() {
+    let mut rng = 0x5EA5_2027_0001_0001u64;
+    let base = "https://docs.python.org/3/library/json.html";
+    let mut net = NetCapability::default();
+    net.allowed_hosts.push("docs.python.org".to_string());
+
+    for _ in 0..32 {
+        let x1 = splitmix64(&mut rng) & 0xFFFF_FFFF;
+        let x2 = x1 ^ 0x1A2B_3C4D;
+        assert_ne!(x1, x2);
+
+        let rel1 = format!("../_static/app-{x1:08x}.js");
+        let rel2 = format!("../_static/app-{x2:08x}.js");
+
+        // Pre-canonical knockout falsely blocks valid relative doc assets, matching
+        // `url_has_path_smuggling(raw_rel)` before base resolution.
+        assert!(url_has_path_smuggling(&rel1));
+        let pre_res = pre_canonical_dotdot_knockout(base, &rel1, "docs.python.org");
+        let post_res_1 = resolve_post_canonical_egress(base, &rel1, "docs.python.org");
+        let post_res_2 = resolve_post_canonical_egress(base, &rel2, "docs.python.org");
+        assert_eq!(pre_res, Err("pre_canonical_dotdot_blocked"));
+        assert_eq!(
+            post_res_1,
+            Ok(format!("https://docs.python.org/3/_static/app-{x1:08x}.js"))
+        );
+        assert_eq!(
+            post_res_2,
+            Ok(format!("https://docs.python.org/3/_static/app-{x2:08x}.js"))
+        );
+        assert_ne!(pre_res, post_res_1);
+        assert_ne!(post_res_1, post_res_2);
+
+        // Live blindbrowser canonicalizer + egress gate agrees on resolved relative doc path.
+        let resolved_live_1 =
+            format!("https://docs.python.org/3/library/../_static/app-{x1:08x}.js");
+        let resolved_live_2 =
+            format!("https://docs.python.org/3/library/../_static/app-{x2:08x}.js");
+        let live_1 = check_egress_url(&resolved_live_1, &net).expect("live post-canonical ok");
+        let live_2 = check_egress_url(&resolved_live_2, &net).expect("live post-canonical ok 2");
+        assert_eq!(live_1, format!("https://docs.python.org/3/_static/app-{x1:08x}.js"));
+        assert_ne!(live_1, live_2);
+    }
+
+    // Genuine smuggling & post-canonical SSRF targets remain strictly blocked.
+    for (host, bad_rel) in [
+        ("docs.python.org", "../%2e%2e/etc/passwd"),
+        ("docs.python.org", "..\\_static\\x.js"),
+        ("docs.python.org", "../_static/x.js\0"),
+        ("127.0.0.1", "http://127.0.0.1/a/../secret"),
+        ("169.254.169.254", "http://169.254.169.254/latest/meta-data"),
+        ("[::1]", "http://[::1]/a/../admin"),
+    ] {
+        let blocked = resolve_post_canonical_egress(base, bad_rel, host);
+        assert!(blocked.is_err(), "expected {bad_rel} to fail closed");
+        assert_ne!(
+            blocked,
+            resolve_post_canonical_egress(base, "../_static/x.js", "docs.python.org")
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HydrationHealth {
+    Healthy,
+    Faulted,
+    HydrationCollapse,
+}
+
+fn classify_hydration(load_faults: usize, text_0: usize, text_f: usize) -> HydrationHealth {
+    if load_faults > 0 {
+        HydrationHealth::Faulted
+    } else if text_0 >= 50 && 4 * text_f < text_0 {
+        HydrationHealth::HydrationCollapse
+    } else {
+        HydrationHealth::Healthy
+    }
+}
+
+fn fault_only_hydration(load_faults: usize) -> HydrationHealth {
+    if load_faults > 0 {
+        HydrationHealth::Faulted
+    } else {
+        HydrationHealth::Healthy
+    }
+}
+
+#[test]
+fn seam6_hydration_entropy_collapse_and_fault_only_knockout() {
+    let mut rng = 0x5EA6_2027_0002_0002u64;
+
+    // Witness from Lean negative knockout: ErrorBoundary erasure (888 -> 30, load_faults = 0).
+    assert_eq!(fault_only_hydration(0), HydrationHealth::Healthy);
+    assert_eq!(classify_hydration(0, 888, 30), HydrationHealth::HydrationCollapse);
+    assert_ne!(fault_only_hydration(0), classify_hydration(0, 888, 30));
+
+    for round in 0..6 {
+        let x1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let x2 = x1 ^ 0x4E4E_2727;
+        assert_ne!(x1, x2);
+
+        let build_ssr_rows = |tag: u64| -> String {
+            let mut rows = String::new();
+            for idx in 0..56 {
+                rows.push_str(&format!("<p>Item-{idx}-{tag:08x}</p>"));
+            }
+            rows
+        };
+
+        let run_hydration =
+            |erase_in_boundary: bool, tag: u64| -> (usize, usize, usize, Vec<PaintCmd>) {
+            let mut tab = BrowserTab::new(1280, 720);
+            tab.set_async_fetch_enabled(true);
+            tab.set_cooperative_event_loop(true);
+            let ssr_rows = build_ssr_rows(tag);
+            let script_body = if erase_in_boundary {
+                "setTimeout(function() { try { throw new Error('hydration_boom'); } \
+                 catch (_e) { document.getElementById('root').innerHTML = \
+                 '<p>Unable to load page.</p>'; } }, 0);"
+            } else {
+                "setTimeout(function() { const p = document.createElement('p'); \
+                 p.textContent = 'Hydrated-ok'; \
+                 document.getElementById('root').appendChild(p); }, 0);"
+            };
+            let html = format!(
+                "<!doctype html><html><body><div id=\"root\">{ssr_rows}</div>\
+                 <script>{script_body}</script></body></html>"
+            );
+            tab.load_page("https://hydrate.test/repo", &html, "", JsPolicy::browser_default())
+                .expect("load ssr");
+            let text_0 = count_text_runs(&tab.layout().paint_cmds);
+            for tick in 1..=4u64 {
+                let _ = tab.tick_event_loop(tick * 16, 1280.0, 720.0, 200_000);
+                let _ = tab.settle_universal_frame(4);
+            }
+            let text_f = count_text_runs(&tab.layout().paint_cmds);
+            let faults = tab.load_page_faults().len();
+            (faults, text_0, text_f, tab.layout().paint_cmds.clone())
+        };
+
+        let (faults_col, t0_col, tf_col, cmds_col) = run_hydration(true, x1);
+        assert_eq!(faults_col, 0, "round {round}: ErrorBoundary keeps load_faults=0");
+        assert!(t0_col >= 50, "round {round}: expected SSR text_0>=50, got {t0_col}");
+        assert!(4 * tf_col < t0_col, "round {round}: expected collapse tf={tf_col}, t0={t0_col}");
+
+        let collapse_health = classify_hydration(faults_col, t0_col, tf_col);
+        let fault_only = fault_only_hydration(faults_col);
+        assert_eq!(collapse_health, HydrationHealth::HydrationCollapse);
+        assert_eq!(fault_only, HydrationHealth::Healthy);
+        assert_ne!(collapse_health, fault_only);
+
+        let (faults_ok1, t0_ok1, tf_ok1, cmds_ok1) = run_hydration(false, x1);
+        let (faults_ok2, t0_ok2, tf_ok2, cmds_ok2) = run_hydration(false, x2);
+        let ok_health_1 = classify_hydration(faults_ok1, t0_ok1, tf_ok1);
+        let ok_health_2 = classify_hydration(faults_ok2, t0_ok2, tf_ok2);
+        assert_eq!(ok_health_1, HydrationHealth::Healthy);
+        assert_eq!(ok_health_2, HydrationHealth::Healthy);
+        assert!(tf_ok1 > t0_ok1);
+        assert_ne!(ok_health_1, collapse_health);
+        assert_ne!(cmds_ok1, cmds_col);
+        assert_ne!(cmds_ok1, cmds_ok2);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetachedVmModel {
+    heap_frames: Vec<usize>,
+    native_stack_height: usize,
+    max_depth: usize,
+    trapped: bool,
+}
+
+impl DetachedVmModel {
+    fn new(max_depth: usize) -> Self {
+        Self { heap_frames: Vec::new(), native_stack_height: 1, max_depth, trapped: false }
+    }
+
+    fn push_call(&mut self, frame_id: usize) {
+        if self.trapped {
+            return;
+        }
+        if self.heap_frames.len() + 1 > self.max_depth {
+            self.trapped = true;
+        } else {
+            self.heap_frames.push(frame_id);
+        }
+    }
+
+    fn pop_return(&mut self) {
+        if !self.trapped {
+            let _ = self.heap_frames.pop();
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeRecModel {
+    native_stack_height: usize,
+    max_native_frames: usize,
+    overflowed: bool,
+}
+
+impl NativeRecModel {
+    fn new(max_native_frames: usize) -> Self {
+        Self { native_stack_height: 1, max_native_frames, overflowed: false }
+    }
+
+    fn push_call(&mut self) {
+        self.native_stack_height += 1;
+        if self.native_stack_height > self.max_native_frames {
+            self.overflowed = true;
+        }
+    }
+}
+
+#[test]
+fn seam7_bounded_detached_callframe_stack_and_native_knockout() {
+    let mut rng = 0x5EA7_2027_0003_0003u64;
+
+    // 1. Detached CallFrame stack model vs native recursion knockout across SplitMix64 depths.
+    for _ in 0..16 {
+        let d1 = 1025 + ((splitmix64(&mut rng) as usize) % 2048);
+        let mut d2 = 1025 + ((splitmix64(&mut rng) as usize) % 2048);
+        if d2 == d1 {
+            d2 += 1;
+        }
+        assert_ne!(d1, d2);
+
+        let mut vm1 = DetachedVmModel::new(4096);
+        let mut vm2 = DetachedVmModel::new(4096);
+        let mut native = NativeRecModel::new(512);
+        for fid in 0..d1 {
+            vm1.push_call(fid);
+            native.push_call();
+        }
+        for fid in 0..d2 {
+            vm2.push_call(fid);
+        }
+        assert!(!vm1.trapped);
+        assert!(!vm2.trapped);
+        assert_eq!(vm1.heap_frames.len(), d1);
+        assert_eq!(vm2.heap_frames.len(), d2);
+        assert_ne!(vm1.heap_frames.len(), vm2.heap_frames.len());
+        assert_eq!(vm1.native_stack_height, 1);
+        assert!(native.overflowed);
+        assert_ne!(vm1.trapped, native.overflowed);
+
+        for _ in 0..d1 {
+            vm1.pop_return();
+        }
+        assert!(!vm1.trapped);
+        assert!(vm1.heap_frames.is_empty());
+        assert_eq!(vm1.native_stack_height, 1);
+
+        let mut vm_over = DetachedVmModel::new(4096);
+        for fid in 0..5000 {
+            vm_over.push_call(fid);
+        }
+        assert!(vm_over.trapped);
+        assert_eq!(vm_over.heap_frames.len(), 4096);
+        assert_eq!(vm_over.native_stack_height, 1);
+        assert_ne!(vm_over.trapped, vm1.trapped);
+    }
+
+    // 2. Live BrowserTab recursion counterfactual: bounded depth succeeds with distinct outputs,
+    // while depth=5000 traps deterministically with CallDepthExceeded.
+    let run_live_depth = |depth: usize, seed: u64, policy: JsPolicy| -> Result<String, JsTrap> {
+        let mut tab = BrowserTab::new(640, 480);
+        let html = format!(
+            "<!doctype html><html><body><script>\
+             function rec(n, acc) {{ return n <= 0 ? acc : rec(n - 1, acc + 1); }}\
+             window.__out = String(rec({depth}, {seed}));\
+             </script></body></html>"
+        );
+        tab.load_page("https://vm-depth.test/", &html, "", policy)
+            .expect("load depth page");
+        let faults = tab.load_page_faults();
+        if let Some(first_fault) = faults.first() {
+            if first_fault.error.contains("CallDepthExceeded") {
+                return Err(JsTrap::CallDepthExceeded);
+            }
+        }
+        Ok(eval_string(&mut tab, "window.__out"))
+    };
+
+    let s1 = splitmix64(&mut rng) & 0xFFFF;
+    let s2 = s1 ^ 0x05A5;
+    assert_ne!(s1, s2);
+    let ok1 = run_live_depth(48, s1, JsPolicy::default()).expect("bounded depth 48 ok");
+    let ok2 = run_live_depth(48, s2, JsPolicy::default()).expect("bounded depth 48 ok 2");
+    assert_eq!(ok1, (48 + s1).to_string());
+    assert_eq!(ok2, (48 + s2).to_string());
+    assert_ne!(ok1, ok2);
+
+    let overflow = run_live_depth(5000, s1, JsPolicy::browser_default());
+    assert_eq!(overflow, Err(JsTrap::CallDepthExceeded));
+    assert_ne!(overflow, Ok(ok1));
 }

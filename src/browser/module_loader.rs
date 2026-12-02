@@ -2,9 +2,9 @@
 //! static import/export extractor, and `<script nomodule>` dispatch planner.
 
 use crate::browser::agent_dom::resolve_script_url;
+use crate::browser::canonical_url::CanonicalHttpUrl;
 use crate::html_dom::{Document, NodeId, NodeKind, ScriptExecMode, ScriptTag};
 use crate::html_sanitize::{is_zerojs_script_language, is_zerojs_script_type};
-use crate::zero_js_dom::url_has_path_smuggling;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug)]
@@ -176,6 +176,12 @@ pub(crate) struct ImportMap {
     scopes: Vec<(String, Vec<(String, Option<String>)>)>,
 }
 
+fn resolve_import_map_url(base_url: &str, raw: &str) -> String {
+    CanonicalHttpUrl::resolve(base_url, raw)
+        .map(CanonicalHttpUrl::into_string)
+        .unwrap_or_else(|_| resolve_script_url(base_url, raw))
+}
+
 fn normalize_specifier_map(
     pairs: Vec<(String, JsonMini)>,
     base_url: &str,
@@ -186,12 +192,12 @@ fn normalize_specifier_map(
             continue;
         }
         let norm_key = if is_url_like_specifier(&raw_key) {
-            resolve_script_url(base_url, &raw_key)
+            resolve_import_map_url(base_url, &raw_key)
         } else {
             raw_key
         };
         let mapped = match val {
-            JsonMini::Str(s) if !s.is_empty() => Some(resolve_script_url(base_url, &s)),
+            JsonMini::Str(s) if !s.is_empty() => Some(resolve_import_map_url(base_url, &s)),
             _ => None,
         };
         if let Some(pos) = out.iter().position(|(k, _)| k == &norm_key) {
@@ -217,8 +223,11 @@ fn match_specifier_map(
             let Some(addr) = target.as_deref() else {
                 return Some(None);
             };
-            if addr.ends_with('/') && !url_has_path_smuggling(suffix) {
-                return Some(Some(resolve_script_url(addr, suffix)));
+            if addr.ends_with('/') {
+                let resolved = CanonicalHttpUrl::resolve(addr, suffix)
+                    .ok()
+                    .map(CanonicalHttpUrl::into_string);
+                return Some(resolved);
             }
             return Some(None);
         }
@@ -244,7 +253,7 @@ impl ImportMap {
                     if let JsonMini::Object(scopes) = v {
                         for (raw_scope, scope_val) in scopes {
                             if let JsonMini::Object(entries) = scope_val {
-                                let scope_url = resolve_script_url(base_url, &raw_scope);
+                                let scope_url = resolve_import_map_url(base_url, &raw_scope);
                                 let norm = normalize_specifier_map(entries, base_url);
                                 map.scopes.push((scope_url, norm));
                             }
@@ -287,7 +296,7 @@ impl ImportMap {
     pub(crate) fn resolve(&self, specifier: &str, parent_url: &str) -> String {
         let trimmed = specifier.trim();
         let as_url = if is_url_like_specifier(trimmed) {
-            Some(resolve_script_url(parent_url, trimmed))
+            Some(resolve_import_map_url(parent_url, trimmed))
         } else {
             None
         };
@@ -568,7 +577,9 @@ pub(crate) fn build_html_script_plan(doc: &Document, base_url: &str) -> HtmlScri
                 .is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("modulepreload")));
             if is_preload {
                 if let Some(href) = doc.get_attr(node.id, "href").map(str::trim).filter(|s| !s.is_empty()) {
-                    plan.modulepreload_urls.push(resolve_script_url(base_url, href));
+                    if let Ok(canon) = CanonicalHttpUrl::resolve(base_url, href) {
+                        plan.modulepreload_urls.push(canon.into_string());
+                    }
                 }
             }
             continue;
@@ -687,9 +698,9 @@ impl ModuleGraphState {
 
     pub(crate) fn resolve_specifier(&self, raw_spec: &str, parent_url: &str) -> String {
         let out = self.import_map.resolve(raw_spec, parent_url);
-        if !url_has_path_smuggling(&out) {
-            if let Some(canon) = crate::webapi::webapi_url::canonicalize_http_url(&out) {
-                return canon;
+        if is_url_like_specifier(&out) || out.starts_with("//") {
+            if let Ok(canon) = CanonicalHttpUrl::resolve(parent_url, &out) {
+                return canon.into_string();
             }
         }
         out

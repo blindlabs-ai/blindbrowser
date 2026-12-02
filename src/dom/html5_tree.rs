@@ -108,6 +108,30 @@ pub fn parse_html5_fragment(html: &str) -> Document {
 }
 
 pub(crate) fn apply_implicit_close(doc: &Document, stack: &mut Vec<NodeId>, next_tag: &str) {
+    if matches!(next_tag, "body" | "frameset") {
+        pop_in_scope(doc, stack, &["head"], &["html"]);
+    } else if !matches!(
+        next_tag,
+        "html"
+            | "head"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "link"
+            | "meta"
+            | "noframes"
+            | "noscript"
+            | "script"
+            | "style"
+            | "template"
+            | "title"
+    ) && stack
+        .last()
+        .and_then(|&nid| doc.element(nid))
+        .is_some_and(|el| el.tag == "head")
+    {
+        stack.pop();
+    }
     if BLOCK_SCOPE_CLOSE_TAGS.contains(&next_tag) {
         pop_in_scope(doc, stack, &["p"], P_SCOPE_BARRIER_TAGS);
     }

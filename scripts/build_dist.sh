@@ -10,7 +10,7 @@ case "$ARCH" in
 esac
 UPPER_TARGET="$(printf '%s' "$TARGET" | tr 'a-z-' 'A-Z_')"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
-VERSION="${BLINDBROWSER_VERSION:-v0.0.2.6}"
+VERSION="${BLINDBROWSER_VERSION:-v0.0.2.7}"
 DIST_DIR="$ROOT/dist"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT

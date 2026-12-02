@@ -2,7 +2,9 @@
 
 use crate::constants::webapi::{KEY_HDR_ENTRIES, KEY_KIND, KEY_USP_ENTRIES, KEY_USP_OWNER};
 use super::webapi_events::{alloc_web_obj, get_obj_str_prop};
-use super::webapi_url::{build_href, parse_search_params, serialize_search_params};
+use super::webapi_url::{
+    parse_search_params, serialize_search_params, sync_url_search_from_usp,
+};
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
@@ -111,9 +113,17 @@ pub(super) fn write_kv_entries(
     Ok(())
 }
 
-fn write_usp_entries(vm: &mut RegVm, oid: u32, entries: &[(String, String)]) -> Result<(), JsTrap> {
+pub(super) fn sync_usp_entries_only(
+    vm: &mut RegVm,
+    oid: u32,
+    entries: &[(String, String)],
+) -> Result<(), JsTrap> {
     write_kv_entries(vm, JsWord::from_obj_id(oid), oid, KEY_USP_ENTRIES, entries, false)?;
-    vm.set_obj_prop_name(JsWord::from_obj_id(oid), "size", JsWord::from_int(entries.len() as i32))?;
+    vm.set_obj_prop_name(JsWord::from_obj_id(oid), "size", JsWord::from_int(entries.len() as i32))
+}
+
+fn write_usp_entries(vm: &mut RegVm, oid: u32, entries: &[(String, String)]) -> Result<(), JsTrap> {
+    sync_usp_entries_only(vm, oid, entries)?;
     if let Some(owner) = vm.get_obj_prop_by_name(oid, KEY_USP_OWNER).filter(|w| w.as_obj_id().is_some()) {
         let owner_oid = owner.as_obj_id().unwrap_or(0);
         let serialized = serialize_search_params(entries);
@@ -122,17 +132,7 @@ fn write_usp_entries(vm: &mut RegVm, oid: u32, entries: &[(String, String)]) -> 
         } else {
             format!("?{serialized}")
         };
-        let protocol = get_obj_str_prop(vm, owner_oid, "protocol").unwrap_or_default();
-        let username = get_obj_str_prop(vm, owner_oid, "username").unwrap_or_default();
-        let password = get_obj_str_prop(vm, owner_oid, "password").unwrap_or_default();
-        let host = get_obj_str_prop(vm, owner_oid, "host").unwrap_or_default();
-        let pathname = get_obj_str_prop(vm, owner_oid, "pathname").unwrap_or_default();
-        let hash = get_obj_str_prop(vm, owner_oid, "hash").unwrap_or_default();
-        let href = build_href(&protocol, &username, &password, &host, &pathname, &search_str, &hash);
-        let sw = vm.alloc_str(search_str);
-        let hw = vm.alloc_str(href);
-        vm.set_obj_prop_name(owner, "search", sw)?;
-        vm.set_obj_prop_name(owner, "href", hw)?;
+        sync_url_search_from_usp(vm, owner, owner_oid, &search_str)?;
     }
     Ok(())
 }

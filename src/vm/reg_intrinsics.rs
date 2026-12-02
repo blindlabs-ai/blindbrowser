@@ -783,6 +783,46 @@ fn str_pos_arg(
     }
 }
 
+fn locale_case_convert(vm: &RegVm, s: &str, args: &[JsWord], upper: bool) -> String {
+    let raw_loc = match args.first().copied().filter(|&w| w != JsWord::UNDEFINED) {
+        Some(w) if w.as_arr_id().is_some() => w
+            .as_arr_id()
+            .and_then(|aid| vm.arrays.get(aid as usize))
+            .and_then(|arr| arr.first().copied())
+            .map(|item| vm.format_word(item)),
+        Some(w) => Some(vm.format_word(w)),
+        None => None,
+    };
+    let is_turkic = raw_loc.as_deref().is_some_and(|loc| {
+        let low = loc.to_ascii_lowercase();
+        low == "tr" || low.starts_with("tr-") || low == "az" || low.starts_with("az-")
+    });
+    if is_turkic {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            if upper {
+                match ch {
+                    'i' => out.push('\u{0130}'),
+                    '\u{0131}' => out.push('I'),
+                    _ => out.extend(ch.to_uppercase()),
+                }
+            } else {
+                match ch {
+                    'I' => out.push('\u{0131}'),
+                    '\u{0130}' => out.push('i'),
+                    _ => out.extend(ch.to_lowercase()),
+                }
+            }
+        }
+        return out;
+    }
+    if upper {
+        s.to_uppercase()
+    } else {
+        s.to_lowercase()
+    }
+}
+
 fn call_string_method(
     vm: &mut RegVm, sid: u32, name: &str, args: &[JsWord], doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
@@ -791,8 +831,16 @@ fn call_string_method(
     let char_len = s.chars().count();
     match name {
         "trim" => Ok(vm.alloc_str(s.trim().to_string())),
-        "toLowerCase" => Ok(vm.alloc_str(s.to_ascii_lowercase())),
-        "toUpperCase" => Ok(vm.alloc_str(s.to_ascii_uppercase())),
+        "toLowerCase" => Ok(vm.alloc_str(s.to_lowercase())),
+        "toUpperCase" => Ok(vm.alloc_str(s.to_uppercase())),
+        "toLocaleLowerCase" => {
+            let out = locale_case_convert(vm, &s, args, false);
+            Ok(vm.alloc_str(out))
+        }
+        "toLocaleUpperCase" => {
+            let out = locale_case_convert(vm, &s, args, true);
+            Ok(vm.alloc_str(out))
+        }
         "includes" => {
             let pos = str_pos_arg(vm, args.get(1), 0, 0, char_len);
             let start_b = str_char_byte_idx(&s, pos);

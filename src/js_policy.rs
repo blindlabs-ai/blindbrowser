@@ -7,7 +7,7 @@ const DEFAULT_MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 
 const BROWSER_MAX_FUEL: u64 = 20_000_000;
 const BROWSER_MAX_HEAP_OBJECTS: usize = 524_288;
-const BROWSER_MAX_CALL_DEPTH: usize = 1024;
+const BROWSER_MAX_CALL_DEPTH: usize = 4096;
 const BROWSER_MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

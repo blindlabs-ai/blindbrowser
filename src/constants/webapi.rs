@@ -217,7 +217,13 @@ pub const METHODS_ELEMENT: &[&str] = &["getAttribute", "setAttribute", "hasAttri
 pub const METHODS_HTML_ELEMENT: &[&str] = &["focus", "blur", "click"];
 pub const METHODS_HTML_MEDIA: &[&str] = &["load", "pause", "play", "canPlayType"];
 pub const METHODS_CHARACTER_DATA: &[&str] = &["appendData", "deleteData", "insertData", "replaceData", "substringData", "remove", "before", "after", "replaceWith"];
-pub const METHODS_DOCUMENT: &[&str] = &["getElementById", "querySelector", "querySelectorAll", "getElementsByTagName", "getElementsByClassName", "getElementsByName", "createElement", "createElementNS", "createTextNode", "createDocumentFragment", "createComment", "createTreeWalker", "createRange", "createEvent", "hasFocus", "getSelection", "elementFromPoint", "getAnimations", "write", "writeln", "importNode", "adoptNode"];
+pub const METHODS_DOCUMENT: &[&str] = &[
+    "getElementById", "querySelector", "querySelectorAll", "getElementsByTagName",
+    "getElementsByClassName", "getElementsByName", "createElement", "createElementNS",
+    "createTextNode", "createDocumentFragment", "createComment", "createTreeWalker",
+    "createRange", "createEvent", "hasFocus", "getSelection", "elementFromPoint",
+    "elementsFromPoint", "getAnimations", "write", "writeln", "importNode", "adoptNode",
+];
 pub const METHODS_WINDOW: &[&str] = &["matchMedia", "getComputedStyle", "scrollTo", "scroll", "scrollBy", "focus", "blur"];
 pub const METHODS_HEADERS: &[&str] = &["get", "set", "has", "delete", "append", "forEach", "entries", "keys", "values", "getSetCookie"];
 pub const METHODS_URL: &[&str] = &["toString", "toJSON"];

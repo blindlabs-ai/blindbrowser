@@ -9,9 +9,13 @@ use super::webapi_dom_nodes::{
 use super::webapi_events::{alloc_web_obj, class_id_by_name, get_obj_str_prop};
 use super::webapi_headers_usp::{read_kv_entries, write_kv_entries};
 use super::webapi_platform::set_own_prop_slot;
+use super::webapi_url::{
+    compute_anchor_updated_href, get_detached_anchor_url_prop, get_url_prop,
+    set_detached_anchor_url_prop, set_url_prop,
+};
 use crate::constants::vm_sentinels::{SLOT_HIGH_BIT, SLOT_LEN_MASK};
 use crate::constants::webapi::{KEY_KIND, KEY_WEB_ATTRS};
-use crate::html_dom::Document;
+use crate::html_dom::{dom_shadow, Document, DomNodeRole};
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_bytecode::{CallSite, Inst, RegOp, RegProto, RegProtoCode};
 use crate::reg_vm::{RegClosure, RegVm};
@@ -76,6 +80,8 @@ const HTML_ELEMENT_ACCESSORS: &[(&str, bool)] = &[
 const CHARACTER_DATA_ACCESSORS: &[(&str, bool)] = &[
     ("length", false),
     ("data", true),
+    ("previousElementSibling", false),
+    ("nextElementSibling", false),
 ];
 
 const HTML_TEMPLATE_ACCESSORS: &[(&str, bool)] = &[
@@ -93,6 +99,11 @@ const DOCUMENT_ACCESSORS: &[(&str, bool)] = &[
     ("firstElementChild", false),
     ("lastElementChild", false),
     ("childElementCount", false),
+    ("activeElement", false),
+    ("styleSheets", false),
+    ("adoptedStyleSheets", true),
+    ("fullscreenElement", false),
+    ("pointerLockElement", false),
     ("title", true),
     ("cookie", true),
 ];
@@ -104,14 +115,59 @@ const DOCUMENT_FRAGMENT_ACCESSORS: &[(&str, bool)] = &[
     ("childElementCount", false),
 ];
 
+const SHADOW_ROOT_ACCESSORS: &[(&str, bool)] = &[
+    ("host", false),
+    ("mode", false),
+    ("delegatesFocus", false),
+    ("slotAssignment", false),
+    ("activeElement", false),
+    ("styleSheets", false),
+    ("adoptedStyleSheets", true),
+    ("fullscreenElement", false),
+    ("pointerLockElement", false),
+];
+
+const URL_UTILS_ACCESSORS: &[(&str, bool)] = &[
+    ("href", true),
+    ("origin", false),
+    ("protocol", true),
+    ("username", true),
+    ("password", true),
+    ("host", true),
+    ("hostname", true),
+    ("port", true),
+    ("pathname", true),
+    ("search", true),
+    ("hash", true),
+];
+
+const URL_OBJ_ACCESSORS: &[(&str, bool)] = &[
+    ("href", true),
+    ("origin", false),
+    ("protocol", true),
+    ("username", true),
+    ("password", true),
+    ("host", true),
+    ("hostname", true),
+    ("port", true),
+    ("pathname", true),
+    ("search", true),
+    ("hash", true),
+    ("searchParams", false),
+];
+
 const DOM_IFACE_ACCESSORS: &[(&str, &[(&str, bool)])] = &[
     ("Node", NODE_ACCESSORS),
     ("Element", ELEMENT_ACCESSORS),
     ("HTMLElement", HTML_ELEMENT_ACCESSORS),
+    ("HTMLAnchorElement", URL_UTILS_ACCESSORS),
+    ("HTMLAreaElement", URL_UTILS_ACCESSORS),
     ("CharacterData", CHARACTER_DATA_ACCESSORS),
     ("HTMLTemplateElement", HTML_TEMPLATE_ACCESSORS),
     ("Document", DOCUMENT_ACCESSORS),
     ("DocumentFragment", DOCUMENT_FRAGMENT_ACCESSORS),
+    ("ShadowRoot", SHADOW_ROOT_ACCESSORS),
+    ("URL", URL_OBJ_ACCESSORS),
 ];
 
 fn alloc_dom_accessor_fn(
@@ -260,6 +316,7 @@ fn get_host_doc_prop(
             let n = doc.map_or(0, |d| doc_root_children(d, true).len());
             Ok(JsWord::from_int(n as i32))
         }
+        "pointerLockElement" => Ok(JsWord::NULL),
         _ => {
             let sym = vm.syms.intern(prop);
             vm.get_prop_non_obj(recv, sym, doc)
@@ -267,7 +324,42 @@ fn get_host_doc_prop(
     }
 }
 
-fn get_elem_extra_prop(
+pub(crate) fn live_elem_sibling(d: &Document, id: usize, prev: bool) -> JsWord {
+    let Some(pid) = d.node(id).and_then(|n| n.parent) else {
+        return JsWord::NULL;
+    };
+    let Some(pnode) = d.node(pid) else {
+        return JsWord::NULL;
+    };
+    let Some(pos) = pnode.children.iter().position(|&c| c == id) else {
+        return JsWord::NULL;
+    };
+    let found = if prev {
+        pnode.children[..pos].iter().rev().copied().find(|&c| d.element(c).is_some())
+    } else {
+        pnode.children[pos + 1..].iter().copied().find(|&c| d.element(c).is_some())
+    };
+    found.map_or(JsWord::NULL, |c| JsWord::from_elem_id(c as u32))
+}
+
+pub(crate) fn is_url_utils_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "href"
+            | "origin"
+            | "protocol"
+            | "username"
+            | "password"
+            | "host"
+            | "hostname"
+            | "port"
+            | "pathname"
+            | "search"
+            | "hash"
+    )
+}
+
+pub(crate) fn get_elem_extra_prop(
     vm: &mut RegVm,
     recv: JsWord,
     eid: u32,
@@ -275,7 +367,54 @@ fn get_elem_extra_prop(
     doc: Option<&Document>,
 ) -> Result<JsWord, JsTrap> {
     let id = eid as usize;
+    if doc.is_some_and(|d| d.is_shadow_root(id)) {
+        match prop {
+            "host" => {
+                let h = doc
+                    .and_then(|d| dom_shadow::shadow_host_of_node(d, id))
+                    .map_or(JsWord::NULL, |hid| JsWord::from_elem_id(hid as u32));
+                return Ok(h);
+            }
+            "mode" => {
+                let mode_s = doc
+                    .and_then(|d| d.node(id))
+                    .and_then(|n| match n.node_role {
+                        DomNodeRole::ShadowRoot { mode, .. } => Some(
+                            if matches!(mode, dom_shadow::ShadowMode::Open) {
+                                "open"
+                            } else {
+                                "closed"
+                            },
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or("open");
+                return Ok(vm.alloc_str(mode_s.to_string()));
+            }
+            "delegatesFocus" => return Ok(JsWord::FALSE),
+            "slotAssignment" => return Ok(vm.alloc_str("named".to_string())),
+            "activeElement" | "fullscreenElement" | "pointerLockElement" => {
+                return Ok(JsWord::NULL);
+            }
+            "styleSheets" => return vm.alloc_arr(Vec::new()),
+            "adoptedStyleSheets" => {
+                if let Some(sym) = vm.syms.get("adoptedStyleSheets") {
+                    if let Some(v) = vm.get_elem_expando(eid, sym) {
+                        return Ok(v);
+                    }
+                }
+                return vm.alloc_arr(Vec::new());
+            }
+            _ => {}
+        }
+    }
     match prop {
+        "previousElementSibling" => {
+            Ok(doc.map_or(JsWord::NULL, |d| live_elem_sibling(d, id, true)))
+        }
+        "nextElementSibling" => {
+            Ok(doc.map_or(JsWord::NULL, |d| live_elem_sibling(d, id, false)))
+        }
         "childElementCount" => {
             let count = doc
                 .and_then(|d| d.node(id))
@@ -343,10 +482,18 @@ fn get_detached_node_prop(
     kind: &str,
     prop: &str,
 ) -> Result<JsWord, JsTrap> {
+    if matches!(kind, "HTMLAnchorElement" | "HTMLAreaElement") && is_url_utils_prop(prop) {
+        return Ok(get_detached_anchor_url_prop(vm, oid, prop));
+    }
     if let Some(v) = vm.get_obj_prop_by_name(oid, prop) {
         return Ok(v);
     }
-    let is_elem = matches!(kind, "Element" | "HTMLElement" | "SVGElement" | "MathMLElement");
+    let is_elem = matches!(
+        kind,
+        "Element" | "HTMLElement" | "SVGElement" | "MathMLElement" | "HTMLAnchorElement"
+            | "HTMLAreaElement"
+    );
+    let is_doc_or_sr = matches!(kind, "Document" | "HTMLDocument" | "XMLDocument" | "ShadowRoot");
     let v = match prop {
         "childElementCount" => {
             let n = vm
@@ -396,6 +543,14 @@ fn get_detached_node_prop(
             JsWord::from_bool(has)
         }
         "tabIndex" if is_elem => JsWord::from_int(0),
+        "activeElement" | "fullscreenElement" | "pointerLockElement" if is_doc_or_sr => {
+            JsWord::NULL
+        }
+        "styleSheets" | "adoptedStyleSheets" if is_doc_or_sr => vm.alloc_arr(Vec::new())?,
+        "host" if kind == "ShadowRoot" => JsWord::NULL,
+        "mode" if kind == "ShadowRoot" => vm.alloc_str("open".to_string()),
+        "delegatesFocus" if kind == "ShadowRoot" => JsWord::FALSE,
+        "slotAssignment" if kind == "ShadowRoot" => vm.alloc_str("named".to_string()),
         "isConnected" => JsWord::FALSE,
         "parentNode" | "parentElement" | "firstChild" | "lastChild" | "previousSibling"
         | "nextSibling" | "previousElementSibling" | "nextElementSibling" | "ownerDocument"
@@ -422,6 +577,9 @@ pub(crate) fn dispatch_dom_proto_get(
     }
     if let Some(oid) = recv.as_obj_id() {
         if let Some(kind) = get_obj_str_prop(vm, oid, KEY_KIND) {
+            if kind == "URL" {
+                return get_url_prop(vm, oid, prop);
+            }
             if is_detached_dom_kind(&kind) {
                 return get_detached_node_prop(vm, oid, &kind, prop);
             }
@@ -437,11 +595,21 @@ fn set_detached_node_prop(
     kind: &str,
     prop: &str,
     val: JsWord,
+    doc: Option<&mut Document>,
 ) -> Result<(), JsTrap> {
+    if matches!(kind, "HTMLAnchorElement" | "HTMLAreaElement") && is_url_utils_prop(prop) {
+        return set_detached_anchor_url_prop(vm, recv, oid, prop, val, doc);
+    }
     let set_slot = |vm: &mut RegVm, k: &str, v: JsWord| -> Result<(), JsTrap> {
         let sym = vm.syms.intern(k);
         vm.set_obj_slot_sym(oid, sym, v)
     };
+    if prop == "adoptedStyleSheets"
+        && matches!(kind, "Document" | "HTMLDocument" | "XMLDocument" | "ShadowRoot")
+    {
+        let _ = super::webapi_cssom::extract_adopted_sheet_texts(vm, val)?;
+        return set_slot(vm, prop, val);
+    }
     let is_char_data = matches!(
         kind,
         "Text" | "Comment" | "CDATASection" | "ProcessingInstruction"
@@ -459,7 +627,13 @@ fn set_detached_node_prop(
     if prop == "nodeValue" {
         return Ok(());
     }
-    if prop == "textContent" && matches!(kind, "Element" | "HTMLElement" | "DocumentFragment") {
+    if prop == "textContent"
+        && matches!(
+            kind,
+            "Element" | "HTMLElement" | "HTMLAnchorElement" | "HTMLAreaElement"
+                | "DocumentFragment" | "ShadowRoot"
+        )
+    {
         let s = if val.is_nullish() { String::new() } else { vm.format_word(val) };
         let sw = vm.alloc_str(s.clone());
         set_slot(vm, "textContent", sw)?;
@@ -492,17 +666,46 @@ fn set_detached_node_prop(
     set_slot(vm, prop, val)
 }
 
-fn set_live_elem_proto_prop(
+pub(crate) fn set_live_elem_proto_prop(
     vm: &mut RegVm,
     eid: u32,
     prop: &str,
     val: JsWord,
-    doc: Option<&mut Document>,
+    mut doc: Option<&mut Document>,
 ) -> Result<(), JsTrap> {
     let id = eid as usize;
     let recv = JsWord::from_elem_id(eid);
     vm.check_prop_write_guard_val(recv, prop, val)?;
+    if is_url_utils_prop(prop)
+        && doc.as_deref().is_some_and(|d| {
+            d.element(id).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area"))
+        })
+    {
+        if prop == "origin" {
+            return Ok(());
+        }
+        let raw = vm.to_string_word(val, doc.as_deref_mut())?;
+        if let Some(d) = doc {
+            let cur_raw = d.get_attr(id, "href").unwrap_or("");
+            if let Some(next_href) = compute_anchor_updated_href(&vm.page_url, cur_raw, prop, &raw)
+            {
+                let _ = d.set_attr(id, "href", &next_href);
+            }
+        }
+        return Ok(());
+    }
     match prop {
+        "adoptedStyleSheets" => {
+            if doc.as_deref().is_some_and(|d| d.is_shadow_root(id)) {
+                let sheets = super::webapi_cssom::extract_adopted_sheet_texts(vm, val)?;
+                let oid = vm.ensure_elem_expando_oid(eid)?;
+                let sym = vm.syms.intern("adoptedStyleSheets");
+                vm.set_obj_slot_sym(oid, sym, val)?;
+                if let Some(d) = doc {
+                    d.set_shadow_adopted_stylesheets(id, sheets);
+                }
+            }
+        }
         "slot" => {
             if let Some(d) = doc {
                 let s = if val.is_nullish() { String::new() } else { vm.format_word(val) };
@@ -606,8 +809,12 @@ pub(crate) fn dispatch_dom_proto_set(
     }
     if let Some(oid) = recv.as_obj_id() {
         if let Some(kind) = get_obj_str_prop(vm, oid, KEY_KIND) {
+            if kind == "URL" {
+                set_url_prop(vm, recv, oid, prop, val, doc)?;
+                return Ok(JsWord::UNDEFINED);
+            }
             if is_detached_dom_kind(&kind) {
-                set_detached_node_prop(vm, recv, oid, &kind, prop, val)?;
+                set_detached_node_prop(vm, recv, oid, &kind, prop, val, doc)?;
                 return Ok(JsWord::UNDEFINED);
             }
         }

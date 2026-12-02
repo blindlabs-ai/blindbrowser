@@ -343,7 +343,7 @@ pub(crate) fn elem_dispatch_attr_method(
     }
 }
 
-pub(super) fn try_call_elem_webapi_method(
+pub(crate) fn try_call_elem_webapi_method(
     vm: &mut RegVm,
     recv: JsWord,
     eid: u32,
@@ -367,6 +367,35 @@ pub(super) fn try_call_elem_webapi_method(
         return Ok(None);
     };
     let id = eid as usize;
+    if d.is_shadow_root(id) {
+        match name {
+            "getSelection" => return Ok(Some(JsWord::NULL)),
+            "getAnimations" => return Ok(Some(vm.alloc_arr(Vec::new())?)),
+            "elementFromPoint" => {
+                let hits = super::webapi_doc::hit_test_elements_at_point(
+                    vm, Some(d), Some(id), args,
+                );
+                return Ok(Some(hits.first().copied().unwrap_or(JsWord::NULL)));
+            }
+            "elementsFromPoint" => {
+                let hits = super::webapi_doc::hit_test_elements_at_point(
+                    vm, Some(d), Some(id), args,
+                );
+                return Ok(Some(vm.alloc_arr(hits)?));
+            }
+            _ => {}
+        }
+    }
+    if name == "toString"
+        && d.element(id).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area"))
+    {
+        let out = super::webapi_url::resolve_anchor_url_part(
+            &vm.page_url,
+            d.get_attr(id, "href"),
+            "href",
+        );
+        return Ok(Some(vm.alloc_str(out)));
+    }
     match name {
         "attachShadow" => {
             let mode_str = args

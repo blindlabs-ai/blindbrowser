@@ -4,7 +4,8 @@ use super::webapi_dispatch::{try_call_webapi_class, unwrap_webapi_obj_proto};
 use super::webapi_elem::try_call_elem_webapi_method;
 use super::webapi_events::class_id_by_name;
 use super::webapi_headers_usp::serialize_usp_obj;
-use super::webapi_registry::{GLOBAL_FN_DESCS, WEBAPI_CTORS, WEBAPI_KINDS};
+use super::webapi_registry::WEBAPI_CTORS;
+use super::webapi_registry_kinds::{GLOBAL_FN_DESCS, WEBAPI_KINDS};
 use super::webapi_streams_intl::init_intl_fmt_obj;
 use super::webapi_timers::call_date_ms_method;
 use super::webapi_typed_arrays::format_typed_array_str;
@@ -414,7 +415,8 @@ pub(super) fn get_or_install_sys_fn(vm: &mut RegVm, cache_key: &str, hook_name: 
 pub(crate) fn format_webapi_obj(vm: &RegVm, oid: u32) -> Option<String> {
     let kind = get_obj_str_prop(vm, oid, KEY_KIND)?;
     match kind.as_str() {
-        "URL" => get_obj_str_prop(vm, oid, "href"),
+        "URL" => get_obj_str_prop(vm, oid, super::webapi_url::KEY_URL_HREF)
+            .or_else(|| get_obj_str_prop(vm, oid, "href")),
         "URLSearchParams" => Some(serialize_usp_obj(vm, oid)),
         "TypedArray" => format_typed_array_str(vm, oid),
         "DOMException" => {

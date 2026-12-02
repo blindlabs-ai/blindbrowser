@@ -26,6 +26,7 @@ pub(crate) const WEBIDL_DAG: &[(&str, Option<&str>)] = &[
     ("HTMLDivElement", Some("HTMLElement")),
     ("HTMLSpanElement", Some("HTMLElement")),
     ("HTMLAnchorElement", Some("HTMLElement")),
+    ("HTMLAreaElement", Some("HTMLElement")),
     ("HTMLImageElement", Some("HTMLElement")),
     ("HTMLInputElement", Some("HTMLElement")),
     ("HTMLButtonElement", Some("HTMLElement")),

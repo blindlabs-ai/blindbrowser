@@ -1,5 +1,7 @@
 //! Naturally agentic BrowserTab with ZeroJS execution and CoW speculative forking.
 
+pub use super::canonical_url::CanonicalHttpUrl;
+use super::canonical_url::has_uri_scheme;
 pub use crate::agent_types::{
     effect_lane, ActionReceipt, AgentAction, AgentNode, AgentRole, AgentSnapshot, BrowserError,
     EffectEpoch, EventLoopTick, MediaChunk, PageLoadReport, PendingFetchReq, PendingScriptChunk,
@@ -73,25 +75,6 @@ fn sync_stage_row_seen(seen: &mut [u64; 6], epoch: &[u64; 6], mask: u8) {
             seen[lane] = epoch[lane];
         }
     }
-}
-
-fn has_uri_scheme(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    for &b in bytes.get(1..).unwrap_or(&[]) {
-        if b == b':' {
-            return true;
-        }
-        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
-            return false;
-        }
-    }
-    false
 }
 
 fn collapse_single_dot_path(path: &str) -> String {
@@ -605,31 +588,24 @@ impl BrowserTab {
     }
 
     fn gate_external_script_url(&mut self, raw_url: &str, resolved: &str) -> Result<String, JsTrap> {
-        self.vm.egress_attempts.push(resolved.to_string());
-        if url_has_path_smuggling(raw_url) || url_has_path_smuggling(resolved) {
-            return Err(JsTrap::EgressBlocked(format!("path_smuggling:{raw_url}")));
+        let audit_url = if resolved.is_empty() { raw_url } else { resolved };
+        self.vm.egress_attempts.push(audit_url.to_string());
+        let canon = CanonicalHttpUrl::resolve(&self.url, raw_url)?;
+        if !self.vm.policy().net.allowed_hosts.is_empty() {
+            check_egress_url(canon.as_str(), &self.vm.policy().net)
+        } else {
+            Ok(canon.into_string())
         }
-        if raw_url.to_ascii_lowercase().contains("tok_")
-            || resolved.to_ascii_lowercase().contains("tok_")
-        {
-            return Err(JsTrap::EgressBlocked(format!("secret_prefix:{raw_url}")));
-        }
-        let canon = crate::webapi::webapi_url::canonicalize_http_url(resolved)
-            .unwrap_or_else(|| resolved.to_string());
-        check_url_hygiene(&canon).and_then(|clean| {
-            if !self.vm.policy().net.allowed_hosts.is_empty() {
-                check_egress_url(&clean, &self.vm.policy().net)
-            } else {
-                Ok(clean)
-            }
-        })
     }
 
     pub fn take_pending_script_chunks(&mut self) -> Vec<PendingScriptChunk> {
         let raw = self.doc.take_pending_script_chunks_raw();
         let mut out = Vec::with_capacity(raw.len());
         for (id, raw_src, elem_id) in raw {
-            let resolved = resolve_script_url(&self.url, &raw_src);
+            let resolved = match CanonicalHttpUrl::resolve(&self.url, &raw_src) {
+                Ok(c) => c.into_string(),
+                Err(_) => resolve_script_url(&self.url, &raw_src),
+            };
             self.pending_script_waiters
                 .insert(id, (elem_id, resolved.clone()));
             out.push(PendingScriptChunk {
@@ -1327,34 +1303,13 @@ impl BrowserTab {
         if trimmed.is_empty() {
             return String::new();
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            return crate::webapi::webapi_url::canonicalize_http_url(trimmed)
-                .unwrap_or_else(|| trimmed.to_string());
-        }
-        if let Some(rest) = trimmed.strip_prefix("//") {
-            let scheme = if base.trim().starts_with("http://") { "http:" } else { "https:" };
-            let joined = format!("{scheme}//{rest}");
-            return crate::webapi::webapi_url::canonicalize_http_url(&joined).unwrap_or(joined);
-        }
-        if trimmed.starts_with('/') {
-            if let Some(origin) = crate::reg_intrinsics_std::url_origin(base) {
-                let joined = format!("{origin}{trimmed}");
-                return crate::webapi::webapi_url::canonicalize_http_url(&joined)
-                    .unwrap_or(joined);
+        if is_url_like_specifier(trimmed) || trimmed.starts_with("//") {
+            if let Ok(canon) = CanonicalHttpUrl::resolve(base, trimmed) {
+                return canon.into_string();
             }
-            return crate::webapi::webapi_url::rfc3986_remove_dot_segments(trimmed);
+            return resolve_script_url(base, trimmed);
         }
-        let is_rel = trimmed.starts_with("./")
-            || trimmed.starts_with("../")
-            || trimmed == "."
-            || trimmed == "..";
-        if is_rel {
-            let resolved = resolve_script_url(base, trimmed);
-            crate::webapi::webapi_url::canonicalize_http_url(&resolved).unwrap_or(resolved)
-        } else {
-            trimmed.to_string()
-        }
+        trimmed.to_string()
     }
 
     fn push_srcset_urls(base_url: &str, srcset: &str, out: &mut Vec<(String, String)>) {
@@ -1410,6 +1365,7 @@ impl BrowserTab {
             }
             match self.gate_external_script_url(&raw_url, &resolved) {
                 Ok(clean) => {
+                    self.seen_image_urls.insert(clean.clone());
                     if reg_webapi::enqueue_image_fetch_vm(&mut self.vm, &clean).is_ok() {
                         enqueued = enqueued.saturating_add(1);
                     }
@@ -2119,20 +2075,18 @@ impl BrowserTab {
                 trimmed.to_string()
             }
         } else {
-            let resolved = resolve_script_url(&self.url, trimmed);
-            if !url_has_path_smuggling(&resolved) {
-                crate::webapi::webapi_url::canonicalize_http_url(&resolved).unwrap_or(resolved)
-            } else {
-                resolved
-            }
+            let Ok(canon) = CanonicalHttpUrl::resolve(&self.url, trimmed) else {
+                return;
+            };
+            canon.into_string()
         };
         if key.is_empty() {
             return;
         }
         self.preseeded_modules.insert(key.clone(), source.to_string());
         if source.len() <= self.vm.policy().max_script_bytes
-            && !url_has_path_smuggling(&key)
-            && check_url_hygiene(&key).is_ok()
+            && (self.url != "about:blank"
+                || (!url_has_path_smuggling(&key) && check_url_hygiene(&key).is_ok()))
         {
             self.vm.register_module_source(key.clone(), source.to_string());
             if trimmed != key && !trimmed.starts_with('.') {
@@ -2161,7 +2115,10 @@ impl BrowserTab {
     }
 
     pub fn deliver_module_source(&mut self, url: &str, source: &str) {
-        let key = resolve_script_url(&self.url, url);
+        let key = match CanonicalHttpUrl::resolve(&self.url, url) {
+            Ok(c) => c.into_string(),
+            Err(_) => resolve_script_url(&self.url, url),
+        };
         if key.is_empty()
             || self.module_graph.delivered_modules.contains(&key)
             || self.module_graph.failed_modules.contains(&key)
@@ -2526,14 +2483,14 @@ impl BrowserTab {
                     trimmed.to_string()
                 }
             } else {
-                resolve_script_url(url, &raw_url)
+                let Ok(canon) = CanonicalHttpUrl::resolve(url, trimmed) else {
+                    continue;
+                };
+                canon.into_string()
             };
-            if url_has_path_smuggling(&raw_url) || url_has_path_smuggling(&resolved) {
-                continue;
-            }
-            let resolved = crate::webapi::webapi_url::canonicalize_http_url(&resolved)
-                .unwrap_or(resolved);
-            if check_url_hygiene(&resolved).is_err() {
+            if is_url_like_specifier(&resolved)
+                && CanonicalHttpUrl::resolve(url, &resolved).is_err()
+            {
                 continue;
             }
             if !self.vm.policy().net.allowed_hosts.is_empty()
@@ -2550,12 +2507,8 @@ impl BrowserTab {
             self.sync_unscoped_bare_aliases_for_source(&src, &resolved);
         }
         for preload_url in plan.modulepreload_urls {
-            if !url_has_path_smuggling(&preload_url) {
-                let canon_preload = crate::webapi::webapi_url::canonicalize_http_url(&preload_url)
-                    .unwrap_or(preload_url);
-                if check_url_hygiene(&canon_preload).is_ok() {
-                    let _ = self.module_graph.enqueue_url(canon_preload);
-                }
+            if let Ok(canon_preload) = CanonicalHttpUrl::resolve(url, &preload_url) {
+                let _ = self.module_graph.enqueue_url(canon_preload.into_string());
             }
         }
         let _ = self.pump_module_loader();
@@ -3373,7 +3326,7 @@ mod tests {
             r#"<script src="data:text/html,%3Cb%3Ex%3C%2Fb%3E"></script>"#,
             r#"<script src="data:application/json,%7B%7D"></script>"#,
             r#"<script src="javascript:alert(1)"></script>"#,
-            r#"<script src="../escape.js"></script>"#,
+            r#"<script src="../../escape.js"></script>"#,
         );
         let mut tab = BrowserTab::new(640, 480);
         tab.set_script_loader(FetchHook::new(|u| Err(format!("net_denied:{u}"))));

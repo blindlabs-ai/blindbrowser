@@ -22,9 +22,9 @@ use super::webapi_custom_elements::call_custom_elements_method;
 use super::webapi_dataview::is_array_buffer_view;
 use super::webapi_geom::{make_dom_matrix_from_arg, make_dom_rect_from_obj};
 use super::webapi_media::{deliver_message_port_msg, finish_animation_microtask, is_mse_type_supported};
+use super::webapi_file_css::{css_escape_impl, css_supports_impl};
 use super::webapi_streams_intl::{
-    css_escape_impl, css_supports_impl, init_intl_fmt_obj, intl_canonical_locales,
-    intl_supported_locales_of, make_intl_formatter,
+    init_intl_fmt_obj, intl_canonical_locales, intl_supported_locales_of, make_intl_formatter,
 };
 use super::webapi_timers::{attach_then_simple, call_performance_method, make_const_return_closure, make_raf_wrapper, performance_now_ms, unix_epoch_ms};
 use super::webapi_url::{url_create_object_url, url_revoke_object_url};

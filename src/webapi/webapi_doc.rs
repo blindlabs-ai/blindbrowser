@@ -14,6 +14,57 @@ use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 
+pub(crate) fn hit_test_elements_at_point(
+    vm: &RegVm,
+    doc: Option<&Document>,
+    root: Option<usize>,
+    args: &[JsWord],
+) -> Vec<JsWord> {
+    let Some(d) = doc else {
+        return Vec::new();
+    };
+    let x = args.first().map_or(f64::NAN, |&w| vm.to_num(w));
+    let y = args.get(1).map_or(f64::NAN, |&w| vm.to_num(w));
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || x >= f64::from(vm.viewport_w)
+        || y >= f64::from(vm.viewport_h)
+    {
+        return Vec::new();
+    }
+    let start = root.unwrap_or(d.root);
+    let mut stack = vec![start];
+    let mut hits = Vec::new();
+    let mut visited: usize = 0;
+    while let Some(nid) = stack.pop() {
+        if visited >= 65_536 {
+            break;
+        }
+        visited = visited.saturating_add(1);
+        if nid != start && d.element(nid).is_some() {
+            let (rx, ry, rw, rh) = vm.elem_layout_rect(d, nid);
+            if rw > 0 && rh > 0 {
+                let inside = x >= f64::from(rx)
+                    && y >= f64::from(ry)
+                    && x < f64::from(rx.saturating_add(rw))
+                    && y < f64::from(ry.saturating_add(rh));
+                if inside {
+                    hits.push(JsWord::from_elem_id(nid as u32));
+                }
+            }
+        }
+        if let Some(node) = d.node(nid) {
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+    }
+    hits.reverse();
+    hits
+}
+
 pub(crate) fn make_or_get_current_script_stub(vm: &mut RegVm) -> Result<JsWord, JsTrap> {
     let sym = vm.syms.intern(KEY_DOC_CUR_SCRIPT);
     if let Some(&cached) = vm.globals.get(&sym) {
@@ -205,6 +256,20 @@ fn is_detached_doc(vm: &RegVm, oid: u32, doc: Option<&Document>) -> bool {
             .is_some_and(|w| w.as_obj_id().is_some())
 }
 
+fn alloc_detached_elem_for_tag(vm: &mut RegVm, tag: &str) -> Result<JsWord, JsTrap> {
+    let kind = match tag {
+        "a" => "HTMLAnchorElement",
+        "area" => "HTMLAreaElement",
+        _ => "HTMLElement",
+    };
+    let inst = alloc_web_obj(vm, kind, kind)?;
+    let _ = init_web_kind(vm, inst, kind)?;
+    let tw = vm.alloc_str(tag.to_ascii_uppercase());
+    set_own_prop_slot(vm, inst, "tagName", tw)?;
+    set_own_prop_slot(vm, inst, "nodeName", tw)?;
+    Ok(inst)
+}
+
 pub(super) fn call_html_document_method(
     vm: &mut RegVm,
     recv: JsWord,
@@ -215,6 +280,11 @@ pub(super) fn call_html_document_method(
 ) -> Result<JsWord, JsTrap> {
     if let Some(res) =
         super::webapi_dom_nodes::web_elem_event_op(vm, recv, oid, name, args, doc.as_deref_mut())?
+    {
+        return Ok(res);
+    }
+    if let Some(res) =
+        super::webapi_dom_nodes::call_detached_parent_mutation(vm, recv, oid, name, args)?
     {
         return Ok(res);
     }
@@ -232,17 +302,12 @@ pub(super) fn call_html_document_method(
         let qname = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
         let Some(d) = doc else {
             let tag = validate_create_tag_opts(&qname, true, false)?;
-            let inst = alloc_web_obj(vm, "HTMLElement", "HTMLElement")?;
-            let _ = init_web_kind(vm, inst, "HTMLElement")?;
-            let tw = vm.alloc_str(tag.to_ascii_uppercase());
-            set_own_prop_slot(vm, inst, "tagName", tw)?;
-            set_own_prop_slot(vm, inst, "nodeName", tw)?;
-            return Ok(inst);
+            return alloc_detached_elem_for_tag(vm, &tag);
         };
         return doc_create_and_upgrade_element(vm, d, &qname, true, false);
     }
     if is_detached_doc(&*vm, oid, doc.as_deref()) {
-        let res = super::webapi_dom_parser::try_js_dom_query_method(vm, recv, name, args)?;
+        let res = super::webapi_dom_query::try_js_dom_query_method(vm, recv, name, args)?;
         if let Some(res) = res {
             return Ok(res);
         }
@@ -252,12 +317,7 @@ pub(super) fn call_html_document_method(
         return match name {
             "createElement" => {
                 let tag = validate_create_tag_opts(&arg, false, true)?;
-                let inst = alloc_web_obj(vm, "HTMLElement", "HTMLElement")?;
-                let _ = init_web_kind(vm, inst, "HTMLElement")?;
-                let tw = vm.alloc_str(tag.to_ascii_uppercase());
-                set_own_prop_slot(vm, inst, "tagName", tw)?;
-                set_own_prop_slot(vm, inst, "nodeName", tw)?;
-                Ok(inst)
+                alloc_detached_elem_for_tag(vm, &tag)
             }
             "createDocumentFragment" => {
                 let inst = alloc_web_obj(vm, "DocumentFragment", "DocumentFragment")?;
@@ -273,7 +333,7 @@ pub(super) fn call_html_document_method(
             }
             "hasFocus" => Ok(JsWord::FALSE),
             "getSelection" | "elementFromPoint" => Ok(JsWord::NULL),
-            "getElementsByName" | "getAnimations" => vm.alloc_arr(Vec::new()),
+            "getElementsByName" | "getAnimations" | "elementsFromPoint" => vm.alloc_arr(Vec::new()),
             "importNode" | "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
             "write" | "writeln" => Ok(JsWord::UNDEFINED),
             _ => Ok(JsWord::NULL),
@@ -327,7 +387,15 @@ pub(super) fn call_html_document_method(
         }
         "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
         "hasFocus" => Ok(JsWord::FALSE),
-        "getSelection" | "elementFromPoint" => Ok(JsWord::NULL),
+        "getSelection" => Ok(JsWord::NULL),
+        "elementFromPoint" => {
+            let hits = hit_test_elements_at_point(vm, Some(d), None, args);
+            Ok(hits.first().copied().unwrap_or(JsWord::NULL))
+        }
+        "elementsFromPoint" => {
+            let hits = hit_test_elements_at_point(vm, Some(d), None, args);
+            vm.alloc_arr(hits)
+        }
         "getAnimations" => vm.alloc_arr(Vec::new()),
         "write" | "writeln" => Ok(JsWord::UNDEFINED),
         _ => Err(JsTrap::TypeError(format!("unknown HTMLDocument.{name}"))),

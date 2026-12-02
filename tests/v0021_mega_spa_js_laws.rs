@@ -1,5 +1,5 @@
 //! Comprehensive counterfactual laws for BlindBrowser v0.0.2.1 Lane 2:
-//! stack-safe `BROWSER_MAX_CALL_DEPTH = 1024` + `RegVm::reg_pool`, safe
+//! stack-safe `BROWSER_MAX_CALL_DEPTH = 4096` + `RegVm::reg_pool`, safe
 //! `Object.setPrototypeOf(ElemId, UserCtor.prototype)` vs prototype pollution
 //! blocks, `HTMLAnchorElement` URL decomposition, `Audio`, `adoptedStyleSheets`
 //! + `CSSStyleSheet` live resync, `fetch(Request, init)` + `AbortSignal`,
@@ -28,16 +28,16 @@ fn new_browser_vm() -> RegVm {
 fn law_reg_pool_1024_call_depth_stack_safe_on_default_thread() {
     let bare = RegVm::new(JsPolicy::browser_default());
     assert_eq!(bare.heap_len(), 0);
-    assert_eq!(JsPolicy::browser_default().max_call_depth, 1024);
+    assert_eq!(JsPolicy::browser_default().max_call_depth, 4096);
 
-    // Infinite recursion under browser_default() (depth 1024) must trap cleanly
+    // Infinite recursion under browser_default() (depth 4096) must trap cleanly
     // on a default 2 MiB Rust test thread without overflowing the OS stack.
     let mut vm_inf = new_browser_vm();
     let inf_res = vm_inf.eval_ts("function f() { return f(); } f();");
     assert_eq!(inf_res, Err(JsTrap::CallDepthExceeded));
 
-    // Counterfactual: depth 400 succeeds under browser_default() (1024)
-    // while trapping with CallDepthExceeded under JsPolicy::default() (256).
+    // Counterfactual: depth 400 succeeds under browser_default() (4096)
+    // while trapping with CallDepthExceeded under JsPolicy::default() (64).
     let deep_js = "function g(n) { return n <= 0 ? 1 : 1 + g(n - 1); } g(400);";
     let mut vm_prod = new_browser_vm();
     let prod_res = vm_prod.eval_ts(deep_js).map(|w| vm_prod.word_to_jsval(w));
@@ -49,9 +49,9 @@ fn law_reg_pool_1024_call_depth_stack_safe_on_default_thread() {
     assert_eq!(small_res, Err(JsTrap::CallDepthExceeded));
     assert_ne!(prod_res.is_ok(), small_res.is_ok());
 
-    // Exact boundary check: depth 1024 trips CallDepthExceeded cleanly.
+    // Exact boundary check: depth 4096 trips CallDepthExceeded cleanly.
     let mut vm_edge = new_browser_vm();
-    let edge_res = vm_edge.eval_ts("function h(n) { return n <= 0 ? 0 : h(n - 1); } h(1024);");
+    let edge_res = vm_edge.eval_ts("function h(n) { return n <= 0 ? 0 : h(n - 1); } h(4096);");
     assert_eq!(edge_res, Err(JsTrap::CallDepthExceeded));
 }
 

@@ -1,12 +1,12 @@
-# BlindBrowser + ZeroRun V2 (`v0.0.2.6` Alpha)
+# BlindBrowser + ZeroRun V2 (`v0.0.2.7` Alpha)
 
-**Release `v0.0.2.6` (Cargo package `0.0.2-rev.6`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
+**Release `v0.0.2.7` (Cargo package `0.0.2-rev.7`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
 
 Live demo running inside the isolated BlindOS desktop: **https://blindlabs.ai/os/**
 
 ## Honest Versioning Covenant (`v0.0.2.x -> v0.0.3`)
 
-We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.6`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
+We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.7`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
 
 - **`v0.0.2.x` (Current):** Core HTML5/CSS2.1/CSS3/ES2022 engine, W^X memory & dynamic-code isolation, `< 25 ms` startup, dual-mode live/offline rendering verification, and transparent known gaps.
 - **`v0.0.3` Gate:** Earned **only** when flagship mega-SPAs all render `100%` cleanly without missing async bundles or bundler runtime faults.
@@ -39,7 +39,39 @@ zerorun eval "const o = {}; Object.defineProperty(o, 'x', { get: () => 42 }); o.
 zerorun bench
 ```
 
-## What's New in `v0.0.2.6`
+## What's New in `v0.0.2.7`
+
+- **Iterative Detached `CallFrame` Stack & `ZeroRun V2` Runtime (`src/vm/`):**
+  - Replaced recursive Rust VM call frames with an iterative detached `CallFrame` stack (`src/vm/reg_vm_call/`), shrinking `RegVm::exec_frame` stack usage to **`120 B`** (down from `680 B`) while keeping `depth = 2048` recursion green and trapping `depth = 5000` with `CallDepthExceeded`.
+  - Added `RegOp::Await` microtask drain guards and full Unicode `String.prototype.toLocaleLowerCase` / `toLocaleUpperCase` handling while holding `258/258` strict live Node/V8 ES2022 differential parity (`0` regressions).
+- **Post-Canonical Egress, WHATWG HTML5 Implicit `<head>` Close & 5-Family WebIDL Mixins (`src/browser/`, `src/dom/`, `src/webapi/`):**
+  - Introduced `CanonicalHttpUrl` (`src/browser/canonical_url.rs`) to enforce RFC 3986 post-canonical egress URL checks across navigation, redirects, and fetch boundaries.
+  - Added WHATWG HTML5 tree-builder implicit `<head>` closing before body-level content (`src/dom/html5_tree.rs`) and full 5-family WebIDL DOM mixins (`ParentNode`, `ChildNode`, `NonDocumentTypeChildNode`, `Slotable`, `ElementCSSInlineStyle`), modularizing `src/vm/reg_vm_call/`, `src/vm/reg_vm_ic/`, and `src/webapi/` into focused sub-`40 KiB` files (`ripwire 0/0`).
+- **77 Formal Lean 4.36.0 Proofs & Monotonic Headless Budget (`proofs/`, `cosmic_bridge`):**
+  - Expanded machine-checked Init-only Lean 4.36.0 theorems to **`77`** (`30` in `proofs/BlindBrowserKernelLaws.lean` + `47` in `proofs/BlindBrowserSeamConfluence.lean`) with zero external imports, zero `sorry`/`axiom`/`native_decide`, and monotonic `<= 22s` headless wall-time bounding in `cosmic_bridge`.
+
+## Verified `v0.0.2.7` Top-25 Live Visual & Test Scorecard
+
+Verified across `331/331` `blindbrowser` release tests (`0` warnings) + `120/120` `cosmic_bridge` release tests (`0` warnings in `cosmic_bridge`) = **`451/451` release tests**, **`258/258` strict live Node/V8 ES2022 parity (`0` regressions)**, `77` Lean 4.36.0 proofs, `ripwire 0/0` (`0` duplicate code groups, `0` lint findings), `0` external crates (`Cargo.lock "source =" == 0`), and calibrated Top-25 `1280x720` live HTTPS visual comparison against Chromium 144:
+
+- **Top-25 Reachable Aggregate:** `J_legacy = 1.7027` (**`-50.6%`** vs `v0.0.2.5`, `-11.6%` vs `v0.0.2.6`), `reach_fault_free = 22/23`.
+- **15-Site Blind Sub-Pages (`Blind-15`):** `J_cal = 2.5596` (**`-60.3%`** vs `v0.0.2.5`, `-26.0%` vs `v0.0.2.6`), `0/15` silent blanks (`SIL_BLK`).
+- **15-Site Unseen Holdout (`Holdout_2`):** `J_legacy = 3.8006`, `J_cal = 3.6006`, `11/15` fault-free, `0/15` silent blanks (`SIL_BLK`), `0/15` hydration collapses (`HYD_COL`).
+
+| Site / Suite | `v0.0.2.7` Verified Result | Visual / Functional Notes |
+| :--- | :--- | :--- |
+| Top-25 Reachable | `J_legacy = 1.7027` (`-50.6%` vs `v0.0.2.5`), `22/23` fault-free | Broad SPA convergence with `0` timeouts under monotonic headless budget |
+| `github_repo` | `J_legacy = 0.071`, `4,240` paint cmds, `2,101` text runs, `0` faults | Full live repository header and file tree rendering |
+| `csswg_grid` (Blind-15) | `J = 0.030`, `8,001` text runs, `0/15` silent blanks | Clean CSS Grid specification layout on blind sub-page |
+| `Holdout_2` (15 unseen sites) | `J_cal = 3.6006`, `0/15 SIL_BLK`, `0/15 HYD_COL` | First-shot blind generalization across 15 deep sub-pages |
+| `es2022_diff_oracle` + Formal | `258/258` V8 parity, `77` Lean 4.36.0 theorems, `120 B` `exec_frame` | `451/451` total release tests (`331/331` `blindbrowser` + `120/120` `cosmic_bridge`), `ripwire 0/0` |
+
+## Honest Remaining Frontier for `v0.0.2.8 -> v0.0.3`
+
+1. **Deep Hydration Edge Cases:** Remaining late async hydration edge cases (such as `github_serde_pr` `HYD_COL` in `Blind-15`) and complex dynamic media frames remain active improvement areas.
+2. **Anti-Bot Gates & Post-`v0.0.2.x` Scope:** Cloudflare Turnstile challenges are never bypassed. CSS subgrid, WebGL/WebGPU, WebRTC, and ServiceWorker/IndexedDB remain post-`v0.0.2.x` milestones.
+
+## What's New in `v0.0.2.6` (Historical)
 
 - **ECMAScript Generators & Tight VM Stack Frame (`src/compiler/`, `src/vm/`):**
   - Implemented ES2015 generator functions (`function*`, `yield`, `yield*`, `.next()`, `.return()`, `.throw()`, and generator prototype/constructor checks) across the register compiler and `ZeroRun V2` VM.
@@ -51,7 +83,7 @@ zerorun bench
   - Added `55` machine-checked Init-only Lean 4.36.0 kernel and seam-confluence theorems (`proofs/BlindBrowserKernelLaws.lean` `30` theorems + `proofs/BlindBrowserSeamConfluence.lean` `25` theorems) with zero external imports and zero `sorry`/`axiom`/`native_decide`.
   - Refactored `src/css/` into focused submodules (`apply_v2/`, `measure/`, `values/`) with `0` duplicate code groups and `0` static lint findings (`ripwire 0/0`).
 
-## Verified `v0.0.2.6` Top-25 Live Visual & Test Scorecard
+## Verified `v0.0.2.6` Top-25 Live Visual & Test Scorecard (Historical)
 
 Verified across `313/313` `blindbrowser` release tests (`0` warnings) + `119/119` `cosmic_bridge` release tests (`0` warnings in `cosmic_bridge`) = **`432/432` release tests**, **`258/258` strict live Node/V8 ES2022 parity (`0` regressions)**, `55` Lean 4.36.0 proofs, `0` external crates (`Cargo.lock "source =" == 0`), and calibrated Top-25 `1280x720` live HTTPS visual comparison against Chromium 144:
 

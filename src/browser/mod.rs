@@ -5,5 +5,6 @@ pub(crate) mod agent_types;
 pub mod browser_chrome;
 pub mod browser_events;
 pub mod browser_storage;
+pub mod canonical_url;
 pub(crate) mod module_loader;
 pub(crate) mod sha256;

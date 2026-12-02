@@ -1,15 +1,32 @@
 //! WHATWG `URL` parser, relative/dot-segment resolver, and `URL.createObjectURL` store.
 
 use crate::constants::codec_util::{decode_percent, encode_percent, split_host_port};
-use crate::constants::webapi::{KEY_KIND, KEY_OBJECT_URLS, KEY_OBJECT_URL_SEQ};
+use crate::constants::webapi::{KEY_KIND, KEY_OBJECT_URLS, KEY_OBJECT_URL_SEQ, KEY_WEB_ATTRS};
 use crate::reg_intrinsics_std::url_origin;
 use super::webapi_events::{alloc_web_obj, get_obj_str_prop};
 use super::webapi_fetch::ensure_global_arr_id;
-use super::webapi_headers_usp::init_usp_obj;
+use super::webapi_headers_usp::{
+    init_usp_obj, read_kv_entries, sync_usp_entries_only, write_kv_entries,
+};
+use super::webapi_platform::set_own_prop_slot;
 use crate::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
+
+pub(super) const KEY_URL_HREF: &str = "\x01url_href";
+const KEY_URL_ORIGIN: &str = "\x01url_origin";
+const KEY_URL_PROTOCOL: &str = "\x01url_protocol";
+const KEY_URL_USERNAME: &str = "\x01url_username";
+const KEY_URL_PASSWORD: &str = "\x01url_password";
+const KEY_URL_HOST: &str = "\x01url_host";
+const KEY_URL_HOSTNAME: &str = "\x01url_hostname";
+const KEY_URL_PORT: &str = "\x01url_port";
+const KEY_URL_PATHNAME: &str = "\x01url_pathname";
+const KEY_URL_SEARCH: &str = "\x01url_search";
+const KEY_URL_HASH: &str = "\x01url_hash";
+const KEY_URL_PARAMS: &str = "\x01url_search_params";
+const KEY_URL_OPAQUE: &str = "\x01url_opaque";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedUrl {
@@ -398,12 +415,219 @@ pub fn serialize_search_params(entries: &[(String, String)]) -> String {
     parts.join("&")
 }
 
+fn default_port_for_scheme(scheme: &str) -> &'static str {
+    match scheme {
+        "http" | "ws" => "80",
+        "https" | "wss" => "443",
+        "ftp" => "21",
+        _ => "",
+    }
+}
+
+fn compute_origin(protocol: &str, host: &str) -> String {
+    let scheme = protocol.strip_suffix(':').unwrap_or(protocol);
+    if matches!(scheme, "http" | "https" | "ws" | "wss") && !host.is_empty() {
+        format!("{protocol}//{host}")
+    } else {
+        "null".to_string()
+    }
+}
+
+fn recompute_url_href(u: &ParsedUrl, opaque: bool) -> String {
+    if opaque {
+        format!("{}{}{}{}", u.protocol, u.pathname, u.search, u.hash)
+    } else {
+        build_href(
+            &u.protocol,
+            &u.username,
+            &u.password,
+            &u.host,
+            &u.pathname,
+            &u.search,
+            &u.hash,
+        )
+    }
+}
+
+fn store_url_slots(
+    vm: &mut RegVm,
+    inst: JsWord,
+    u: &ParsedUrl,
+    opaque: bool,
+) -> Result<(), JsTrap> {
+    for (k, v) in [
+        (KEY_URL_HREF, u.href.as_str()),
+        (KEY_URL_ORIGIN, u.origin.as_str()),
+        (KEY_URL_PROTOCOL, u.protocol.as_str()),
+        (KEY_URL_USERNAME, u.username.as_str()),
+        (KEY_URL_PASSWORD, u.password.as_str()),
+        (KEY_URL_HOST, u.host.as_str()),
+        (KEY_URL_HOSTNAME, u.hostname.as_str()),
+        (KEY_URL_PORT, u.port.as_str()),
+        (KEY_URL_PATHNAME, u.pathname.as_str()),
+        (KEY_URL_SEARCH, u.search.as_str()),
+        (KEY_URL_HASH, u.hash.as_str()),
+    ] {
+        let w = vm.alloc_str(v.to_string());
+        set_own_prop_slot(vm, inst, k, w)?;
+    }
+    set_own_prop_slot(vm, inst, KEY_URL_OPAQUE, JsWord::from_bool(opaque))?;
+    Ok(())
+}
+
+fn load_url_slots(vm: &RegVm, oid: u32) -> (ParsedUrl, bool) {
+    let g = |k: &str| get_obj_str_prop(vm, oid, k).unwrap_or_default();
+    let opaque = vm
+        .get_obj_prop_by_name(oid, KEY_URL_OPAQUE)
+        .is_some_and(|w| vm.is_truthy(w));
+    let u = ParsedUrl {
+        protocol: g(KEY_URL_PROTOCOL),
+        username: g(KEY_URL_USERNAME),
+        password: g(KEY_URL_PASSWORD),
+        hostname: g(KEY_URL_HOSTNAME),
+        port: g(KEY_URL_PORT),
+        host: g(KEY_URL_HOST),
+        origin: g(KEY_URL_ORIGIN),
+        pathname: g(KEY_URL_PATHNAME),
+        search: g(KEY_URL_SEARCH),
+        hash: g(KEY_URL_HASH),
+        href: g(KEY_URL_HREF),
+    };
+    (u, opaque)
+}
+
+fn apply_url_component(
+    cur: &ParsedUrl,
+    opaque: bool,
+    prop: &str,
+    raw_val: &str,
+    base: Option<&str>,
+) -> Result<Option<(ParsedUrl, bool)>, JsTrap> {
+    if prop == "href" {
+        let p = parse_url_components(raw_val, base)?;
+        let is_op = p.host.is_empty() && !p.href.contains("://");
+        return Ok(Some((p, is_op)));
+    }
+    let mut next = cur.clone();
+    match prop {
+        "protocol" => {
+            let trimmed = raw_val.trim();
+            let cand = trimmed.split(':').next().unwrap_or("");
+            if !is_valid_scheme(cand) {
+                return Ok(None);
+            }
+            next.protocol = format!("{}:", cand.to_ascii_lowercase());
+            next.origin = compute_origin(&next.protocol, &next.host);
+        }
+        "username" if !opaque => next.username = raw_val.to_string(),
+        "password" if !opaque => next.password = raw_val.to_string(),
+        "host" if !opaque => {
+            let trimmed = raw_val.trim();
+            if trimmed.is_empty()
+                || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b == b'\\')
+            {
+                return Ok(None);
+            }
+            let (hn, rp) = split_host_port(trimmed);
+            if hn.is_empty() {
+                return Ok(None);
+            }
+            let scheme = next.protocol.strip_suffix(':').unwrap_or("");
+            let port = if rp == default_port_for_scheme(scheme) { String::new() } else { rp };
+            next.hostname = hn;
+            next.port = port;
+            next.host = if next.port.is_empty() {
+                next.hostname.clone()
+            } else {
+                format!("{}:{}", next.hostname, next.port)
+            };
+            next.origin = compute_origin(&next.protocol, &next.host);
+        }
+        "hostname" if !opaque => {
+            let trimmed = raw_val.trim();
+            if trimmed.is_empty()
+                || trimmed.contains(':')
+                || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+            {
+                return Ok(None);
+            }
+            next.hostname = trimmed.to_string();
+            next.host = if next.port.is_empty() {
+                next.hostname.clone()
+            } else {
+                format!("{}:{}", next.hostname, next.port)
+            };
+            next.origin = compute_origin(&next.protocol, &next.host);
+        }
+        "port" if !opaque => {
+            let trimmed = raw_val.trim();
+            let port = if trimmed.is_empty() {
+                String::new()
+            } else if trimmed.bytes().all(|b| b.is_ascii_digit())
+                && trimmed.parse::<u16>().is_ok()
+            {
+                let scheme = next.protocol.strip_suffix(':').unwrap_or("");
+                if trimmed == default_port_for_scheme(scheme) {
+                    String::new()
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                return Ok(None);
+            };
+            next.port = port;
+            next.host = if next.port.is_empty() {
+                next.hostname.clone()
+            } else {
+                format!("{}:{}", next.hostname, next.port)
+            };
+            next.origin = compute_origin(&next.protocol, &next.host);
+        }
+        "pathname" => {
+            let trimmed = raw_val.trim();
+            if opaque {
+                next.pathname = trimmed.to_string();
+            } else {
+                let mut norm = rfc3986_remove_dot_segments(trimmed);
+                if !norm.starts_with('/') {
+                    norm.insert(0, '/');
+                }
+                next.pathname = norm;
+            }
+        }
+        "search" => {
+            let trimmed = raw_val.trim();
+            next.search = if trimmed.is_empty() || trimmed == "?" {
+                String::new()
+            } else if trimmed.starts_with('?') {
+                trimmed.to_string()
+            } else {
+                format!("?{trimmed}")
+            };
+        }
+        "hash" => {
+            let trimmed = raw_val.trim();
+            next.hash = if trimmed.is_empty() || trimmed == "#" {
+                String::new()
+            } else if trimmed.starts_with('#') {
+                trimmed.to_string()
+            } else {
+                format!("#{trimmed}")
+            };
+        }
+        _ => return Ok(None),
+    }
+    next.href = recompute_url_href(&next, opaque);
+    Ok(Some((next, opaque)))
+}
+
 pub(super) fn init_url_obj(
     vm: &mut RegVm,
     inst: JsWord,
     args: &[JsWord],
     mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
+    super::webapi_dom_proto::ensure_dom_proto_accessors(vm)?;
     let raw = match args.first().copied() {
         Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,
         None => String::new(),
@@ -413,38 +637,160 @@ pub(super) fn init_url_obj(
         None => None,
     };
     let parsed = parse_url_components(&raw, base.as_deref())?;
-
+    let opaque = parsed.host.is_empty() && !parsed.href.contains("://");
     let kind_w = vm.alloc_str("URL".to_string());
-    let href_w = vm.alloc_str(parsed.href);
-    let origin_w = vm.alloc_str(parsed.origin);
-    let proto_w = vm.alloc_str(parsed.protocol);
-    let user_w = vm.alloc_str(parsed.username);
-    let pass_w = vm.alloc_str(parsed.password);
-    let host_w = vm.alloc_str(parsed.host);
-    let hostname_w = vm.alloc_str(parsed.hostname);
-    let port_w = vm.alloc_str(parsed.port);
-    let path_w = vm.alloc_str(parsed.pathname);
-    let search_w = vm.alloc_str(parsed.search.clone());
-    let hash_w = vm.alloc_str(parsed.hash);
-
-    vm.set_obj_prop_name(inst, KEY_KIND, kind_w)?;
-    vm.set_obj_prop_name(inst, "href", href_w)?;
-    vm.set_obj_prop_name(inst, "origin", origin_w)?;
-    vm.set_obj_prop_name(inst, "protocol", proto_w)?;
-    vm.set_obj_prop_name(inst, "username", user_w)?;
-    vm.set_obj_prop_name(inst, "password", pass_w)?;
-    vm.set_obj_prop_name(inst, "host", host_w)?;
-    vm.set_obj_prop_name(inst, "hostname", hostname_w)?;
-    vm.set_obj_prop_name(inst, "port", port_w)?;
-    vm.set_obj_prop_name(inst, "pathname", path_w)?;
-    vm.set_obj_prop_name(inst, "search", search_w)?;
-    vm.set_obj_prop_name(inst, "hash", hash_w)?;
-
+    set_own_prop_slot(vm, inst, KEY_KIND, kind_w)?;
+    store_url_slots(vm, inst, &parsed, opaque)?;
     let usp_obj = alloc_web_obj(vm, "URLSearchParams", "URLSearchParams")?;
     let init_q = vm.alloc_str(parsed.search);
     let _ = init_usp_obj(vm, usp_obj, Some(init_q), Some(inst))?;
-    vm.set_obj_prop_name(inst, "searchParams", usp_obj)?;
+    set_own_prop_slot(vm, inst, KEY_URL_PARAMS, usp_obj)?;
     Ok(inst)
+}
+
+pub(super) fn get_url_prop(vm: &RegVm, oid: u32, prop: &str) -> Result<JsWord, JsTrap> {
+    let key = match prop {
+        "href" => KEY_URL_HREF,
+        "origin" => KEY_URL_ORIGIN,
+        "protocol" => KEY_URL_PROTOCOL,
+        "username" => KEY_URL_USERNAME,
+        "password" => KEY_URL_PASSWORD,
+        "host" => KEY_URL_HOST,
+        "hostname" => KEY_URL_HOSTNAME,
+        "port" => KEY_URL_PORT,
+        "pathname" => KEY_URL_PATHNAME,
+        "search" => KEY_URL_SEARCH,
+        "hash" => KEY_URL_HASH,
+        "searchParams" => KEY_URL_PARAMS,
+        _ => return Ok(JsWord::UNDEFINED),
+    };
+    Ok(vm.get_obj_prop_by_name(oid, key).unwrap_or(JsWord::UNDEFINED))
+}
+
+pub(super) fn set_url_prop(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    prop: &str,
+    val: JsWord,
+    doc: Option<&mut Document>,
+) -> Result<(), JsTrap> {
+    if matches!(prop, "origin" | "searchParams") {
+        return Ok(());
+    }
+    let raw = vm.to_string_word(val, doc)?;
+    let (cur, opaque) = load_url_slots(vm, oid);
+    let Some((next, next_opaque)) = apply_url_component(&cur, opaque, prop, &raw, None)? else {
+        return Ok(());
+    };
+    store_url_slots(vm, recv, &next, next_opaque)?;
+    if matches!(prop, "href" | "search") {
+        if let Some(usp_oid) = vm
+            .get_obj_prop_by_name(oid, KEY_URL_PARAMS)
+            .and_then(|w| w.as_obj_id())
+        {
+            let entries = parse_search_params(&next.search);
+            sync_usp_entries_only(vm, usp_oid, &entries)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sync_url_search_from_usp(
+    vm: &mut RegVm,
+    owner: JsWord,
+    owner_oid: u32,
+    search_str: &str,
+) -> Result<(), JsTrap> {
+    let (mut cur, opaque) = load_url_slots(vm, owner_oid);
+    cur.search = search_str.to_string();
+    cur.href = recompute_url_href(&cur, opaque);
+    let sw = vm.alloc_str(cur.search);
+    let hw = vm.alloc_str(cur.href);
+    set_own_prop_slot(vm, owner, KEY_URL_SEARCH, sw)?;
+    set_own_prop_slot(vm, owner, KEY_URL_HREF, hw)?;
+    Ok(())
+}
+
+pub(super) fn resolve_anchor_url_part(
+    page_url: &str,
+    raw_href: Option<&str>,
+    prop: &str,
+) -> String {
+    let Some(raw_href) = raw_href else {
+        return String::new();
+    };
+    match parse_url_components(raw_href, Some(page_url)) {
+        Ok(p) => match prop {
+            "href" => p.href,
+            "origin" => p.origin,
+            "protocol" => p.protocol,
+            "username" => p.username,
+            "password" => p.password,
+            "host" => p.host,
+            "hostname" => p.hostname,
+            "port" => p.port,
+            "pathname" => p.pathname,
+            "search" => p.search,
+            "hash" => p.hash,
+            _ => String::new(),
+        },
+        Err(_) if prop == "href" => raw_href.to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+pub(super) fn compute_anchor_updated_href(
+    page_url: &str,
+    cur_raw: &str,
+    prop: &str,
+    raw_val: &str,
+) -> Option<String> {
+    if prop == "href" {
+        return Some(raw_val.to_string());
+    }
+    let cur = parse_url_components(cur_raw, Some(page_url)).ok()?;
+    let opaque = cur.host.is_empty() && !cur.href.contains("://");
+    let (next, _) = apply_url_component(&cur, opaque, prop, raw_val, None).ok()??;
+    Some(next.href)
+}
+
+pub(super) fn get_detached_anchor_url_prop(vm: &mut RegVm, oid: u32, prop: &str) -> JsWord {
+    let raw = read_kv_entries(vm, oid, KEY_WEB_ATTRS)
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("href"))
+        .map(|(_, v)| v);
+    let out = resolve_anchor_url_part(&vm.page_url, raw.as_deref(), prop);
+    vm.alloc_str(out)
+}
+
+pub(super) fn set_detached_anchor_url_prop(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    prop: &str,
+    val: JsWord,
+    doc: Option<&mut Document>,
+) -> Result<(), JsTrap> {
+    if prop == "origin" {
+        return Ok(());
+    }
+    let raw = vm.to_string_word(val, doc)?;
+    let mut attrs = read_kv_entries(vm, oid, KEY_WEB_ATTRS);
+    let cur_raw = attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("href"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let Some(new_href) = compute_anchor_updated_href(&vm.page_url, cur_raw, prop, &raw) else {
+        return Ok(());
+    };
+    if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("href")) {
+        *slot = new_href;
+    } else {
+        attrs.push(("href".to_string(), new_href));
+    }
+    write_kv_entries(vm, recv, oid, KEY_WEB_ATTRS, &attrs, true)
 }
 
 pub(super) fn call_str_prop_method(
@@ -463,7 +809,7 @@ pub(super) fn call_str_prop_method(
 }
 
 pub(super) fn call_url_method(vm: &mut RegVm, oid: u32, name: &str) -> Result<JsWord, JsTrap> {
-    call_str_prop_method(vm, oid, "href", name, false, "URL")
+    call_str_prop_method(vm, oid, KEY_URL_HREF, name, false, "URL")
 }
 
 pub(super) fn url_create_object_url(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, JsTrap> {

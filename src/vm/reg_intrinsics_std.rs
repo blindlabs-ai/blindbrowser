@@ -856,7 +856,16 @@ pub(crate) fn call_host_method(
                 return crate::reg_intrinsics::reg_webapi::make_document_range(vm, doc);
             }
             if name == "elementFromPoint" {
-                return Ok(JsWord::NULL);
+                let hits = crate::webapi::webapi_doc::hit_test_elements_at_point(
+                    vm, doc.as_deref(), None, args,
+                );
+                return Ok(hits.first().copied().unwrap_or(JsWord::NULL));
+            }
+            if name == "elementsFromPoint" {
+                let hits = crate::webapi::webapi_doc::hit_test_elements_at_point(
+                    vm, doc.as_deref(), None, args,
+                );
+                return vm.alloc_arr(hits);
             }
             if name == "getAnimations" {
                 return vm.alloc_arr(Vec::new());
@@ -993,6 +1002,11 @@ fn is_elem_webapi_native_method(name: &str) -> bool {
             | "removeAttribute"
             | "removeAttributeNS"
             | "toggleAttribute"
+            | "toString"
+            | "elementFromPoint"
+            | "elementsFromPoint"
+            | "getSelection"
+            | "getAnimations"
     )
 }
 
@@ -2019,15 +2033,17 @@ pub(crate) fn eval_reg_fetch_async(
     if let Some(prom) = crate::reg_intrinsics::reg_webapi::try_eval_data_url_fetch(vm, &raw)? {
         return Ok(prom);
     }
-    let resolved = resolve_page_url(&vm.page_url, &raw);
-    vm.egress_attempts.push(resolved.clone());
-    if crate::zero_js_dom::url_has_path_smuggling(&raw) {
-        return Err(JsTrap::EgressBlocked(format!("path_smuggling:{raw}")));
-    }
-    if raw.to_ascii_lowercase().contains("tok_") {
-        return Err(JsTrap::EgressBlocked(format!("secret_prefix:{raw}")));
-    }
-    let clean = check_url_hygiene(&resolved)?;
+    let clean = match crate::browser::canonical_url::CanonicalHttpUrl::resolve(&vm.page_url, &raw) {
+        Ok(u) => {
+            let s = u.into_string();
+            vm.egress_attempts.push(s.clone());
+            s
+        }
+        Err(trap) => {
+            vm.egress_attempts.push(resolve_page_url(&vm.page_url, &raw));
+            return Err(trap);
+        }
+    };
     let is_same_origin_fixture = (vm.fixtures.contains_key(&clean) || vm.fixtures.contains_key(&raw))
         && url_origin(&vm.page_url).is_some_and(|orig| url_origin(&clean) == Some(orig));
     if !vm.policy.net.allowed_hosts.is_empty()

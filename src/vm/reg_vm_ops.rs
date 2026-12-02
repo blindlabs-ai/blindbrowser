@@ -20,19 +20,30 @@ pub(crate) struct FrameExec<'a> {
     pub pc: &'a mut usize,
     pub try_stack: &'a mut Vec<(usize, bool)>,
     pub suspend_prom: &'a mut Option<(u32, u8)>,
+    pub push_frame: &'a mut Option<(crate::reg_vm::PendingFramePush, u8)>,
 }
 
-enum SmallCallArgs {
+pub(crate) enum SmallCallArgs {
     Inline([JsWord; 8], usize),
     Heap(Vec<JsWord>),
 }
 
 impl SmallCallArgs {
     #[inline]
-    fn as_slice(&self) -> &[JsWord] {
+    pub(crate) fn as_slice(&self) -> &[JsWord] {
         match self {
             Self::Inline(arr, n) => &arr[..*n],
             Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    pub(crate) fn from_slice(args: &[JsWord]) -> Self {
+        if args.len() <= 8 {
+            let mut arr = [JsWord::UNDEFINED; 8];
+            arr[..args.len()].copy_from_slice(args);
+            Self::Inline(arr, args.len())
+        } else {
+            Self::Heap(args.to_vec())
         }
     }
 }
@@ -136,6 +147,28 @@ impl RegVm {
             {
                 if let Some(fast) = crate::reg_intrinsics::reg_webapi::format_webapi_obj(self, oid) {
                     return Ok(fast);
+                }
+            }
+        }
+        if let Some(eid) = w.as_elem_id() {
+            let no_override = self
+                .syms
+                .get("toString")
+                .is_none_or(|s| self.get_elem_expando(eid, s).is_none())
+                && self
+                    .syms
+                    .get("valueOf")
+                .is_none_or(|s| self.get_elem_expando(eid, s).is_none());
+            if no_override {
+                if let Some(res) = crate::webapi::webapi_elem::try_call_elem_webapi_method(
+                    self,
+                    w,
+                    eid,
+                    "toString",
+                    &[],
+                    doc.as_deref_mut(),
+                )? {
+                    return self.to_string_word_depth(res, doc, depth.saturating_add(1));
                 }
             }
         }
@@ -440,10 +473,28 @@ impl RegVm {
         let this_val = self.get_r(fx.reg_base, fx.reg_len, 0);
         let has_open = fx.open_base < self.frame_open_upvals.len();
         if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-        let out = self.call_super_method(owner_cid, sym, this_val, args, doc)?;
-        if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-        self.set_r(fx.reg_base, fx.reg_len, dst, out);
+        let mut push = None;
+        let out = self.call_super_method_or_defer(owner_cid, sym, this_val, args, doc, &mut push)?;
+        self.finish_call_result(fx, dst, has_open, push, out);
         Ok(())
+    }
+
+    fn finish_call_result(
+        &mut self,
+        fx: &mut FrameExec<'_>,
+        dst: usize,
+        has_open: bool,
+        push: Option<crate::reg_vm::PendingFramePush>,
+        out: JsWord,
+    ) {
+        if let Some(p) = push {
+            *fx.push_frame = Some((p, dst as u8));
+        } else {
+            if has_open {
+                self.reload_open_upvals_stack(fx.reg_base, fx.open_base);
+            }
+            self.set_r(fx.reg_base, fx.reg_len, dst, out);
+        }
     }
 
     pub(crate) fn exec_slow_op(
@@ -491,9 +542,11 @@ impl RegVm {
                 let has_open = fx.open_base < self.frame_open_upvals.len();
                 if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
                 let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b.saturating_add(1), c);
-                let out = self.call_word(rb, JsWord::UNDEFINED, args.as_slice(), doc)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
+                let mut push = None;
+                let out = self.call_word_or_defer(
+                    rb, JsWord::UNDEFINED, args.as_slice(), doc, &mut push,
+                )?;
+                self.finish_call_result(fx, a, has_open, push, out);
             }
             RegOp::CallMethod => {
                 let site = fx.code.call_sites.get(c).copied()
@@ -508,20 +561,21 @@ impl RegVm {
                 let args = self.gather_frame_args(
                     fx.reg_base, fx.reg_len, b.saturating_add(1), argc,
                 );
-                let out = self.call_method_sym(rb, site.sym, args.as_slice(), doc)
+                let mut push = None;
+                let out = self
+                    .call_method_sym_or_defer(rb, site.sym, args.as_slice(), doc, &mut push)
                     .map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
+                self.finish_call_result(fx, a, has_open, push, out);
             }
             RegOp::NewCall => {
                 let site = self.get_or_create_alloc_site(fx.proto_id, (*fx.pc).saturating_sub(1));
                 let has_open = fx.open_base < self.frame_open_upvals.len();
                 if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
                 let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b.saturating_add(1), c);
-                let out = self.new_call_at_site(rb, args.as_slice(), doc, site)
+                let mut push = None;
+                let out = self.new_call_at_site_or_defer(rb, args.as_slice(), doc, site, &mut push)
                     .map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
+                self.finish_call_result(fx, a, has_open, push, out);
             }
             RegOp::SuperCall => {
                 let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b, c);
@@ -549,9 +603,10 @@ impl RegVm {
                 );
                 let has_open = fx.open_base < self.frame_open_upvals.len();
                 if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let out = self.call_method_sym(rb, site.sym, args.as_slice(), doc)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
+                let mut push = None;
+                let out = self
+                    .call_method_sym_or_defer(rb, site.sym, args.as_slice(), doc, &mut push)?;
+                self.finish_call_result(fx, a, has_open, push, out);
             }
             RegOp::SuperMethodWide => {
                 let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
@@ -569,9 +624,9 @@ impl RegVm {
                     .unwrap_or_default();
                 let has_open = fx.open_base < self.frame_open_upvals.len();
                 if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let out = self.call_word(rb, JsWord::UNDEFINED, &args, doc)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
+                let mut push = None;
+                let out = self.call_word_or_defer(rb, JsWord::UNDEFINED, &args, doc, &mut push)?;
+                self.finish_call_result(fx, a, has_open, push, out);
             }
             RegOp::CallMethodSpread => {
                 let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
@@ -583,9 +638,9 @@ impl RegVm {
                     .unwrap_or_default();
                 let has_open = fx.open_base < self.frame_open_upvals.len();
                 if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let out = self.call_method_sym(rb, site.sym, &args, doc)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
+                let mut push = None;
+                let out = self.call_method_sym_or_defer(rb, site.sym, &args, doc, &mut push)?;
+                self.finish_call_result(fx, a, has_open, push, out);
             }
             RegOp::NewCallSpread => {
                 let site = self.get_or_create_alloc_site(fx.proto_id, (*fx.pc).saturating_sub(1));
@@ -594,9 +649,9 @@ impl RegVm {
                     .unwrap_or_default();
                 let has_open = fx.open_base < self.frame_open_upvals.len();
                 if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let out = self.new_call_at_site(rb, &args, doc, site)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
+                let mut push = None;
+                let out = self.new_call_at_site_or_defer(rb, &args, doc, site, &mut push)?;
+                self.finish_call_result(fx, a, has_open, push, out);
             }
             RegOp::SuperCallSpread => {
                 let args = rb.as_arr_id()
@@ -904,10 +959,12 @@ impl RegVm {
                 self.set_r(fx.reg_base, fx.reg_len, a, exc);
             }
             RegOp::Await => {
-                let has_open = fx.open_base < self.frame_open_upvals.len();
-                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.drain_microtasks(doc)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
+                if !fx.code.is_async {
+                    let has_open = fx.open_base < self.frame_open_upvals.len();
+                    if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
+                    self.drain_microtasks(doc)?;
+                    if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
+                }
                 let val = if let Some(pid) = rb.as_prom_id() {
                     if let Some((settled, rejected, pv)) = self
                         .promises
@@ -1879,11 +1936,18 @@ impl RegVm {
         let base = self
             .current_module_specifier_str()
             .unwrap_or(&self.page_url);
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            if crate::zero_js_dom::url_has_path_smuggling(trimmed) {
-                return Err(JsTrap::EgressBlocked(format!("path_smuggling:{trimmed}")));
-            }
-            return Ok(trimmed.to_string());
+        let is_rel = trimmed.starts_with("./")
+            || trimmed.starts_with("../")
+            || trimmed == "."
+            || trimmed == "..";
+        let base_is_http =
+            base.trim_start().starts_with("http://") || base.trim_start().starts_with("https://");
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || (base_is_http && (trimmed.starts_with("//") || trimmed.starts_with('/') || is_rel))
+        {
+            return crate::browser::canonical_url::CanonicalHttpUrl::resolve(base, trimmed)
+                .map(crate::browser::canonical_url::CanonicalHttpUrl::into_string);
         }
         if let Some(rest) = trimmed.strip_prefix("//") {
             let scheme = if base.trim().starts_with("http://") { "http:" } else { "https:" };
@@ -1893,10 +1957,6 @@ impl RegVm {
             }
             return Ok(joined);
         }
-        let is_rel = trimmed.starts_with("./")
-            || trimmed.starts_with("../")
-            || trimmed == "."
-            || trimmed == "..";
         if trimmed.starts_with('/') {
             if crate::zero_js_dom::url_has_path_smuggling(trimmed) {
                 return Err(JsTrap::EgressBlocked(format!("path_smuggling:{trimmed}")));

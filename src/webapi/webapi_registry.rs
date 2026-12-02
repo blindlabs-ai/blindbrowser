@@ -1,6 +1,6 @@
 //! Static WebIDL constructor, global function, and instance method descriptor tables.
 
-use crate::constants::vm_sentinels::{HOOK_ATOB, HOOK_BTOA, HOOK_DECODE_URI, HOOK_ENCODE_URI, HOOK_GET_COMPUTED_STYLE, HOOK_ILLEGAL_CTOR, HOOK_MATCH_MEDIA, HOOK_RAF, KEY_CANCEL_RAF, KEY_RIC, KEY_SET_INTERVAL};
+use crate::constants::vm_sentinels::HOOK_ILLEGAL_CTOR;
 use crate::constants::webapi::{
     CLS_ABORT_CONTROLLER, CLS_ABORT_SIGNAL, CLS_ANIMATION, CLS_ANIMATION_EVENT, CLS_ARRAY_BUFFER,
     CLS_ATTR, CLS_BI64_ARR, CLS_BLOB, CLS_BU64_ARR, CLS_CDATA_SECTION, CLS_CHARACTER_DATA,
@@ -26,59 +26,47 @@ use crate::constants::webapi::{
     CLS_U8C_ARR, CLS_UI_EVENT, CLS_URL, CLS_URL_SEARCH_PARAMS, CLS_WEAK_MAP, CLS_WEAK_REF,
     CLS_WEAK_SET, CLS_WHEEL_EVENT, CLS_WINDOW, CLS_XHR, CLS_XML_SERIALIZER, METHODS_ABORT_CTRL,
     METHODS_ANIMATION, METHODS_ARRAY_BUF, METHODS_BLOB, METHODS_CHARACTER_DATA, METHODS_CSS_STYLE,
-    METHODS_CSS_STYLE_SHEET, METHODS_CUSTOM_ELEM_REG, METHODS_DATA_VIEW, METHODS_DOCUMENT,
-    METHODS_DOM_PARSER, METHODS_DOM_RECT, METHODS_DOM_TOKEN_LIST, METHODS_ELEMENT,
+    METHODS_CSS_STYLE_SHEET, METHODS_CUSTOM_ELEM_REG, METHODS_DATA_VIEW,
+    METHODS_DOM_PARSER, METHODS_DOM_RECT, METHODS_DOM_TOKEN_LIST,
     METHODS_EVENT_TARGET, METHODS_FILE_READER, METHODS_FONT_FACE_SET, METHODS_FORM_DATA,
     METHODS_HISTORY, METHODS_HTML_MEDIA, METHODS_HTML_SLOT,
     METHODS_MEDIA_SOURCE, METHODS_MESSAGE_PORT, METHODS_NAMED_NODE_MAP, METHODS_NODE,
     METHODS_OBSERVER, METHODS_PERF, METHODS_RANGE, METHODS_READABLE_STREAM, METHODS_REQUEST,
-    METHODS_RESPONSE, METHODS_RS_CTRL, METHODS_RS_READER, METHODS_SHADOW_ROOT,
+    METHODS_RESPONSE, METHODS_RS_CTRL, METHODS_RS_READER,
     METHODS_SOURCE_BUFFER, METHODS_STORAGE, METHODS_TEXT_DEC, METHODS_TEXT_ENC,
     METHODS_TREE_WALKER, METHODS_TRUSTED_POLICY, METHODS_TRUSTED_TYPES, METHODS_TRUSTED_VALUE,
     METHODS_TYPED_ARR, METHODS_URL, METHODS_WEAK_MAP, METHODS_WEAK_REF,
     METHODS_WEAK_SET, METHODS_WINDOW, METHODS_XHR, METHODS_XML_SERIALIZER,
 };
-use super::webapi_abort_ws::{call_abort_ctrl_method, call_abort_signal_method, init_abort_ctrl};
-use super::webapi_crypto_text::{call_text_decoder_method, call_text_encoder_method, init_text_decoder, init_text_encoder};
-use super::webapi_cssom::{call_css_style_method, call_css_style_sheet_method, call_font_face_set_method, call_inert_event_target_method, init_css_style_sheet_obj};
-use super::webapi_dataview::{call_array_buffer_method, call_data_view_method, init_array_buffer, init_data_view};
-use super::webapi_doc::{call_dom_implementation_method, call_html_document_method, call_html_script_method};
-use super::webapi_dom_nodes::{call_web_node_elem_method, init_audio_obj, init_char_data_comment, init_char_data_text, init_web_kind};
-use super::webapi_dom_parser::call_dom_parser_method;
-use super::webapi_elem::{
-    call_dom_token_list_method, call_element_internals_method, call_named_node_map_method,
+use super::webapi_abort_ws::init_abort_ctrl;
+use super::webapi_crypto_text::{init_text_decoder, init_text_encoder};
+use super::webapi_cssom::init_css_style_sheet_obj;
+use super::webapi_dataview::{init_array_buffer, init_data_view};
+use super::webapi_dom_nodes::{
+    init_audio_obj, init_char_data_comment, init_char_data_text, init_web_kind,
 };
-use super::webapi_events::{call_event_method, init_event_obj, init_ui_event_obj};
-use super::webapi_fetch::{call_request_method, call_response_method, init_request_obj, init_response_obj};
-use super::webapi_geom::{call_dom_rect_method, call_range_method, init_dom_matrix_obj, init_dom_rect_obj, init_range_obj};
-use super::webapi_headers_usp::{call_kv_pair_list_method, init_headers_obj, init_usp_obj};
-use super::webapi_media::{call_animation_method, call_media_source_method, call_message_channel_method, call_message_port_method, call_source_buffer_method, init_media_source_obj, init_message_channel};
-use super::webapi_observers::{call_observer_method, init_observer_kind};
+use super::webapi_events::{init_event_obj, init_ui_event_obj};
+use super::webapi_fetch::{init_request_obj, init_response_obj};
+use super::webapi_file_css::init_file_reader_obj;
+use super::webapi_geom::{init_dom_matrix_obj, init_dom_rect_obj, init_range_obj};
+use super::webapi_headers_usp::{init_headers_obj, init_usp_obj};
+use super::webapi_media::{init_media_source_obj, init_message_channel};
+use super::webapi_observers::init_observer_kind;
 use super::webapi_platform::{
-    call_blob_method, call_form_data_method, call_xml_serializer_method, init_blob_obj,
-    init_dom_exception_obj, init_event_subclass, init_form_data_obj, init_tagged_obj,
+    init_blob_obj, init_dom_exception_obj, init_event_subclass, init_form_data_obj, init_tagged_obj,
 };
-use super::webapi_readable_stream::{
-    call_readable_stream_method, call_rs_controller_method, call_rs_reader_method,
-    init_readable_stream,
-};
-use super::webapi_streams_intl::{
-    call_file_reader_method, call_intl_fmt_method, init_file_reader_obj,
-};
-use super::webapi_timers::{call_date_ms_method, init_date};
-use super::webapi_tree_walker::call_tree_walker_method;
-use super::webapi_typed_arrays::{call_typed_array_method, init_typed_array};
-use super::webapi_url::{call_url_method, init_url_obj};
-use super::webapi_weak::{call_weak_map_method, call_weak_ref_method, call_weak_set_method, init_weak_collection, init_weak_ref};
-use super::webapi_window::{call_history_method, call_trusted_policy_method, call_trusted_types_method, call_trusted_value_method};
-use super::webapi_xhr::{call_xhr_method, init_xhr};
+use super::webapi_readable_stream::init_readable_stream;
+use super::webapi_timers::init_date;
+use super::webapi_typed_arrays::init_typed_array;
+use super::webapi_url::init_url_obj;
+use super::webapi_weak::{init_weak_collection, init_weak_ref};
+use super::webapi_xhr::init_xhr;
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 
 pub(super) type WebApiCtorInitFn = fn(&mut RegVm, JsWord, &[JsWord], Option<&mut Document>) -> Result<JsWord, JsTrap>;
-pub(super) type WebApiMethodFn = fn(&mut RegVm, JsWord, u32, &str, &[JsWord], Option<&mut Document>) -> Result<JsWord, JsTrap>;
 
 pub(super) struct WebApiCtorDesc {
     pub(super) global_name: &'static str,
@@ -92,18 +80,28 @@ pub(super) struct WebApiCtorDesc {
     pub(super) proto_methods: &'static [&'static str],
 }
 
-pub(super) struct WebApiKindDesc {
-    pub(super) kind: &'static str,
-    pub(super) call: WebApiMethodFn,
-}
 
-pub(super) struct GlobalFnDesc {
-    pub(super) global_name: &'static str,
-    pub(super) hook_name: &'static str,
-    pub(super) argc: u8,
-}
-
-
+const METHODS_ELEMENT_FULL: &[&str] = &[
+    "getAttribute", "setAttribute", "hasAttribute", "removeAttribute", "toggleAttribute",
+    "getAttributeNames", "hasAttributes", "matches", "closest", "querySelector",
+    "querySelectorAll", "getElementsByTagName", "getElementsByClassName", "remove",
+    "prepend", "append", "replaceChildren", "before", "after", "replaceWith",
+    "insertAdjacentHTML", "insertAdjacentElement", "insertAdjacentText", "scrollIntoView",
+    "scrollTo", "scroll", "getBoundingClientRect", "getClientRects", "setText", "getText",
+    "setValue", "getValue", "setStyle", "animate", "attachShadow",
+];
+const METHODS_DOCUMENT_FULL: &[&str] = &[
+    "getElementById", "querySelector", "querySelectorAll", "getElementsByTagName",
+    "getElementsByClassName", "getElementsByName", "createElement", "createElementNS",
+    "createTextNode", "createDocumentFragment", "createComment", "createTreeWalker",
+    "createRange", "createEvent", "hasFocus", "getSelection", "elementFromPoint",
+    "elementsFromPoint", "getAnimations", "write", "writeln", "importNode", "adoptNode",
+    "prepend", "append", "replaceChildren",
+];
+const METHODS_SHADOW_ROOT_FULL: &[&str] = &[
+    "getElementById", "querySelector", "querySelectorAll",
+    "elementFromPoint", "elementsFromPoint", "getSelection", "getAnimations",
+];
 const METHODS_HTML_ELEM_EXT: &[&str] = &["focus", "blur", "click", "attachInternals"];
 const METHODS_DOC_FRAGMENT: &[&str] = &[
     "querySelector",
@@ -152,7 +150,17 @@ const CLS_ELEMENT_INTERNALS: &str = "\x01ElementInternals";
 pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "EventTarget", internal_tag: CLS_EVENT_TARGET, parent_global: None, hook_name: "\x01ctor_event_target", argc: 0, check_absent: false, subclass_only: false, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "EventTarget")), proto_methods: METHODS_EVENT_TARGET },
     WebApiCtorDesc { global_name: "Node", internal_tag: CLS_NODE, parent_global: Some("EventTarget"), hook_name: "\x01ctor_node", argc: 0, check_absent: false, subclass_only: true, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "Node")), proto_methods: METHODS_NODE },
-    WebApiCtorDesc { global_name: "Element", internal_tag: CLS_ELEMENT, parent_global: Some("Node"), hook_name: "\x01ctor_element", argc: 0, check_absent: false, subclass_only: true, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "Element")), proto_methods: METHODS_ELEMENT },
+    WebApiCtorDesc {
+        global_name: "Element",
+        internal_tag: CLS_ELEMENT,
+        parent_global: Some("Node"),
+        hook_name: "\x01ctor_element",
+        argc: 0,
+        check_absent: false,
+        subclass_only: true,
+        init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "Element")),
+        proto_methods: METHODS_ELEMENT_FULL,
+    },
     WebApiCtorDesc {
         global_name: "HTMLElement",
         internal_tag: CLS_HTML_ELEMENT,
@@ -186,7 +194,28 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
         init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "DocumentFragment")),
         proto_methods: METHODS_DOC_FRAGMENT,
     },
-    WebApiCtorDesc { global_name: "ShadowRoot", internal_tag: CLS_SHADOW_ROOT, parent_global: Some("DocumentFragment"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_SHADOW_ROOT },
+    WebApiCtorDesc {
+        global_name: "ShadowRoot",
+        internal_tag: CLS_SHADOW_ROOT,
+        parent_global: Some("DocumentFragment"),
+        hook_name: HOOK_ILLEGAL_CTOR,
+        argc: 0,
+        check_absent: true,
+        subclass_only: false,
+        init: None,
+        proto_methods: METHODS_SHADOW_ROOT_FULL,
+    },
+    WebApiCtorDesc {
+        global_name: "DocumentType",
+        internal_tag: "\x01DocumentType",
+        parent_global: Some("Node"),
+        hook_name: HOOK_ILLEGAL_CTOR,
+        argc: 0,
+        check_absent: true,
+        subclass_only: false,
+        init: None,
+        proto_methods: &["before", "after", "replaceWith", "remove"],
+    },
     WebApiCtorDesc { global_name: "CharacterData", internal_tag: CLS_CHARACTER_DATA, parent_global: Some("Node"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_CHARACTER_DATA },
     WebApiCtorDesc { global_name: "Text", internal_tag: CLS_TEXT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_text", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_text), proto_methods: &[] },
     WebApiCtorDesc { global_name: "Comment", internal_tag: CLS_COMMENT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_comment", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_comment), proto_methods: &[] },
@@ -196,7 +225,39 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "TreeWalker", internal_tag: CLS_TREE_WALKER, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_TREE_WALKER },
     WebApiCtorDesc { global_name: "HTMLSlotElement", internal_tag: CLS_HTML_SLOT_EL, parent_global: Some("HTMLElement"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_HTML_SLOT },
     WebApiCtorDesc { global_name: "HTMLTemplateElement", internal_tag: CLS_HTML_TEMPLATE_EL, parent_global: Some("HTMLElement"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
-    WebApiCtorDesc { global_name: "Document", internal_tag: CLS_DOCUMENT, parent_global: Some("Node"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_DOCUMENT },
+    WebApiCtorDesc {
+        global_name: "HTMLAnchorElement",
+        internal_tag: "\x01HTMLAnchorElement",
+        parent_global: Some("HTMLElement"),
+        hook_name: HOOK_ILLEGAL_CTOR,
+        argc: 0,
+        check_absent: true,
+        subclass_only: false,
+        init: None,
+        proto_methods: &["toString"],
+    },
+    WebApiCtorDesc {
+        global_name: "HTMLAreaElement",
+        internal_tag: "\x01HTMLAreaElement",
+        parent_global: Some("HTMLElement"),
+        hook_name: HOOK_ILLEGAL_CTOR,
+        argc: 0,
+        check_absent: true,
+        subclass_only: false,
+        init: None,
+        proto_methods: &["toString"],
+    },
+    WebApiCtorDesc {
+        global_name: "Document",
+        internal_tag: CLS_DOCUMENT,
+        parent_global: Some("Node"),
+        hook_name: HOOK_ILLEGAL_CTOR,
+        argc: 0,
+        check_absent: false,
+        subclass_only: false,
+        init: None,
+        proto_methods: METHODS_DOCUMENT_FULL,
+    },
     WebApiCtorDesc { global_name: "HTMLDocument", internal_tag: CLS_HTML_DOCUMENT, parent_global: Some("Document"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc {
         global_name: "XMLDocument",
@@ -328,83 +389,5 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "ClipboardEvent", internal_tag: CLS_CLIPBOARD_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_clipboard_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "ClipboardEvent")), proto_methods: &[] },
     WebApiCtorDesc { global_name: "CloseEvent", internal_tag: CLS_CLOSE_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_close_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "CloseEvent")), proto_methods: &[] },
     WebApiCtorDesc { global_name: "StorageEvent", internal_tag: CLS_STORAGE_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_storage_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "StorageEvent")), proto_methods: &[] },
-];
-
-pub(super) const GLOBAL_FN_DESCS: &[GlobalFnDesc] = &[
-    GlobalFnDesc { global_name: "requestAnimationFrame", hook_name: HOOK_RAF, argc: 1 },
-    GlobalFnDesc { global_name: "cancelAnimationFrame", hook_name: KEY_CANCEL_RAF, argc: 1 },
-    GlobalFnDesc { global_name: "requestIdleCallback", hook_name: KEY_RIC, argc: 1 },
-    GlobalFnDesc { global_name: "cancelIdleCallback", hook_name: KEY_CANCEL_RAF, argc: 1 },
-    GlobalFnDesc { global_name: "setInterval", hook_name: KEY_SET_INTERVAL, argc: 2 },
-    GlobalFnDesc { global_name: "decodeURI", hook_name: HOOK_DECODE_URI, argc: 1 },
-    GlobalFnDesc { global_name: "encodeURI", hook_name: HOOK_ENCODE_URI, argc: 1 },
-    GlobalFnDesc { global_name: "atob", hook_name: HOOK_ATOB, argc: 1 },
-    GlobalFnDesc { global_name: "btoa", hook_name: HOOK_BTOA, argc: 1 },
-    GlobalFnDesc { global_name: "matchMedia", hook_name: HOOK_MATCH_MEDIA, argc: 1 },
-    GlobalFnDesc { global_name: "getComputedStyle", hook_name: HOOK_GET_COMPUTED_STYLE, argc: 1 },
-];
-
-pub(super) const WEBAPI_KINDS: &[WebApiKindDesc] = &[
-    WebApiKindDesc { kind: "URL", call: |vm, _r, oid, n, _a, _d| call_url_method(vm, oid, n) },
-    WebApiKindDesc { kind: "URLSearchParams", call: |vm, r, oid, n, a, d| call_kv_pair_list_method(vm, r, oid, n, a, d, false) },
-    WebApiKindDesc { kind: "Headers", call: |vm, r, oid, n, a, d| call_kv_pair_list_method(vm, r, oid, n, a, d, true) },
-    WebApiKindDesc { kind: "AbortController", call: |vm, _r, oid, n, a, d| call_abort_ctrl_method(vm, oid, n, a, d) },
-    WebApiKindDesc { kind: "AbortSignal", call: |vm, _r, oid, n, a, _d| call_abort_signal_method(vm, oid, n, a) },
-    WebApiKindDesc { kind: "TextEncoder", call: |vm, _r, _o, n, a, _d| call_text_encoder_method(vm, n, a) },
-    WebApiKindDesc { kind: "TextDecoder", call: |vm, _r, oid, n, a, _d| call_text_decoder_method(vm, oid, n, a) },
-    WebApiKindDesc { kind: "XMLHttpRequest", call: |vm, recv, oid, n, a, d| call_xhr_method(vm, recv, oid, n, a, d) },
-    WebApiKindDesc { kind: "Date", call: call_date_ms_method },
-    WebApiKindDesc { kind: "DOMTokenList", call: |vm, r, oid, n, a, d| call_dom_token_list_method(vm, r, oid, n, a, d) },
-    WebApiKindDesc { kind: "NamedNodeMap", call: call_named_node_map_method },
-    WebApiKindDesc { kind: "Event", call: call_event_method },
-    WebApiKindDesc { kind: "ReadableStream", call: call_readable_stream_method },
-    WebApiKindDesc { kind: "ReadableStreamDefaultController", call: call_rs_controller_method },
-    WebApiKindDesc { kind: "ReadableStreamDefaultReader", call: call_rs_reader_method },
-    WebApiKindDesc { kind: "FontFaceSet", call: call_font_face_set_method },
-    WebApiKindDesc { kind: "Observer", call: call_observer_method },
-    WebApiKindDesc { kind: "MediaQueryList", call: call_inert_event_target_method },
-    WebApiKindDesc { kind: "CSSStyleDeclaration", call: call_css_style_method },
-    WebApiKindDesc { kind: "HTMLScriptElement", call: call_html_script_method },
-    WebApiKindDesc { kind: "HTMLElement", call: call_web_node_elem_method },
-    WebApiKindDesc { kind: "HTMLAudioElement", call: call_web_node_elem_method },
-    WebApiKindDesc { kind: "ElementInternals", call: call_element_internals_method },
-    WebApiKindDesc { kind: "Element", call: call_web_node_elem_method },
-    WebApiKindDesc { kind: "Node", call: call_web_node_elem_method },
-    WebApiKindDesc { kind: "EventTarget", call: call_web_node_elem_method },
-    WebApiKindDesc { kind: "DocumentFragment", call: call_web_node_elem_method },
-    WebApiKindDesc { kind: "ShadowRoot", call: call_web_node_elem_method },
-    WebApiKindDesc { kind: "Text", call: call_web_node_elem_method },
-    WebApiKindDesc { kind: "Comment", call: call_web_node_elem_method },
-    WebApiKindDesc { kind: "DOMImplementation", call: call_dom_implementation_method },
-    WebApiKindDesc { kind: "HTMLDocument", call: call_html_document_method },
-    WebApiKindDesc { kind: "TreeWalker", call: call_tree_walker_method },
-    WebApiKindDesc { kind: "ArrayBuffer", call: call_array_buffer_method },
-    WebApiKindDesc { kind: "TypedArray", call: call_typed_array_method },
-    WebApiKindDesc { kind: "WeakMap", call: call_weak_map_method },
-    WebApiKindDesc { kind: "WeakRef", call: call_weak_ref_method },
-    WebApiKindDesc { kind: "WeakSet", call: call_weak_set_method },
-    WebApiKindDesc { kind: "Response", call: call_response_method },
-    WebApiKindDesc { kind: "Request", call: call_request_method },
-    WebApiKindDesc { kind: "MediaSource", call: call_media_source_method },
-    WebApiKindDesc { kind: "SourceBuffer", call: call_source_buffer_method },
-    WebApiKindDesc { kind: "CSSStyleSheet", call: call_css_style_sheet_method },
-    WebApiKindDesc { kind: "History", call: call_history_method },
-    WebApiKindDesc { kind: "TrustedTypePolicyFactory", call: call_trusted_types_method },
-    WebApiKindDesc { kind: "TrustedTypePolicy", call: call_trusted_policy_method },
-    WebApiKindDesc { kind: "TrustedHTML", call: call_trusted_value_method },
-    WebApiKindDesc { kind: "TrustedScript", call: call_trusted_value_method },
-    WebApiKindDesc { kind: "TrustedScriptURL", call: call_trusted_value_method },
-    WebApiKindDesc { kind: "MessageChannel", call: call_message_channel_method },
-    WebApiKindDesc { kind: "MessagePort", call: call_message_port_method },
-    WebApiKindDesc { kind: "Animation", call: call_animation_method },
-    WebApiKindDesc { kind: "DataView", call: call_data_view_method },
-    WebApiKindDesc { kind: "Blob", call: call_blob_method },
-    WebApiKindDesc { kind: "FormData", call: call_form_data_method },
-    WebApiKindDesc { kind: "DOMParser", call: call_dom_parser_method },
-    WebApiKindDesc { kind: "XMLSerializer", call: call_xml_serializer_method },
-    WebApiKindDesc { kind: "DOMRect", call: call_dom_rect_method },
-    WebApiKindDesc { kind: "Range", call: call_range_method },
-    WebApiKindDesc { kind: "FileReader", call: call_file_reader_method },
-    WebApiKindDesc { kind: "IntlFormatter", call: call_intl_fmt_method },
 ];
 
