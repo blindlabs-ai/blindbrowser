@@ -167,6 +167,54 @@ fn is_dot_dot_segment(seg: &[u8]) -> bool {
         || matches!(rest.get(..3), Some([b'%', b'3', b'b' | b'B']))
 }
 
+fn is_http_or_https(url: &str) -> bool {
+    url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
+fn has_http_smuggling_or_root_escape(path_part: &str) -> bool {
+    let Some(scheme_end) = path_part.find("://") else {
+        return true;
+    };
+    let after = path_part.get(scheme_end.saturating_add(3)..).unwrap_or("");
+    let auth_len = after.find('/').unwrap_or(after.len());
+    let auth = after.get(..auth_len).unwrap_or("");
+    let auth_low = auth.to_ascii_lowercase();
+    if auth.is_empty()
+        || auth.bytes().any(|b| b == b'\\' || b.is_ascii_whitespace())
+        || auth_low.contains("%5c")
+        || auth_low.contains("%2f")
+    {
+        return true;
+    }
+    let rel_path = after.get(auth_len..).unwrap_or("");
+    let rel_low = rel_path.to_ascii_lowercase();
+    if rel_path.contains('\\')
+        || rel_low.contains("%5c")
+        || rel_low.contains("%2f")
+        || rel_low.contains("%2e")
+    {
+        return true;
+    }
+    let mut depth: usize = 0;
+    for seg in rel_path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            let Some(next) = depth.checked_sub(1) else {
+                return true;
+            };
+            depth = next;
+        } else if is_dot_dot_segment(seg.as_bytes()) {
+            return true;
+        } else {
+            depth = depth.saturating_add(1);
+        }
+    }
+    false
+}
+
 pub fn url_has_path_smuggling(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -175,6 +223,12 @@ pub fn url_has_path_smuggling(url: &str) -> bool {
         return true;
     }
     let path_part = trimmed.split(['?', '#']).next().unwrap_or("");
+    if is_http_or_https(trimmed) {
+        if has_http_smuggling_or_root_escape(path_part) {
+            return true;
+        }
+        return crate::webapi::webapi_url::canonicalize_http_url(trimmed).is_none();
+    }
     let bytes = path_part.as_bytes();
     let mut seg_start: usize = 0;
     let mut i: usize = 0;
@@ -210,9 +264,11 @@ pub fn check_egress_url(url: &str, net: &NetCapability) -> Result<String, JsTrap
     if url_has_path_smuggling(trimmed) {
         return Err(JsTrap::EgressBlocked(format!("path_smuggling:{trimmed}")));
     }
-    let rest = trimmed
+    let clean = crate::webapi::webapi_url::canonicalize_http_url(trimmed)
+        .unwrap_or_else(|| trimmed.to_string());
+    let rest = clean
         .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| clean.strip_prefix("http://"))
         .ok_or_else(|| JsTrap::EgressBlocked(format!("scheme_denied:{trimmed}")))?;
     let host_port = rest.split('/').next().unwrap_or("");
     let host = host_port
@@ -226,5 +282,5 @@ pub fn check_egress_url(url: &str, net: &NetCapability) -> Result<String, JsTrap
     if host.is_empty() || !net.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
         return Err(JsTrap::EgressBlocked(format!("host_not_allowed:{trimmed}")));
     }
-    Ok(trimmed.to_string())
+    Ok(clean)
 }

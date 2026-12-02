@@ -14,6 +14,7 @@ pub(crate) fn expr_may_capture(root: &RExpr) -> bool {
             RExpr::Func { .. } => return true,
             RExpr::Spread(x) | RExpr::Await(x) | RExpr::Unary { expr: x, .. }
             | RExpr::DynamicImport(x) => work.push(x),
+            RExpr::Yield { expr: Some(x), .. } => work.push(x),
             RExpr::Array(xs) | RExpr::Seq(xs) | RExpr::SuperCall(xs) => work.extend(xs.iter()),
             RExpr::Block { stmts, value } => {
                 if body_may_capture(stmts) {

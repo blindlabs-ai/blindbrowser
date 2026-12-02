@@ -254,14 +254,18 @@ pub(super) fn call_kv_pair_list_method(
             let vs: Vec<JsWord> = entries.into_iter().map(|(_, v)| vm.alloc_str(v)).collect();
             vm.alloc_arr(vs)
         }
-        "entries" => {
+        "entries" | "Symbol(Symbol.iterator)" => {
             let mut out = Vec::with_capacity(entries.len());
             for (k, v) in entries {
                 let kw = vm.alloc_str(k);
                 let vw = vm.alloc_str(v);
                 out.push(vm.alloc_arr(vec![kw, vw])?);
             }
-            vm.alloc_arr(out)
+            if name == "Symbol(Symbol.iterator)" {
+                crate::reg_intrinsics::alloc_builtin_iter(vm, out)
+            } else {
+                vm.alloc_arr(out)
+            }
         }
         "forEach" => {
             let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);

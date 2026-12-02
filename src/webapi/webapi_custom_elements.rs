@@ -115,7 +115,22 @@ pub(super) fn call_custom_elements_method(
             }
             let sym = vm.syms.intern(&key);
             if vm.globals.contains_key(&sym) {
-                return Err(JsTrap::TypeError(format!("custom element already defined: {tag}")));
+                return Err(super::webapi_media::throw_dom_exception(
+                    vm,
+                    "NotSupportedError",
+                    format!("custom element already defined: {tag}"),
+                ));
+            }
+            if vm
+                .globals
+                .iter()
+                .any(|(&s, &w)| w == ctor && vm.syms.resolve(s).starts_with(KEY_CE_PREFIX))
+            {
+                return Err(super::webapi_media::throw_dom_exception(
+                    vm,
+                    "NotSupportedError",
+                    format!("constructor already defined for custom element: {tag}"),
+                ));
             }
             let mut observed_attrs = Vec::new();
             if let Ok(oa_w) = vm.get_prop_by_name_val(ctor, "observedAttributes", doc.as_deref_mut()) {

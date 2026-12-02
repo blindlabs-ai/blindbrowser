@@ -1,11 +1,12 @@
 //! `HTMLScriptElement`, `DOMImplementation`, and `HTMLDocument` WebAPI adapters.
 
+use crate::constants::vm_sentinels::MAX_DOM_NODES;
 use crate::constants::webapi::{KEY_DOC_CUR_SCRIPT, KEY_DOC_IMPL, KEY_KIND, RECT_KEYS};
 use crate::reg_intrinsics_std::{doc_create_and_upgrade_element, elems_to_arr, validate_create_tag_opts};
 use super::webapi_dom_nodes::{init_char_data_comment, init_char_data_text, init_web_kind};
 use super::webapi_events::{alloc_web_obj, alloc_web_obj_props, class_id_by_name};
 use super::webapi_geom::make_document_range;
-use super::webapi_platform::set_uniform_prop;
+use super::webapi_platform::{set_own_prop_slot, set_uniform_prop};
 use super::webapi_timers::performance_now_ms;
 use super::webapi_tree_walker::make_tree_walker;
 use crate::html_dom::Document;
@@ -50,7 +51,7 @@ pub(crate) fn make_or_get_current_script_stub(vm: &mut RegVm) -> Result<JsWord, 
         ("dataset", ds),
         ("style", st),
     ] {
-        vm.set_obj_prop_name(obj, k, v)?;
+        set_own_prop_slot(vm, obj, k, v)?;
     }
     vm.globals.insert(sym, obj);
     Ok(obj)
@@ -118,7 +119,7 @@ pub(super) fn call_dom_implementation_method(
             let doc_name_w = vm.alloc_str("#document".to_string());
             let ready_w = vm.alloc_str("complete".to_string());
             let (html_w, head_w, body_w) = if let Some(d) = doc {
-                if d.nodes.len().saturating_add(3) >= 8_192 {
+                if d.nodes.len().saturating_add(3) >= MAX_DOM_NODES {
                     return Err(JsTrap::HeapLimitExceeded);
                 }
                 let html_id = d.create_element("html");
@@ -147,7 +148,7 @@ pub(super) fn call_dom_implementation_method(
                 ("implementation", recv),
                 ("defaultView", JsWord::NULL),
             ] {
-                vm.set_obj_prop_name(obj, k, v)?;
+                set_own_prop_slot(vm, obj, k, v)?;
             }
             Ok(obj)
         }
@@ -197,6 +198,13 @@ pub(crate) fn make_created_event(vm: &mut RegVm, ev_type: &str) -> Result<JsWord
     Ok(ev)
 }
 
+fn is_detached_doc(vm: &RegVm, oid: u32, doc: Option<&Document>) -> bool {
+    doc.is_none()
+        || vm
+            .get_obj_prop_by_name(oid, "documentElement")
+            .is_some_and(|w| w.as_obj_id().is_some())
+}
+
 pub(super) fn call_html_document_method(
     vm: &mut RegVm,
     recv: JsWord,
@@ -227,11 +235,17 @@ pub(super) fn call_html_document_method(
             let inst = alloc_web_obj(vm, "HTMLElement", "HTMLElement")?;
             let _ = init_web_kind(vm, inst, "HTMLElement")?;
             let tw = vm.alloc_str(tag.to_ascii_uppercase());
-            vm.set_obj_prop_name(inst, "tagName", tw)?;
-            vm.set_obj_prop_name(inst, "nodeName", tw)?;
+            set_own_prop_slot(vm, inst, "tagName", tw)?;
+            set_own_prop_slot(vm, inst, "nodeName", tw)?;
             return Ok(inst);
         };
         return doc_create_and_upgrade_element(vm, d, &qname, true, false);
+    }
+    if is_detached_doc(&*vm, oid, doc.as_deref()) {
+        let res = super::webapi_dom_parser::try_js_dom_query_method(vm, recv, name, args)?;
+        if let Some(res) = res {
+            return Ok(res);
+        }
     }
     let arg = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
     let Some(d) = doc else {
@@ -241,8 +255,8 @@ pub(super) fn call_html_document_method(
                 let inst = alloc_web_obj(vm, "HTMLElement", "HTMLElement")?;
                 let _ = init_web_kind(vm, inst, "HTMLElement")?;
                 let tw = vm.alloc_str(tag.to_ascii_uppercase());
-                vm.set_obj_prop_name(inst, "tagName", tw)?;
-                vm.set_obj_prop_name(inst, "nodeName", tw)?;
+                set_own_prop_slot(vm, inst, "tagName", tw)?;
+                set_own_prop_slot(vm, inst, "nodeName", tw)?;
                 Ok(inst)
             }
             "createDocumentFragment" => {
@@ -258,9 +272,8 @@ pub(super) fn call_html_document_method(
                 init_char_data_comment(vm, inst, args, None)
             }
             "hasFocus" => Ok(JsWord::FALSE),
-            "getSelection" | "querySelector" | "getElementById" | "elementFromPoint" => Ok(JsWord::NULL),
-            "querySelectorAll" | "getElementsByTagName" | "getElementsByClassName"
-            | "getElementsByName" | "getAnimations" => vm.alloc_arr(Vec::new()),
+            "getSelection" | "elementFromPoint" => Ok(JsWord::NULL),
+            "getElementsByName" | "getAnimations" => vm.alloc_arr(Vec::new()),
             "importNode" | "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
             "write" | "writeln" => Ok(JsWord::UNDEFINED),
             _ => Ok(JsWord::NULL),
@@ -273,19 +286,19 @@ pub(super) fn call_html_document_method(
     match name {
         "createElement" => doc_create_and_upgrade_element(vm, d, &arg, false, true),
         "createTextNode" => {
-            if d.nodes.len() >= 8_192 {
+            if d.nodes.len() >= MAX_DOM_NODES {
                 return Err(JsTrap::HeapLimitExceeded);
             }
             Ok(JsWord::from_elem_id(d.create_text(&arg) as u32))
         }
         "createDocumentFragment" => {
-            if d.nodes.len() >= 8_192 {
+            if d.nodes.len() >= MAX_DOM_NODES {
                 return Err(JsTrap::HeapLimitExceeded);
             }
             Ok(JsWord::from_elem_id(d.create_document_fragment() as u32))
         }
         "createComment" => {
-            if d.nodes.len() >= 8_192 {
+            if d.nodes.len() >= MAX_DOM_NODES {
                 return Err(JsTrap::HeapLimitExceeded);
             }
             Ok(JsWord::from_elem_id(d.create_comment(&arg) as u32))
@@ -306,6 +319,9 @@ pub(super) fn call_html_document_method(
             let deep = args.get(1).is_some_and(|&w| vm.is_truthy(w));
             if let Some(eid) = args.first().and_then(|&w| w.as_elem_id()) {
                 return super::reg_webapi::clone_node_and_upgrade(vm, d, eid as usize, deep);
+            }
+            if let Some(obj_id) = args.first().and_then(|&w| w.as_obj_id()) {
+                return super::webapi_dom_proto::clone_detached_dom_node(vm, obj_id, deep, 0);
             }
             Ok(args.first().copied().unwrap_or(JsWord::NULL))
         }

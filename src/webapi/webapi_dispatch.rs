@@ -386,6 +386,14 @@ pub(super) fn dispatch_sys_call(
         ),
         HOOK_MC_DELIVER => deliver_message_port_msg(vm, args, doc),
         HOOK_ANIM_FINISH_CB => finish_animation_microtask(vm, args, doc),
+        _ if name.starts_with(super::webapi_dom_proto::DOM_GET_PREFIX) => {
+            let prop = &name[super::webapi_dom_proto::DOM_GET_PREFIX.len()..];
+            super::webapi_dom_proto::dispatch_dom_proto_get(vm, prop, args, doc.as_deref())
+        }
+        _ if name.starts_with(super::webapi_dom_proto::DOM_SET_PREFIX) => {
+            let prop = &name[super::webapi_dom_proto::DOM_SET_PREFIX.len()..];
+            super::webapi_dom_proto::dispatch_dom_proto_set(vm, prop, args, doc)
+        }
         _ => Err(JsTrap::TypeError(format!("unknown sys dispatch {name}"))),
     }
 }

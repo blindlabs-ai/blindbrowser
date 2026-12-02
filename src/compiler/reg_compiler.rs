@@ -139,6 +139,7 @@ struct HoistedFn<'a> {
     params: &'a [String],
     body: &'a [RStmt],
     is_async: bool,
+    is_generator: bool,
     pc: usize,
     dst_reg: u8,
 }
@@ -256,7 +257,7 @@ pub(crate) fn for_each_lexical_binding<'a>(
     while let Some(stmts) = work.pop() {
         for s in stmts {
             match s {
-                RStmt::ClassDecl { name, .. } => visit(name.as_str(), true)?,
+                RStmt::ClassDecl { name, .. } => visit(name.as_str(), false)?,
                 RStmt::VarDecl { pat, is_const, .. } => match pat {
                     Pattern::Ident(raw) => {
                         let (name, is_var, _) = strip_var_pat(raw);
@@ -329,18 +330,18 @@ pub(crate) fn compile_body_hoisted_inner(
     let mut hoisted_exports: Vec<(LocalSlot, &[crate::reg_ast::ExportSpec])> = Vec::new();
     for s in body {
         let (fn_parts, exp_specs) = match s {
-            RStmt::FuncDecl { name, params, body: fbody, is_async } => {
-                (Some((name, params, fbody, *is_async)), None)
+            RStmt::FuncDecl { name, params, body: fbody, is_async, is_generator } => {
+                (Some((name, params, fbody, *is_async, *is_generator)), None)
             }
             RStmt::ExportDecl { stmt: Some(inner), specs, .. } => match inner.as_ref() {
-                RStmt::FuncDecl { name, params, body: fbody, is_async } => {
-                    (Some((name, params, fbody, *is_async)), Some(specs.as_slice()))
+                RStmt::FuncDecl { name, params, body: fbody, is_async, is_generator } => {
+                    (Some((name, params, fbody, *is_async, *is_generator)), Some(specs.as_slice()))
                 }
                 _ => (None, None),
             },
             _ => (None, None),
         };
-        if let Some((name, params, fbody, is_async)) = fn_parts {
+        if let Some((name, params, fbody, is_async, is_generator)) = fn_parts {
             c.ensure_env_if_at_limit()?;
             let slot = c.alloc_local_slot(name, false)?;
             let (pc, dst_reg) = match &slot {
@@ -360,7 +361,7 @@ pub(crate) fn compile_body_hoisted_inner(
                     (pc, tmp)
                 }
             };
-            hoisted.push(HoistedFn { params, body: fbody, is_async, pc, dst_reg });
+            hoisted.push(HoistedFn { params, body: fbody, is_async, is_generator, pc, dst_reg });
             if let Some(specs) = exp_specs {
                 hoisted_exports.push((slot, specs));
             }
@@ -389,7 +390,7 @@ pub(crate) fn compile_body_hoisted_inner(
         }
     }
     for h in hoisted {
-        let pid = c.compile_func_body(h.params, h.body, h.is_async)?;
+        let pid = c.compile_func_body(h.params, h.body, h.is_async, h.is_generator)?;
         if let Some(op) = c.cur()?.ops.get_mut(h.pc) {
             *op = Inst::abx(RegOp::MakeClosure, h.dst_reg, pid as u16);
         }
@@ -604,10 +605,10 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             }
             Ok(0)
         }
-        RStmt::FuncDecl { name, params, body, is_async } => {
+        RStmt::FuncDecl { name, params, body, is_async, is_generator } => {
             if top_level {
                 let r = c.alloc_reg()?;
-                let pid = c.compile_func_body(params, body, *is_async)?;
+                let pid = c.compile_func_body(params, body, *is_async, *is_generator)?;
                 c.emit(Inst::abx(RegOp::MakeClosure, r, pid as u16));
                 emit_global_store(c, name, r, false)?;
                 c.rewind_scratch();
@@ -615,7 +616,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             }
             c.ensure_env_if_at_limit()?;
             let slot = c.alloc_local_slot(name, false)?;
-            let pid = c.compile_func_body(params, body, *is_async)?;
+            let pid = c.compile_func_body(params, body, *is_async, *is_generator)?;
             match &slot {
                 LocalSlot::Reg(r) => {
                     c.emit(Inst::abx(RegOp::MakeClosure, *r, pid as u16));
@@ -634,7 +635,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             let slot = if top_level {
                 None
             } else {
-                Some(alloc_or_reuse_lexical_slot(c, name, true)?.0)
+                Some(alloc_or_reuse_lexical_slot(c, name, false)?.0)
             };
             let sym = c.syms.intern(name);
             let parent_name = parent.as_ref().map(|p| c.syms.intern(p));
@@ -671,16 +672,18 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                 }
             }
             if !field_stmts.is_empty() {
-                let init_pid = c.compile_method_body(&[], &field_stmts, false, Some(cid))?;
+                let init_pid = c.compile_method_body(&[], &field_stmts, false, false, Some(cid))?;
                 meth_list.push((c.syms.intern(KEY_CLASS_FIELDS), init_pid));
             }
             let static_fields_init = if static_field_stmts.is_empty() {
                 None
             } else {
-                Some(c.compile_method_body(&[], &static_field_stmts, false, Some(cid))?)
+                Some(c.compile_method_body(&[], &static_field_stmts, false, false, Some(cid))?)
             };
             for m in methods {
-                let pid = c.compile_method_body(&m.params, &m.body, m.is_async, Some(cid))?;
+                let pid = c.compile_method_body(
+                    &m.params, &m.body, m.is_async, m.is_generator, Some(cid),
+                )?;
                 if let Some(ref key_expr) = m.computed_key {
                     dyn_methods.push((key_expr, pid, m.is_static, m.kind));
                 } else if m.name == "constructor" && !m.is_static && m.kind == ClassMethodKind::Normal {
@@ -714,7 +717,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
                 let r = c.alloc_reg()?;
                 c.emit(Inst::abx(RegOp::MakeClass, r, cid as u16));
                 emit_computed_class_methods(c, r, &dyn_methods)?;
-                emit_global_store(c, name, r, true)?;
+                emit_global_store(c, name, r, false)?;
                 c.rewind_scratch();
                 return Ok(0);
             }

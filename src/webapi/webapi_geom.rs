@@ -2,6 +2,7 @@
 
 use super::reg_webapi::{alloc_web_obj, init_web_kind};
 use super::webapi_platform::{init_tagged_obj, init_tagged_props, set_uniform_prop};
+use crate::constants::vm_sentinels::MAX_DOM_NODES;
 use crate::constants::webapi::RANGE_KEYS;
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord};
@@ -225,7 +226,7 @@ pub(super) fn call_range_method(
         "extractContents" | "createContextualFragment" => {
             let html = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
             if let Some(d) = doc {
-                if d.nodes.len() >= 8_192 {
+                if d.nodes.len() >= MAX_DOM_NODES {
                     return Err(JsTrap::HeapLimitExceeded);
                 }
                 let fid = d.create_document_fragment();

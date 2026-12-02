@@ -29,13 +29,13 @@ use crate::constants::webapi::{
     METHODS_CSS_STYLE_SHEET, METHODS_CUSTOM_ELEM_REG, METHODS_DATA_VIEW, METHODS_DOCUMENT,
     METHODS_DOM_PARSER, METHODS_DOM_RECT, METHODS_DOM_TOKEN_LIST, METHODS_ELEMENT,
     METHODS_EVENT_TARGET, METHODS_FILE_READER, METHODS_FONT_FACE_SET, METHODS_FORM_DATA,
-    METHODS_HEADERS, METHODS_HISTORY, METHODS_HTML_ELEMENT, METHODS_HTML_MEDIA, METHODS_HTML_SLOT,
+    METHODS_HISTORY, METHODS_HTML_MEDIA, METHODS_HTML_SLOT,
     METHODS_MEDIA_SOURCE, METHODS_MESSAGE_PORT, METHODS_NAMED_NODE_MAP, METHODS_NODE,
     METHODS_OBSERVER, METHODS_PERF, METHODS_RANGE, METHODS_READABLE_STREAM, METHODS_REQUEST,
     METHODS_RESPONSE, METHODS_RS_CTRL, METHODS_RS_READER, METHODS_SHADOW_ROOT,
     METHODS_SOURCE_BUFFER, METHODS_STORAGE, METHODS_TEXT_DEC, METHODS_TEXT_ENC,
     METHODS_TREE_WALKER, METHODS_TRUSTED_POLICY, METHODS_TRUSTED_TYPES, METHODS_TRUSTED_VALUE,
-    METHODS_TYPED_ARR, METHODS_URL, METHODS_USP, METHODS_WEAK_MAP, METHODS_WEAK_REF,
+    METHODS_TYPED_ARR, METHODS_URL, METHODS_WEAK_MAP, METHODS_WEAK_REF,
     METHODS_WEAK_SET, METHODS_WINDOW, METHODS_XHR, METHODS_XML_SERIALIZER,
 };
 use super::webapi_abort_ws::{call_abort_ctrl_method, call_abort_signal_method, init_abort_ctrl};
@@ -44,14 +44,20 @@ use super::webapi_cssom::{call_css_style_method, call_css_style_sheet_method, ca
 use super::webapi_dataview::{call_array_buffer_method, call_data_view_method, init_array_buffer, init_data_view};
 use super::webapi_doc::{call_dom_implementation_method, call_html_document_method, call_html_script_method};
 use super::webapi_dom_nodes::{call_web_node_elem_method, init_audio_obj, init_char_data_comment, init_char_data_text, init_web_kind};
-use super::webapi_elem::{call_dom_token_list_method, call_named_node_map_method};
+use super::webapi_dom_parser::call_dom_parser_method;
+use super::webapi_elem::{
+    call_dom_token_list_method, call_element_internals_method, call_named_node_map_method,
+};
 use super::webapi_events::{call_event_method, init_event_obj, init_ui_event_obj};
 use super::webapi_fetch::{call_request_method, call_response_method, init_request_obj, init_response_obj};
 use super::webapi_geom::{call_dom_rect_method, call_range_method, init_dom_matrix_obj, init_dom_rect_obj, init_range_obj};
 use super::webapi_headers_usp::{call_kv_pair_list_method, init_headers_obj, init_usp_obj};
 use super::webapi_media::{call_animation_method, call_media_source_method, call_message_channel_method, call_message_port_method, call_source_buffer_method, init_media_source_obj, init_message_channel};
 use super::webapi_observers::{call_observer_method, init_observer_kind};
-use super::webapi_platform::{call_blob_method, call_dom_parser_method, call_form_data_method, call_xml_serializer_method, init_blob_obj, init_dom_exception_obj, init_event_subclass, init_form_data_obj, init_tagged_obj};
+use super::webapi_platform::{
+    call_blob_method, call_form_data_method, call_xml_serializer_method, init_blob_obj,
+    init_dom_exception_obj, init_event_subclass, init_form_data_obj, init_tagged_obj,
+};
 use super::webapi_readable_stream::{
     call_readable_stream_method, call_rs_controller_method, call_rs_reader_method,
     init_readable_stream,
@@ -98,12 +104,88 @@ pub(super) struct GlobalFnDesc {
 }
 
 
+const METHODS_HTML_ELEM_EXT: &[&str] = &["focus", "blur", "click", "attachInternals"];
+const METHODS_DOC_FRAGMENT: &[&str] = &[
+    "querySelector",
+    "querySelectorAll",
+    "getElementById",
+    "prepend",
+    "append",
+    "replaceChildren",
+];
+const METHODS_ELEMENT_INTERNALS: &[&str] = &[
+    "setFormValue",
+    "setValidity",
+    "checkValidity",
+    "reportValidity",
+];
+const METHODS_HEADERS_ITER: &[&str] = &[
+    "get",
+    "set",
+    "has",
+    "delete",
+    "append",
+    "forEach",
+    "entries",
+    "keys",
+    "values",
+    "getSetCookie",
+    "Symbol(Symbol.iterator)",
+];
+const METHODS_USP_ITER: &[&str] = &[
+    "get",
+    "getAll",
+    "set",
+    "append",
+    "delete",
+    "has",
+    "keys",
+    "values",
+    "entries",
+    "forEach",
+    "sort",
+    "toString",
+    "Symbol(Symbol.iterator)",
+];
+const CLS_ELEMENT_INTERNALS: &str = "\x01ElementInternals";
+
 pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "EventTarget", internal_tag: CLS_EVENT_TARGET, parent_global: None, hook_name: "\x01ctor_event_target", argc: 0, check_absent: false, subclass_only: false, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "EventTarget")), proto_methods: METHODS_EVENT_TARGET },
     WebApiCtorDesc { global_name: "Node", internal_tag: CLS_NODE, parent_global: Some("EventTarget"), hook_name: "\x01ctor_node", argc: 0, check_absent: false, subclass_only: true, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "Node")), proto_methods: METHODS_NODE },
     WebApiCtorDesc { global_name: "Element", internal_tag: CLS_ELEMENT, parent_global: Some("Node"), hook_name: "\x01ctor_element", argc: 0, check_absent: false, subclass_only: true, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "Element")), proto_methods: METHODS_ELEMENT },
-    WebApiCtorDesc { global_name: "HTMLElement", internal_tag: CLS_HTML_ELEMENT, parent_global: Some("Element"), hook_name: "\x01ctor_html_element", argc: 0, check_absent: false, subclass_only: true, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "HTMLElement")), proto_methods: METHODS_HTML_ELEMENT },
-    WebApiCtorDesc { global_name: "DocumentFragment", internal_tag: CLS_DOCUMENT_FRAGMENT, parent_global: Some("Node"), hook_name: "\x01ctor_doc_frag", argc: 0, check_absent: false, subclass_only: false, init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "DocumentFragment")), proto_methods: &[] },
+    WebApiCtorDesc {
+        global_name: "HTMLElement",
+        internal_tag: CLS_HTML_ELEMENT,
+        parent_global: Some("Element"),
+        hook_name: "\x01ctor_html_element",
+        argc: 0,
+        check_absent: false,
+        subclass_only: true,
+        init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "HTMLElement")),
+        proto_methods: METHODS_HTML_ELEM_EXT,
+    },
+    WebApiCtorDesc {
+        global_name: "ElementInternals",
+        internal_tag: CLS_ELEMENT_INTERNALS,
+        parent_global: None,
+        hook_name: HOOK_ILLEGAL_CTOR,
+        argc: 0,
+        check_absent: true,
+        subclass_only: false,
+        init: None,
+        proto_methods: METHODS_ELEMENT_INTERNALS,
+    },
+    WebApiCtorDesc {
+        global_name: "DocumentFragment",
+        internal_tag: CLS_DOCUMENT_FRAGMENT,
+        parent_global: Some("Node"),
+        hook_name: "\x01ctor_doc_frag",
+        argc: 0,
+        check_absent: false,
+        subclass_only: false,
+        init: Some(|vm, inst, _, _| init_web_kind(vm, inst, "DocumentFragment")),
+        proto_methods: METHODS_DOC_FRAGMENT,
+    },
     WebApiCtorDesc { global_name: "ShadowRoot", internal_tag: CLS_SHADOW_ROOT, parent_global: Some("DocumentFragment"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_SHADOW_ROOT },
     WebApiCtorDesc { global_name: "CharacterData", internal_tag: CLS_CHARACTER_DATA, parent_global: Some("Node"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_CHARACTER_DATA },
     WebApiCtorDesc { global_name: "Text", internal_tag: CLS_TEXT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_text", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_text), proto_methods: &[] },
@@ -116,10 +198,31 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "HTMLTemplateElement", internal_tag: CLS_HTML_TEMPLATE_EL, parent_global: Some("HTMLElement"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "Document", internal_tag: CLS_DOCUMENT, parent_global: Some("Node"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_DOCUMENT },
     WebApiCtorDesc { global_name: "HTMLDocument", internal_tag: CLS_HTML_DOCUMENT, parent_global: Some("Document"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
+    WebApiCtorDesc {
+        global_name: "XMLDocument",
+        internal_tag: "\x01XMLDocument",
+        parent_global: Some("Document"),
+        hook_name: HOOK_ILLEGAL_CTOR,
+        argc: 0,
+        check_absent: false,
+        subclass_only: false,
+        init: None,
+        proto_methods: &[],
+    },
     WebApiCtorDesc { global_name: "Window", internal_tag: CLS_WINDOW, parent_global: Some("EventTarget"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_WINDOW },
     WebApiCtorDesc { global_name: "CustomElementRegistry", internal_tag: CLS_CUSTOM_ELEMENT_REGISTRY, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_CUSTOM_ELEM_REG },
     WebApiCtorDesc { global_name: "customElements", internal_tag: CLS_CUSTOM_ELEMENTS, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
-    WebApiCtorDesc { global_name: "Headers", internal_tag: CLS_HEADERS, parent_global: None, hook_name: "\x01ctor_headers", argc: 1, check_absent: false, subclass_only: false, init: Some(init_headers_obj), proto_methods: METHODS_HEADERS },
+    WebApiCtorDesc {
+        global_name: "Headers",
+        internal_tag: CLS_HEADERS,
+        parent_global: None,
+        hook_name: "\x01ctor_headers",
+        argc: 1,
+        check_absent: false,
+        subclass_only: false,
+        init: Some(init_headers_obj),
+        proto_methods: METHODS_HEADERS_ITER,
+    },
     WebApiCtorDesc { global_name: "DOMTokenList", internal_tag: CLS_DOM_TOKEN_LIST, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_DOM_TOKEN_LIST },
     WebApiCtorDesc { global_name: "NamedNodeMap", internal_tag: CLS_NAMED_NODE_MAP, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_NAMED_NODE_MAP },
     WebApiCtorDesc { global_name: "MediaQueryList", internal_tag: CLS_MEDIA_QUERY_LIST, parent_global: Some("EventTarget"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
@@ -131,7 +234,17 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "Audio", internal_tag: "\x01Audio", parent_global: Some("HTMLAudioElement"), hook_name: "\x01ctor_audio", argc: 1, check_absent: true, subclass_only: false, init: Some(init_audio_obj), proto_methods: METHODS_HTML_MEDIA },
     WebApiCtorDesc { global_name: "performance", internal_tag: CLS_PERFORMANCE, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_PERF },
     WebApiCtorDesc { global_name: "URL", internal_tag: CLS_URL, parent_global: None, hook_name: "\x01ctor_url", argc: 2, check_absent: false, subclass_only: false, init: Some(|vm, inst, args, doc| init_url_obj(vm, inst, args, doc)), proto_methods: METHODS_URL },
-    WebApiCtorDesc { global_name: "URLSearchParams", internal_tag: CLS_URL_SEARCH_PARAMS, parent_global: None, hook_name: "\x01ctor_usp", argc: 1, check_absent: false, subclass_only: false, init: Some(|vm, inst, args, _| init_usp_obj(vm, inst, args.first().copied(), None)), proto_methods: METHODS_USP },
+    WebApiCtorDesc {
+        global_name: "URLSearchParams",
+        internal_tag: CLS_URL_SEARCH_PARAMS,
+        parent_global: None,
+        hook_name: "\x01ctor_usp",
+        argc: 1,
+        check_absent: false,
+        subclass_only: false,
+        init: Some(|vm, inst, args, _| init_usp_obj(vm, inst, args.first().copied(), None)),
+        proto_methods: METHODS_USP_ITER,
+    },
     WebApiCtorDesc { global_name: "AbortController", internal_tag: CLS_ABORT_CONTROLLER, parent_global: None, hook_name: "\x01ctor_abort_ctrl", argc: 0, check_absent: false, subclass_only: false, init: Some(|vm, inst, _, _| init_abort_ctrl(vm, inst)), proto_methods: METHODS_ABORT_CTRL },
     WebApiCtorDesc { global_name: "AbortSignal", internal_tag: CLS_ABORT_SIGNAL, parent_global: Some("EventTarget"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "NodeFilter", internal_tag: CLS_NODE_FILTER, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
@@ -254,6 +367,7 @@ pub(super) const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "HTMLScriptElement", call: call_html_script_method },
     WebApiKindDesc { kind: "HTMLElement", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "HTMLAudioElement", call: call_web_node_elem_method },
+    WebApiKindDesc { kind: "ElementInternals", call: call_element_internals_method },
     WebApiKindDesc { kind: "Element", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "Node", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "EventTarget", call: call_web_node_elem_method },

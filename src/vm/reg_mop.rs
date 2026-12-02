@@ -52,8 +52,30 @@ impl RegVm {
         }
     }
 
+    fn can_write_user_proto_target(&self, obj: JsWord) -> bool {
+        if obj.as_host() == Some(HostBuiltin::Window) {
+            return false;
+        }
+        if self.user_ctor_key(obj).is_some() {
+            return true;
+        }
+        let Some(oid) = obj.as_obj_id() else {
+            return false;
+        };
+        if self.proxy_targets.contains_key(&oid) || self.is_intrinsic_proto(oid as usize) {
+            return false;
+        }
+        self.objects.get(oid as usize).is_some_and(|o| {
+            o.proto_tier == ProtoTier::UserCtor
+                && !o.sealed_proto
+                && !o.frozen
+                && o.class_id
+                    .is_none_or(|cid| self.is_user_class(JsWord::from_class_id(cid)).is_some())
+        })
+    }
+
     pub(crate) fn check_prop_write_guard(&self, obj: JsWord, name: &str) -> Result<(), JsTrap> {
-        if name == "__proto__" {
+        if name == "__proto__" && !self.can_write_user_proto_target(obj) {
             return Err(JsTrap::PrototypePollutionBlocked);
         }
         self.check_write_guard_common(obj, name, None)
@@ -61,7 +83,11 @@ impl RegVm {
 
     pub(crate) fn check_prop_write_guard_val(&self, obj: JsWord, name: &str, val: JsWord) -> Result<(), JsTrap> {
         if name == "__proto__" {
-            return if self.can_write_user_proto(obj, val) { Ok(()) } else { Err(JsTrap::PrototypePollutionBlocked) };
+            if self.can_write_user_proto(obj, val) {
+                return Ok(());
+            } else {
+                return Err(JsTrap::PrototypePollutionBlocked);
+            }
         }
         self.check_write_guard_common(obj, name, Some(val))
     }
@@ -105,9 +131,6 @@ impl RegVm {
     }
 
     pub(crate) fn has_own_prop_name(&self, this_val: JsWord, prop: &str) -> Result<bool, JsTrap> {
-        if prop == "__proto__" {
-            return Err(JsTrap::PrototypePollutionBlocked);
-        }
         if prop.starts_with(SENTINEL_CHAR) {
             return Ok(false);
         }
@@ -236,6 +259,16 @@ impl RegVm {
             }
             if sealed_proto {
                 if let Some(mw) = self.get_builtin_proto_method_mut(oid, prop)? {
+                    let is_sym_desc = prop == "description"
+                        && self.builtin_proto_kinds.get(&oid)
+                            == Some(&crate::reg_vm::BuiltInProtoKind::Symbol);
+                    if is_sym_desc {
+                        return self.build_prop_desc_word(
+                            PropDescKind::Accessor(mw, JsWord::UNDEFINED),
+                            false,
+                            config,
+                        );
+                    }
                     return self.build_prop_desc_word(PropDescKind::Data(mw, !frozen), false, config);
                 }
             }

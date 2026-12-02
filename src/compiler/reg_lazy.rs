@@ -17,6 +17,7 @@ pub(crate) struct LazyFnBody {
     pub(crate) params: Vec<String>,
     pub(crate) body: Vec<RStmt>,
     pub(crate) is_async: bool,
+    pub(crate) is_generator: bool,
     pub(crate) is_arrow: bool,
     pub(crate) is_strict: bool,
     pub(crate) owner_class: Option<u32>,
@@ -173,6 +174,8 @@ impl<'a> Prescan<'a> {
             }
             RExpr::Spread(e) | RExpr::Await(e) | RExpr::Unary { expr: e, .. }
             | RExpr::Prop { obj: e, .. } | RExpr::DynamicImport(e) => self.work.push(Work::Expr(e)),
+            RExpr::Yield { expr: Some(e), .. } => self.work.push(Work::Expr(e)),
+            RExpr::Yield { expr: None, .. } => {}
             RExpr::Index { obj, idx, .. } | RExpr::Binary { left: obj, right: idx, .. } => {
                 self.work.push(Work::Expr(idx)); self.work.push(Work::Expr(obj));
             }
@@ -352,7 +355,7 @@ impl<'a> Prescan<'a> {
 
 pub(crate) fn defer_func_body(
     c: &mut Compiler<'_>, params: &[String], body: &[RStmt],
-    is_async: bool, owner_class: Option<u32>, is_arrow: bool, is_strict: bool,
+    is_async: bool, is_generator: bool, owner_class: Option<u32>, is_arrow: bool, is_strict: bool,
 ) -> Result<u32, JsTrap> {
     let enclosing_class = c.enclosing_class();
     let track_upvals = c.stack.iter().any(|fb| !fb.locals.is_empty() || !fb.pre_upvals.is_empty());
@@ -360,6 +363,7 @@ pub(crate) fn defer_func_body(
     c.push_func(params.len() as u8, is_async, !is_arrow);
     let fi = c.stack.len().saturating_sub(1);
     if let Some(fb) = c.stack.get_mut(fi) {
+        fb.is_generator = is_generator;
         fb.is_arrow = is_arrow;
         fb.is_strict = is_strict;
         fb.owner_class = owner_class;
@@ -373,12 +377,13 @@ pub(crate) fn defer_func_body(
     let fb = c.stack.pop().ok_or_else(|| JsTrap::RuntimeError("compiler stack".to_string()))?;
     let orig_pid = c.proto_base.saturating_add(c.protos.len() as u32);
     let mut proto_code = RegProtoCode::empty(fb.param_count, is_async, is_strict, owner_class);
+    proto_code.is_generator = is_generator;
     proto_code.syms = vec![SymId(orig_pid)];
     proto_code.upvals = fb.upvals.clone();
     let code = Arc::new(proto_code);
     c.protos.push(RegProto { code, prop_sites: Vec::new() });
     c.lazy_fns.push((orig_pid, Arc::new(LazyFnBody {
-        params: params.to_vec(), body: body.to_vec(), is_async, is_arrow, is_strict,
+        params: params.to_vec(), body: body.to_vec(), is_async, is_generator, is_arrow, is_strict,
         owner_class, enclosing_class, upvals: fb.upvals, captured_upvals,
     })));
     Ok(orig_pid)
@@ -405,6 +410,7 @@ pub(crate) fn ensure_proto_compiled(vm: &mut RegVm, proto_id: u32) -> Result<(),
     c.push_func(lazy.params.len() as u8, lazy.is_async, !lazy.is_arrow);
     {
         let fb = c.cur()?;
+        fb.is_generator = lazy.is_generator;
         fb.is_arrow = lazy.is_arrow;
         fb.is_strict = lazy.is_strict;
         fb.owner_class = lazy.owner_class;

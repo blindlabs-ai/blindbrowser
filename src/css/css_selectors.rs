@@ -702,6 +702,10 @@ fn match_pseudo(
             })
         }),
         "popover-open" => doc.get_attr(id, "popover-open").is_some(),
+        "link" | "any-link" => doc.element(id).is_some_and(|e| {
+            matches!(e.tag.as_str(), "a" | "area") && doc.get_attr(id, "href").is_some()
+        }),
+        "visited" => false,
         "first-child" => elem_idx().is_some_and(|(i, _)| i == 1),
         "last-child" => elem_idx().is_some_and(|(i, t)| i == t),
         "only-child" => elem_idx().is_some_and(|(i, t)| i == 1 && t == 1),

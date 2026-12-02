@@ -67,8 +67,23 @@ pub(crate) fn parse_html_with_mode(html: &str, mode: HtmlParseMode) -> Document 
             }
             continue;
         }
-        if html.get(i..).is_some_and(|s| s.starts_with("<!--")) {
-            let (data, next_i) = parse_html_comment(html, i);
+        let comment_slice = if html.get(i..).is_some_and(|s| s.starts_with("<!--")) {
+            Some(parse_html_comment(html, i))
+        } else if html.get(i..).is_some_and(|s| s.starts_with("<?")) {
+            let body_start = i.saturating_add(1);
+            let rest = html.get(body_start..).unwrap_or("");
+            let parsed = match rest.find('>') {
+                Some(off) => (
+                    rest.get(..off).unwrap_or(""),
+                    body_start.saturating_add(off).saturating_add(1),
+                ),
+                None => (rest, html.len()),
+            };
+            Some(parsed)
+        } else {
+            None
+        };
+        if let Some((data, next_i)) = comment_slice {
             i = next_i;
             if skip_tag.is_none() {
                 let parent = stack.last().copied().unwrap_or(doc.root);

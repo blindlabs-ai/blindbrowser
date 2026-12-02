@@ -7,12 +7,13 @@ use crate::constants::codec_util::{
 use crate::constants::vm_sentinels::{
     CLS_ELEMENT, CLS_NODE, KEY_CLASS_FIELDS, KEY_ITER_DONE, KEY_ITER_IDX, KEY_ITER_ITEMS,
     KEY_PRIM_VAL, PREFIX_GET, PREFIX_HTML, PREFIX_PROP, PREFIX_SYM, PREFIX_SYM_FOR, SENTINEL_CHAR,
-    SLOT_HIGH_BIT, U31_MAX,
+    SENTINEL_PROTO, SLOT_HIGH_BIT, U31_MAX,
 };
-use crate::constants::webapi::{DAYS, MONTHS, REFLECT_METHODS};
+use crate::constants::webapi::{DAYS, KEY_ABORT_LISTENERS, MONTHS, REFLECT_METHODS};
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, SymId};
-use crate::reg_intrinsics::{call_method_builtin, new_builtin_ctor};
+use crate::reg_intrinsics::{call_method_builtin, call_method_builtin_native, new_builtin_ctor};
+use crate::reg_intrinsics_std::{coll_live_pairs, ht_delete, ht_lookup, ht_upsert};
 use crate::reg_json::json_parse;
 use crate::reg_vm::{
     is_catchable, BuiltInProtoKind, Microtask, NativeFn, PromCombKind, RegVm,
@@ -631,6 +632,9 @@ impl RegVm {
         if depth > 16 {
             return Err(JsTrap::CallDepthExceeded);
         }
+        if self.is_web_element_class(cid) && self.ce_construct_stack.last().copied() == Some(inst) {
+            self.ce_construct_stack.pop();
+        }
         let own_ctor = self.classes.get(cid as usize).and_then(|c| c.ctor_proto);
         if let Some(parent_w) = self.resolve_parent_word(cid) {
             if let Some(pid) = own_ctor {
@@ -688,6 +692,14 @@ impl RegVm {
         Ok(out)
     }
 
+    fn is_web_element_class(&self, cid: u32) -> bool {
+        self.is_user_class(JsWord::from_class_id(cid)).is_none()
+            && self.classes.get(cid as usize).is_some_and(|c| {
+                let t = self.syms.resolve(c.name);
+                t.starts_with(PREFIX_HTML) || matches!(t, CLS_ELEMENT | CLS_NODE)
+            })
+    }
+
     fn is_ce_lifecycle_base_proto(&self, poid: u32, prop: &str) -> bool {
         if !matches!(
             prop,
@@ -700,11 +712,7 @@ impl RegVm {
         }
         matches!(
             self.builtin_proto_kinds.get(&poid),
-            Some(&BuiltInProtoKind::WebClass(cid))
-                if self.classes.get(cid as usize).is_some_and(|c| {
-                    let t = self.syms.resolve(c.name);
-                    t.starts_with(PREFIX_HTML) || matches!(t, CLS_ELEMENT | CLS_NODE)
-                })
+            Some(&BuiltInProtoKind::WebClass(cid)) if self.is_web_element_class(cid)
         )
     }
 
@@ -1162,7 +1170,7 @@ impl RegVm {
         callee: JsWord,
         this_val: JsWord,
         args: &[JsWord],
-        mut doc: Option<&mut Document>,
+        doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
         if let Some(fid) = callee.as_func_id() {
             let cl = self
@@ -1173,12 +1181,25 @@ impl RegVm {
             return self.exec_frame(cl.proto_id, this_val, args, &cl.upvals, doc);
         }
         if let Some(nid) = callee.as_nat_id() {
-            let nf = self
-                .native_fns
-                .get(nid as usize)
-                .cloned()
-                .ok_or_else(|| JsTrap::TypeError("bad native fn".to_string()))?;
-            return match nf {
+            return self.call_native_word(nid, this_val, args, doc);
+        }
+        self.call_host_or_obj_word(callee, this_val, args, doc)
+    }
+
+    #[inline(never)]
+    fn call_native_word(
+        &mut self,
+        nid: u32,
+        this_val: JsWord,
+        args: &[JsWord],
+        mut doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        let nf = self
+            .native_fns
+            .get(nid as usize)
+            .cloned()
+            .ok_or_else(|| JsTrap::TypeError("bad native fn".to_string()))?;
+        match nf {
                 NativeFn::PromiseResolve(pid) => {
                     let v = args.first().copied().unwrap_or(JsWord::UNDEFINED);
                     self.settle_promise(pid, false, v)?;
@@ -1188,6 +1209,21 @@ impl RegVm {
                     let v = args.first().copied().unwrap_or(JsWord::UNDEFINED);
                     self.settle_promise(pid, true, v)?;
                     Ok(JsWord::UNDEFINED)
+                }
+                NativeFn::ResumeAsync { frame_id, is_reject } => {
+                    let v = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                    self.resume_suspended_frame(frame_id, is_reject, v, doc)?;
+                    Ok(JsWord::UNDEFINED)
+                }
+                NativeFn::AbortRemoveListener { target, event, handler, capture } => {
+                    let ev_w = self.alloc_str(event);
+                    call_method_builtin(
+                        self,
+                        target,
+                        "removeEventListener",
+                        &[ev_w, handler, JsWord::from_bool(capture)],
+                        doc,
+                    )
                 }
                 NativeFn::RespText(sid) => self.make_resolved_promise(JsWord::from_str_id(sid)),
                 NativeFn::RespJson(sid) => {
@@ -1338,8 +1374,21 @@ impl RegVm {
                     combined.extend_from_slice(args);
                     self.call_word(func, bound_this, &combined, doc)
                 }
-            };
+                NativeFn::GenStep(k) => {
+                    let arg = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                    self.run_generator_step(this_val, k, arg, doc)
+                }
         }
+    }
+
+    #[inline(never)]
+    fn call_host_or_obj_word(
+        &mut self,
+        callee: JsWord,
+        this_val: JsWord,
+        args: &[JsWord],
+        doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
         if let Some(host) = callee.as_host() {
             return match host {
                 HostBuiltin::BlindFetch => crate::reg_intrinsics_std::eval_reg_fetch(self, args),
@@ -1919,13 +1968,13 @@ impl RegVm {
         }
     }
 
-    fn exec_proto_tearoff(
+    pub(crate) fn exec_proto_tearoff(
         &mut self,
         kind: BuiltInProtoKind,
         method: &str,
         this_val: JsWord,
         args: &[JsWord],
-        doc: Option<&mut Document>,
+        mut doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
         match kind {
             BuiltInProtoKind::Object => match method {
@@ -2098,11 +2147,11 @@ impl RegVm {
                 }
                 let items: Vec<JsWord> = if let Some(oid) = this_val.as_obj_id() {
                     let len = self
-                        .get_obj_prop_by_name(oid, "length")
+                        .get_obj_prop_on_chain(oid, "length")
                         .map_or(0, |w| (self.to_num(w).max(0.0) as usize).min(65536));
                     (0..len)
                         .map(|i| {
-                            self.get_obj_prop_by_name(oid, &i.to_string())
+                            self.get_obj_prop_on_chain(oid, &i.to_string())
                                 .unwrap_or(JsWord::UNDEFINED)
                         })
                         .collect()
@@ -2167,6 +2216,45 @@ impl RegVm {
                             }
                             if let Some(ch) = char::from_u32(n as u32) {
                                 out.push(ch);
+                            }
+                        }
+                        return Ok(self.alloc_str(out));
+                    }
+                    "__static_raw" => {
+                        let tmpl = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                        if tmpl.is_nullish() {
+                            return Err(JsTrap::TypeError(
+                                "Cannot convert undefined or null to object".to_string(),
+                            ));
+                        }
+                        let raw = self.get_prop_by_name_val(tmpl, "raw", doc.as_deref_mut())?;
+                        if raw.is_nullish() {
+                            return Err(JsTrap::TypeError(
+                                "Cannot convert undefined or null to object".to_string(),
+                            ));
+                        }
+                        let len_w =
+                            self.get_prop_by_name_val(raw, "length", doc.as_deref_mut())?;
+                        let len_f = self.to_num(len_w);
+                        let len = if !len_f.is_finite() || len_f <= 0.0 {
+                            0usize
+                        } else {
+                            (len_f.trunc() as usize).min(65_536)
+                        };
+                        let mut out = String::new();
+                        for i in 0..len {
+                            let idx = JsWord::from_int(i as i32);
+                            let seg = self.get_index_accessor_or_word(
+                                raw,
+                                idx,
+                                false,
+                                doc.as_deref_mut(),
+                            )?;
+                            out.push_str(&self.format_word(seg));
+                            if i + 1 < len {
+                                if let Some(&sub) = args.get(i + 1) {
+                                    out.push_str(&self.format_word(sub));
+                                }
                             }
                         }
                         return Ok(self.alloc_str(out));
@@ -2251,9 +2339,330 @@ impl RegVm {
                 }
                 _ => call_method_builtin(self, this_val, method, args, doc),
             },
-            BuiltInProtoKind::WebClass(_) => call_method_builtin(self, this_val, method, args, doc),
+            BuiltInProtoKind::Symbol => match method {
+                "description" => {
+                    let Some(desc_opt) = this_val
+                        .as_str_id()
+                        .and_then(|sid| self.sym_descs.get(&sid).cloned())
+                    else {
+                        return Err(JsTrap::TypeError(
+                            "Symbol.prototype.description requires a Symbol".to_string(),
+                        ));
+                    };
+                    Ok(match desc_opt {
+                        Some(d) => self.alloc_str(d),
+                        None => JsWord::UNDEFINED,
+                    })
+                }
+                "toString" => {
+                    let Some(desc_opt) = this_val
+                        .as_str_id()
+                        .and_then(|sid| self.sym_descs.get(&sid).cloned())
+                    else {
+                        return Err(JsTrap::TypeError(
+                            "Symbol.prototype.toString requires a Symbol".to_string(),
+                        ));
+                    };
+                    Ok(self.alloc_str(format!("Symbol({})", desc_opt.as_deref().unwrap_or(""))))
+                }
+                "valueOf" => {
+                    if this_val
+                        .as_str_id()
+                        .is_some_and(|sid| self.sym_descs.contains_key(&sid))
+                    {
+                        Ok(this_val)
+                    } else {
+                        Err(JsTrap::TypeError(
+                            "Symbol.prototype.valueOf requires a Symbol".to_string(),
+                        ))
+                    }
+                }
+                _ => call_method_builtin(self, this_val, method, args, doc),
+            },
+            BuiltInProtoKind::Set => {
+                if Self::is_set_es2025_method(method) {
+                    return self.exec_set_es2025_method(this_val, method, args, doc);
+                }
+                call_method_builtin(self, this_val, method, args, doc)
+            }
+            BuiltInProtoKind::WebClass(_) | BuiltInProtoKind::Document => {
+                if method == "addEventListener" {
+                    return self.call_add_event_listener_with_signal(this_val, args, doc);
+                }
+                call_method_builtin_native(self, this_val, method, args, doc)
+            }
             _ => call_method_builtin(self, this_val, method, args, doc),
         }
+    }
+
+    fn is_set_es2025_method(name: &str) -> bool {
+        matches!(
+            name,
+            "union"
+                | "intersection"
+                | "difference"
+                | "symmetricDifference"
+                | "isSubsetOf"
+                | "isSupersetOf"
+                | "isDisjointFrom"
+        )
+    }
+
+    fn set_like_keys_and_has(
+        &mut self,
+        other: JsWord,
+        mut doc: Option<&mut Document>,
+    ) -> Result<(f64, Option<u32>, Option<(JsWord, JsWord)>), JsTrap> {
+        if let Some(osid) = other.as_set_id() {
+            let sz = coll_live_pairs(self, false, osid).len() as f64;
+            return Ok((sz, Some(osid), None));
+        }
+        if other.is_nullish() || other.as_obj_id().is_none() {
+            return Err(JsTrap::TypeError(
+                "Set operation argument must be an object".to_string(),
+            ));
+        }
+        let raw_size = self.get_prop_by_name_val(other, "size", doc.as_deref_mut())?;
+        let sz = self.to_num(raw_size);
+        if sz.is_nan() {
+            return Err(JsTrap::TypeError("Set-like size must be a number".to_string()));
+        }
+        if sz < 0.0 {
+            let msg = self.alloc_str("Set-like size cannot be negative".to_string());
+            let err = self.alloc_error_obj("RangeError", &[msg])?;
+            self.last_exc = err;
+            return Err(JsTrap::RuntimeError(
+                "RangeError: Set-like size cannot be negative".to_string(),
+            ));
+        }
+        let has_fn = self.get_prop_by_name_val(other, "has", doc.as_deref_mut())?;
+        if !self.is_callable_word(has_fn) {
+            return Err(JsTrap::TypeError("Set-like object must have callable has".to_string()));
+        }
+        let keys_fn = self.get_prop_by_name_val(other, "keys", doc)?;
+        if !self.is_callable_word(keys_fn) {
+            return Err(JsTrap::TypeError("Set-like object must have callable keys".to_string()));
+        }
+        Ok((sz, None, Some((has_fn, keys_fn))))
+    }
+
+    fn collect_set_like_keys(
+        &mut self,
+        other: JsWord,
+        other_sid: Option<u32>,
+        keys_fn: Option<JsWord>,
+        mut doc: Option<&mut Document>,
+    ) -> Result<Vec<JsWord>, JsTrap> {
+        if let Some(osid) = other_sid {
+            return Ok(coll_live_pairs(self, false, osid).into_iter().map(|(k, _)| k).collect());
+        }
+        let kfn = keys_fn.unwrap_or(JsWord::UNDEFINED);
+        let iter = self.call_word(kfn, other, &[], doc.as_deref_mut())?;
+        let next_sym = self.syms.intern("next");
+        let mut out = Vec::new();
+        for _ in 0..1_048_576usize {
+            let step = self.call_method_sym(iter, next_sym, &[], doc.as_deref_mut())?;
+            let done_w = self.get_prop_by_name_val(step, "done", doc.as_deref_mut())?;
+            if self.is_truthy(done_w) {
+                return Ok(out);
+            }
+            out.push(self.get_prop_by_name_val(step, "value", doc.as_deref_mut())?);
+        }
+        Err(JsTrap::HeapLimitExceeded)
+    }
+
+    fn set_like_has(
+        &mut self,
+        other: JsWord,
+        other_sid: Option<u32>,
+        has_fn: Option<JsWord>,
+        key: JsWord,
+        doc: Option<&mut Document>,
+    ) -> Result<bool, JsTrap> {
+        if let Some(osid) = other_sid {
+            return Ok(ht_lookup(self, false, osid, key).is_some());
+        }
+        let hfn = has_fn.unwrap_or(JsWord::UNDEFINED);
+        let res = self.call_word(hfn, other, &[key], doc)?;
+        Ok(self.is_truthy(res))
+    }
+
+    fn exec_set_es2025_method(
+        &mut self,
+        recv: JsWord,
+        method: &str,
+        args: &[JsWord],
+        mut doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        let Some(sid) = recv.as_set_id() else {
+            return Err(JsTrap::TypeError(format!("Set.prototype.{method} requires a Set")));
+        };
+        let other = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+        let (other_sz, other_sid, fns) = self.set_like_keys_and_has(other, doc.as_deref_mut())?;
+        let has_fn = fns.map(|(h, _)| h);
+        let keys_fn = fns.map(|(_, k)| k);
+        let self_keys: Vec<JsWord> = coll_live_pairs(self, false, sid)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let self_sz = self_keys.len() as f64;
+        match method {
+            "isSubsetOf" => {
+                if self_sz > other_sz {
+                    return Ok(JsWord::FALSE);
+                }
+                for k in self_keys {
+                    if !self.set_like_has(other, other_sid, has_fn, k, doc.as_deref_mut())? {
+                        return Ok(JsWord::FALSE);
+                    }
+                }
+                Ok(JsWord::TRUE)
+            }
+            "isSupersetOf" => {
+                if self_sz < other_sz {
+                    return Ok(JsWord::FALSE);
+                }
+                let okeys = self.collect_set_like_keys(other, other_sid, keys_fn, doc)?;
+                for k in okeys {
+                    if ht_lookup(self, false, sid, k).is_none() {
+                        return Ok(JsWord::FALSE);
+                    }
+                }
+                Ok(JsWord::TRUE)
+            }
+            "isDisjointFrom" => {
+                if self_sz <= other_sz {
+                    for k in self_keys {
+                        if self.set_like_has(other, other_sid, has_fn, k, doc.as_deref_mut())? {
+                            return Ok(JsWord::FALSE);
+                        }
+                    }
+                } else {
+                    let okeys = self.collect_set_like_keys(other, other_sid, keys_fn, doc)?;
+                    for k in okeys {
+                        if ht_lookup(self, false, sid, k).is_some() {
+                            return Ok(JsWord::FALSE);
+                        }
+                    }
+                }
+                Ok(JsWord::TRUE)
+            }
+            "union" | "intersection" | "difference" | "symmetricDifference" => {
+                let res_id = self.sets.len() as u32;
+                self.sets.push(Vec::new());
+                match method {
+                    "union" => {
+                        for k in self_keys {
+                            ht_upsert(self, false, res_id, k, JsWord::UNDEFINED);
+                        }
+                        let okeys = self.collect_set_like_keys(other, other_sid, keys_fn, doc)?;
+                        for k in okeys {
+                            ht_upsert(self, false, res_id, k, JsWord::UNDEFINED);
+                        }
+                    }
+                    "intersection" => {
+                        if self_sz <= other_sz {
+                            for k in self_keys {
+                                let d = doc.as_deref_mut();
+                                if self.set_like_has(other, other_sid, has_fn, k, d)? {
+                                    ht_upsert(self, false, res_id, k, JsWord::UNDEFINED);
+                                }
+                            }
+                        } else {
+                            let okeys = self.collect_set_like_keys(other, other_sid, keys_fn, doc)?;
+                            for k in okeys {
+                                if ht_lookup(self, false, sid, k).is_some() {
+                                    ht_upsert(self, false, res_id, k, JsWord::UNDEFINED);
+                                }
+                            }
+                        }
+                    }
+                    "difference" => {
+                        for k in self_keys {
+                            let d = doc.as_deref_mut();
+                            if !self.set_like_has(other, other_sid, has_fn, k, d)? {
+                                ht_upsert(self, false, res_id, k, JsWord::UNDEFINED);
+                            }
+                        }
+                    }
+                    _ => {
+                        for k in self_keys {
+                            ht_upsert(self, false, res_id, k, JsWord::UNDEFINED);
+                        }
+                        let okeys = self.collect_set_like_keys(other, other_sid, keys_fn, doc)?;
+                        for k in okeys {
+                            if ht_lookup(self, false, sid, k).is_some() {
+                                ht_delete(self, false, res_id, k);
+                            } else {
+                                ht_upsert(self, false, res_id, k, JsWord::UNDEFINED);
+                            }
+                        }
+                    }
+                }
+                Ok(JsWord::from_set_id(res_id))
+            }
+            _ => Err(JsTrap::TypeError(format!("unknown Set.{method}"))),
+        }
+    }
+
+    fn call_add_event_listener_with_signal(
+        &mut self,
+        recv: JsWord,
+        args: &[JsWord],
+        mut doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        let ev_w = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+        let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+        let opts = args.get(2).copied().unwrap_or(JsWord::UNDEFINED);
+        if opts.as_obj_id().is_none() {
+            return call_method_builtin(self, recv, "addEventListener", args, doc);
+        }
+        let sig = self.get_prop_by_name_val(opts, "signal", doc.as_deref_mut())?;
+        let cap_w = self.get_prop_by_name_val(opts, "capture", doc.as_deref_mut())?;
+        let once_w = self.get_prop_by_name_val(opts, "once", doc.as_deref_mut())?;
+        let capture = self.is_truthy(cap_w);
+        let once = self.is_truthy(once_w);
+        if sig.as_obj_id().is_some() {
+            let aborted = self.get_prop_by_name_val(sig, "aborted", doc.as_deref_mut())?;
+            if self.is_truthy(aborted) {
+                return Ok(JsWord::UNDEFINED);
+            }
+        }
+        let norm_opts = if once {
+            let o = self.alloc_obj(None)?;
+            self.set_obj_prop_name(o, "capture", JsWord::from_bool(capture))?;
+            self.set_obj_prop_name(o, "once", JsWord::TRUE)?;
+            o
+        } else {
+            JsWord::from_bool(capture)
+        };
+        let res = call_method_builtin(
+            self,
+            recv,
+            "addEventListener",
+            &[ev_w, handler, norm_opts],
+            doc.as_deref_mut(),
+        )?;
+        if let Some(sig_oid) = sig.as_obj_id() {
+            if self.get_obj_prop_by_name(sig_oid, KEY_ABORT_LISTENERS).is_some() {
+                let ev_name = self.format_word(ev_w);
+                let remover = self.alloc_native(NativeFn::AbortRemoveListener {
+                    target: recv,
+                    event: ev_name,
+                    handler,
+                    capture,
+                })?;
+                let abort_s = self.alloc_str("abort".to_string());
+                let _ = call_method_builtin(
+                    self,
+                    sig,
+                    "addEventListener",
+                    &[abort_s, remover],
+                    doc,
+                )?;
+            }
+        }
+        Ok(res)
     }
 
     pub(crate) fn format_fn_to_string(&self, w: JsWord) -> String {
@@ -2528,6 +2937,15 @@ impl RegVm {
                             doc,
                         );
                     }
+                    Some(NativeFn::StringCtor) if name == "raw" => {
+                        return self.exec_proto_tearoff(
+                            BuiltInProtoKind::String,
+                            "__static_raw",
+                            recv,
+                            args,
+                            doc,
+                        );
+                    }
                     Some(NativeFn::BigIntCtor) if matches!(name.as_str(), "asUintN" | "asIntN") => {
                         return self.eval_bigint_wrap(name == "asIntN", args);
                     }
@@ -2544,6 +2962,9 @@ impl RegVm {
             }
             if let Some(f) = self.lookup_window_proto_prop(sym, doc.as_deref_mut())? {
                 return self.call_word(f, recv, args, doc);
+            }
+            if name == "addEventListener" {
+                return self.call_add_event_listener_with_signal(recv, args, doc);
             }
             return call_method_builtin(self, recv, &name, args, doc);
         }
@@ -2611,6 +3032,9 @@ impl RegVm {
             if let Some(f) = self.try_get_ce_elem_prop(recv, eid, sym, &name, doc.as_deref_mut())? {
                 return self.call_word(f, recv, args, doc);
             }
+            if name == "addEventListener" {
+                return self.call_add_event_listener_with_signal(recv, args, doc);
+            }
             return call_method_builtin(self, recv, &name, args, doc.as_deref_mut());
         }
         if let Some(aid) = recv.as_arr_id() {
@@ -2629,7 +3053,28 @@ impl RegVm {
         if name == "call" && !self.is_callable_word(recv) {
             return Err(JsTrap::TypeError(format!("not callable: {}", self.format_word(recv))));
         }
+        if name == "addEventListener" {
+            return self.call_add_event_listener_with_signal(recv, args, doc);
+        }
+        if recv.as_set_id().is_some() && Self::is_set_es2025_method(&name) {
+            return self.exec_set_es2025_method(recv, &name, args, doc);
+        }
         call_method_builtin(self, recv, &name, args, doc)
+    }
+
+    fn ensure_elem_proto_slot(
+        &mut self,
+        elem_w: JsWord,
+        proto_w: Option<JsWord>,
+    ) -> Result<(), JsTrap> {
+        if let (Some(eid), Some(pw)) = (elem_w.as_elem_id(), proto_w) {
+            let proto_sym = self.syms.intern(SENTINEL_PROTO);
+            if self.get_elem_expando(eid, proto_sym).is_none() {
+                let oid = self.ensure_elem_expando_oid(eid)?;
+                self.write_obj_slot_sym_raw(oid, proto_sym, pw)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn construct_custom_element(
@@ -2638,17 +3083,12 @@ impl RegVm {
         elem_w: JsWord,
         doc: &mut Document,
     ) -> Result<JsWord, JsTrap> {
-        if let Some(eid) = elem_w.as_elem_id() {
-            let proto_sym = self.syms.intern(crate::constants::vm_sentinels::SENTINEL_PROTO);
-            if self.get_elem_expando(eid, proto_sym).is_none() {
-                if let Some(proto_w) = self.resolve_proto_prop_mut(ctor)? {
-                    let oid = self.ensure_elem_expando_oid(eid)?;
-                    self.write_obj_slot_sym_raw(oid, proto_sym, proto_w)?;
-                }
-            }
-        }
+        let proto_w = self.resolve_proto_prop_mut(ctor)?;
+        self.ensure_elem_proto_slot(elem_w, proto_w)?;
         let prev_nt = self.current_new_target;
+        let prev_ce_len = self.ce_construct_stack.len();
         self.current_new_target = ctor;
+        self.ce_construct_stack.push(elem_w);
         let (target, eff_args) = self.unwrap_bound_ctor(ctor, &[]);
         let res = if let Some(cid) = target.as_class_id() {
             self.construct_class_in_place(cid, elem_w, &eff_args, Some(doc), 0)
@@ -2657,6 +3097,7 @@ impl RegVm {
         } else {
             Ok(elem_w)
         };
+        self.ce_construct_stack.truncate(prev_ce_len);
         self.current_new_target = prev_nt;
         res
     }
@@ -2723,6 +3164,15 @@ impl RegVm {
                 .get(fid as usize)
                 .cloned()
                 .ok_or_else(|| JsTrap::TypeError("bad func".to_string()))?;
+            if self
+                .protos
+                .get(cl.proto_id as usize)
+                .is_some_and(|p| p.code.is_generator && !p.code.is_async)
+            {
+                return Err(JsTrap::TypeError(
+                    "Generator function is not a constructor".to_string(),
+                ));
+            }
             let proto_oid = if let Some(p) = nt_proto_oid {
                 Some(p)
             } else if self.is_user_closure(ctor).is_some() {
@@ -2735,9 +3185,16 @@ impl RegVm {
             return Ok(if is_obj_override(ret) { ret } else { inst });
         }
         if let Some(cid) = ctor.as_class_id() {
+            if self.is_web_element_class(cid) && !self.ce_construct_stack.is_empty() {
+                if let Some(elem_w) = self.ce_construct_stack.pop() {
+                    let pw = nt_proto_oid.map(JsWord::from_obj_id);
+                    self.ensure_elem_proto_slot(elem_w, pw)?;
+                    return Ok(elem_w);
+                }
+            }
             let proto_oid = if let Some(p) = nt_proto_oid {
                 Some(p)
-            } else if self.resolve_parent_word(cid).is_some() {
+            } else if self.is_user_class(ctor).is_some() {
                 self.get_or_create_user_proto(ctor)?.and_then(|w| w.as_obj_id())
             } else {
                 self.get_user_fn_proto_oid_ro(ctor)

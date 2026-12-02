@@ -141,6 +141,36 @@ fn try_parse_destr_assign(p: &mut RParser) -> Result<Option<RExpr>, JsTrap> {
     Ok(None)
 }
 
+fn is_yield_arg_start(tok: &RegTok) -> bool {
+    matches!(
+        tok,
+        RegTok::Ident(_) | RegTok::PrivateIdent(_) | RegTok::Num(_) | RegTok::BigInt(_)
+            | RegTok::Str(_) | RegTok::Template(_) | RegTok::Regex(_, _) | RegTok::True
+            | RegTok::False | RegTok::Null | RegTok::Undefined | RegTok::This | RegTok::Super
+            | RegTok::LParen | RegTok::LBracket | RegTok::LBrace | RegTok::Function
+            | RegTok::Async | RegTok::Class | RegTok::New | RegTok::Await
+            | RegTok::Typeof | RegTok::Void | RegTok::Delete | RegTok::Bang
+            | RegTok::BitNot | RegTok::Plus | RegTok::Minus | RegTok::PlusPlus
+            | RegTok::MinusMinus
+    )
+}
+
+fn try_parse_yield(p: &mut RParser) -> Result<Option<RExpr>, JsTrap> {
+    if !p.in_generator || !matches!(p.peek(), RegTok::Ident(s) if s == "yield") {
+        return Ok(None);
+    }
+    let _ = p.bump();
+    if !p.nl_before() && p.eat(&RegTok::Star) {
+        let expr = parse_assign(p)?;
+        return Ok(Some(RExpr::Yield { expr: Some(Box::new(expr)), delegate: true }));
+    }
+    if !p.nl_before() && is_yield_arg_start(p.peek()) {
+        let expr = parse_assign(p)?;
+        return Ok(Some(RExpr::Yield { expr: Some(Box::new(expr)), delegate: false }));
+    }
+    Ok(Some(RExpr::Yield { expr: None, delegate: false }))
+}
+
 fn parse_assign(p: &mut RParser) -> Result<RExpr, JsTrap> {
     enum AssignKind {
         Plain,
@@ -148,6 +178,9 @@ fn parse_assign(p: &mut RParser) -> Result<RExpr, JsTrap> {
     }
     let mut chain: Vec<(RExpr, AssignKind)> = Vec::new();
     let mut rhs = loop {
+        if let Some(y_expr) = try_parse_yield(p)? {
+            break y_expr;
+        }
         if let Some(arrow) = try_parse_arrow(p)? {
             break arrow;
         }
@@ -212,13 +245,15 @@ fn finish_arrow(
     prologue: Vec<RStmt>,
     is_async: bool,
 ) -> Result<RExpr, JsTrap> {
-    let raw_body = if matches!(p.peek(), RegTok::LBrace) {
-        p.parse_block()?
-    } else {
-        vec![RStmt::Return(Some(p.with_in(parse_assign)?))]
-    };
+    let raw_body = p.with_generator(false, |p| {
+        if matches!(p.peek(), RegTok::LBrace) {
+            p.parse_block()
+        } else {
+            Ok(vec![RStmt::Return(Some(p.with_in(parse_assign)?))])
+        }
+    })?;
     let body = prepend_stmts(prologue, raw_body);
-    Ok(RExpr::Func { name: None, params, body, is_async, is_arrow: true })
+    Ok(RExpr::Func { name: None, params, body, is_async, is_generator: false, is_arrow: true })
 }
 
 pub(crate) fn to_target(expr: RExpr) -> Result<RTarget, JsTrap> {
@@ -241,6 +276,9 @@ fn parse_ternary(p: &mut RParser) -> Result<RExpr, JsTrap> {
         let then_e = p.with_in(parse_assign)?;
         p.req_tok(&RegTok::Colon)?;
         chain.push((cur_cond, then_e));
+        if let Some(y_expr) = try_parse_yield(p)? {
+            break y_expr;
+        }
         if let Some(arrow) = try_parse_arrow(p)? {
             break arrow;
         }
@@ -316,20 +354,6 @@ fn parse_bin(p: &mut RParser, min_prec: u8) -> Result<RExpr, JsTrap> {
     Ok(left)
 }
 
-fn is_yield_arg_start(tok: &RegTok) -> bool {
-    matches!(
-        tok,
-        RegTok::Ident(_) | RegTok::PrivateIdent(_) | RegTok::Num(_) | RegTok::BigInt(_) | RegTok::Str(_)
-            | RegTok::Template(_) | RegTok::Regex(_, _) | RegTok::True | RegTok::False
-            | RegTok::Null | RegTok::Undefined | RegTok::This | RegTok::Super
-            | RegTok::LParen | RegTok::LBracket | RegTok::LBrace | RegTok::Function
-            | RegTok::Async | RegTok::Class | RegTok::New | RegTok::Await
-            | RegTok::Typeof | RegTok::Void | RegTok::Delete | RegTok::Bang
-            | RegTok::BitNot | RegTok::Plus | RegTok::Minus | RegTok::PlusPlus
-            | RegTok::MinusMinus | RegTok::Star
-    )
-}
-
 fn parse_unary(p: &mut RParser) -> Result<RExpr, JsTrap> {
     enum PrefixOp {
         Simple(RUnOp),
@@ -349,11 +373,6 @@ fn parse_unary(p: &mut RParser) -> Result<RExpr, JsTrap> {
             continue;
         }
         match p.peek() {
-            RegTok::Ident(s) if s == "yield" && is_yield_arg_start(p.peek_n(1)) => {
-                let _ = p.bump();
-                let _ = p.eat(&RegTok::Star);
-                break parse_assign(p)?;
-            }
             RegTok::Plus => {
                 let _ = p.bump();
             }
@@ -487,9 +506,12 @@ mod tests {
         let computed = "const k = 'ans'; const o = { a: 1, [k]: 41 }; o.a + o.ans;";
         assert_eq!(vm.eval_ts(computed).unwrap(), JsWord::from_num(42.0));
         assert_ne!(vm.eval_ts(computed).unwrap(), JsWord::from_num(1.0));
-        let proto_res = vm.eval_ts("const k = '__proto__'; const o = { [k]: { p: 1 } }; o;");
-        assert_ne!(proto_res, Ok(JsWord::UNDEFINED));
-        assert!(matches!(proto_res, Err(JsTrap::PrototypePollutionBlocked)));
+        let proto_res = vm.eval_ts("const k = '__proto__'; const o = { [k]: { p: 1 } }; o.p;");
+        assert_eq!(proto_res, Ok(JsWord::from_num(1.0)));
+        assert!(matches!(
+            vm.eval_ts("const k = '__proto__'; Object.prototype[k] = { p: 1 };"),
+            Err(JsTrap::PrototypePollutionBlocked)
+        ));
         let es_features = "\
             const tag = (s, v) => s[0] + v + s[1];\
             const arrow = of => of + 1;\
@@ -688,8 +710,12 @@ mod tests {
         assert_eq!(hash_ok, JsWord::from_num(42.0));
         assert!(matches!(vm.eval_ts("const o = {}; o.#priv;"), Err(JsTrap::ParseError(_))));
 
+        assert_eq!(
+            vm.eval_ts("const k = '__proto__'; const o = {}; o[k] = { p: 1 }; o.p;"),
+            Ok(JsWord::from_num(1.0))
+        );
         assert!(matches!(
-            vm.eval_ts("const k = '__proto__'; const o = {}; o[k] = { p: 1 };"),
+            vm.eval_ts("const k = '__proto__'; Element.prototype[k] = { p: 1 };"),
             Err(JsTrap::PrototypePollutionBlocked)
         ));
         assert!(matches!(vm.eval_ts("eval('1+1');"), Err(JsTrap::DynamicCodeForbidden)));

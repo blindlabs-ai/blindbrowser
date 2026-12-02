@@ -467,10 +467,11 @@ impl RegVm {
                         Some(Ok(self.alloc_str(out)))
                     }
                     "href" => {
+                        let is_url_elem = d.element(id).is_some_and(|e| {
+                            matches!(e.tag.as_str(), "a" | "area" | "link" | "base")
+                        });
                         let out = match d.get_attr(id, "href") {
-                            Some(raw) if d.element(id).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area")) => {
-                                resolve_page_url(&self.page_url, raw)
-                            }
+                            Some(raw) if is_url_elem => resolve_page_url(&self.page_url, raw),
                             Some(raw) => raw.to_string(),
                             None => String::new(),
                         };
@@ -862,6 +863,7 @@ impl RegVm {
                 "setText", "getText", "setValue", "getValue", "setStyle",
                 "appendData", "deleteData", "insertData", "replaceData", "substringData",
                 "setAttribute", "getAttribute", "hasAttribute", "removeAttribute",
+                "setAttributeNS", "getAttributeNS", "hasAttributeNS", "removeAttributeNS",
                 "toggleAttribute", "getAttributeNames", "hasAttributes",
                 "remove", "removeChild", "insertBefore", "replaceChild", "cloneNode",
                 "contains", "isSameNode", "isEqualNode", "hasChildNodes", "getRootNode",
@@ -997,13 +999,16 @@ impl RegVm {
         let url = self.page_url.clone();
         let trimmed = url.trim();
         let (protocol, hostname, origin, pathname, search) = parse_location_parts(trimmed);
+        let (host, port) = extract_location_host_port(trimmed, &hostname);
         let hash = trimmed
             .find('#')
             .map_or_else(String::new, |h| trimmed.get(h..).unwrap_or("").to_string());
         match name {
             "href" => self.alloc_str(url),
             "protocol" => self.alloc_str(protocol),
+            "host" => self.alloc_str(host),
             "hostname" => self.alloc_str(hostname),
+            "port" => self.alloc_str(port),
             "origin" => self.alloc_str(origin),
             "pathname" => self.alloc_str(pathname),
             "search" => self.alloc_str(search),
@@ -1050,10 +1055,10 @@ impl RegVm {
             }
         }
         let key = self.format_word(idx);
-        if key == "__proto__" {
-            return Err(JsTrap::PrototypePollutionBlocked);
-        }
         self.check_prop_read_guard(obj, &key)?;
+        if key == "__proto__" {
+            return self.resolve_dunder_proto_read(obj, doc.as_deref());
+        }
         if key.starts_with(SENTINEL_CHAR) {
             return Ok(JsWord::UNDEFINED);
         }
@@ -1093,6 +1098,9 @@ impl RegVm {
                     None => break,
                 };
                 if let Some(v) = slot_val {
+                    return Ok(v);
+                }
+                if let Some(v) = self.backing_arr_prop(id, &key) {
                     return Ok(v);
                 }
                 if let Some(pid) = class_pid {
@@ -1153,9 +1161,6 @@ impl RegVm {
             }
         }
         let key = self.format_word(idx);
-        if key == "__proto__" {
-            return Err(JsTrap::PrototypePollutionBlocked);
-        }
         self.check_prop_write_guard_val(obj, &key, val)?;
         if key.starts_with(SENTINEL_CHAR) {
             return Ok(());
@@ -1476,6 +1481,29 @@ fn alloc_css_sheet(vm: &mut RegVm, owner: JsWord) -> Result<JsWord, JsTrap> {
     Ok(sheet)
 }
 
+fn extract_location_host_port(trimmed: &str, hostname: &str) -> (String, String) {
+    if let Ok(p) = crate::reg_intrinsics::reg_webapi::parse_url_components(trimmed, None) {
+        return (p.host, p.port);
+    }
+    let port = trimmed
+        .find("://")
+        .and_then(|pos| {
+            let rest = trimmed.get(pos.saturating_add(3)..)?;
+            let auth_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let auth = rest.get(..auth_len)?;
+            let host_port = auth.split('@').next_back()?;
+            host_port.strip_prefix(hostname)?.strip_prefix(':')
+        })
+        .unwrap_or("")
+        .to_string();
+    let host = if port.is_empty() {
+        hostname.to_string()
+    } else {
+        format!("{hostname}:{port}")
+    };
+    (host, port)
+}
+
 fn anchor_url_part(page_url: &str, raw: &str, prop: &str) -> String {
     if let Ok(p) = crate::reg_intrinsics::reg_webapi::parse_url_components(raw, Some(page_url)) {
         return match prop {
@@ -1492,22 +1520,7 @@ fn anchor_url_part(page_url: &str, raw: &str, prop: &str) -> String {
     let resolved = resolve_page_url(page_url, raw);
     let trimmed = resolved.trim();
     let (protocol, hostname, origin, pathname, search) = parse_location_parts(trimmed);
-    let port = trimmed
-        .find("://")
-        .and_then(|pos| {
-            let rest = trimmed.get(pos.saturating_add(3)..)?;
-            let auth_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let auth = rest.get(..auth_len)?;
-            let host_port = auth.split('@').next_back()?;
-            host_port.strip_prefix(&hostname)?.strip_prefix(':')
-        })
-        .unwrap_or("")
-        .to_string();
-    let host = if port.is_empty() {
-        hostname.clone()
-    } else {
-        format!("{hostname}:{port}")
-    };
+    let (host, port) = extract_location_host_port(trimmed, &hostname);
     let hash = trimmed
         .find('#')
         .map_or_else(String::new, |h| trimmed.get(h..).unwrap_or("").to_string());

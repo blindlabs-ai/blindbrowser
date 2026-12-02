@@ -7,7 +7,8 @@ pub use crate::agent_types::{
 };
 use crate::agent_types::{classify_agent_role, compute_label, hash_tab_state};
 use crate::browser::module_loader::{
-    build_html_script_plan, extract_module_specifiers, ModuleGraphState, RootModuleEntry,
+    build_html_script_plan, extract_module_specifiers, is_url_like_specifier, ImportMap,
+    ModuleGraphState, RootModuleEntry,
 };
 use crate::constants::codec_util::{decode_base64_bounded, decode_percent_bounded};
 use crate::constants::dom_css::DATA_JS_MIME_TYPES;
@@ -18,7 +19,7 @@ use crate::constants::vm_sentinels::{
 use crate::css_cascade::{CssRuleV2, MediaEnv, RuleIndex, StyleV2};
 use crate::css_grid_table::css_stack::collect_doc_style_nodes;
 use crate::css_grid_table::layout_document_v2_with_rules;
-use crate::css_layout::{LayoutScene, PaintCmd};
+use crate::css_layout::{LayoutScene, PaintCmd, RectU32};
 use crate::css_measure::parse_doc_rules_and_index;
 use crate::css_props::parse_color;
 use crate::css_text::text_width_px_styled;
@@ -35,7 +36,7 @@ use crate::reg_vm::{is_catchable, FetchHook, RegVm};
 use crate::zero_js_ast::JsTrap;
 use crate::zero_js_dom::{check_egress_url, url_has_path_smuggling, JsPolicy, JsVal};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 const STAGE_ESM: usize = 0;
@@ -234,6 +235,41 @@ pub fn decode_data_js_url(raw: &str) -> Result<Option<String>, JsTrap> {
     Ok(Some(text))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModuleRecordState {
+    Unlinked,
+    Fetching,
+    Linked,
+    Evaluated,
+    Failed,
+}
+
+impl ModuleRecordState {
+    fn as_str(self) -> &'static str {
+        ["unlinked", "fetching", "linked", "evaluated", "failed"][self as usize]
+    }
+
+    fn can_advance_to(self, next: Self) -> bool {
+        match (self, next) {
+            (a, b) if a == b => true,
+            (Self::Evaluated | Self::Failed, _) => false,
+            (_, Self::Failed) => true,
+            (Self::Unlinked, Self::Fetching | Self::Linked | Self::Evaluated) => true,
+            (Self::Fetching, Self::Linked | Self::Evaluated) => true,
+            (Self::Linked, Self::Evaluated) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ModuleRecord {
+    base_url: String,
+    state: ModuleRecordState,
+    deps: Vec<String>,
+    pending_promises: Vec<u32>,
+}
+
 #[derive(Clone, Debug)]
 struct CachedStylesheet {
     key_hash: u64,
@@ -309,7 +345,11 @@ pub struct BrowserTab {
     last_img_scan_dirty_gen: u64,
     seen_image_urls: HashSet<String>,
     module_graph: ModuleGraphState,
+    module_records: BTreeMap<String, ModuleRecord>,
     preseeded_modules: BTreeMap<String, String>,
+    seen_importmap_nodes: HashSet<NodeId>,
+    seen_stylesheet_links: HashSet<NodeId>,
+    bare_module_aliases: Vec<(String, String)>,
     module_scripts_executed: usize,
     timer_due_ms: BTreeMap<u64, u64>,
     last_tick_now_ms: u64,
@@ -373,7 +413,11 @@ impl BrowserTab {
             last_img_scan_dirty_gen: 0,
             seen_image_urls: HashSet::new(),
             module_graph: ModuleGraphState::default(),
+            module_records: BTreeMap::new(),
             preseeded_modules: BTreeMap::new(),
+            seen_importmap_nodes: HashSet::new(),
+            seen_stylesheet_links: HashSet::new(),
+            bare_module_aliases: Vec::new(),
             module_scripts_executed: 0,
             timer_due_ms: BTreeMap::new(),
             last_tick_now_ms: 0,
@@ -459,6 +503,14 @@ impl BrowserTab {
 
     pub fn module_scripts_executed(&self) -> usize {
         self.module_scripts_executed
+    }
+
+    pub fn module_record_state(&self, url: &str) -> Option<&'static str> {
+        let resolved = self.module_graph.resolve_specifier(url, &self.url);
+        self.module_records
+            .get(&resolved)
+            .or_else(|| self.module_records.get(url))
+            .map(|rec| rec.state.as_str())
     }
 
     pub fn set_async_fetch_enabled(&mut self, enabled: bool) {
@@ -562,7 +614,9 @@ impl BrowserTab {
         {
             return Err(JsTrap::EgressBlocked(format!("secret_prefix:{raw_url}")));
         }
-        check_url_hygiene(resolved).and_then(|clean| {
+        let canon = crate::webapi::webapi_url::canonicalize_http_url(resolved)
+            .unwrap_or_else(|| resolved.to_string());
+        check_url_hygiene(&canon).and_then(|clean| {
             if !self.vm.policy().net.allowed_hosts.is_empty() {
                 check_egress_url(&clean, &self.vm.policy().net)
             } else {
@@ -1275,24 +1329,29 @@ impl BrowserTab {
         }
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            return trimmed.to_string();
+            return crate::webapi::webapi_url::canonicalize_http_url(trimmed)
+                .unwrap_or_else(|| trimmed.to_string());
         }
         if let Some(rest) = trimmed.strip_prefix("//") {
             let scheme = if base.trim().starts_with("http://") { "http:" } else { "https:" };
-            return format!("{scheme}//{rest}");
+            let joined = format!("{scheme}//{rest}");
+            return crate::webapi::webapi_url::canonicalize_http_url(&joined).unwrap_or(joined);
         }
         if trimmed.starts_with('/') {
             if let Some(origin) = crate::reg_intrinsics_std::url_origin(base) {
-                return format!("{origin}{trimmed}");
+                let joined = format!("{origin}{trimmed}");
+                return crate::webapi::webapi_url::canonicalize_http_url(&joined)
+                    .unwrap_or(joined);
             }
-            return trimmed.to_string();
+            return crate::webapi::webapi_url::rfc3986_remove_dot_segments(trimmed);
         }
         let is_rel = trimmed.starts_with("./")
             || trimmed.starts_with("../")
             || trimmed == "."
             || trimmed == "..";
         if is_rel {
-            resolve_script_url(base, trimmed)
+            let resolved = resolve_script_url(base, trimmed);
+            crate::webapi::webapi_url::canonicalize_http_url(&resolved).unwrap_or(resolved)
         } else {
             trimmed.to_string()
         }
@@ -1407,37 +1466,375 @@ impl BrowserTab {
         self.invalidate_state_hash();
     }
 
+    fn sync_dynamic_import_maps(&mut self) {
+        let mut to_merge: Vec<(NodeId, String)> = Vec::new();
+        for node in &self.doc.nodes {
+            let NodeKind::Element(el) = &node.kind else { continue };
+            if el.tag != "script"
+                || self.seen_importmap_nodes.contains(&node.id)
+                || self.doc.is_in_inert_template(node.id)
+            {
+                continue;
+            }
+            let is_map = self
+                .doc
+                .get_attr(node.id, "type")
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("importmap"));
+            if is_map {
+                to_merge.push((node.id, self.doc.text_content(node.id)));
+            }
+        }
+        for (nid, json) in to_merge {
+            self.seen_importmap_nodes.insert(nid);
+            self.module_graph.import_map.merge(ImportMap::parse(&json, &self.url));
+        }
+    }
+
+    fn record_bare_alias(&mut self, bare: &str, target: &str) {
+        if bare.is_empty() || target.is_empty() || bare == target {
+            return;
+        }
+        if !self.bare_module_aliases.iter().any(|(b, t)| b == bare && t == target) {
+            self.bare_module_aliases.push((bare.to_string(), target.to_string()));
+        }
+    }
+
+    fn sync_bare_module_aliases(&mut self) {
+        let pairs = self.bare_module_aliases.clone();
+        for (bare, target) in pairs {
+            if let Some(&ns) = self.vm.module_namespaces.get(&target) {
+                self.vm.module_namespaces.entry(bare.clone()).or_insert(ns);
+            } else if let Some(src) = self.module_graph.sources.get(&target).cloned() {
+                self.vm.register_module_source(bare, src);
+            }
+        }
+    }
+
+    fn sync_unscoped_bare_aliases_for_source(&mut self, source: &str, base_url: &str) {
+        let page_url = self.url.clone();
+        for raw_spec in extract_module_specifiers(source) {
+            let trimmed = raw_spec.trim();
+            if trimmed.is_empty() || is_url_like_specifier(trimmed) {
+                continue;
+            }
+            let page_res = self.module_graph.resolve_specifier(trimmed, &page_url);
+            let local_res = self.module_graph.resolve_specifier(trimmed, base_url);
+            if page_res != trimmed && page_res == local_res {
+                self.record_bare_alias(trimmed, &page_res);
+            }
+        }
+        self.sync_bare_module_aliases();
+    }
+
+    fn upsert_module_record(
+        &mut self,
+        key: &str,
+        base_url: &str,
+        next: ModuleRecordState,
+        deps: Option<Vec<String>>,
+    ) {
+        if key.is_empty() {
+            return;
+        }
+        let rec = self
+            .module_records
+            .entry(key.to_string())
+            .or_insert_with(|| ModuleRecord {
+                base_url: base_url.to_string(),
+                state: ModuleRecordState::Unlinked,
+                deps: Vec::new(),
+                pending_promises: Vec::new(),
+            });
+        if !base_url.is_empty() {
+            rec.base_url = base_url.to_string();
+        }
+        if let Some(d) = deps {
+            rec.deps = d;
+        }
+        if rec.state.can_advance_to(next) {
+            rec.state = next;
+        }
+    }
+
+    fn sync_module_records(&mut self) {
+        let vm_ns_keys: Vec<String> = self.vm.module_namespaces.keys().cloned().collect();
+        for key in vm_ns_keys {
+            if !self.module_graph.failed_modules.contains(&key) {
+                self.module_graph.evaluated_modules.insert(key);
+            }
+        }
+        let failed: Vec<String> = self.module_graph.failed_modules.iter().cloned().collect();
+        for key in failed {
+            self.upsert_module_record(&key, &key, ModuleRecordState::Failed, None);
+        }
+        let evaluated: Vec<String> = self.module_graph.evaluated_modules.iter().cloned().collect();
+        for key in evaluated {
+            if !self.module_graph.failed_modules.contains(&key) {
+                self.upsert_module_record(&key, &key, ModuleRecordState::Evaluated, None);
+            }
+        }
+        let sources: Vec<(String, String)> = self
+            .module_graph
+            .sources
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, src) in sources {
+            let base = self
+                .module_records
+                .get(&key)
+                .map(|r| r.base_url.clone())
+                .unwrap_or_else(|| key.clone());
+            let deps: Vec<String> = extract_module_specifiers(&src)
+                .into_iter()
+                .map(|s| self.module_graph.resolve_specifier(&s, &base))
+                .collect();
+            let (ready, has_failed_dep) = self.module_graph_status(&key, &base);
+            let next = if self.module_graph.failed_modules.contains(&key) || has_failed_dep {
+                ModuleRecordState::Failed
+            } else if self.module_graph.evaluated_modules.contains(&key) {
+                ModuleRecordState::Evaluated
+            } else if ready {
+                ModuleRecordState::Linked
+            } else {
+                ModuleRecordState::Fetching
+            };
+            self.upsert_module_record(&key, &base, next, Some(deps));
+        }
+        let fetching: Vec<String> = self
+            .module_graph
+            .pending_queue
+            .iter()
+            .chain(self.module_graph.requested_modules.iter())
+            .cloned()
+            .collect();
+        for key in fetching {
+            if !self.module_graph.sources.contains_key(&key)
+                && !self.module_graph.evaluated_modules.contains(&key)
+                && !self.module_graph.failed_modules.contains(&key)
+            {
+                self.upsert_module_record(&key, &key, ModuleRecordState::Fetching, None);
+            }
+        }
+        self.settle_module_record_promises();
+    }
+
+    fn settle_module_record_promises(&mut self) {
+        let ready: Vec<(String, ModuleRecordState, Vec<u32>)> = self
+            .module_records
+            .iter_mut()
+            .filter_map(|(k, rec)| {
+                if rec.pending_promises.is_empty() {
+                    return None;
+                }
+                if matches!(rec.state, ModuleRecordState::Evaluated | ModuleRecordState::Failed) {
+                    let pids = std::mem::take(&mut rec.pending_promises);
+                    Some((k.clone(), rec.state, pids))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (key, state, pids) in ready {
+            if state == ModuleRecordState::Evaluated {
+                let ns = self
+                    .vm
+                    .module_namespaces
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(JsWord::UNDEFINED);
+                for pid in pids {
+                    if let Err(trap) = self.vm.settle_promise(pid, false, ns) {
+                        self.vm.blocked_traps.push(trap);
+                    }
+                }
+            } else {
+                let msg = self
+                    .vm
+                    .alloc_str(format!("Failed to fetch dynamically imported module: {key}"));
+                let err_w = self
+                    .vm
+                    .alloc_error_obj("TypeError", &[msg])
+                    .unwrap_or(msg);
+                for pid in pids {
+                    if let Err(trap) = self.vm.settle_promise(pid, true, err_w) {
+                        self.vm.blocked_traps.push(trap);
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_stylesheet_link(&self, nid: NodeId) -> bool {
+        let Some(node) = self.doc.node(nid) else {
+            return false;
+        };
+        let NodeKind::Element(ref el) = node.kind else {
+            return false;
+        };
+        if el.tag != "link" || self.doc.is_in_inert_template(nid) {
+            return false;
+        }
+        let has_rel = self.doc.get_attr(nid, "rel").is_some_and(|r| {
+            r.split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+        });
+        let has_href = self
+            .doc
+            .get_attr(nid, "href")
+            .is_some_and(|h| !h.trim().is_empty());
+        has_rel && has_href
+    }
+
+    fn snapshot_initial_stylesheets(&mut self) {
+        self.seen_stylesheet_links.clear();
+        let ids: Vec<NodeId> = self
+            .doc
+            .nodes
+            .iter()
+            .filter_map(|n| self.is_stylesheet_link(n.id).then_some(n.id))
+            .collect();
+        for id in ids {
+            self.seen_stylesheet_links.insert(id);
+        }
+    }
+
+    fn dispatch_dynamic_stylesheet_loads(&mut self) -> usize {
+        let new_links: Vec<(NodeId, String)> = self
+            .doc
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                if self.seen_stylesheet_links.contains(&n.id) || !self.is_stylesheet_link(n.id) {
+                    return None;
+                }
+                let href = self.doc.get_attr(n.id, "href")?.trim().to_string();
+                Some((n.id, href))
+            })
+            .collect();
+        let mut dispatched = 0usize;
+        for (nid, href) in new_links {
+            self.seen_stylesheet_links.insert(nid);
+            let resolved = resolve_script_url(&self.url, &href);
+            let ev_name = match self.gate_external_script_url(&href, &resolved) {
+                Ok(_) => "load",
+                Err(trap) => {
+                    self.vm.blocked_traps.push(trap);
+                    "error"
+                }
+            };
+            let elem = JsWord::from_elem_id(nid as u32);
+            let prop = if ev_name == "load" { "onload" } else { "onerror" };
+            self.fire_target_event_with_prop(
+                nid,
+                ev_name,
+                elem,
+                Some(prop),
+                Some(nid as u32),
+                &format!("stylesheet_{ev_name}:{nid}"),
+                None,
+            );
+            dispatched = dispatched.saturating_add(1);
+        }
+        dispatched
+    }
+
+    fn ensure_dynamic_root_entry(&mut self, key: &str) {
+        if key.is_empty()
+            || self.module_graph.evaluated_modules.contains(key)
+            || self.module_graph.failed_modules.contains(key)
+            || self.module_graph.root_entries.iter().any(|r| r.specifier_key == key)
+        {
+            return;
+        }
+        self.module_graph.root_entries.push(RootModuleEntry {
+            script_index: self.doc.script_tags.len(),
+            specifier_key: key.to_string(),
+            base_url: key.to_string(),
+            is_inline: false,
+        });
+    }
+
     fn drain_vm_requested_modules(&mut self) -> bool {
+        self.sync_dynamic_import_maps();
         let mut added = false;
         for req_url in self.vm.drain_requested_modules() {
             let resolved = self.module_graph.resolve_specifier(&req_url, &self.url);
-            if self.module_graph.enqueue_url(resolved) {
+            if resolved != req_url {
+                self.record_bare_alias(&req_url, &resolved);
+            }
+            if let Some(&ns) = self.vm.module_namespaces.get(&resolved) {
+                if req_url != resolved {
+                    self.vm.module_namespaces.insert(req_url, ns);
+                }
+                continue;
+            }
+            if self.module_graph.sources.contains_key(&resolved) {
+                self.ensure_dynamic_root_entry(&resolved);
+                added = true;
+            } else if self.module_graph.enqueue_url(resolved.clone()) {
+                self.ensure_dynamic_root_entry(&resolved);
                 added = true;
             }
         }
+        for (req_url, pid) in self.vm.drain_pending_dynamic_imports() {
+            let resolved = self.module_graph.resolve_specifier(&req_url, &self.url);
+            if resolved != req_url {
+                self.record_bare_alias(&req_url, &resolved);
+            }
+            let state = if self.module_graph.failed_modules.contains(&resolved) {
+                ModuleRecordState::Failed
+            } else if self.module_graph.evaluated_modules.contains(&resolved)
+                || self.vm.module_namespaces.contains_key(&resolved)
+            {
+                ModuleRecordState::Evaluated
+            } else if self.module_graph.sources.contains_key(&resolved) {
+                self.ensure_dynamic_root_entry(&resolved);
+                ModuleRecordState::Fetching
+            } else {
+                if self.module_graph.enqueue_url(resolved.clone()) {
+                    self.ensure_dynamic_root_entry(&resolved);
+                }
+                ModuleRecordState::Fetching
+            };
+            self.upsert_module_record(&resolved, &resolved, state, None);
+            if let Some(rec) = self.module_records.get_mut(&resolved) {
+                if !rec.pending_promises.contains(&pid) {
+                    rec.pending_promises.push(pid);
+                }
+            }
+            added = true;
+        }
+        self.sync_bare_module_aliases();
+        self.sync_module_records();
         added
     }
 
-    fn is_module_graph_ready(&self, root_key: &str, root_base: &str) -> bool {
+    fn module_graph_status(&self, root_key: &str, root_base: &str) -> (bool, bool) {
         let mut stack = vec![(root_key.to_string(), root_base.to_string())];
         let mut visited = HashSet::new();
+        let mut ready = true;
         while let Some((key, base)) = stack.pop() {
             if !visited.insert(key.clone()) {
                 continue;
             }
+            if self.module_graph.failed_modules.contains(&key) {
+                return (false, true);
+            }
             if self.module_graph.evaluated_modules.contains(&key) {
                 continue;
             }
-            if self.module_graph.failed_modules.contains(&key) {
-                return false;
-            }
             let Some(src) = self.module_graph.sources.get(&key) else {
-                return false;
+                ready = false;
+                continue;
             };
             for raw_spec in extract_module_specifiers(src) {
                 let dep_key = self.module_graph.resolve_specifier(&raw_spec, &base);
                 if dep_key == key {
                     continue;
+                }
+                if self.module_graph.failed_modules.contains(&dep_key) {
+                    return (false, true);
                 }
                 if self.module_graph.sources.contains_key(&dep_key)
                     || self.module_graph.evaluated_modules.contains(&dep_key)
@@ -1446,11 +1843,11 @@ impl BrowserTab {
                 } else if crate::browser::module_loader::is_url_like_specifier(&dep_key)
                     || self.module_graph.requested_modules.contains(&dep_key)
                 {
-                    return false;
+                    ready = false;
                 }
             }
         }
-        true
+        (ready, false)
     }
 
     fn eval_module_dfs(
@@ -1485,16 +1882,22 @@ impl BrowserTab {
         let mut executed_count = 0usize;
         for raw_spec in raw_specs {
             let dep_key = self.module_graph.resolve_specifier(&raw_spec, base_url);
-            if dep_key != key
-                && (self.module_graph.sources.contains_key(&dep_key)
-                    || self.module_graph.evaluated_modules.contains(&dep_key))
-            {
-                match self.eval_module_dfs(&dep_key, &dep_key, script_index, false, visiting) {
-                    Ok(cnt) => executed_count = executed_count.saturating_add(cnt),
-                    Err(trap) => {
-                        visiting.remove(key);
-                        self.module_graph.failed_modules.insert(key.to_string());
-                        return Err(trap);
+            if dep_key != key {
+                if self.module_graph.failed_modules.contains(&dep_key) {
+                    visiting.remove(key);
+                    self.module_graph.failed_modules.insert(key.to_string());
+                    return Err(JsTrap::RuntimeError(format!("module_failed:{dep_key}")));
+                }
+                if self.module_graph.sources.contains_key(&dep_key)
+                    || self.module_graph.evaluated_modules.contains(&dep_key)
+                {
+                    match self.eval_module_dfs(&dep_key, &dep_key, script_index, false, visiting) {
+                        Ok(cnt) => executed_count = executed_count.saturating_add(cnt),
+                        Err(trap) => {
+                            visiting.remove(key);
+                            self.module_graph.failed_modules.insert(key.to_string());
+                            return Err(trap);
+                        }
                     }
                 }
             }
@@ -1502,17 +1905,26 @@ impl BrowserTab {
         }
 
         let mut saved_aliases: Vec<(String, Option<JsWord>)> = Vec::new();
+        let mut persistent_bare: Vec<(String, String)> = Vec::new();
         for (raw_spec, dep_key) in &deps {
+            let trimmed = raw_spec.trim();
             let vm_key = Self::vm_resolve_specifier_mirror(key, raw_spec);
             if vm_key != *dep_key {
                 if let Some(&dep_ns) = self.vm.module_namespaces.get(dep_key) {
-                    if !saved_aliases.iter().any(|(k, _)| k == &vm_key) {
+                    let is_unscoped = !is_url_like_specifier(trimmed)
+                        && self.module_graph.resolve_specifier(trimmed, &self.url) == *dep_key;
+                    if is_unscoped {
+                        persistent_bare.push((vm_key.clone(), dep_key.clone()));
+                    } else if !saved_aliases.iter().any(|(k, _)| k == &vm_key) {
                         let prev = self.vm.module_namespaces.get(&vm_key).copied();
                         saved_aliases.push((vm_key.clone(), prev));
                     }
                     self.vm.module_namespaces.insert(vm_key, dep_ns);
                 }
             }
+        }
+        for (bare, target) in persistent_bare {
+            self.record_bare_alias(&bare, &target);
         }
 
         self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
@@ -1567,7 +1979,13 @@ impl BrowserTab {
             {
                 continue;
             }
-            if !self.is_module_graph_ready(&root.specifier_key, &root.base_url) {
+            let (ready, has_failed_dep) =
+                self.module_graph_status(&root.specifier_key, &root.base_url);
+            if has_failed_dep {
+                self.module_graph.failed_modules.insert(root.specifier_key);
+                continue;
+            }
+            if !ready {
                 continue;
             }
             let mut visiting = HashSet::new();
@@ -1589,6 +2007,8 @@ impl BrowserTab {
                 }
             }
         }
+        self.sync_bare_module_aliases();
+        self.sync_module_records();
         (roots_succeeded, any_ran)
     }
 
@@ -1613,8 +2033,11 @@ impl BrowserTab {
                                     src.len(),
                                     self.vm.policy().max_script_bytes
                                 ));
-                                self.module_graph.pending_queue.retain(|u| u != &clean);
+                                self.module_graph
+                                    .pending_queue
+                                    .retain(|u| u != &clean && u != &mod_url);
                                 self.module_graph.failed_modules.insert(clean.clone());
+                                self.module_graph.failed_modules.insert(mod_url.clone());
                                 self.vm.blocked_traps.push(trap.clone());
                                 self.record_script_fault(
                                     self.doc.script_tags.len(),
@@ -1623,7 +2046,20 @@ impl BrowserTab {
                                 );
                             } else {
                                 self.vm.register_module_source(clean.clone(), src.clone());
-                                let _ = self.module_graph.register_source(clean.clone(), &clean, src);
+                                let _ = self.module_graph.register_source(
+                                    clean.clone(),
+                                    &clean,
+                                    src.clone(),
+                                );
+                                if mod_url != clean {
+                                    self.vm.register_module_source(mod_url.clone(), src.clone());
+                                    let _ = self.module_graph.register_source(
+                                        mod_url.clone(),
+                                        &clean,
+                                        src.clone(),
+                                    );
+                                }
+                                self.sync_unscoped_bare_aliases_for_source(&src, &clean);
                                 self.effect_epoch[effect_lane::NET] =
                                     self.effect_epoch[effect_lane::NET].saturating_add(1);
                                 fetched_any = true;
@@ -1631,8 +2067,11 @@ impl BrowserTab {
                             }
                         }
                         Err(err) => {
-                            self.module_graph.pending_queue.retain(|u| u != &clean);
+                            self.module_graph
+                                .pending_queue
+                                .retain(|u| u != &clean && u != &mod_url);
                             self.module_graph.failed_modules.insert(clean.clone());
+                            self.module_graph.failed_modules.insert(mod_url.clone());
                             self.record_script_fault(
                                 self.doc.script_tags.len(),
                                 &clean,
@@ -1656,6 +2095,8 @@ impl BrowserTab {
                 break;
             }
         }
+        self.sync_bare_module_aliases();
+        self.sync_module_records();
         fetched_any
     }
 
@@ -1668,10 +2109,22 @@ impl BrowserTab {
         if trimmed.is_empty() {
             return;
         }
+        let mapped = self.module_graph.resolve_specifier(trimmed, &self.url);
         let key = if self.url == "about:blank" {
             trimmed.to_string()
+        } else if !is_url_like_specifier(trimmed) {
+            if mapped != trimmed {
+                mapped
+            } else {
+                trimmed.to_string()
+            }
         } else {
-            resolve_script_url(&self.url, trimmed)
+            let resolved = resolve_script_url(&self.url, trimmed);
+            if !url_has_path_smuggling(&resolved) {
+                crate::webapi::webapi_url::canonicalize_http_url(&resolved).unwrap_or(resolved)
+            } else {
+                resolved
+            }
         };
         if key.is_empty() {
             return;
@@ -1683,9 +2136,11 @@ impl BrowserTab {
         {
             self.vm.register_module_source(key.clone(), source.to_string());
             if trimmed != key && !trimmed.starts_with('.') {
+                self.record_bare_alias(trimmed, &key);
                 self.vm.register_module_source(trimmed.to_string(), source.to_string());
             }
             let _ = self.module_graph.register_source(key.clone(), &key, source.to_string());
+            self.sync_unscoped_bare_aliases_for_source(source, &key);
         }
     }
 
@@ -1735,29 +2190,81 @@ impl BrowserTab {
             self.record_script_fault(self.doc.script_tags.len(), &clean, format!("{trap:?}"));
             return;
         }
+        self.sync_dynamic_import_maps();
         self.vm.register_module_source(clean.clone(), source.to_string());
         let raw_trimmed = url.trim();
         if raw_trimmed != clean && !raw_trimmed.starts_with('.') {
             self.vm.register_module_source(raw_trimmed.to_string(), source.to_string());
         }
+        let canon_pending: Vec<String> = self
+            .module_graph
+            .pending_urls()
+            .into_iter()
+            .filter(|p| {
+                p != &clean
+                    && crate::webapi::webapi_url::canonicalize_http_url(p).as_deref()
+                        == Some(clean.as_str())
+            })
+            .collect();
+        for p in canon_pending {
+            self.vm.register_module_source(p.clone(), source.to_string());
+            let _ = self.module_graph.register_source(p, &clean, source.to_string());
+        }
         let _ = self.module_graph.register_source(clean.clone(), &clean, source.to_string());
+        self.sync_unscoped_bare_aliases_for_source(source, &clean);
         self.effect_epoch[effect_lane::NET] =
             self.effect_epoch[effect_lane::NET].saturating_add(1);
-        let _ = self.pump_module_loader();
-        let (_, ran_any) = self.evaluate_ready_module_roots();
-        let mut esm_dirty = ran_any > 0;
-        if !self.vm.microtasks.is_empty() || self.doc.mutation_observers.has_pending_records() {
-            let mut dummy = EventLoopTick::default();
-            self.drain_microtasks_or_record("module_microtask_trap", &mut dummy);
-        }
-        if self.drain_vm_requested_modules() {
-            esm_dirty = true;
-        }
+        let (esm_dirty, _) = self.drain_and_settle_esm("module", None);
         if esm_dirty {
             self.effect_epoch[effect_lane::ESM] =
                 self.effect_epoch[effect_lane::ESM].saturating_add(1);
         }
         self.finish_dom_mutation();
+    }
+
+    fn drain_and_settle_esm(
+        &mut self,
+        trap_prefix: &str,
+        mut tick_opt: Option<&mut EventLoopTick>,
+    ) -> (bool, usize) {
+        let mut esm_dirty = false;
+        let mut total_ran = 0usize;
+        for _ in 0..8 {
+            let mut round_progressed = false;
+            if self.drain_vm_requested_modules() {
+                esm_dirty = true;
+                round_progressed = true;
+            }
+            if self.pump_module_loader() {
+                self.effect_epoch[effect_lane::NET] =
+                    self.effect_epoch[effect_lane::NET].saturating_add(1);
+                esm_dirty = true;
+                round_progressed = true;
+            }
+            let (_, ran_any) = self.evaluate_ready_module_roots();
+            if ran_any > 0 {
+                total_ran = total_ran.saturating_add(ran_any);
+                esm_dirty = true;
+                round_progressed = true;
+            }
+            self.sync_bare_module_aliases();
+            self.sync_module_records();
+            if !self.vm.microtasks.is_empty() || self.doc.mutation_observers.has_pending_records() {
+                let mut dummy = EventLoopTick::default();
+                let tick_ref = tick_opt.as_deref_mut().unwrap_or(&mut dummy);
+                self.drain_microtasks_or_record(&format!("{trap_prefix}_microtask_trap"), tick_ref);
+                round_progressed = true;
+                esm_dirty = true;
+            }
+            if self.drain_vm_requested_modules() {
+                esm_dirty = true;
+                round_progressed = true;
+            }
+            if !round_progressed {
+                break;
+            }
+        }
+        (esm_dirty, total_ran)
     }
 
     fn sync_stage_seen(&mut self, stage: usize, mask: u8) {
@@ -1782,8 +2289,12 @@ impl BrowserTab {
                 self.stage_run_counts[stage] = self.stage_run_counts[stage].saturating_add(1);
                 match stage {
                     STAGE_ESM => {
+                        self.sync_dynamic_import_maps();
+                        let mut new_dyn = self.drain_vm_requested_modules();
                         let fetched = self.pump_module_loader();
                         let (_, ran_any) = self.evaluate_ready_module_roots();
+                        self.sync_bare_module_aliases();
+                        self.sync_module_records();
                         let mut dummy = EventLoopTick::default();
                         if !self.vm.microtasks.is_empty()
                             || self.doc.mutation_observers.has_pending_records()
@@ -1792,8 +2303,29 @@ impl BrowserTab {
                                 self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
                             self.drain_microtasks_or_record("settler_esm_microtask_trap", &mut dummy);
                         }
-                        let new_dyn = self.drain_vm_requested_modules();
-                        if new_dyn || ran_any > 0 {
+                        if self.drain_vm_requested_modules() {
+                            new_dyn = true;
+                        }
+                        self.sync_bare_module_aliases();
+                        self.sync_module_records();
+                        if !self.vm.microtasks.is_empty()
+                            || self.doc.mutation_observers.has_pending_records()
+                        {
+                            self.vm.fuel_limit =
+                                self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+                            self.drain_microtasks_or_record(
+                                "settler_esm_post_microtask_trap",
+                                &mut dummy,
+                            );
+                            if self.drain_vm_requested_modules() {
+                                new_dyn = true;
+                            }
+                        }
+                        let more_pending = !self.vm.microtasks.is_empty()
+                            || self.doc.mutation_observers.has_pending_records()
+                            || (self.script_loader.is_some()
+                                && !self.module_graph.pending_queue.is_empty());
+                        if new_dyn || ran_any > 0 || more_pending {
                             self.effect_epoch[effect_lane::ESM] =
                                 self.effect_epoch[effect_lane::ESM].saturating_add(1);
                         }
@@ -1803,15 +2335,21 @@ impl BrowserTab {
                         }
                         self.sync_external_dirty_epochs();
                         self.sync_stage_seen(STAGE_ESM, stage_read_mask(STAGE_ESM));
-                        if new_dyn {
+                        if new_dyn || more_pending {
                             self.stage_last_seen[STAGE_ESM][effect_lane::ESM] =
                                 self.effect_epoch[effect_lane::ESM].saturating_sub(1);
                         }
                     }
                     STAGE_STYLE => {
+                        let css_links = self.dispatch_dynamic_stylesheet_loads();
+                        if css_links > 0 {
+                            self.effect_epoch[effect_lane::ESM] =
+                                self.effect_epoch[effect_lane::ESM].saturating_add(1);
+                        }
                         let had_dirty = reg_webapi::has_dirty_css_styles(&self.vm);
                         let _ = reg_webapi::sync_dirty_css_styles(&mut self.vm, &mut self.doc);
                         let style_changed = had_dirty
+                            || css_links > 0
                             || self.doc.style_gen != self.last_synced_style_gen
                             || self.doc.adopted_style_gen != self.last_synced_adopted_gen
                             || self.cached_css.as_ref().is_none_or(|c| {
@@ -1931,6 +2469,11 @@ impl BrowserTab {
         self.seen_image_urls.clear();
         self.last_img_scan_dirty_gen = 0;
         self.module_graph.clear();
+        self.module_records.clear();
+        self.seen_stylesheet_links.clear();
+        self.snapshot_initial_stylesheets();
+        self.seen_importmap_nodes.clear();
+        self.bare_module_aliases.clear();
         self.module_scripts_executed = 0;
         self.effect_epoch = [0; 6];
         self.stage_last_seen = [[0; 6]; 5];
@@ -1953,6 +2496,18 @@ impl BrowserTab {
 
         let plan = build_html_script_plan(&self.doc, url);
         self.module_graph.import_map = plan.import_map;
+        for node in &self.doc.nodes {
+            if let NodeKind::Element(el) = &node.kind {
+                if el.tag == "script"
+                    && self
+                        .doc
+                        .get_attr(node.id, "type")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("importmap"))
+                {
+                    self.seen_importmap_nodes.insert(node.id);
+                }
+            }
+        }
         let preseeded: Vec<(String, String)> = self
             .preseeded_modules
             .iter()
@@ -1962,11 +2517,23 @@ impl BrowserTab {
             if src.len() > self.vm.policy().max_script_bytes {
                 continue;
             }
-            let resolved = resolve_script_url(url, &raw_url);
-            if url_has_path_smuggling(&raw_url)
-                || url_has_path_smuggling(&resolved)
-                || check_url_hygiene(&resolved).is_err()
-            {
+            let trimmed = raw_url.trim();
+            let resolved = if !is_url_like_specifier(trimmed) {
+                let mapped = self.module_graph.resolve_specifier(trimmed, url);
+                if mapped != trimmed {
+                    mapped
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                resolve_script_url(url, &raw_url)
+            };
+            if url_has_path_smuggling(&raw_url) || url_has_path_smuggling(&resolved) {
+                continue;
+            }
+            let resolved = crate::webapi::webapi_url::canonicalize_http_url(&resolved)
+                .unwrap_or(resolved);
+            if check_url_hygiene(&resolved).is_err() {
                 continue;
             }
             if !self.vm.policy().net.allowed_hosts.is_empty()
@@ -1975,17 +2542,25 @@ impl BrowserTab {
                 continue;
             }
             self.vm.register_module_source(resolved.clone(), src.clone());
-            let trimmed = raw_url.trim();
             if trimmed != resolved && !trimmed.starts_with('.') {
+                self.record_bare_alias(trimmed, &resolved);
                 self.vm.register_module_source(trimmed.to_string(), src.clone());
             }
-            let _ = self.module_graph.register_source(resolved.clone(), &resolved, src);
+            let _ = self.module_graph.register_source(resolved.clone(), &resolved, src.clone());
+            self.sync_unscoped_bare_aliases_for_source(&src, &resolved);
         }
         for preload_url in plan.modulepreload_urls {
-            if !url_has_path_smuggling(&preload_url) && check_url_hygiene(&preload_url).is_ok() {
-                let _ = self.module_graph.enqueue_url(preload_url);
+            if !url_has_path_smuggling(&preload_url) {
+                let canon_preload = crate::webapi::webapi_url::canonicalize_http_url(&preload_url)
+                    .unwrap_or(preload_url);
+                if check_url_hygiene(&canon_preload).is_ok() {
+                    let _ = self.module_graph.enqueue_url(canon_preload);
+                }
             }
         }
+        let _ = self.pump_module_loader();
+        self.sync_bare_module_aliases();
+        self.sync_module_records();
 
         let mut scripts_executed: usize = 0;
         let mut data_scripts_seen: usize = 0;
@@ -2072,16 +2647,30 @@ impl BrowserTab {
         let _ = self.pump_module_loader();
         let (mod_roots_ok, mod_ran) = self.evaluate_ready_module_roots();
         scripts_executed = scripts_executed.saturating_add(mod_roots_ok);
-        if mod_ran > 0 {
+        if mod_ran > 0
+            || !self.vm.microtasks.is_empty()
+            || self.doc.mutation_observers.has_pending_records()
+        {
             self.effect_epoch[effect_lane::ESM] =
                 self.effect_epoch[effect_lane::ESM].saturating_add(1);
             let mut dummy = EventLoopTick::default();
             self.drain_microtasks_or_record("load_module_microtask_trap", &mut dummy);
         }
-        let new_dyn = self.drain_vm_requested_modules();
+        let mut new_dyn = self.drain_vm_requested_modules();
         if new_dyn {
             self.effect_epoch[effect_lane::ESM] =
                 self.effect_epoch[effect_lane::ESM].saturating_add(1);
+        }
+        self.sync_bare_module_aliases();
+        self.sync_module_records();
+        if !self.vm.microtasks.is_empty() || self.doc.mutation_observers.has_pending_records() {
+            let mut dummy = EventLoopTick::default();
+            self.drain_microtasks_or_record("load_post_sync_microtask_trap", &mut dummy);
+            if self.drain_vm_requested_modules() {
+                new_dyn = true;
+                self.effect_epoch[effect_lane::ESM] =
+                    self.effect_epoch[effect_lane::ESM].saturating_add(1);
+            }
         }
 
         if !self.cooperative_event_loop {
@@ -2090,6 +2679,11 @@ impl BrowserTab {
         self.sync_timer_deadlines(self.last_tick_now_ms);
         self.relayout();
         self.snapshot_initial_images();
+        let has_unseen_stylesheets = self
+            .doc
+            .nodes
+            .iter()
+            .any(|n| !self.seen_stylesheet_links.contains(&n.id) && self.is_stylesheet_link(n.id));
         self.last_synced_dom_gen = self.doc.dirty_gen;
         self.last_synced_style_gen = self.doc.style_gen;
         self.last_synced_adopted_gen = self.doc.adopted_style_gen;
@@ -2101,10 +2695,18 @@ impl BrowserTab {
         if self.effect_epoch[effect_lane::PAINT] == 0 {
             self.effect_epoch[effect_lane::PAINT] = 1;
         }
+        if has_unseen_stylesheets && self.effect_epoch[effect_lane::CSS] == 0 {
+            self.effect_epoch[effect_lane::CSS] = 1;
+        }
         for stage in [STAGE_ESM, STAGE_STYLE, STAGE_LAYOUT, STAGE_PAINT] {
             self.stage_last_seen[stage] = self.effect_epoch;
         }
-        if new_dyn || !self.module_graph.pending_queue.is_empty() {
+        if has_unseen_stylesheets {
+            self.stage_last_seen[STAGE_STYLE][effect_lane::CSS] =
+                self.effect_epoch[effect_lane::CSS].saturating_sub(1);
+        }
+        if new_dyn || !self.module_graph.pending_queue.is_empty() || !self.vm.microtasks.is_empty()
+        {
             if self.effect_epoch[effect_lane::ESM] == 0 {
                 self.effect_epoch[effect_lane::ESM] = 1;
             }
@@ -2150,6 +2752,42 @@ impl BrowserTab {
     pub fn document_mut(&mut self) -> &mut Document {
         self.state_hash_dirty.set(true);
         &mut self.doc
+    }
+    pub fn vm_mut(&mut self) -> &mut RegVm {
+        self.state_hash_dirty.set(true);
+        &mut self.vm
+    }
+    pub fn deliver_intersection_observers(&mut self) -> usize {
+        let mut bounds = HashMap::new();
+        for &(nid, rect) in &self.layout.clip_bounds {
+            bounds.entry(nid).or_insert(rect);
+        }
+        for r in &self.layout.hit_regions {
+            bounds.entry(r.node_id).or_insert(RectU32 {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            });
+        }
+        for node in &self.doc.nodes {
+            if let Some((x, y, w, h)) = self.layout.bounds_of(node.id) {
+                bounds.entry(node.id).or_insert(RectU32 { x, y, w, h });
+            }
+        }
+        self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+        let delivered = reg_webapi::deliver_intersection_observers(
+            &mut self.vm,
+            &mut self.doc,
+            &bounds,
+            (self.viewport_w, self.viewport_h),
+        );
+        if delivered > 0 {
+            let mut dummy = EventLoopTick::default();
+            self.drain_microtasks_or_record("intersection_observer_microtask_trap", &mut dummy);
+            self.sync_external_dirty_epochs();
+        }
+        delivered
     }
     pub fn layout(&self) -> &LayoutScene { &self.layout }
     pub fn console_logs(&self) -> &[String] { self.vm.console_logs() }
@@ -2425,6 +3063,9 @@ impl BrowserTab {
             self.deliver_pending_script_chunks(start, budget_us, &mut tick);
         }
 
+        if self.dispatch_dynamic_stylesheet_loads() > 0 {
+            self.drain_microtasks_or_record("tick_stylesheet_microtask_trap", &mut tick);
+        }
         self.relayout_if_dirty();
         match reg_webapi::evaluate_viewport_observers(
             &mut self.vm,
@@ -2448,9 +3089,26 @@ impl BrowserTab {
                 self.vm.blocked_traps.push(trap);
             }
         }
+        let (esm_dirty, _) = self.drain_and_settle_esm("tick_esm", Some(&mut tick));
+        if esm_dirty {
+            self.effect_epoch[effect_lane::ESM] =
+                self.effect_epoch[effect_lane::ESM].saturating_add(1);
+            self.relayout_if_dirty();
+        }
         self.sync_external_dirty_epochs();
         for stage in [STAGE_ESM, STAGE_STYLE, STAGE_LAYOUT, STAGE_PAINT] {
             self.sync_stage_seen(stage, stage_read_mask(stage));
+        }
+        if !self.vm.pending_dynamic_imports.is_empty()
+            || !self.vm.microtasks.is_empty()
+            || self.doc.mutation_observers.has_pending_records()
+            || (self.script_loader.is_some() && !self.module_graph.pending_queue.is_empty())
+        {
+            if self.effect_epoch[effect_lane::ESM] == 0 {
+                self.effect_epoch[effect_lane::ESM] = 1;
+            }
+            self.stage_last_seen[STAGE_ESM][effect_lane::ESM] =
+                self.effect_epoch[effect_lane::ESM].saturating_sub(1);
         }
 
         self.sync_timer_deadlines(now);
@@ -2755,8 +3413,16 @@ mod tests {
         let mut net_cap = crate::zero_js_dom::NetCapability::default();
         net_cap.allowed_hosts.push("www.google.com".to_string());
         assert!(check_egress_url("https://www.google.com/async/hpba?yv=3&vet=...Ak..i", &net_cap).is_ok());
-        assert!(matches!(
+        assert_eq!(
             check_egress_url("https://www.google.com/a/../b?ok=1", &net_cap),
+            Ok("https://www.google.com/b?ok=1".to_string())
+        );
+        assert!(matches!(
+            check_egress_url("https://www.google.com/../../etc/passwd", &net_cap),
+            Err(JsTrap::EgressBlocked(_))
+        ));
+        assert!(matches!(
+            check_egress_url("https://www.google.com/a/%2e%2e/b?ok=1", &net_cap),
             Err(JsTrap::EgressBlocked(_))
         ));
     }

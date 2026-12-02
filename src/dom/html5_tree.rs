@@ -5,17 +5,106 @@ pub use crate::html5_entities::{decode_html_entities, is_html5_void_tag};
 pub use crate::html5_forms::{extract_forms, FormField, FormModel};
 
 use crate::constants::dom_css::{BLOCK_SCOPE_CLOSE_TAGS, P_SCOPE_BARRIER_TAGS, TABLE_SCOPE_TAGS};
-use crate::html_dom::{Document, NodeId};
+use crate::html5_entities::{advance_past, find_tag_end};
+use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::html_parse::{parse_html_with_mode, HtmlParseMode};
+use crate::html_sanitize::parse_html_comment;
 
 pub fn parse_html5(html: &str) -> Document {
     parse_html_with_mode(html, HtmlParseMode::Html5 { collect_scripts: true })
 }
 
-/// Parses an HTML5 fragment for sanitized `innerHTML` injection: strips `<script>` execution
-/// vectors and blocked elements while retaining safe DOM nodes and scoped `<style>` text.
+fn pick_ws_marker(html: &str) -> char {
+    ('\u{E000}'..='\u{F8FF}')
+        .find(|&ch| !html.contains(ch))
+        .unwrap_or('\u{10FFFD}')
+}
+
+fn mark_fragment_whitespace(html: &str, mark: char) -> Option<String> {
+    let bytes = html.as_bytes();
+    let mut i: usize = 0;
+    let mut copied: usize = 0;
+    let mut out: Option<String> = None;
+
+    while i < bytes.len() {
+        if bytes.get(i).copied().unwrap_or(0) != b'<' {
+            let start = i;
+            while i < bytes.len() && bytes.get(i).copied().unwrap_or(0) != b'<' {
+                i = i.saturating_add(1);
+            }
+            if let Some(raw) = html.get(start..i) {
+                if !raw.is_empty() && decode_html_entities(raw).trim().is_empty() {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(html.len() + 32));
+                    if let Some(prefix) = html.get(copied..start) {
+                        buf.push_str(prefix);
+                    }
+                    buf.push(mark);
+                    buf.push_str(raw);
+                    copied = i;
+                }
+            }
+            continue;
+        }
+        if html.get(i..).is_some_and(|s| s.starts_with("<!--")) {
+            i = parse_html_comment(html, i).1;
+            continue;
+        }
+        if html.get(i..).is_some_and(|s| s.starts_with("<?")) {
+            i = advance_past(html, i.saturating_add(1), ">");
+            continue;
+        }
+        if html.get(i..).is_some_and(|s| s.starts_with("<!")) {
+            i = advance_past(html, i.saturating_add(2), ">");
+            continue;
+        }
+        let end = find_tag_end(bytes, i.saturating_add(1));
+        let inside = html.get(i.saturating_add(1)..end).unwrap_or("");
+        i = end.saturating_add(1).min(html.len());
+        let body = inside.trim().trim_end_matches('/').trim();
+        let tag = body
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        let close_pat = if tag.eq_ignore_ascii_case("script") {
+            Some("</script")
+        } else if tag.eq_ignore_ascii_case("style") {
+            Some("</style")
+        } else {
+            None
+        };
+        if let Some(pat) = close_pat {
+            if let Some(off) = html.get(i..).and_then(|r| r.to_ascii_lowercase().find(pat)) {
+                i = advance_past(html, i.saturating_add(off), ">");
+            } else {
+                i = html.len();
+            }
+        }
+    }
+    out.map(|mut buf| {
+        if let Some(tail) = html.get(copied..) {
+            buf.push_str(tail);
+        }
+        buf
+    })
+}
+
+/// Parses an HTML5 fragment for `innerHTML` / `<template>` injection: preserves inter-element
+/// whitespace `Text` nodes per WHATWG HTML5 while stripping `<script>` execution vectors.
 pub fn parse_html5_fragment(html: &str) -> Document {
-    parse_html_with_mode(html, HtmlParseMode::Html5 { collect_scripts: false })
+    let mark = pick_ws_marker(html);
+    let marked = mark_fragment_whitespace(html, mark);
+    let input = marked.as_deref().unwrap_or(html);
+    let mut doc = parse_html_with_mode(input, HtmlParseMode::Html5 { collect_scripts: false });
+    if marked.is_some() {
+        for node in &mut doc.nodes {
+            if let NodeKind::Text(ref mut s) = node.kind {
+                if s.contains(mark) {
+                    *s = s.replace(mark, "");
+                }
+            }
+        }
+    }
+    doc
 }
 
 pub(crate) fn apply_implicit_close(doc: &Document, stack: &mut Vec<NodeId>, next_tag: &str) {

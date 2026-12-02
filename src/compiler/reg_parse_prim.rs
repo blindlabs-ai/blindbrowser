@@ -80,27 +80,37 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
         }
         RegTok::LBrace => p.with_in(parse_object_lit),
         RegTok::Function => {
-            let _ = p.eat(&RegTok::Star);
+            let is_generator = p.eat(&RegTok::Star);
             let opt_name = if matches!(p.peek(), RegTok::Ident(_)) {
                 Some(p.expect_ident()?)
             } else {
                 None
             };
-            let (params, prologue) = p.parse_params()?;
-            let body = prepend_stmts(prologue, p.parse_block()?);
-            Ok(RExpr::Func { name: opt_name, params, body, is_async: false, is_arrow: false })
+            let (params, body) = p.with_generator(is_generator, |p| {
+                let (params, prologue) = p.parse_params()?;
+                let body = prepend_stmts(prologue, p.parse_block()?);
+                Ok::<_, JsTrap>((params, body))
+            })?;
+            Ok(RExpr::Func {
+                name: opt_name, params, body, is_async: false, is_generator, is_arrow: false,
+            })
         }
         RegTok::Async => {
             if p.eat(&RegTok::Function) {
-                let _ = p.eat(&RegTok::Star);
+                let is_generator = p.eat(&RegTok::Star);
                 let opt_name = if matches!(p.peek(), RegTok::Ident(_)) {
                     Some(p.expect_ident()?)
                 } else {
                     None
                 };
-                let (params, prologue) = p.parse_params()?;
-                let body = prepend_stmts(prologue, p.parse_block()?);
-                Ok(RExpr::Func { name: opt_name, params, body, is_async: true, is_arrow: false })
+                let (params, body) = p.with_generator(is_generator, |p| {
+                    let (params, prologue) = p.parse_params()?;
+                    let body = prepend_stmts(prologue, p.parse_block()?);
+                    Ok::<_, JsTrap>((params, body))
+                })?;
+                Ok(RExpr::Func {
+                    name: opt_name, params, body, is_async: true, is_generator, is_arrow: false,
+                })
             } else {
                 Ok(RExpr::Ident("async".to_string()))
             }
@@ -140,6 +150,7 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
                         params: vec![cb_param],
                         body,
                         is_async: false,
+                        is_generator: false,
                         is_arrow: false,
                     }),
                     args: vec![ext],
@@ -161,6 +172,7 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
                         params: Vec::new(),
                         body,
                         is_async: false,
+                        is_generator: false,
                         is_arrow: false,
                     }),
                     args: Vec::new(),
@@ -264,7 +276,7 @@ fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
             }
             _ => None,
         };
-        let _ = p.eat(&RegTok::Star);
+        let is_generator = p.eat(&RegTok::Star);
         let dyn_key = if p.eat(&RegTok::LBracket) {
             let k_expr = parse_assign_expr(p)?;
             p.req_tok(&RegTok::RBracket)?;
@@ -286,9 +298,12 @@ fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
             }
             parse_assign_expr(p)?
         } else if matches!(p.peek(), RegTok::LParen) {
-            let (params, prologue) = p.parse_params()?;
-            let body = prepend_stmts(prologue, p.parse_block()?);
-            RExpr::Func { name: None, params, body, is_async, is_arrow: false }
+            let (params, body) = p.with_generator(is_generator, |p| {
+                let (params, prologue) = p.parse_params()?;
+                let body = prepend_stmts(prologue, p.parse_block()?);
+                Ok::<_, JsTrap>((params, body))
+            })?;
+            RExpr::Func { name: None, params, body, is_async, is_generator, is_arrow: false }
         } else if let Some(ref k) = static_key {
             if accessor_kind.is_some() {
                 return Err(JsTrap::ParseError("expected '(' for object accessor".to_string()));
@@ -350,6 +365,7 @@ fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
         params: vec!["__co".to_string()],
         body: dyn_stmts,
         is_async: false,
+        is_generator: false,
         is_arrow: false,
     };
     let call_fn = RExpr::Prop { obj: Box::new(helper), prop: "call".to_string(), optional: false };

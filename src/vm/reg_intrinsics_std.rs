@@ -3,8 +3,8 @@
 
 use crate::constants::vm_sentinels::{
     BIGINT_HASH_SEED, KEY_CANCEL_RAF, KEY_EV_IMM_STOP, KEY_ITER_DONE, KEY_KIND, KEY_PRNG_STATE,
-    KEY_RIC, KEY_SET_INTERVAL, KEY_TA_ARR, SENTINEL_CHAR, SPLITMIX_GAMMA, SPLITMIX_MUL1,
-    SPLITMIX_MUL2, STR_HASH_SEED,
+    KEY_RIC, KEY_SET_INTERVAL, KEY_TA_ARR, MAX_DOM_NODES, SENTINEL_CHAR, SPLITMIX_GAMMA,
+    SPLITMIX_MUL1, SPLITMIX_MUL2, STR_HASH_SEED,
 };
 use crate::html_dom::{parse_html_sanitized, Document, NodeId};
 use crate::html_sanitize::is_blocked_tag;
@@ -338,8 +338,7 @@ pub(crate) fn new_std_ctor(
     vm.check_heap()?;
     match host {
         HostBuiltin::MapCtor => {
-            let id = vm.maps.len() as u32;
-            vm.maps.push(Vec::new());
+            let id = vm.alloc_map()?;
             if let Some(&init) = args.first() {
                 if let Some(aid) = init.as_arr_id() {
                     for row in vm.arrays.get(aid as usize).cloned().unwrap_or_default() {
@@ -362,8 +361,7 @@ pub(crate) fn new_std_ctor(
             Ok(JsWord::from_map_id(id))
         }
         HostBuiltin::SetCtor => {
-            let id = vm.sets.len() as u32;
-            vm.sets.push(Vec::new());
+            let id = vm.alloc_set()?;
             if let Some(&init) = args.first() {
                 if let Some(aid) = init.as_arr_id() {
                     for v in vm.arrays.get(aid as usize).cloned().unwrap_or_default() { ht_upsert(vm, false, id, v, JsWord::UNDEFINED); }
@@ -391,9 +389,7 @@ pub(crate) fn new_std_ctor(
                 }
                 vec![0u8; n]
             };
-            let id = vm.u8arrays.len() as u32;
-            vm.u8arrays.push(buf);
-            Ok(JsWord::from_u8a_id(id))
+            vm.alloc_u8a(buf)
         }
         HostBuiltin::Promise => {
             let exec = args.first().copied().unwrap_or(JsWord::UNDEFINED);
@@ -534,9 +530,6 @@ pub(crate) fn call_object_proto_method(
     if matches!(name, "hasOwnProperty" | "propertyIsEnumerable") {
         if let Some(&first) = args.first() {
             let key = vm.format_word(first);
-            if key == "__proto__" {
-                return Err(JsTrap::PrototypePollutionBlocked);
-            }
             if key.starts_with(SENTINEL_CHAR) {
                 return Ok(JsWord::FALSE);
             }
@@ -943,19 +936,19 @@ pub(crate) fn call_host_method(
                 "adoptNode" => Ok(args.first().copied().unwrap_or(JsWord::NULL)),
                 "createElement" => doc_create_and_upgrade_element(vm, d, &arg, false, false),
                 "createTextNode" => {
-                    if d.nodes.len() >= 8_192 {
+                    if d.nodes.len() >= MAX_DOM_NODES {
                         return Err(JsTrap::HeapLimitExceeded);
                     }
                     Ok(JsWord::from_elem_id(d.create_text(&arg) as u32))
                 }
                 "createDocumentFragment" => {
-                    if d.nodes.len() >= 8_192 {
+                    if d.nodes.len() >= MAX_DOM_NODES {
                         return Err(JsTrap::HeapLimitExceeded);
                     }
                     Ok(JsWord::from_elem_id(d.create_document_fragment() as u32))
                 }
                 "createComment" => {
-                    if d.nodes.len() >= 8_192 {
+                    if d.nodes.len() >= MAX_DOM_NODES {
                         return Err(JsTrap::HeapLimitExceeded);
                     }
                     Ok(JsWord::from_elem_id(d.create_comment(&arg) as u32))
@@ -973,12 +966,63 @@ pub(crate) fn call_host_method(
     }
 }
 
+fn is_elem_webapi_native_method(name: &str) -> bool {
+    matches!(
+        name,
+        "getContext"
+            | "animate"
+            | "attachShadow"
+            | "assignedNodes"
+            | "assignedElements"
+            | "getElementById"
+            | "cloneNode"
+            | "attachInternals"
+            | "replaceChildren"
+            | "appendChild"
+            | "insertBefore"
+            | "removeChild"
+            | "replaceChild"
+            | "remove"
+            | "setText"
+            | "setAttribute"
+            | "setAttributeNS"
+            | "getAttribute"
+            | "getAttributeNS"
+            | "hasAttribute"
+            | "hasAttributeNS"
+            | "removeAttribute"
+            | "removeAttributeNS"
+            | "toggleAttribute"
+    )
+}
+
 pub(crate) fn call_std_obj_method(
     vm: &mut RegVm,
     recv: JsWord,
     name: &str,
     args: &[JsWord],
+    doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    call_std_obj_method_inner(vm, recv, name, args, doc, true)
+}
+
+pub(crate) fn call_std_obj_method_native(
+    vm: &mut RegVm,
+    recv: JsWord,
+    name: &str,
+    args: &[JsWord],
+    doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    call_std_obj_method_inner(vm, recv, name, args, doc, false)
+}
+
+fn call_std_obj_method_inner(
+    vm: &mut RegVm,
+    recv: JsWord,
+    name: &str,
+    args: &[JsWord],
     mut doc: Option<&mut Document>,
+    allow_ce_webapi_override: bool,
 ) -> Result<JsWord, JsTrap> {
     let name = normalize_builtin_method_name(name);
     if let Some((is_map, id)) = recv.as_map_id().map(|m| (true, m)).or_else(|| recv.as_set_id().map(|s| (false, s))) {
@@ -1049,9 +1093,7 @@ pub(crate) fn call_std_obj_method(
                 } else {
                     Vec::new()
                 };
-                let id = vm.u8arrays.len() as u32;
-                vm.u8arrays.push(out);
-                Ok(JsWord::from_u8a_id(id))
+                vm.alloc_u8a(out)
             }
             "subarray" => {
                 let s = norm_u8_idx(args.first().copied().unwrap_or(JsWord::UNDEFINED), 0);
@@ -1086,9 +1128,7 @@ pub(crate) fn call_std_obj_method(
                 if name == "forEach" {
                     Ok(JsWord::UNDEFINED)
                 } else {
-                    let id = vm.u8arrays.len() as u32;
-                    vm.u8arrays.push(out);
-                    Ok(JsWord::from_u8a_id(id))
+                    vm.alloc_u8a(out)
                 }
             }
             "reduce" => {
@@ -1225,8 +1265,13 @@ pub(crate) fn call_std_obj_method(
             return vm.exec_date_method(recv, name, args);
         }
     }
-    if let Some(res) = try_call_webapi_method(vm, recv, name, args, doc.as_deref_mut())? {
-        return Ok(res);
+    let skip_ce_webapi = !allow_ce_webapi_override
+        && recv.as_elem_id().is_some()
+        && !is_elem_webapi_native_method(name);
+    if !skip_ce_webapi {
+        if let Some(res) = try_call_webapi_method(vm, recv, name, args, doc.as_deref_mut())? {
+            return Ok(res);
+        }
     }
     if recv.is_number() {
         let n = vm.to_num(recv);
@@ -1330,6 +1375,11 @@ pub(crate) fn call_std_obj_method(
     }
     if let Some(eid) = recv.as_elem_id() {
         if let Some(d) = doc {
+            if let Some(res) = crate::webapi::webapi_elem::elem_dispatch_attr_method(
+                vm, d, eid, name, args,
+            )? {
+                return Ok(res);
+            }
             let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
             return match name {
                 "setText" => Ok(JsWord::from_bool(d.set_text_content(eid as usize, &a0))),
@@ -1357,26 +1407,6 @@ pub(crate) fn call_std_obj_method(
                 "setValue" => Ok(JsWord::from_bool(d.set_value(eid as usize, &a0))),
                 "getValue" => Ok(vm.alloc_str(d.get_value(eid as usize).unwrap_or("").to_string())),
                 "setStyle" => Ok(JsWord::from_bool(d.set_attr(eid as usize, "style", &a0))),
-                "setAttribute" => {
-                    let a1 = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
-                    Ok(JsWord::from_bool(d.set_attr(eid as usize, &a0, &a1)))
-                }
-                "getAttribute" => Ok(d
-                    .get_attr(eid as usize, &a0)
-                    .map_or(JsWord::NULL, |v| vm.alloc_str(v.to_string()))),
-                "hasAttribute" => Ok(JsWord::from_bool(d.has_attr(eid as usize, &a0))),
-                "removeAttribute" => { let _ = d.remove_attr(eid as usize, &a0); Ok(JsWord::UNDEFINED) }
-                "toggleAttribute" => {
-                    let exists = d.has_attr(eid as usize, &a0);
-                    let force = args.get(1).copied().filter(|&w| w != JsWord::UNDEFINED).map(|w| vm.is_truthy(w));
-                    let want = force.unwrap_or(!exists);
-                    if want && !exists {
-                        let _ = d.set_attr(eid as usize, &a0, "");
-                    } else if !want && exists {
-                        let _ = d.remove_attr(eid as usize, &a0);
-                    }
-                    Ok(JsWord::from_bool(want))
-                }
                 "getAttributeNames" => {
                     let names: Vec<JsWord> = d
                         .element(eid as usize)
@@ -1902,7 +1932,9 @@ pub(crate) fn check_url_hygiene(url: &str) -> Result<String, JsTrap> {
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err(JsTrap::EgressBlocked(format!("scheme_denied:{trimmed}")));
     }
-    Ok(trimmed.to_string())
+    let clean = crate::webapi::webapi_url::canonicalize_http_url(trimmed)
+        .unwrap_or_else(|| trimmed.to_string());
+    Ok(clean)
 }
 
 pub(crate) fn url_origin(url: &str) -> Option<&str> {
@@ -2207,7 +2239,7 @@ fn arg_to_node_id(vm: &RegVm, d: &mut Document, w: JsWord) -> Option<usize> {
     if let Some(eid) = w.as_elem_id() {
         return Some(eid as usize);
     }
-    if d.nodes.len() >= 8_192 || w.is_nullish() {
+    if d.nodes.len() >= MAX_DOM_NODES || w.is_nullish() {
         return None;
     }
     let s = vm.format_word(w);

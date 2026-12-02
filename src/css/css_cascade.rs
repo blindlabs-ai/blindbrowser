@@ -10,6 +10,7 @@ pub use crate::css_values::{
 use crate::constants::dom_css::{INLINE_HTML_TAGS, NON_VISUAL_HTML_TAGS};
 use crate::css_apply_v2::apply_decl_v2;
 use crate::css_layout::ColorRgba;
+use crate::css_props::parse_color;
 use crate::css_selectors::{selector_matches_compiled, BucketKey, CompiledSelector};
 use crate::css_values::parse_decls_v2;
 use crate::html_dom::{Document, ElementData, NodeId};
@@ -380,6 +381,7 @@ pub(crate) fn compute_style_v2_full_indexed(
     let (pw, ph_opt) = parent_sz;
     let tag = doc.element(id).map(|e| e.tag.as_str()).unwrap_or("");
     let mut st = default_style_v2(doc, id, tag, parent);
+    apply_html_presentational_attrs(doc, id, tag, pw, ph_opt, &mut st);
     let (mut norm, mut imp) = (Vec::new(), Vec::new());
     for (ord, r) in host_rules.iter().enumerate() {
         if selector_matches_in_scope(doc, id, &r.selector, env, Some(id)) {
@@ -549,6 +551,8 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
                 st.display = DisplayV2::None;
             }
         }
+        "slot" => st.display = DisplayV2::Contents,
+        "center" => st.text_align = TextAlign::Center,
         "svg" => {
             st.display = DisplayV2::InlineBlock;
         }
@@ -611,4 +615,167 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
         st.display = DisplayV2::None;
     }
     st
+}
+
+fn parse_html_dim(raw: &str, basis: Option<u32>) -> (Option<u32>, Option<f32>) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return (None, None);
+    }
+    if let Some(pct_s) = t.strip_suffix('%') {
+        if let Ok(pct) = pct_s.trim().parse::<f32>() {
+            if pct.is_finite() && pct >= 0.0 {
+                let px = basis.map(|b| {
+                    ((f64::from(b) * f64::from(pct)) / 100.0).round().max(0.0) as u32
+                });
+                return (px, Some(pct));
+            }
+        }
+        return (None, None);
+    }
+    let num_s = t.strip_suffix("px").or_else(|| t.strip_suffix("PX")).unwrap_or(t).trim();
+    if let Ok(v) = num_s.parse::<f32>() {
+        if v.is_finite() && v >= 0.0 {
+            return (Some(v.round() as u32), None);
+        }
+    }
+    (None, None)
+}
+
+fn parse_html_nonneg_u32(raw: &str) -> Option<u32> {
+    parse_html_dim(raw, None).0
+}
+
+fn parse_html_bgcolor(raw: &str) -> Option<ColorRgba> {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    if let Some(c) = parse_color(&low) {
+        return Some(c);
+    }
+    if (low.len() == 6 || low.len() == 3) && low.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return parse_color(&format!("#{low}"));
+    }
+    None
+}
+
+fn apply_html_align(raw: &str, st: &mut StyleV2) {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("center") {
+        st.text_align = TextAlign::Center;
+    } else if t.eq_ignore_ascii_case("right") {
+        st.text_align = TextAlign::Right;
+    } else if t.eq_ignore_ascii_case("left") {
+        st.text_align = TextAlign::Left;
+    }
+}
+
+fn find_enclosing_table(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let mut cur = doc.node(id).and_then(|n| n.parent);
+    for _ in 0..4 {
+        let nid = cur?;
+        if doc.element(nid).is_some_and(|e| e.tag == "table") {
+            return Some(nid);
+        }
+        cur = doc.node(nid).and_then(|n| n.parent);
+    }
+    None
+}
+
+fn apply_html_presentational_attrs(
+    doc: &Document,
+    id: NodeId,
+    tag: &str,
+    pw: u32,
+    ph_opt: Option<u32>,
+    st: &mut StyleV2,
+) {
+    match tag {
+        "body" => {
+            if let Some(c) = doc.get_attr(id, "bgcolor").and_then(parse_html_bgcolor) {
+                st.background = c;
+            }
+        }
+        "table" => {
+            if let Some(raw) = doc.get_attr(id, "width") {
+                let (w, wp) = parse_html_dim(raw, Some(pw));
+                if w.is_some() { st.width = w; }
+                if wp.is_some() { st.width_pct = wp; }
+            }
+            if let Some(raw) = doc.get_attr(id, "height") {
+                if let (Some(h), _) = parse_html_dim(raw, ph_opt) {
+                    st.height = Some(h);
+                }
+            }
+            if let Some(c) = doc.get_attr(id, "bgcolor").and_then(parse_html_bgcolor) {
+                st.background = c;
+            }
+            if let Some(sp) = doc.get_attr(id, "cellspacing").and_then(parse_html_nonneg_u32) {
+                st.col_gap = sp;
+                st.row_gap = sp;
+            }
+            let centered = doc
+                .get_attr(id, "align")
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("center"))
+                || doc
+                    .node(id)
+                    .and_then(|n| n.parent)
+                    .and_then(|pid| doc.element(pid))
+                    .is_some_and(|pe| pe.tag == "center");
+            if centered {
+                st.margin_auto_x = true;
+                st.margin_left_auto = true;
+                st.margin_right_auto = true;
+            }
+        }
+        "tr" => {
+            if let Some(c) = doc.get_attr(id, "bgcolor").and_then(parse_html_bgcolor) {
+                st.background = c;
+            }
+            if let Some(raw) = doc.get_attr(id, "height") {
+                if let (Some(h), _) = parse_html_dim(raw, ph_opt) {
+                    st.height = Some(h);
+                }
+            }
+            if let Some(a) = doc.get_attr(id, "align") {
+                apply_html_align(a, st);
+            }
+        }
+        "td" | "th" => {
+            if let Some(tbl_id) = find_enclosing_table(doc, id) {
+                let cp_attr = doc.get_attr(tbl_id, "cellpadding");
+                if let Some(cp) = cp_attr.and_then(parse_html_nonneg_u32) {
+                    st.padding = [cp, cp, cp, cp];
+                }
+            }
+            if let Some(raw) = doc.get_attr(id, "width") {
+                let (w, wp) = parse_html_dim(raw, Some(pw));
+                if w.is_some() { st.width = w; }
+                if wp.is_some() { st.width_pct = wp; }
+            }
+            if let Some(raw) = doc.get_attr(id, "height") {
+                if let (Some(h), _) = parse_html_dim(raw, ph_opt) {
+                    st.height = Some(h);
+                }
+            }
+            if let Some(c) = doc.get_attr(id, "bgcolor").and_then(parse_html_bgcolor) {
+                st.background = c;
+            }
+            if let Some(a) = doc.get_attr(id, "align") {
+                apply_html_align(a, st);
+            }
+            if let Some(va) = doc.get_attr(id, "valign") {
+                let vt = va.trim();
+                if vt.eq_ignore_ascii_case("top") {
+                    st.align = AlignV2::Start;
+                } else if vt.eq_ignore_ascii_case("middle") {
+                    st.align = AlignV2::Center;
+                } else if vt.eq_ignore_ascii_case("bottom") {
+                    st.align = AlignV2::End;
+                }
+            }
+        }
+        _ => {}
+    }
 }

@@ -13,6 +13,7 @@ pub(crate) const WEBIDL_DAG: &[(&str, Option<&str>)] = &[
     ("ShadowRoot", Some("DocumentFragment")),
     ("Element", Some("Node")),
     ("HTMLElement", Some("Element")),
+    ("ElementInternals", None),
     ("SVGElement", Some("Element")),
     ("MathMLElement", Some("Element")),
     ("CharacterData", Some("Node")),

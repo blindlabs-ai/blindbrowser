@@ -103,6 +103,7 @@ pub enum RegOp {
     ExportStar = 93,
     DynamicImport = 94,
     SetObjLitProto = 95,
+    Yield = 96,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +145,7 @@ const NA: u16 = OP_CAN_ALLOC;
 const NAR: u16 = OP_CAN_ALLOC | OP_MAY_REENTER;
 const NAH: u16 = OP_CAN_ALLOC | OP_MAY_REENTER_HOOKS;
 
-pub const REG_OP_META: [OpMeta; 96] = [
+pub const REG_OP_META: [OpMeta; 97] = [
     om(0, 0, 0, DG),
     om(1, 0, 0, DG),
     om(2, 0, 0, DG),
@@ -241,10 +242,11 @@ pub const REG_OP_META: [OpMeta; 96] = [
     om(93, EFF_HEAP, EFF_DOM_ASYNC | EFF_HEAP, NA),
     om(94, EFF_DOM_ASYNC | EFF_COERCE, EFF_CALL_ALL, DAR),
     om(95, 0, EFF_HEAP | EFF_GLOBALS, 0),
+    om(96, EFF_CALL_ALL, EFF_CALL_ALL, DAR),
 ];
 
 impl RegOp {
-    const LUT: [Self; 96] = [
+    const LUT: [Self; 97] = [
         Self::LoadConst, Self::LoadInt, Self::LoadSpec, Self::Move,
         Self::LoadGlobal, Self::StoreGlobal, Self::LoadUpval, Self::StoreUpval,
         Self::Add, Self::AddInt, Self::AddNum, Self::Sub,
@@ -269,7 +271,7 @@ impl RegOp {
         Self::CallSpread, Self::CallMethodSpread, Self::NewCallSpread, Self::DefineClassMethod,
         Self::CloseUpval, Self::SuperCallSpread, Self::SuperMethodSpread,
         Self::LoadModuleNs, Self::ExportProp, Self::ExportStar, Self::DynamicImport,
-        Self::SetObjLitProto,
+        Self::SetObjLitProto, Self::Yield,
     ];
 
     #[inline]
@@ -365,6 +367,7 @@ pub struct RegProtoCode {
     pub param_count: u8,
     pub reg_count: u16,
     pub is_async: bool,
+    pub is_generator: bool,
     pub is_strict: bool,
     pub owner_class: Option<u32>,
 }
@@ -380,6 +383,7 @@ impl RegProtoCode {
             param_count,
             reg_count: u16::from(param_count).saturating_add(1),
             is_async,
+            is_generator: false,
             is_strict,
             owner_class,
         }

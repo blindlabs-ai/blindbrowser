@@ -19,7 +19,7 @@ pub(super) fn is_mse_type_supported(vm: &RegVm, arg: Option<JsWord>) -> bool {
     crate::host_env::DecoderCaps::default().can_decode_mime(&raw)
 }
 
-fn throw_dom_exception(vm: &mut RegVm, name: &str, msg: String) -> JsTrap {
+pub(super) fn throw_dom_exception(vm: &mut RegVm, name: &str, msg: String) -> JsTrap {
     let code = match name {
         "NotSupportedError" => 9,
         "InvalidStateError" => 11,

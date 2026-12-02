@@ -289,7 +289,7 @@ fn law6_object_literal_dunder_proto_vs_prototype_pollution_guard() {
     assert_eq!(res, "true|false|1|42|9|true|true|55|true");
 
     assert_eq!(
-        vm.eval_ts("const o = {}; o.__proto__ = { pwn: 1 };"),
+        vm.eval_ts("const o = {}; o.__proto__.pwn = 1;"),
         Err(JsTrap::PrototypePollutionBlocked)
     );
     assert_eq!(

@@ -25,7 +25,7 @@ pub(crate) use super::webapi_doc::{
     collect_elements_by_name, make_created_event, make_or_get_current_script_stub,
     make_or_get_dom_implementation,
 };
-pub(super) use super::webapi_dom_nodes::{init_char_data_text, init_web_kind, web_elem_event_op};
+pub(super) use super::webapi_dom_nodes::{init_web_kind, web_elem_event_op};
 pub(crate) use super::webapi_elem::{clone_node_and_upgrade, make_dom_token_list, make_named_node_map};
 pub(super) use super::webapi_events::{
     alloc_web_obj, alloc_web_obj_props, dispatch_web_event_with_prop,
@@ -42,6 +42,7 @@ pub(super) use super::webapi_fetch::{
 pub(crate) use super::webapi_geom::make_document_range;
 pub(crate) use super::webapi_headers_usp::make_headers_obj;
 pub(crate) use super::webapi_media::take_media_chunks_vm;
+pub use super::webapi_observers::deliver_intersection_observers;
 pub(crate) use super::webapi_observers::{
     evaluate_viewport_observers, flush_microtask_observers, flush_microtask_observers_counted,
 };
@@ -53,8 +54,8 @@ pub(crate) use super::webapi_typed_arrays::{
     webapi_is_typed_array_kind, webapi_u8a_ctor_prop, webapi_u8a_prop, webapi_u8a_subarray,
 };
 pub use super::webapi_url::{
-    decode_form_component, encode_form_component, parse_search_params, parse_url_components,
-    serialize_search_params, ParsedUrl,
+    canonicalize_http_url, decode_form_component, encode_form_component, parse_search_params,
+    parse_url_components, rfc3986_remove_dot_segments, serialize_search_params, ParsedUrl,
 };
 pub(crate) use super::webapi_window::{make_or_get_history, make_or_get_trusted_types};
 
@@ -306,7 +307,9 @@ pub(crate) fn webapi_proto_for_non_obj(
     };
     if let Some(name) = gname {
         if let Some(cid) = class_id_by_name(vm, name) {
-            return vm.resolve_proto_prop_mut(JsWord::from_class_id(cid));
+            let p = vm.resolve_proto_prop_mut(JsWord::from_class_id(cid))?;
+            super::webapi_dom_proto::ensure_dom_proto_accessors(vm)?;
+            return Ok(p);
         }
     }
     if let Some(cid) = target.as_class_id() {
@@ -363,6 +366,7 @@ pub(crate) fn class_node_type_const(vm: &RegVm, cid: u32, name: &str) -> Option<
 }
 
 pub(crate) fn populate_node_proto_consts(vm: &mut RegVm, poid: u32) -> Result<(), JsTrap> {
+    super::webapi_dom_proto::ensure_dom_proto_accessors(vm)?;
     if let Some(sym) = vm.syms.get("ELEMENT_NODE") {
         if let Some(o) = vm.objects.get(poid as usize) {
             if vm.shapes.lookup(o.shape, sym).is_some() {

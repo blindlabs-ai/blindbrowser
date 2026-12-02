@@ -2,7 +2,7 @@
 
 use crate::constants::codec_util::{decode_percent, encode_percent, split_host_port};
 use crate::constants::webapi::{KEY_KIND, KEY_OBJECT_URLS, KEY_OBJECT_URL_SEQ};
-use crate::reg_intrinsics_std::{resolve_page_url, url_origin};
+use crate::reg_intrinsics_std::url_origin;
 use super::webapi_events::{alloc_web_obj, get_obj_str_prop};
 use super::webapi_fetch::ensure_global_arr_id;
 use super::webapi_headers_usp::init_usp_obj;
@@ -26,29 +26,237 @@ pub struct ParsedUrl {
     pub href: String,
 }
 
+fn is_valid_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn split_scheme(raw: &str) -> Option<(&str, &str)> {
+    let colon = raw.find(':')?;
+    let scheme = raw.get(..colon)?;
+    if !is_valid_scheme(scheme) {
+        return None;
+    }
+    let after = raw.get(colon.saturating_add(1)..)?;
+    Some((scheme, after))
+}
+
+fn pop_output_segment(out: &mut String) {
+    if let Some(slash) = out.rfind('/') {
+        out.truncate(slash);
+    } else {
+        out.clear();
+    }
+}
+
+/// Exact RFC 3986 Section 5.2.4 `remove_dot_segments` path normalizer.
+pub fn rfc3986_remove_dot_segments(path: &str) -> String {
+    let mut input = path.to_string();
+    let mut output = String::with_capacity(path.len());
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("../") {
+            input = rest.to_string();
+        } else if let Some(rest) = input.strip_prefix("./") {
+            input = rest.to_string();
+        } else if let Some(rest) = input.strip_prefix("/./") {
+            input = format!("/{rest}");
+        } else if input == "/." {
+            input = "/".to_string();
+        } else if let Some(rest) = input.strip_prefix("/../") {
+            input = format!("/{rest}");
+            pop_output_segment(&mut output);
+        } else if input == "/.." {
+            input = "/".to_string();
+            pop_output_segment(&mut output);
+        } else if input == "." || input == ".." {
+            input.clear();
+        } else {
+            let start = usize::from(input.starts_with('/'));
+            let next_slash = input[start..].find('/').map(|idx| start.saturating_add(idx));
+            let seg_end = next_slash.unwrap_or(input.len());
+            output.push_str(&input[..seg_end]);
+            input.drain(..seg_end);
+        }
+    }
+    output
+}
+
+fn has_ascii_ctrl(raw: &str) -> bool {
+    raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Canonicalizes an `http://` or `https://` URL via RFC 3986 Sec 5.2.4 path dot-segment
+/// removal while preserving query/fragment and rejecting control chars or invalid schemes.
+pub fn canonicalize_http_url(raw: &str) -> Option<String> {
+    if has_ascii_ctrl(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (raw_scheme, after_colon) = split_scheme(trimmed)?;
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let rest = after_colon.strip_prefix("//")?;
+    let auth_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = rest.get(..auth_len)?;
+    if auth.is_empty() || auth.bytes().any(|b| b.is_ascii_whitespace() || b == b'\\') {
+        return None;
+    }
+    let host_port = match auth.rfind('@') {
+        Some(at) => auth.get(at.saturating_add(1)..)?,
+        None => auth,
+    };
+    let (hostname, _) = split_host_port(host_port);
+    if hostname.is_empty() {
+        return None;
+    }
+    let tail = rest.get(auth_len..).unwrap_or("");
+    if tail.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let (before_hash, hash) = match tail.find('#') {
+        Some(h) => (tail.get(..h).unwrap_or(""), tail.get(h..).unwrap_or("")),
+        None => (tail, ""),
+    };
+    let (raw_path, search) = match before_hash.find('?') {
+        Some(q) => (before_hash.get(..q).unwrap_or(""), before_hash.get(q..).unwrap_or("")),
+        None => (before_hash, ""),
+    };
+    let path = if raw_path.is_empty() {
+        "/".to_string()
+    } else {
+        let mut norm = rfc3986_remove_dot_segments(raw_path);
+        if !norm.starts_with('/') {
+            norm.insert(0, '/');
+        }
+        norm
+    };
+    Some(format!("{scheme}://{auth}{path}{search}{hash}"))
+}
+
+fn split_tail_query_hash(tail: &str) -> (&str, String, String) {
+    let (before_hash, hash) = match tail.find('#') {
+        Some(h) => {
+            let frag = tail.get(h..).unwrap_or("");
+            let clean = if frag == "#" { String::new() } else { frag.to_string() };
+            (tail.get(..h).unwrap_or(""), clean)
+        }
+        None => (tail, String::new()),
+    };
+    let (raw_path, search) = match before_hash.find('?') {
+        Some(q) => {
+            let qs = before_hash.get(q..).unwrap_or("");
+            let clean = if qs == "?" { String::new() } else { qs.to_string() };
+            (before_hash.get(..q).unwrap_or(""), clean)
+        }
+        None => (before_hash, String::new()),
+    };
+    (raw_path, search, hash)
+}
+
+fn resolve_relative_url(base: &str, b_scheme: &str, b_after: &str, rel: &str) -> Option<String> {
+    let scheme_lc = b_scheme.to_ascii_lowercase();
+    if rel.is_empty() {
+        return Some(base.to_string());
+    }
+    let base_no_hash = base.split('#').next().unwrap_or(base);
+    if rel.starts_with('#') {
+        return Some(format!("{base_no_hash}{rel}"));
+    }
+    if !b_after.starts_with("//") && !b_after.starts_with('/') {
+        return None;
+    }
+    let base_no_query = base_no_hash.split('?').next().unwrap_or(base_no_hash);
+    if rel.starts_with('?') {
+        return Some(format!("{base_no_query}{rel}"));
+    }
+    if let Some(rest) = rel.strip_prefix("//") {
+        return Some(format!("{scheme_lc}://{rest}"));
+    }
+    if let Some(rest) = b_after.strip_prefix("//") {
+        let auth_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let auth = rest.get(..auth_len).unwrap_or("");
+        if rel.starts_with('/') {
+            return Some(format!("{scheme_lc}://{auth}{rel}"));
+        }
+        let b_path_tail = rest.get(auth_len..).unwrap_or("/");
+        let b_path = b_path_tail.split(['?', '#']).next().unwrap_or("/");
+        let dir = match b_path.rfind('/') {
+            Some(pos) => b_path.get(..=pos).unwrap_or("/"),
+            None => "/",
+        };
+        return Some(format!("{scheme_lc}://{auth}{dir}{rel}"));
+    }
+    if rel.starts_with('/') {
+        return Some(format!("{scheme_lc}:{rel}"));
+    }
+    let b_path = b_after.split(['?', '#']).next().unwrap_or("/");
+    let dir = match b_path.rfind('/') {
+        Some(pos) => b_path.get(..=pos).unwrap_or("/"),
+        None => "/",
+    };
+    Some(format!("{scheme_lc}:{dir}{rel}"))
+}
+
 pub fn parse_url_components(raw: &str, base: Option<&str>) -> Result<ParsedUrl, JsTrap> {
+    if has_ascii_ctrl(raw) {
+        return Err(JsTrap::TypeError(format!("Invalid URL: {raw}")));
+    }
     let input = raw.trim();
-    let full = if input.contains("://") {
+    let full = if split_scheme(input).is_some() {
         input.to_string()
     } else if let Some(b) = base {
         let b_trim = b.trim();
-        if !b_trim.contains("://") {
+        let Some((b_scheme, b_after)) = split_scheme(b_trim) else {
             return Err(JsTrap::TypeError(format!("Invalid base URL: {b}")));
-        }
-        resolve_relative_url(b_trim, input)
+        };
+        resolve_relative_url(b_trim, b_scheme, b_after, input)
+            .ok_or_else(|| JsTrap::TypeError(format!("Invalid base URL: {b}")))?
     } else {
         return Err(JsTrap::TypeError(format!("Invalid URL: {raw}")));
     };
 
-    let Some(pos) = full.find("://") else {
+    let Some((raw_scheme, after_colon)) = split_scheme(&full) else {
         return Err(JsTrap::TypeError(format!("Invalid URL: {raw}")));
     };
-    let scheme = full.get(..pos).unwrap_or("").to_ascii_lowercase();
-    if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
-        return Err(JsTrap::TypeError(format!("Invalid URL scheme: {raw}")));
-    }
+    let scheme = raw_scheme.to_ascii_lowercase();
     let protocol = format!("{scheme}:");
-    let rest = full.get(pos.saturating_add(3)..).unwrap_or("");
+    let is_special = matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp" | "file");
+
+    let Some(rest) = after_colon.strip_prefix("//") else {
+        if is_special && scheme != "file" {
+            return Err(JsTrap::TypeError(format!("Invalid URL: {raw}")));
+        }
+        let (raw_path, search, hash) = split_tail_query_hash(after_colon);
+        let pathname = if raw_path.starts_with('/') {
+            rfc3986_remove_dot_segments(raw_path)
+        } else {
+            raw_path.to_string()
+        };
+        let href = format!("{protocol}{pathname}{search}{hash}");
+        return Ok(ParsedUrl {
+            protocol,
+            username: String::new(),
+            password: String::new(),
+            hostname: String::new(),
+            port: String::new(),
+            host: String::new(),
+            origin: "null".to_string(),
+            pathname,
+            search,
+            hash,
+            href,
+        });
+    };
+
     let auth_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let auth = rest.get(..auth_len).unwrap_or("");
     let (userinfo, host_port) = match auth.rfind('@') {
@@ -62,16 +270,22 @@ pub fn parse_url_components(raw: &str, base: Option<&str>) -> Result<ParsedUrl, 
         ),
         None => (userinfo.to_string(), String::new()),
     };
-    if host_port.is_empty() {
-        return Err(JsTrap::TypeError(format!("Invalid URL host: {raw}")));
-    }
-    let (hostname, raw_port) = split_host_port(host_port);
-    if hostname.is_empty() {
-        return Err(JsTrap::TypeError(format!("Invalid URL host: {raw}")));
-    }
+    let (hostname, raw_port) = if host_port.is_empty() {
+        if is_special && scheme != "file" {
+            return Err(JsTrap::TypeError(format!("Invalid URL host: {raw}")));
+        }
+        (String::new(), String::new())
+    } else {
+        let (hn, rp) = split_host_port(host_port);
+        if hn.is_empty() {
+            return Err(JsTrap::TypeError(format!("Invalid URL host: {raw}")));
+        }
+        (hn, rp)
+    };
     let default_port = match scheme.as_str() {
         "http" | "ws" => "80",
         "https" | "wss" => "443",
+        "ftp" => "21",
         _ => "",
     };
     let port = if raw_port == default_port { String::new() } else { raw_port };
@@ -87,21 +301,20 @@ pub fn parse_url_components(raw: &str, base: Option<&str>) -> Result<ParsedUrl, 
     };
 
     let tail = rest.get(auth_len..).unwrap_or("");
-    let (before_hash, hash) = match tail.find('#') {
-        Some(h) => {
-            let frag = tail.get(h..).unwrap_or("");
-            (tail.get(..h).unwrap_or(""), if frag == "#" { String::new() } else { frag.to_string() })
+    let (raw_path, search, hash) = split_tail_query_hash(tail);
+    let pathname = if raw_path.is_empty() {
+        if is_special || !host.is_empty() {
+            "/".to_string()
+        } else {
+            String::new()
         }
-        None => (tail, String::new()),
-    };
-    let (raw_path, search) = match before_hash.find('?') {
-        Some(q) => {
-            let qs = before_hash.get(q..).unwrap_or("");
-            (before_hash.get(..q).unwrap_or(""), if qs == "?" { String::new() } else { qs.to_string() })
+    } else {
+        let mut norm = rfc3986_remove_dot_segments(raw_path);
+        if !norm.starts_with('/') {
+            norm.insert(0, '/');
         }
-        None => (before_hash, String::new()),
+        norm
     };
-    let pathname = normalize_dot_segments(raw_path);
     let href = build_href(&protocol, &username, &password, &host, &pathname, &search, &hash);
 
     Ok(ParsedUrl {
@@ -117,48 +330,6 @@ pub fn parse_url_components(raw: &str, base: Option<&str>) -> Result<ParsedUrl, 
         hash,
         href,
     })
-}
-
-fn resolve_relative_url(base: &str, rel: &str) -> String {
-    if rel.is_empty() {
-        return base.to_string();
-    }
-    if let Some(rest) = rel.strip_prefix("//") {
-        let scheme = base.split("://").next().unwrap_or("https");
-        return format!("{scheme}://{rest}");
-    }
-    let base_no_hash = base.split('#').next().unwrap_or(base);
-    if rel.starts_with('#') {
-        return format!("{base_no_hash}{rel}");
-    }
-    let base_no_query = base_no_hash.split('?').next().unwrap_or(base_no_hash);
-    if rel.starts_with('?') {
-        return format!("{base_no_query}{rel}");
-    }
-    resolve_page_url(base, rel)
-}
-
-fn normalize_dot_segments(raw_path: &str) -> String {
-    if raw_path.is_empty() {
-        return "/".to_string();
-    }
-    let trailing_slash = raw_path.ends_with('/') || raw_path.ends_with("/.") || raw_path.ends_with("/..");
-    let mut segs: Vec<&str> = Vec::new();
-    for seg in raw_path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                let _ = segs.pop();
-            }
-            other => segs.push(other),
-        }
-    }
-    let mut out = String::from("/");
-    out.push_str(&segs.join("/"));
-    if trailing_slash && out.len() > 1 {
-        out.push('/');
-    }
-    out
 }
 
 pub(super) fn build_href(

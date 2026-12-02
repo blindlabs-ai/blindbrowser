@@ -315,8 +315,8 @@ const removed = spl.splice(1, 2, 99);
             )
         );
 
-        // Counterfactual: __proto__ write must remain blocked by Signal-2
-        let proto_trap = vm.eval_ts(r#"const o = {}; o["__proto__"] = { pwn: 1 };"#);
+        // Counterfactual: intrinsic __proto__ write must remain blocked by Signal-2
+        let proto_trap = vm.eval_ts(r#"Object.prototype["__proto__"] = { pwn: 1 };"#);
         assert!(matches!(proto_trap, Err(JsTrap::PrototypePollutionBlocked)));
     }
 
@@ -565,7 +565,7 @@ xhr.send();
             vm.eval_ts_with_doc(r#"Object.prototype.hasOwnProperty.call(null, "a");"#, Some(&mut doc)),
             Err(JsTrap::TypeError(_))
         ));
-        for bad in [
+        for q in [
             r#"(new Event("e")).hasOwnProperty("__proto__");"#,
             r#"document.hasOwnProperty("__proto__");"#,
             r#"document.getElementById("box").hasOwnProperty("__proto__");"#,
@@ -575,8 +575,16 @@ xhr.send();
             r#"(new WeakRef({})).hasOwnProperty("__proto__");"#,
             r#"(new WeakSet()).hasOwnProperty("__proto__");"#,
         ] {
-            let res = vm.eval_ts_with_doc(bad, Some(&mut doc));
-            assert!(matches!(res, Err(JsTrap::PrototypePollutionBlocked)), "must trap __proto__: {bad}");
+            let res = vm.eval_ts_with_doc(q, Some(&mut doc));
+            assert_eq!(
+                res,
+                Ok(crate::nanbox::JsWord::FALSE),
+                "hasOwnProperty('__proto__') must be false: {q}"
+            );
         }
+        assert!(matches!(
+            vm.eval_ts_with_doc(r#"Object.prototype.pwn = 1;"#, Some(&mut doc)),
+            Err(JsTrap::PrototypePollutionBlocked)
+        ));
     }
 

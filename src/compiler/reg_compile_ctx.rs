@@ -95,6 +95,7 @@ pub(crate) struct FuncBuilder {
     pub pending_labels: Vec<String>,
     pub param_count: u8,
     pub is_async: bool,
+    pub is_generator: bool,
     pub is_arrow: bool,
     pub is_strict: bool,
     pub owner_class: Option<u32>,
@@ -144,9 +145,9 @@ impl Compiler<'_> {
             upvals: Vec::new(), locals: Vec::new(), local_prev: Vec::new(),
             local_head: HashMap::new(), scope_depth: 0,
             reg_floor: 0, captured_reg_floor: 0, next_reg: 0, env_reg: None, spill_seq: 0, temp_top: 0,
-            loops: Vec::new(), next_loop_id: 0, try_scopes: Vec::new(), pending_labels: Vec::new(), param_count, is_async, is_arrow: false, is_strict: false, owner_class: None,
-            wide_jumps: Vec::new(),
-            pre_upvals: HashMap::new(),
+            loops: Vec::new(), next_loop_id: 0, try_scopes: Vec::new(), pending_labels: Vec::new(),
+            param_count, is_async, is_generator: false, is_arrow: false, is_strict: false,
+            owner_class: None, wide_jumps: Vec::new(), pre_upvals: HashMap::new(),
         };
         if reserve_this {
             Self::push_local_in(&mut fb, LocalVar {
@@ -229,7 +230,7 @@ impl Compiler<'_> {
         let code = Arc::new(RegProtoCode {
             ops: fb.ops, consts: fb.consts, syms: fb.syms, call_sites: fb.call_sites,
             upvals: fb.upvals, param_count: fb.param_count, reg_count, is_async: fb.is_async,
-            is_strict: fb.is_strict, owner_class: fb.owner_class,
+            is_generator: fb.is_generator, is_strict: fb.is_strict, owner_class: fb.owner_class,
         });
         self.protos.push(RegProto { code, prop_sites: fb.prop_sites });
         Ok(id)
@@ -322,7 +323,7 @@ impl Compiler<'_> {
                     | RegOp::ToStr | RegOp::IterLen | RegOp::GetPropICWide | RegOp::SetPropICWide
                     | RegOp::GetPropOptWide | RegOp::ObjKeys | RegOp::IterInit | RegOp::ArrayPush
                     | RegOp::ObjectSpread | RegOp::DefineClassMethod | RegOp::SuperCallSpread
-                    | RegOp::SuperMethodSpread | RegOp::Await
+                    | RegOp::SuperMethodSpread | RegOp::Await | RegOp::Yield
                     | RegOp::DynamicImport | RegOp::SetObjLitProto => {
                         max_r = max_r.max(inst.b().saturating_add(1));
                     }
@@ -780,8 +781,9 @@ impl Compiler<'_> {
         params: &[String],
         body: &[RStmt],
         is_async: bool,
+        is_generator: bool,
     ) -> Result<u32, JsTrap> {
-        self.compile_method_body(params, body, is_async, None)
+        self.compile_method_body(params, body, is_async, is_generator, None)
     }
 
     pub fn compile_arrow_body(
@@ -790,7 +792,7 @@ impl Compiler<'_> {
         body: &[RStmt],
         is_async: bool,
     ) -> Result<u32, JsTrap> {
-        self.compile_body_inner(params, body, is_async, None, true)
+        self.compile_body_inner(params, body, is_async, false, None, true)
     }
 
     pub fn compile_method_body(
@@ -798,9 +800,10 @@ impl Compiler<'_> {
         params: &[String],
         body: &[RStmt],
         is_async: bool,
+        is_generator: bool,
         owner_class: Option<u32>,
     ) -> Result<u32, JsTrap> {
-        self.compile_body_inner(params, body, is_async, owner_class, false)
+        self.compile_body_inner(params, body, is_async, is_generator, owner_class, false)
     }
 
     fn compile_body_inner(
@@ -808,6 +811,7 @@ impl Compiler<'_> {
         params: &[String],
         body: &[RStmt],
         is_async: bool,
+        is_generator: bool,
         owner_class: Option<u32>,
         is_arrow: bool,
     ) -> Result<u32, JsTrap> {
@@ -817,11 +821,12 @@ impl Compiler<'_> {
             || crate::reg_compiler::has_use_strict_directive(body);
         if self.defer_inner {
             return crate::reg_compiler::reg_lazy::defer_func_body(
-                self, params, body, is_async, owner_class, is_arrow, is_strict,
+                self, params, body, is_async, is_generator, owner_class, is_arrow, is_strict,
             );
         }
         self.push_func(params.len() as u8, is_async, !is_arrow);
         let fb = self.cur()?;
+        fb.is_generator = is_generator;
         fb.is_arrow = is_arrow;
         fb.is_strict = is_strict;
         fb.owner_class = owner_class;

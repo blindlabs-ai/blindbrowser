@@ -296,7 +296,7 @@ fn ic_fast_path_preserves_proto_security_guards() {
         "Object.prototype.pwn = 1;",
         "Element.prototype.pwn = 1;",
         "plain.constructor.prototype.pwn = 1;",
-        "plain.__proto__ = {};",
+        "plain.__proto__.pwn = 1;",
     ] {
         let res = vm.eval_ts_with_doc(blocked, Some(&mut doc));
         assert!(

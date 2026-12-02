@@ -135,7 +135,7 @@ pub(crate) fn compile_expr(
             }
             Ok(dst)
         }
-        RExpr::Func { name, params, body, is_async, is_arrow } => {
+        RExpr::Func { name, params, body, is_async, is_generator, is_arrow } => {
             let dst = dst_or_alloc(c, hint)?;
             let self_name = if *is_arrow {
                 None
@@ -160,7 +160,7 @@ pub(crate) fn compile_expr(
                     captured: false,
                     scope_depth,
                 })?;
-                let res = c.compile_func_body(params, body, *is_async);
+                let res = c.compile_func_body(params, body, *is_async, *is_generator);
                 let was_captured = c.pop_local()?.is_some_and(|lv| lv.captured);
                 let pid = res?;
                 if !was_captured && !had_env {
@@ -176,7 +176,7 @@ pub(crate) fn compile_expr(
             let pid = if *is_arrow {
                 c.compile_arrow_body(params, body, *is_async)?
             } else {
-                c.compile_func_body(params, body, *is_async)?
+                c.compile_func_body(params, body, *is_async, *is_generator)?
             };
             c.emit(Inst::abx(RegOp::MakeClosure, dst, pid as u16));
             Ok(dst)
@@ -216,6 +216,7 @@ pub(crate) fn compile_expr(
             c.cur()?.next_reg = saved;
             Ok(dst)
         }
+        RExpr::Yield { expr, delegate } => compile_yield(c, expr.as_deref(), *delegate, hint),
         RExpr::Binary { op, left, right } => compile_binary(c, *op, left, right, hint),
         RExpr::Seq(items) => {
             if items.len() == 1 && has_opt_step(&items[0]) {
@@ -390,6 +391,57 @@ pub(crate) fn compile_expr(
             Ok(dst)
         }
     }
+}
+
+fn compile_yield(
+    c: &mut Compiler<'_>,
+    expr: Option<&RExpr>,
+    delegate: bool,
+    hint: Option<u8>,
+) -> Result<u8, JsTrap> {
+    let dst = dst_or_alloc(c, hint)?;
+    let saved = c.cur()?.next_reg;
+    if !delegate {
+        let src = if let Some(inner) = expr {
+            compile_expr(c, inner, None)?
+        } else {
+            let r = c.alloc_reg()?;
+            c.emit(Inst::abc(RegOp::LoadSpec, r, 0, 0));
+            r
+        };
+        c.emit(Inst::abc(RegOp::Yield, dst, src, 0));
+        c.cur()?.next_reg = saved;
+        return Ok(dst);
+    }
+    let Some(inner) = expr else {
+        c.emit(Inst::abc(RegOp::LoadSpec, dst, 0, 0));
+        return Ok(dst);
+    };
+    let iter_r = c.alloc_reg()?;
+    let idx_r = c.alloc_reg()?;
+    let loop_saved = c.cur()?.next_reg;
+    let src_r = compile_expr(c, inner, None)?;
+    c.emit(Inst::abc(RegOp::IterInit, iter_r, src_r, 0));
+    c.emit(Inst::asbx(RegOp::LoadInt, idx_r, 0));
+    c.cur()?.next_reg = loop_saved;
+    let loop_start = c.cur()?.ops.len();
+    let cmp_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::IterStep, cmp_r, iter_r, idx_r));
+    let j_exit = c.emit_jump(RegOp::JumpIfFalse, cmp_r)?;
+    let val_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::IterVal, val_r, 0, 0));
+    let y_dst = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::Yield, y_dst, val_r, 0));
+    let one_r = c.alloc_reg()?;
+    c.emit(Inst::asbx(RegOp::LoadInt, one_r, 1));
+    c.emit(Inst::abc(RegOp::AddInt, idx_r, idx_r, one_r));
+    c.cur()?.next_reg = loop_saved;
+    let j_back = c.emit_jump(RegOp::Jump, 0)?;
+    c.patch_jump_to(j_back, loop_start)?;
+    c.patch_jump(j_exit)?;
+    c.emit(Inst::abc(RegOp::IterVal, dst, 0, 0));
+    c.cur()?.next_reg = saved;
+    Ok(dst)
 }
 
 fn compile_delete(c: &mut Compiler<'_>, expr: &RExpr, dst: u8) -> Result<u8, JsTrap> {

@@ -20,7 +20,7 @@ use crate::css_grid_table::css_stack::{
 };
 use crate::css_layout::{rect_intersect, ColorRgba, HitRegion, LayoutScene, PaintCmd, RectU32};
 use crate::css_measure::{
-    collect_flattened_children, compute_box_styles_with_rules as build_styles_with_rules,
+    collect_composed_children, compute_box_styles_with_rules as build_styles_with_rules,
     measure_v2, measure_v2_ex, parse_doc_rules_and_index,
 };
 use crate::css_text::{
@@ -502,7 +502,7 @@ fn emit_text_ifc(
 
 fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, frame: &FrameCtx) -> u32 {
     if frame.depth > 48 { return 0; }
-    let children = collect_flattened_children(ctx.doc, &ctx.styles, pid);
+    let children = collect_composed_children(ctx.doc, &ctx.styles, pid);
     let child_frame = frame.next_depth();
     let mut cur = IfcCursor { cy: area.y, ix: area.x, lh: 0, pending_space: false };
     let area_right = area.x.saturating_add(area.w);
@@ -752,9 +752,21 @@ pub(crate) fn layout_node(
                 emit_element_self_paint(ctx, id, &own_path, screen_rect, &st, frame, node_opacity);
             }
             if let Some(sr) = screen_rect {
+                let hit_clip = if (sr.w == 0 || sr.h == 0)
+                    && frame.clip.is_some_and(|c| {
+                        sr.x >= c.x
+                            && sr.x <= c.x.saturating_add(c.w)
+                            && sr.y >= c.y
+                            && sr.y <= c.y.saturating_add(c.h)
+                    })
+                {
+                    None
+                } else {
+                    frame.clip
+                };
                 ctx.push_hit(
                     &own_path,
-                    frame.clip,
+                    hit_clip,
                     HitRegion {
                         node_id: id, x: sr.x, y: sr.y, w: sr.w, h: sr.h, role: el.tag.clone(),
                     },

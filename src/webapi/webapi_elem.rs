@@ -1,13 +1,173 @@
 //! Element DOM WebAPI method dispatch and `DOMTokenList` (`classList`) adapter.
 
+use crate::constants::vm_sentinels::MAX_DOM_NODES;
 use crate::constants::webapi::{KEY_CE_PREFIX, KEY_CL_ELEM, KEY_NNM_ELEM};
 use super::webapi_custom_elements::{flush_ce_reactions, try_invoke_ce_method};
 use super::webapi_events::{alloc_web_obj, get_obj_str_prop};
-use super::webapi_media::make_animation_obj;
+use super::webapi_media::{make_animation_obj, throw_dom_exception};
+use super::webapi_platform::set_uniform_prop;
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
+
+const KEY_ELEM_INTERNALS_MAP: &str = "\x01elem_internals_map";
+const VALIDITY_FLAG_KEYS: &[&str] = &[
+    "valueMissing",
+    "typeMismatch",
+    "patternMismatch",
+    "tooLong",
+    "tooShort",
+    "rangeUnderflow",
+    "rangeOverflow",
+    "stepMismatch",
+    "badInput",
+    "customError",
+];
+
+/// Builds a WHATWG `ElementInternals` instance attached to a live or detached element.
+pub(super) fn alloc_element_internals(
+    vm: &mut RegVm,
+    shadow_root: JsWord,
+    form: JsWord,
+) -> Result<JsWord, JsTrap> {
+    let ei = alloc_web_obj(vm, "ElementInternals", "ElementInternals")?;
+    let validity = vm.alloc_obj(None)?;
+    set_uniform_prop(vm, validity, VALIDITY_FLAG_KEYS, JsWord::FALSE)?;
+    vm.set_obj_prop_name(validity, "valid", JsWord::TRUE)?;
+    vm.check_heap()?;
+    let sid = vm.sets.len() as u32;
+    vm.sets.push(Vec::new());
+    let states = JsWord::from_set_id(sid);
+    let empty_w = vm.alloc_str(String::new());
+    let labels = vm.alloc_arr(Vec::new())?;
+    for (k, v) in [
+        ("shadowRoot", shadow_root),
+        ("form", form),
+        ("states", states),
+        ("role", JsWord::NULL),
+        ("validity", validity),
+        ("validationMessage", empty_w),
+        ("willValidate", JsWord::FALSE),
+        ("labels", labels),
+    ] {
+        vm.set_obj_prop_name(ei, k, v)?;
+    }
+    Ok(ei)
+}
+
+/// Dispatches `ElementInternals` prototype methods (`setFormValue`, `setValidity`, etc.).
+pub(super) fn call_element_internals_method(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    name: &str,
+    args: &[JsWord],
+    _doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    match name {
+        "setFormValue" => {
+            let val = args.first().copied().unwrap_or(JsWord::NULL);
+            let state = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+            vm.set_obj_prop_name(recv, "\x01ei_form_value", val)?;
+            vm.set_obj_prop_name(recv, "\x01ei_form_state", state)?;
+            Ok(JsWord::UNDEFINED)
+        }
+        "setValidity" => {
+            let flags_oid = args.first().and_then(|w| w.as_obj_id());
+            let mut any_invalid = false;
+            let mut flag_vals = Vec::with_capacity(VALIDITY_FLAG_KEYS.len());
+            for &key in VALIDITY_FLAG_KEYS {
+                let on = flags_oid
+                    .and_then(|fo| vm.get_obj_prop_by_name(fo, key))
+                    .is_some_and(|w| vm.is_truthy(w));
+                if on {
+                    any_invalid = true;
+                }
+                flag_vals.push((key, on));
+            }
+            let msg = args
+                .get(1)
+                .copied()
+                .filter(|w| !w.is_nullish())
+                .map(|w| vm.format_word(w))
+                .unwrap_or_default();
+            if any_invalid && msg.is_empty() {
+                return Err(JsTrap::TypeError(
+                    "ElementInternals.setValidity requires message when invalid".to_string(),
+                ));
+            }
+            if let Some(val_obj) = vm.get_obj_prop_by_name(oid, "validity") {
+                for (key, on) in flag_vals {
+                    vm.set_obj_prop_name(val_obj, key, JsWord::from_bool(on))?;
+                }
+                vm.set_obj_prop_name(val_obj, "valid", JsWord::from_bool(!any_invalid))?;
+            }
+            let mw = vm.alloc_str(if any_invalid { msg } else { String::new() });
+            vm.set_obj_prop_name(recv, "validationMessage", mw)?;
+            Ok(JsWord::UNDEFINED)
+        }
+        "checkValidity" | "reportValidity" => {
+            let valid = vm
+                .get_obj_prop_by_name(oid, "validity")
+                .and_then(|w| w.as_obj_id())
+                .and_then(|vo| vm.get_obj_prop_by_name(vo, "valid"))
+                .is_none_or(|w| vm.is_truthy(w));
+            Ok(JsWord::from_bool(valid))
+        }
+        _ => Err(JsTrap::TypeError(format!("unknown ElementInternals.{name}"))),
+    }
+}
+
+fn find_ancestor_form(d: &Document, start: usize) -> JsWord {
+    let mut cur = d.node(start).and_then(|n| n.parent);
+    let mut hops: usize = 0;
+    while let Some(nid) = cur {
+        if d.element(nid).is_some_and(|e| e.tag == "form") {
+            return JsWord::from_elem_id(nid as u32);
+        }
+        hops = hops.saturating_add(1);
+        if hops >= 512 {
+            break;
+        }
+        cur = d.node(nid).and_then(|n| n.parent);
+    }
+    JsWord::NULL
+}
+
+fn attach_live_element_internals(
+    vm: &mut RegVm,
+    d: &Document,
+    eid: u32,
+) -> Result<JsWord, JsTrap> {
+    let map_sym = vm.syms.intern(KEY_ELEM_INTERNALS_MAP);
+    let map_obj = match vm.globals.get(&map_sym).copied().filter(|w| w.as_obj_id().is_some()) {
+        Some(obj) => obj,
+        None => {
+            let obj = vm.alloc_obj(None)?;
+            vm.globals.insert(map_sym, obj);
+            obj
+        }
+    };
+    let key = eid.to_string();
+    if let Some(moid) = map_obj.as_obj_id() {
+        if vm.get_obj_prop_by_name(moid, &key).is_some_and(|w| !w.is_nullish()) {
+            return Err(throw_dom_exception(
+                vm,
+                "NotSupportedError",
+                "ElementInternals already attached to this element".to_string(),
+            ));
+        }
+    }
+    let id = eid as usize;
+    let sr = d
+        .shadow_root_of(id)
+        .map_or(JsWord::NULL, |s| JsWord::from_elem_id(s as u32));
+    let form = find_ancestor_form(d, id);
+    let ei = alloc_element_internals(vm, sr, form)?;
+    vm.set_obj_prop_name(map_obj, &key, ei)?;
+    Ok(ei)
+}
 
 fn collect_assigned_nodes_flat(
     doc: &Document,
@@ -48,6 +208,139 @@ pub(crate) fn clone_node_and_upgrade(
         let _ = flush_ce_reactions(vm, d)?;
     }
     Ok(JsWord::from_elem_id(cloned as u32))
+}
+
+pub(crate) fn elem_ns_method_name(name: &str) -> Option<&'static str> {
+    const NS_METHODS: &[&str] = &[
+        "setAttributeNS",
+        "getAttributeNS",
+        "hasAttributeNS",
+        "removeAttributeNS",
+    ];
+    NS_METHODS.iter().find(|&&m| m == name).copied()
+}
+
+/// Maps `(namespace_uri, qualified_or_local_name)` to one canonical attribute key.
+pub(crate) fn canonical_attr_ns_key(ns: Option<&str>, qname_or_local: &str) -> String {
+    let ns_clean = ns.filter(|s| !s.is_empty());
+    let local = qname_or_local.rsplit_once(':').map_or(qname_or_local, |(_, l)| l);
+    match ns_clean {
+        None => qname_or_local.to_string(),
+        Some("http://www.w3.org/1999/xlink") => format!("xlink:{local}"),
+        Some("http://www.w3.org/2000/xmlns/") => {
+            if local == "xmlns" { "xmlns".to_string() } else { format!("xmlns:{local}") }
+        }
+        Some("http://www.w3.org/XML/1998/namespace") => format!("xml:{local}"),
+        Some(uri) => format!("{{{uri}}}{local}"),
+    }
+}
+
+fn parse_ns_arg(vm: &RegVm, w: Option<JsWord>) -> Option<String> {
+    let word = w.unwrap_or(JsWord::NULL);
+    if word.is_nullish() {
+        return None;
+    }
+    let s = vm.format_word(word);
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn apply_attr_side_effects(
+    vm: &mut RegVm,
+    d: &mut Document,
+    eid: u32,
+    key: &str,
+    val: Option<&str>,
+) -> Result<(), JsTrap> {
+    if key.eq_ignore_ascii_case("style") {
+        let _ = super::webapi_cssom::invalidate_css_style_cache(vm, eid, Some(d));
+    } else if let Some(v) = val {
+        if key.eq_ignore_ascii_case("src") {
+            super::webapi_media::on_media_src_assigned(vm, eid as usize, v, Some(d))?;
+        }
+    }
+    Ok(())
+}
+
+/// Unified DOM Level 1/2 attribute dispatch over `(ns, local_name)`.
+pub(crate) fn elem_dispatch_attr_method(
+    vm: &mut RegVm,
+    d: &mut Document,
+    eid: u32,
+    name: &str,
+    args: &[JsWord],
+) -> Result<Option<JsWord>, JsTrap> {
+    let id = eid as usize;
+    match name {
+        "setAttribute" | "setAttributeNS" => {
+            let is_ns = name == "setAttributeNS";
+            let ns = if is_ns { parse_ns_arg(vm, args.first().copied()) } else { None };
+            let qname_idx = usize::from(is_ns);
+            let val_idx = qname_idx + 1;
+            let qname = args.get(qname_idx).map(|&w| vm.format_word(w)).unwrap_or_default();
+            if qname.is_empty() {
+                return Ok(Some(if is_ns { JsWord::UNDEFINED } else { JsWord::FALSE }));
+            }
+            let val = args.get(val_idx).map(|&w| vm.format_word(w)).unwrap_or_default();
+            let key = canonical_attr_ns_key(ns.as_deref(), &qname);
+            let changed = d.set_attr(id, &key, &val);
+            apply_attr_side_effects(vm, d, eid, &key, Some(&val))?;
+            Ok(Some(if is_ns { JsWord::UNDEFINED } else { JsWord::from_bool(changed) }))
+        }
+        "getAttribute" | "getAttributeNS" => {
+            let is_ns = name == "getAttributeNS";
+            let ns = if is_ns { parse_ns_arg(vm, args.first().copied()) } else { None };
+            let lname = args
+                .get(usize::from(is_ns))
+                .map(|&w| vm.format_word(w))
+                .unwrap_or_default();
+            let key = canonical_attr_ns_key(ns.as_deref(), &lname);
+            let out = d
+                .get_attr(id, &key)
+                .map_or(JsWord::NULL, |v| vm.alloc_str(v.to_string()));
+            Ok(Some(out))
+        }
+        "hasAttribute" | "hasAttributeNS" => {
+            let is_ns = name == "hasAttributeNS";
+            let ns = if is_ns { parse_ns_arg(vm, args.first().copied()) } else { None };
+            let lname = args
+                .get(usize::from(is_ns))
+                .map(|&w| vm.format_word(w))
+                .unwrap_or_default();
+            let key = canonical_attr_ns_key(ns.as_deref(), &lname);
+            Ok(Some(JsWord::from_bool(d.has_attr(id, &key))))
+        }
+        "removeAttribute" | "removeAttributeNS" => {
+            let is_ns = name == "removeAttributeNS";
+            let ns = if is_ns { parse_ns_arg(vm, args.first().copied()) } else { None };
+            let lname = args
+                .get(usize::from(is_ns))
+                .map(|&w| vm.format_word(w))
+                .unwrap_or_default();
+            let key = canonical_attr_ns_key(ns.as_deref(), &lname);
+            let _ = d.remove_attr(id, &key);
+            apply_attr_side_effects(vm, d, eid, &key, None)?;
+            Ok(Some(JsWord::UNDEFINED))
+        }
+        "toggleAttribute" => {
+            let k = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
+            let key = canonical_attr_ns_key(None, &k);
+            let exists = d.has_attr(id, &key);
+            let force = args
+                .get(1)
+                .copied()
+                .filter(|&w| w != JsWord::UNDEFINED)
+                .map(|w| vm.is_truthy(w));
+            let want = force.unwrap_or(!exists);
+            if want && !exists {
+                let _ = d.set_attr(id, &key, "");
+            } else if !want && exists {
+                let _ = d.remove_attr(id, &key);
+                apply_attr_side_effects(vm, d, eid, &key, None)?;
+            }
+            Ok(Some(JsWord::from_bool(want)))
+        }
+        _ => Ok(None),
+    }
 }
 
 pub(super) fn try_call_elem_webapi_method(
@@ -130,118 +423,123 @@ pub(super) fn try_call_elem_webapi_method(
             let deep = args.first().is_some_and(|&w| vm.is_truthy(w));
             return Ok(Some(clone_node_and_upgrade(vm, d, id, deep)?));
         }
+        "attachInternals" => {
+            return Ok(Some(attach_live_element_internals(vm, d, eid)?));
+        }
+        "replaceChildren" => {
+            let mut new_cids = Vec::with_capacity(args.len());
+            for &arg in args {
+                if let Some(cid) = arg.as_elem_id() {
+                    new_cids.push(cid as usize);
+                } else if !arg.is_nullish() {
+                    if d.nodes.len() >= MAX_DOM_NODES {
+                        return Err(JsTrap::HeapLimitExceeded);
+                    }
+                    new_cids.push(d.create_text(&vm.format_word(arg)));
+                }
+            }
+            let old_children = d.node(id).map(|n| n.children.clone()).unwrap_or_default();
+            for old_cid in old_children {
+                let _ = d.remove_child(id, old_cid);
+            }
+            for new_cid in new_cids {
+                let _ = d.append_child(id, new_cid);
+            }
+            if !d.custom_elements.is_empty() {
+                let _ = flush_ce_reactions(vm, d)?;
+            }
+            return Ok(Some(JsWord::UNDEFINED));
+        }
         _ => {}
     }
     if !d.custom_elements.is_empty() {
         if !d.custom_elements.events().is_empty() {
             let _ = flush_ce_reactions(vm, d)?;
         }
-        let ce_res = match name {
-            "appendChild" => {
-                let cid = args
-                    .first()
-                    .and_then(|w| w.as_elem_id())
-                    .ok_or_else(|| JsTrap::TypeError("appendChild requires Element".to_string()))?
-                    as usize;
-                let mut cur = Some(id);
-                let mut hops: usize = 0;
-                while let Some(nid) = cur {
-                    if nid == cid {
-                        return Err(JsTrap::TypeError("appendChild cycle detected".to_string()));
+        let ce_res = if let Some(attr_res) = elem_dispatch_attr_method(vm, d, eid, name, args)? {
+            Some(attr_res)
+        } else {
+            match name {
+                "appendChild" => {
+                    let cid = args
+                        .first()
+                        .and_then(|w| w.as_elem_id())
+                        .ok_or_else(|| {
+                            JsTrap::TypeError("appendChild requires Element".to_string())
+                        })? as usize;
+                    let mut cur = Some(id);
+                    let mut hops: usize = 0;
+                    while let Some(nid) = cur {
+                        if nid == cid {
+                            return Err(JsTrap::TypeError("appendChild cycle detected".to_string()));
+                        }
+                        hops = hops.saturating_add(1);
+                        if hops >= 512 {
+                            break;
+                        }
+                        cur = d.node(nid).and_then(|n| n.parent);
                     }
-                    hops = hops.saturating_add(1);
-                    if hops >= 512 {
-                        break;
+                    let _ = d.append_child(id, cid);
+                    Some(JsWord::from_elem_id(cid as u32))
+                }
+                "insertBefore" => {
+                    let new_id = args
+                        .first()
+                        .and_then(|w| w.as_elem_id())
+                        .ok_or_else(|| {
+                            JsTrap::TypeError("insertBefore requires Element".to_string())
+                        })? as usize;
+                    let ref_id = args.get(1).and_then(|w| w.as_elem_id()).map(|x| x as usize);
+                    let _ = d.insert_before(id, new_id, ref_id)?;
+                    Some(JsWord::from_elem_id(new_id as u32))
+                }
+                "removeChild" => {
+                    let cid = args
+                        .first()
+                        .and_then(|w| w.as_elem_id())
+                        .ok_or_else(|| {
+                            JsTrap::TypeError("removeChild requires Element".to_string())
+                        })? as usize;
+                    let _ = d.remove_child(id, cid)?;
+                    Some(JsWord::from_elem_id(cid as u32))
+                }
+                "replaceChild" => {
+                    let new_id = args
+                        .first()
+                        .and_then(|w| w.as_elem_id())
+                        .ok_or_else(|| {
+                            JsTrap::TypeError("replaceChild requires Element".to_string())
+                        })? as usize;
+                    let old_id = args
+                        .get(1)
+                        .and_then(|w| w.as_elem_id())
+                        .ok_or_else(|| {
+                            JsTrap::TypeError("replaceChild requires old Element".to_string())
+                        })? as usize;
+                    let _ = d.replace_child(id, new_id, old_id)?;
+                    Some(JsWord::from_elem_id(old_id as u32))
+                }
+                "remove" => {
+                    if let Some(pid) = d.node(id).and_then(|n| n.parent) {
+                        let _ = d.remove_child(pid, id);
                     }
-                    cur = d.node(nid).and_then(|n| n.parent);
+                    Some(JsWord::UNDEFINED)
                 }
-                let _ = d.append_child(id, cid);
-                Some(JsWord::from_elem_id(cid as u32))
-            }
-            "insertBefore" => {
-                let new_id = args
-                    .first()
-                    .and_then(|w| w.as_elem_id())
-                    .ok_or_else(|| JsTrap::TypeError("insertBefore requires Element".to_string()))?
-                    as usize;
-                let ref_id = args.get(1).and_then(|w| w.as_elem_id()).map(|x| x as usize);
-                let _ = d.insert_before(id, new_id, ref_id)?;
-                Some(JsWord::from_elem_id(new_id as u32))
-            }
-            "removeChild" => {
-                let cid = args
-                    .first()
-                    .and_then(|w| w.as_elem_id())
-                    .ok_or_else(|| JsTrap::TypeError("removeChild requires Element".to_string()))?
-                    as usize;
-                let _ = d.remove_child(id, cid)?;
-                Some(JsWord::from_elem_id(cid as u32))
-            }
-            "replaceChild" => {
-                let new_id = args
-                    .first()
-                    .and_then(|w| w.as_elem_id())
-                    .ok_or_else(|| JsTrap::TypeError("replaceChild requires Element".to_string()))?
-                    as usize;
-                let old_id = args
-                    .get(1)
-                    .and_then(|w| w.as_elem_id())
-                    .ok_or_else(|| JsTrap::TypeError("replaceChild requires old Element".to_string()))?
-                    as usize;
-                let _ = d.replace_child(id, new_id, old_id)?;
-                Some(JsWord::from_elem_id(old_id as u32))
-            }
-            "setAttribute" => {
-                let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-                let a1 = args.get(1).map(|&w| vm.format_word(w)).unwrap_or_default();
-                let changed = d.set_attr(id, &a0, &a1);
-                if a0.eq_ignore_ascii_case("style") {
-                    let _ = super::webapi_cssom::invalidate_css_style_cache(vm, eid, Some(d));
-                } else if a0.eq_ignore_ascii_case("src") {
-                    super::webapi_media::on_media_src_assigned(vm, id, &a1, Some(d))?;
+                "setText" => {
+                    let w0 = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                    let ok = if w0 == JsWord::UNDEFINED {
+                        d.set_text_content_fast(id, "")
+                    } else if let Some(sid) = w0.as_str_id() {
+                        let s = vm.strings.get(sid as usize).map_or("", String::as_str);
+                        d.set_text_content_fast(id, s)
+                    } else {
+                        let a0 = vm.format_word(w0);
+                        d.set_text_content_fast(id, &a0)
+                    };
+                    Some(JsWord::from_bool(ok))
                 }
-                Some(JsWord::from_bool(changed))
+                _ => None,
             }
-            "removeAttribute" => {
-                let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-                let _ = d.remove_attr(id, &a0);
-                if a0.eq_ignore_ascii_case("style") {
-                    let _ = super::webapi_cssom::invalidate_css_style_cache(vm, eid, Some(d));
-                }
-                Some(JsWord::UNDEFINED)
-            }
-            "toggleAttribute" => {
-                let a0 = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-                let exists = d.has_attr(id, &a0);
-                let force = args.get(1).copied().filter(|&w| w != JsWord::UNDEFINED).map(|w| vm.is_truthy(w));
-                let want = force.unwrap_or(!exists);
-                if want && !exists {
-                    let _ = d.set_attr(id, &a0, "");
-                } else if !want && exists {
-                    let _ = d.remove_attr(id, &a0);
-                }
-                Some(JsWord::from_bool(want))
-            }
-            "remove" => {
-                if let Some(pid) = d.node(id).and_then(|n| n.parent) {
-                    let _ = d.remove_child(pid, id);
-                }
-                Some(JsWord::UNDEFINED)
-            }
-            "setText" => {
-                let w0 = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-                let ok = if w0 == JsWord::UNDEFINED {
-                    d.set_text_content_fast(id, "")
-                } else if let Some(sid) = w0.as_str_id() {
-                    let s = vm.strings.get(sid as usize).map_or("", String::as_str);
-                    d.set_text_content_fast(id, s)
-                } else {
-                    let a0 = vm.format_word(w0);
-                    d.set_text_content_fast(id, &a0)
-                };
-                Some(JsWord::from_bool(ok))
-            }
-            _ => None,
         };
         if let Some(res) = ce_res {
             let _ = flush_ce_reactions(vm, d)?;
@@ -374,7 +672,11 @@ pub(super) fn call_dom_token_list_method(
             Ok(JsWord::UNDEFINED)
         }
         "toggle" => {
-            let force = args.get(1).copied().filter(|&w| w != JsWord::UNDEFINED).map(|w| vm.is_truthy(w));
+            let force = args
+                .get(1)
+                .copied()
+                .filter(|&w| w != JsWord::UNDEFINED)
+                .map(|w| vm.is_truthy(w));
             let res = d.class_list_toggle(id, &a0, force);
             sync_dom_token_list_props(vm, recv, Some(d), id)?;
             Ok(JsWord::from_bool(res))
@@ -559,6 +861,7 @@ pub(super) fn call_named_node_map_method(
                 .unwrap_or(JsWord::NULL))
         }
         "getNamedItemNS" => {
+            let ns = parse_ns_arg(vm, args.first().copied());
             let local = args
                 .get(1)
                 .copied()
@@ -567,11 +870,20 @@ pub(super) fn call_named_node_map_method(
             let Some(local) = local else {
                 return Ok(JsWord::NULL);
             };
+            let canon = canonical_attr_ns_key(ns.as_deref(), &local);
             if let Some(d) = doc {
                 let pair = d.element(eid as usize).and_then(|el| {
                     el.attrs
                         .iter()
-                        .find(|a| a.name.split_once(':').map_or(a.name.as_str(), |(_, l)| l) == local)
+                        .find(|a| a.name.eq_ignore_ascii_case(&canon))
+                        .or_else(|| {
+                            (ns.is_none()).then(|| {
+                                el.attrs.iter().find(|a| {
+                                    let tail = a.name.split_once(':');
+                                    tail.map_or(a.name.as_str(), |(_, l)| l) == local
+                                })
+                            }).flatten()
+                        })
                         .map(|a| (a.name.clone(), a.value.clone()))
                 });
                 return match pair {

@@ -1,9 +1,8 @@
 //! Platform data/DOM serialization APIs: Event subclasses, Blob, File, FormData, DOMParser, XMLSerializer, DOMException.
 
 use super::reg_webapi::{
-    alloc_u8a_word, alloc_web_obj, consume_body_method, get_obj_str_prop, init_char_data_text,
-    init_event_obj, init_rs_state, init_web_kind, unix_epoch_ms, word_to_body_bytes,
-    KEY_FD_ENTRIES, KEY_KIND, KEY_TA_ARR,
+    alloc_u8a_word, alloc_web_obj, consume_body_method, get_obj_str_prop, init_event_obj,
+    init_rs_state, unix_epoch_ms, word_to_body_bytes, KEY_FD_ENTRIES, KEY_KIND, KEY_TA_ARR,
 };
 use crate::constants::webapi::STORAGE_EVENT_KEYS;
 use crate::html_dom::Document;
@@ -11,13 +10,27 @@ use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 
+pub(super) fn set_own_prop_slot(
+    vm: &mut RegVm,
+    obj: JsWord,
+    key: &str,
+    val: JsWord,
+) -> Result<(), JsTrap> {
+    if let Some(oid) = obj.as_obj_id() {
+        let sym = vm.syms.intern(key);
+        vm.set_obj_slot_sym(oid, sym, val)
+    } else {
+        vm.set_obj_prop_name(obj, key, val)
+    }
+}
+
 pub(super) fn set_obj_props(
     vm: &mut RegVm,
     obj: JsWord,
     props: &[(&str, JsWord)],
 ) -> Result<JsWord, JsTrap> {
     for &(k, v) in props {
-        vm.set_obj_prop_name(obj, k, v)?;
+        set_own_prop_slot(vm, obj, k, v)?;
     }
     Ok(obj)
 }
@@ -381,122 +394,6 @@ pub(super) fn call_form_data_method(
         }
         _ => Err(JsTrap::TypeError(format!("unknown FormData.{name}"))),
     }
-}
-
-fn copy_parsed_subtree_to_js(vm: &mut RegVm, parsed: &Document, nid: usize) -> Result<JsWord, JsTrap> {
-    if let Some(el) = parsed.element(nid) {
-        let obj = alloc_web_obj(vm, "HTMLElement", "HTMLElement")?;
-        let _ = init_web_kind(vm, obj, "HTMLElement")?;
-        let tag_w = vm.alloc_str(el.tag.to_ascii_uppercase());
-        let id_s = el.attrs.iter().find(|a| a.name == "id").map(|a| a.value.clone()).unwrap_or_default();
-        let cls_s = el.attrs.iter().find(|a| a.name == "class").map(|a| a.value.clone()).unwrap_or_default();
-        let id_w = vm.alloc_str(id_s);
-        let cls_w = vm.alloc_str(cls_s);
-        let inner_w = vm.alloc_str(parsed.get_inner_html(nid));
-        let outer_w = vm.alloc_str(format!("<{}>{}</{}>", el.tag, parsed.get_inner_html(nid), el.tag));
-        let txt_w = vm.alloc_str(parsed.text_content(nid));
-        let mut child_nodes = Vec::new();
-        let mut child_elems = Vec::new();
-        if let Some(node) = parsed.node(nid) {
-            for &cid in &node.children {
-                let cw = copy_parsed_subtree_to_js(vm, parsed, cid)?;
-                child_nodes.push(cw);
-                if parsed.element(cid).is_some() {
-                    child_elems.push(cw);
-                }
-            }
-        }
-        let first_c = child_nodes.first().copied().unwrap_or(JsWord::NULL);
-        let last_c = child_nodes.last().copied().unwrap_or(JsWord::NULL);
-        let cn_arr = vm.alloc_arr(child_nodes)?;
-        let ce_arr = vm.alloc_arr(child_elems)?;
-        for (k, v) in [
-            ("tagName", tag_w),
-            ("nodeName", tag_w),
-            ("id", id_w),
-            ("className", cls_w),
-            ("innerHTML", inner_w),
-            ("outerHTML", outer_w),
-            ("textContent", txt_w),
-            ("childNodes", cn_arr),
-            ("children", ce_arr),
-            ("firstChild", first_c),
-            ("lastChild", last_c),
-        ] {
-            vm.set_obj_prop_name(obj, k, v)?;
-        }
-        return Ok(obj);
-    }
-    let text = parsed.text_content(nid);
-    let obj = alloc_web_obj(vm, "Text", "Text")?;
-    let tw = vm.alloc_str(text);
-    init_char_data_text(vm, obj, &[tw], None)
-}
-
-pub(super) fn call_dom_parser_method(
-    vm: &mut RegVm,
-    _recv: JsWord,
-    _oid: u32,
-    name: &str,
-    args: &[JsWord],
-    doc: Option<&mut Document>,
-) -> Result<JsWord, JsTrap> {
-    if name != "parseFromString" {
-        return Err(JsTrap::TypeError(format!("unknown DOMParser.{name}")));
-    }
-    let raw = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-    let mime = args
-        .get(1)
-        .map(|&w| vm.format_word(w).to_ascii_lowercase())
-        .unwrap_or_else(|| "text/html".to_string());
-    let obj = alloc_web_obj(vm, "HTMLDocument", "HTMLDocument")?;
-    let doc_name_w = vm.alloc_str("#document".to_string());
-    let ct_w = vm.alloc_str(mime);
-    let ready_w = vm.alloc_str("complete".to_string());
-    let (html_w, head_w, body_w) = if let Some(d) = doc {
-        if d.nodes.len().saturating_add(4) >= 8_192 {
-            return Err(JsTrap::HeapLimitExceeded);
-        }
-        let html_id = d.create_element("html");
-        let head_id = d.create_element("head");
-        let body_id = d.create_element("body");
-        let _ = d.append_child(html_id, head_id);
-        let _ = d.append_child(html_id, body_id);
-        let _ = d.set_inner_html(body_id, &raw);
-        (
-            JsWord::from_elem_id(html_id as u32),
-            JsWord::from_elem_id(head_id as u32),
-            JsWord::from_elem_id(body_id as u32),
-        )
-    } else {
-        let parsed = crate::parse_html5(&raw);
-        let html_nid = parsed.query_selector("html").unwrap_or(parsed.root);
-        let head_w = parsed
-            .query_selector("head")
-            .map(|id| copy_parsed_subtree_to_js(vm, &parsed, id))
-            .transpose()?
-            .unwrap_or(JsWord::NULL);
-        let body_w = parsed
-            .query_selector("body")
-            .map(|id| copy_parsed_subtree_to_js(vm, &parsed, id))
-            .transpose()?
-            .unwrap_or(JsWord::NULL);
-        let html_w = copy_parsed_subtree_to_js(vm, &parsed, html_nid)?;
-        (html_w, head_w, body_w)
-    };
-    for (k, v) in [
-        ("nodeType", JsWord::from_int(9)),
-        ("nodeName", doc_name_w),
-        ("contentType", ct_w),
-        ("readyState", ready_w),
-        ("documentElement", html_w),
-        ("head", head_w),
-        ("body", body_w),
-        ("defaultView", JsWord::NULL),
-    ] {
-        vm.set_obj_prop_name(obj, k, v)?;
-    }
-    Ok(obj)
 }
 
 pub(super) fn call_xml_serializer_method(

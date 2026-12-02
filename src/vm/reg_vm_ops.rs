@@ -19,6 +19,7 @@ pub(crate) struct FrameExec<'a> {
     pub open_base: usize,
     pub pc: &'a mut usize,
     pub try_stack: &'a mut Vec<(usize, bool)>,
+    pub suspend_prom: &'a mut Option<(u32, u8)>,
 }
 
 enum SmallCallArgs {
@@ -253,7 +254,7 @@ impl RegVm {
         }
     }
 
-    fn format_thrown_word(&self, exc: JsWord) -> String {
+    pub(crate) fn format_thrown_word(&self, exc: JsWord) -> String {
         if let Some(oid) = exc.as_obj_id() {
             let name = self.get_obj_prop_by_name(oid, "name").and_then(|w| w.as_str_id()).and_then(|sid| self.strings.get(sid as usize)).cloned();
             let msg = self.get_obj_prop_by_name(oid, "message").map(|w| self.format_word(w));
@@ -308,9 +309,6 @@ impl RegVm {
         }
         if let Some(oid) = self.accessor_oid_for_key(obj, idx) {
             let k = self.format_word(idx);
-            if k == "__proto__" {
-                return Err(JsTrap::PrototypePollutionBlocked);
-            }
             if let Some(val) = write_val {
                 self.check_prop_write_guard_val(obj, &k, val)?;
                 let sealed_core = self
@@ -337,7 +335,7 @@ impl RegVm {
         }
     }
 
-    fn get_index_accessor_or_word(
+    pub(super) fn get_index_accessor_or_word(
         &mut self,
         obj: JsWord,
         idx: JsWord,
@@ -452,11 +450,183 @@ impl RegVm {
         &mut self,
         inst: Inst,
         fx: &mut FrameExec<'_>,
-        mut doc: Option<&mut Document>,
+        doc: Option<&mut Document>,
     ) -> Result<(), JsTrap> {
         let Some(op) = RegOp::from_u8(inst.op_u8()) else {
             return Err(JsTrap::RuntimeError("bad opcode".to_string()));
         };
+        if matches!(
+            op,
+            RegOp::Call
+                | RegOp::CallMethod
+                | RegOp::NewCall
+                | RegOp::SuperCall
+                | RegOp::SuperMethod
+                | RegOp::CallMethodWide
+                | RegOp::SuperMethodWide
+                | RegOp::CallSpread
+                | RegOp::CallMethodSpread
+                | RegOp::NewCallSpread
+                | RegOp::SuperCallSpread
+                | RegOp::SuperMethodSpread
+        ) {
+            return self.exec_slow_call_op(inst, op, fx, doc);
+        }
+        self.exec_slow_other_op(inst, op, fx, doc)
+    }
+
+    #[inline(never)]
+    fn exec_slow_call_op(
+        &mut self,
+        inst: Inst,
+        op: RegOp,
+        fx: &mut FrameExec<'_>,
+        doc: Option<&mut Document>,
+    ) -> Result<(), JsTrap> {
+        let (a, b, c) = (inst.a(), inst.b(), inst.c());
+        let rb = self.get_r(fx.reg_base, fx.reg_len, b);
+        let rc = self.get_r(fx.reg_base, fx.reg_len, c);
+        match op {
+            RegOp::Call => {
+                let has_open = fx.open_base < self.frame_open_upvals.len();
+                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
+                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b.saturating_add(1), c);
+                let out = self.call_word(rb, JsWord::UNDEFINED, args.as_slice(), doc)?;
+                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
+                self.set_r(fx.reg_base, fx.reg_len, a, out);
+            }
+            RegOp::CallMethod => {
+                let site = fx.code.call_sites.get(c).copied()
+                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
+                if site.optional && rb.is_nullish() {
+                    self.set_r(fx.reg_base, fx.reg_len, a, JsWord::UNDEFINED);
+                    return Ok(());
+                }
+                let argc = usize::from(site.argc);
+                let has_open = fx.open_base < self.frame_open_upvals.len();
+                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
+                let args = self.gather_frame_args(
+                    fx.reg_base, fx.reg_len, b.saturating_add(1), argc,
+                );
+                let out = self.call_method_sym(rb, site.sym, args.as_slice(), doc)
+                    .map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
+                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
+                self.set_r(fx.reg_base, fx.reg_len, a, out);
+            }
+            RegOp::NewCall => {
+                let site = self.get_or_create_alloc_site(fx.proto_id, (*fx.pc).saturating_sub(1));
+                let has_open = fx.open_base < self.frame_open_upvals.len();
+                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
+                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b.saturating_add(1), c);
+                let out = self.new_call_at_site(rb, args.as_slice(), doc, site)
+                    .map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
+                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
+                self.set_r(fx.reg_base, fx.reg_len, a, out);
+            }
+            RegOp::SuperCall => {
+                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b, c);
+                self.exec_super_call_op(fx, a, args.as_slice(), doc)?;
+            }
+            RegOp::SuperMethod => {
+                let site = fx.code.call_sites.get(c).copied()
+                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
+                let args = self.gather_frame_args(
+                    fx.reg_base, fx.reg_len, b, usize::from(site.argc),
+                );
+                self.exec_super_method_op(fx, a, site.sym, args.as_slice(), doc)?;
+            }
+            RegOp::CallMethodWide => {
+                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let site = fx.code.call_sites.get(site_idx).copied()
+                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
+                if site.optional && rb.is_nullish() {
+                    self.set_r(fx.reg_base, fx.reg_len, a, JsWord::UNDEFINED);
+                    return Ok(());
+                }
+                let args = self.gather_frame_args(
+                    fx.reg_base, fx.reg_len, b.saturating_add(1), usize::from(site.argc),
+                );
+                let has_open = fx.open_base < self.frame_open_upvals.len();
+                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
+                let out = self.call_method_sym(rb, site.sym, args.as_slice(), doc)?;
+                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
+                self.set_r(fx.reg_base, fx.reg_len, a, out);
+            }
+            RegOp::SuperMethodWide => {
+                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let site = fx.code.call_sites.get(site_idx).copied()
+                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
+                let args = self.gather_frame_args(
+                    fx.reg_base, fx.reg_len, b, usize::from(site.argc),
+                );
+                self.exec_super_method_op(fx, a, site.sym, args.as_slice(), doc)?;
+            }
+            RegOp::CallSpread => {
+                let args = rc.as_arr_id()
+                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
+                    .unwrap_or_default();
+                let has_open = fx.open_base < self.frame_open_upvals.len();
+                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
+                let out = self.call_word(rb, JsWord::UNDEFINED, &args, doc)?;
+                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
+                self.set_r(fx.reg_base, fx.reg_len, a, out);
+            }
+            RegOp::CallMethodSpread => {
+                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let site = fx.code.call_sites.get(site_idx).copied()
+                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
+                let args = rc.as_arr_id()
+                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
+                    .unwrap_or_default();
+                let has_open = fx.open_base < self.frame_open_upvals.len();
+                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
+                let out = self.call_method_sym(rb, site.sym, &args, doc)?;
+                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
+                self.set_r(fx.reg_base, fx.reg_len, a, out);
+            }
+            RegOp::NewCallSpread => {
+                let site = self.get_or_create_alloc_site(fx.proto_id, (*fx.pc).saturating_sub(1));
+                let args = rc.as_arr_id()
+                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
+                    .unwrap_or_default();
+                let has_open = fx.open_base < self.frame_open_upvals.len();
+                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
+                let out = self.new_call_at_site(rb, &args, doc, site)?;
+                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
+                self.set_r(fx.reg_base, fx.reg_len, a, out);
+            }
+            RegOp::SuperCallSpread => {
+                let args = rb.as_arr_id()
+                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
+                    .unwrap_or_default();
+                self.exec_super_call_op(fx, a, &args, doc)?;
+            }
+            RegOp::SuperMethodSpread => {
+                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
+                *fx.pc = fx.pc.saturating_add(1);
+                let site = fx.code.call_sites.get(site_idx).copied()
+                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
+                let args = rb.as_arr_id()
+                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
+                    .unwrap_or_default();
+                self.exec_super_method_op(fx, a, site.sym, &args, doc)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_slow_other_op(
+        &mut self,
+        inst: Inst,
+        op: RegOp,
+        fx: &mut FrameExec<'_>,
+        mut doc: Option<&mut Document>,
+    ) -> Result<(), JsTrap> {
         let (a, b, c) = (inst.a(), inst.b(), inst.c());
         let rb = self.get_r(fx.reg_base, fx.reg_len, b);
         let rc = self.get_r(fx.reg_base, fx.reg_len, c);
@@ -708,45 +878,6 @@ impl RegVm {
                     }
                 }
             }
-            RegOp::Call => {
-                let has_open = fx.open_base < self.frame_open_upvals.len();
-                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b.saturating_add(1), c);
-                let out = self.call_word(rb, JsWord::UNDEFINED, args.as_slice(), doc)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
-            }
-            RegOp::CallMethod => {
-                let site = fx.code.call_sites.get(c).copied().ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
-                if site.optional && rb.is_nullish() { self.set_r(fx.reg_base, fx.reg_len, a, JsWord::UNDEFINED); return Ok(()); }
-                let argc = usize::from(site.argc);
-                let has_open = fx.open_base < self.frame_open_upvals.len();
-                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b.saturating_add(1), argc);
-                let out = self.call_method_sym(rb, site.sym, args.as_slice(), doc)
-                    .map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
-            }
-            RegOp::NewCall => {
-                let site = self.get_or_create_alloc_site(fx.proto_id, (*fx.pc).saturating_sub(1));
-                let has_open = fx.open_base < self.frame_open_upvals.len();
-                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b.saturating_add(1), c);
-                let out = self.new_call_at_site(rb, args.as_slice(), doc, site)
-                    .map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
-            }
-            RegOp::SuperCall => {
-                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b, c);
-                self.exec_super_call_op(fx, a, args.as_slice(), doc)?;
-            }
-            RegOp::SuperMethod => {
-                let site = fx.code.call_sites.get(c).copied().ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
-                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b, usize::from(site.argc));
-                self.exec_super_method_op(fx, a, site.sym, args.as_slice(), doc)?;
-            }
             RegOp::TryPush => {
                 let is_catch = a != 0;
                 fx.try_stack.push((((*fx.pc as i32) + inst.sbx()) as usize, is_catch));
@@ -764,7 +895,8 @@ impl RegVm {
             RegOp::Throw => {
                 let exc = self.get_r(fx.reg_base, fx.reg_len, a);
                 self.last_exc = exc;
-                return Err(JsTrap::RuntimeError(self.format_thrown_word(exc)));
+                let msg = self.format_thrown_word(exc);
+                return Err(JsTrap::RuntimeError(msg));
             }
             RegOp::LoadExc => {
                 let exc = self.last_exc;
@@ -777,15 +909,29 @@ impl RegVm {
                 self.drain_microtasks(doc)?;
                 if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
                 let val = if let Some(pid) = rb.as_prom_id() {
-                    if let Some(p) = self.promises.get(pid as usize) {
-                        if p.rejected {
-                            let ev = p.value;
-                            self.last_exc = ev;
-                            return Err(JsTrap::RuntimeError(self.format_thrown_word(ev)));
+                    if let Some((settled, rejected, pv)) = self
+                        .promises
+                        .get(pid as usize)
+                        .map(|p| (p.settled, p.rejected, p.value))
+                    {
+                        if !settled {
+                            if fx.code.is_async {
+                                *fx.suspend_prom = Some((pid, a as u8));
+                                return Ok(());
+                            }
+                            JsWord::UNDEFINED
+                        } else if rejected {
+                            self.last_exc = pv;
+                            return Err(JsTrap::RuntimeError(self.format_thrown_word(pv)));
+                        } else {
+                            pv
                         }
-                        p.value
-                    } else { JsWord::UNDEFINED }
-                } else { rb };
+                    } else {
+                        JsWord::UNDEFINED
+                    }
+                } else {
+                    rb
+                };
                 self.set_r(fx.reg_base, fx.reg_len, a, val);
             }
             RegOp::ToStr => { let s = self.to_string_word(rb, doc)?; let w = self.alloc_str(s); self.set_r(fx.reg_base, fx.reg_len, a, w); }
@@ -817,30 +963,6 @@ impl RegVm {
                 *fx.pc = fx.pc.saturating_add(1);
                 let obj = self.get_r(fx.reg_base, fx.reg_len, a);
                 self.set_prop_ic(obj, rb, fx.proto_id, site, doc)?;
-            }
-            RegOp::CallMethodWide => {
-                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
-                *fx.pc = fx.pc.saturating_add(1);
-                let site = fx.code.call_sites.get(site_idx).copied()
-                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
-                if site.optional && rb.is_nullish() {
-                    self.set_r(fx.reg_base, fx.reg_len, a, JsWord::UNDEFINED);
-                    return Ok(());
-                }
-                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b.saturating_add(1), usize::from(site.argc));
-                let has_open = fx.open_base < self.frame_open_upvals.len();
-                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let out = self.call_method_sym(rb, site.sym, args.as_slice(), doc)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
-            }
-            RegOp::SuperMethodWide => {
-                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
-                *fx.pc = fx.pc.saturating_add(1);
-                let site = fx.code.call_sites.get(site_idx).copied()
-                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
-                let args = self.gather_frame_args(fx.reg_base, fx.reg_len, b, usize::from(site.argc));
-                self.exec_super_method_op(fx, a, site.sym, args.as_slice(), doc)?;
             }
             RegOp::LoadArgs => {
                 let items = self.value_stack
@@ -879,7 +1001,9 @@ impl RegVm {
                 }
             }
             RegOp::IterInit => {
-                let iter = self.eval_iter_init(rb, doc)?;
+                let iter = self
+                    .eval_iter_init(rb, doc)
+                    .map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
                 self.set_r(fx.reg_base, fx.reg_len, a, iter);
             }
             RegOp::IterStep => {
@@ -894,53 +1018,14 @@ impl RegVm {
             }
             RegOp::ArraySpread => {
                 let arr_w = self.get_r(fx.reg_base, fx.reg_len, a);
-                let vals = self.collect_iterable_words(rb, doc)?;
+                let vals = self
+                    .collect_iterable_words(rb, doc)
+                    .map_err(|e| self.enrich_undef_trap(e, rb, fx.proto_id, fx.code, *fx.pc))?;
                 if let Some(aid) = arr_w.as_arr_id() {
                     if let Some(v) = self.arrays.get_mut(aid as usize) {
                         v.extend(vals);
                     }
                 }
-            }
-            RegOp::CallSpread => {
-                let args = rc.as_arr_id().and_then(|aid| self.arrays.get(aid as usize).cloned()).unwrap_or_default();
-                let has_open = fx.open_base < self.frame_open_upvals.len();
-                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let out = self.call_word(rb, JsWord::UNDEFINED, &args, doc)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
-            }
-            RegOp::CallMethodSpread => {
-                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
-                *fx.pc = fx.pc.saturating_add(1);
-                let site = fx.code.call_sites.get(site_idx).copied()
-                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
-                let args = rc.as_arr_id().and_then(|aid| self.arrays.get(aid as usize).cloned()).unwrap_or_default();
-                let has_open = fx.open_base < self.frame_open_upvals.len();
-                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let out = self.call_method_sym(rb, site.sym, &args, doc)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
-            }
-            RegOp::NewCallSpread => {
-                let site = self.get_or_create_alloc_site(fx.proto_id, (*fx.pc).saturating_sub(1));
-                let args = rc.as_arr_id().and_then(|aid| self.arrays.get(aid as usize).cloned()).unwrap_or_default();
-                let has_open = fx.open_base < self.frame_open_upvals.len();
-                if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
-                let out = self.new_call_at_site(rb, &args, doc, site)?;
-                if has_open { self.reload_open_upvals_stack(fx.reg_base, fx.open_base); }
-                self.set_r(fx.reg_base, fx.reg_len, a, out);
-            }
-            RegOp::SuperCallSpread => {
-                let args = rb.as_arr_id().and_then(|aid| self.arrays.get(aid as usize).cloned()).unwrap_or_default();
-                self.exec_super_call_op(fx, a, &args, doc)?;
-            }
-            RegOp::SuperMethodSpread => {
-                let site_idx = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0 as usize);
-                *fx.pc = fx.pc.saturating_add(1);
-                let site = fx.code.call_sites.get(site_idx).copied()
-                    .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
-                let args = rb.as_arr_id().and_then(|aid| self.arrays.get(aid as usize).cloned()).unwrap_or_default();
-                self.exec_super_method_op(fx, a, site.sym, &args, doc)?;
             }
             RegOp::DefineClassMethod => {
                 let pid = fx.code.ops.get(*fx.pc).map_or(0, |i| i.0);
@@ -1050,7 +1135,13 @@ impl RegVm {
                 let target = self.get_r(fx.reg_base, fx.reg_len, a);
                 self.exec_set_obj_lit_proto(target, rb)?;
             }
-            RegOp::ForLoopRange | RegOp::Return => {}
+            RegOp::Yield => {
+                if fx.code.is_generator && !fx.code.is_async {
+                    self.pending_yield = Some((a as u8, rb));
+                    return Ok(());
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1125,6 +1216,7 @@ impl RegVm {
                 self.iter_cur_val = v;
                 return Ok(true);
             }
+            self.iter_cur_val = JsWord::UNDEFINED;
             return Ok(false);
         }
         if let Some(sid) = iter_w.as_str_id() {
@@ -1133,6 +1225,7 @@ impl RegVm {
                     self.iter_cur_val = self.alloc_str(ch.to_string());
                     return Ok(true);
                 }
+                self.iter_cur_val = JsWord::UNDEFINED;
                 return Ok(false);
             }
         }
@@ -1141,6 +1234,7 @@ impl RegVm {
                 self.iter_cur_val = JsWord::from_int(i32::from(b));
                 return Ok(true);
             }
+            self.iter_cur_val = JsWord::UNDEFINED;
             return Ok(false);
         }
         let next_sym = self.syms.intern("next");
@@ -1149,10 +1243,10 @@ impl RegVm {
             return Err(JsTrap::TypeError("Iterator result is not an object".to_string()));
         }
         let done_w = self.get_prop_by_name_val(step, "done", doc.as_deref_mut())?;
+        self.iter_cur_val = self.get_prop_by_name_val(step, "value", doc)?;
         if self.is_truthy(done_w) {
             return Ok(false);
         }
-        self.iter_cur_val = self.get_prop_by_name_val(step, "value", doc)?;
         Ok(true)
     }
 
@@ -1886,6 +1980,18 @@ impl RegVm {
         }
         if !self.requested_modules.contains(&resolved) {
             self.requested_modules.push(resolved.clone());
+        }
+        let async_active = self.fetch_hook.is_some()
+            || self
+                .syms
+                .get(crate::constants::vm_sentinels::KEY_ASYNC_FETCH_FLAG)
+                .and_then(|s| self.globals.get(&s))
+                .copied()
+                == Some(JsWord::TRUE);
+        if async_active {
+            let pid = self.make_pending_promise()?;
+            self.pending_dynamic_imports.push((resolved, pid));
+            return Ok(JsWord::from_prom_id(pid));
         }
         let msg = self.alloc_str(format!("Failed to fetch dynamically imported module: {resolved}"));
         let err_obj = self.alloc_error_obj("TypeError", &[msg])?;

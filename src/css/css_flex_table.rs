@@ -5,11 +5,12 @@ use crate::css_grid_table::css_stack::{clip_signed_rect_to_u32, scale_color_opac
 use crate::css_grid_table::{layout_node, layout_out_of_flow, Ctx};
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
 use crate::css_measure::{
-    collect_flattened_children, collect_row_cells, collect_table_rows, measure_min_content_w,
-    measure_v2, measure_v2_ex, place_grid_items, resolve_grid_row_heights_into,
+    apply_table_colspan_widths, cell_colspan, collect_composed_children, collect_row_cells,
+    collect_table_rows, distribute_weighted_slack, measure_min_content_w, measure_v2,
+    measure_v2_ex, place_grid_items, resolve_grid_row_heights_into,
     resolve_grid_tracks_intrinsic_into, span_track_width,
 };
-use crate::html_dom::{composed_children, NodeId};
+use crate::html_dom::NodeId;
 
 #[derive(Clone, Copy)]
 struct FlexItem {
@@ -45,7 +46,7 @@ fn update_pct_opt(dst: &mut Option<u32>, pct_opt: Option<f32>, cur_pw: u32) -> b
 fn rebase_subtree_pct_widths(ctx: &mut Ctx<'_>, item_id: NodeId, item_inner_w: u32) -> bool {
     let mut changed = false;
     let mut stack: Vec<(NodeId, u32, usize)> = Vec::new();
-    for cid in composed_children(ctx.doc, item_id).into_iter().rev() {
+    for cid in collect_composed_children(ctx.doc, &ctx.styles, item_id).into_iter().rev() {
         stack.push((cid, item_inner_w, 1));
     }
     while let Some((nid, cur_pw, depth)) = stack.pop() {
@@ -78,7 +79,7 @@ fn rebase_subtree_pct_widths(ctx: &mut Ctx<'_>, item_id: NodeId, item_inner_w: u
             }
         }
         let next_d = depth.saturating_add(1);
-        for cid in composed_children(ctx.doc, nid).into_iter().rev() {
+        for cid in collect_composed_children(ctx.doc, &ctx.styles, nid).into_iter().rev() {
             stack.push((cid, next_pw, next_d));
         }
     }
@@ -235,7 +236,7 @@ pub(crate) fn layout_flex(
     cb: RectU32,
     frame: &FrameCtx,
 ) -> u32 {
-    let kids = collect_flattened_children(ctx.doc, &ctx.styles, pid);
+    let kids = collect_composed_children(ctx.doc, &ctx.styles, pid);
     let is_row = st.flex_dir == FlexDirV2::Row;
     let shrink_kids = is_row || st.align != AlignV2::Stretch;
     let child_frame = frame.next_depth();
@@ -462,7 +463,7 @@ pub(crate) fn layout_grid(
     cb: RectU32,
     frame: &FrameCtx,
 ) -> u32 {
-    let kids = collect_flattened_children(ctx.doc, &ctx.styles, pid);
+    let kids = collect_composed_children(ctx.doc, &ctx.styles, pid);
     let mut flow_kids = Vec::with_capacity(kids.len());
     for cid in kids {
         let (display, position) = {
@@ -523,51 +524,145 @@ pub(crate) fn layout_table(
     cb: RectU32,
     frame: &FrameCtx,
 ) -> u32 {
-    let grid: Vec<Vec<NodeId>> = collect_table_rows(ctx.doc, tid)
+    let rows_and_cells: Vec<(NodeId, Vec<NodeId>)> = collect_table_rows(ctx.doc, &ctx.styles, tid)
         .into_iter()
-        .map(|r| collect_row_cells(ctx.doc, r))
+        .map(|r| (r, collect_row_cells(ctx.doc, &ctx.styles, r)))
         .collect();
     let child_frame = frame.next_depth();
     let mut border_path = frame.stack.clone();
     border_path.push((0, 0));
-    let mut col_w: Vec<u32> = Vec::new();
-    for cells in &grid {
-        for (ci, &cell) in cells.iter().enumerate() {
-            let mw = measure_v2(ctx, cell, inner.w, child_frame.depth).0;
-            if ci >= col_w.len() { col_w.resize(ci.saturating_add(1), 0); }
-            if let Some(slot) = col_w.get_mut(ci) { *slot = (*slot).max(mw); }
-        }
-    }
-    let total: u32 = col_w.iter().copied().sum();
-    let (tbl_has_w, tbl_border, tbl_vis_hidden) = {
+    let (tbl_has_w, tbl_border, tbl_vis_hidden, col_gap, row_gap) = {
         let tbl_st = ctx.style(tid);
-        (tbl_st.width.is_some(), tbl_st.border_color, tbl_st.visibility_hidden)
+        (
+            tbl_st.width.is_some() || tbl_st.width_pct.is_some(),
+            tbl_st.border_color,
+            tbl_st.visibility_hidden,
+            tbl_st.col_gap,
+            tbl_st.row_gap,
+        )
     };
-    if total > inner.w && total > 0 {
-        for w in &mut col_w { *w = (*w).saturating_mul(inner.w).checked_div(total).unwrap_or(0); }
-    } else if tbl_has_w && total < inner.w {
-        if total > 0 {
-            for w in &mut col_w { *w = (*w).saturating_mul(inner.w).checked_div(total).unwrap_or(0); }
-        } else if !col_w.is_empty() {
-            let eq = inner.w.checked_div(col_w.len() as u32).unwrap_or(0);
-            for w in &mut col_w { *w = eq; }
+    let mut col_min: Vec<u32> = Vec::new();
+    let mut col_max: Vec<u32> = Vec::new();
+    let mut col_fixed: Vec<bool> = Vec::new();
+    let mut min_spans: Vec<(usize, usize, u32)> = Vec::new();
+    let mut max_spans: Vec<(usize, usize, u32)> = Vec::new();
+    let auto_max_aw = inner.w.max(4096);
+    for (_, cells) in &rows_and_cells {
+        let mut ci = 0usize;
+        for &cell in cells {
+            let cs = cell_colspan(ctx.doc, cell);
+            let end = ci.saturating_add(cs);
+            if end > col_max.len() {
+                col_min.resize(end, 0);
+                col_max.resize(end, 0);
+                col_fixed.resize(end, false);
+            }
+            let is_fixed = {
+                let cst = ctx.style(cell);
+                cst.width.is_some() || cst.width_pct.is_some()
+            };
+            let max_aw = if is_fixed { inner.w } else { auto_max_aw };
+            let min_w = measure_min_content_w(ctx, cell, child_frame.depth);
+            let max_w = measure_v2(ctx, cell, max_aw, child_frame.depth).0.max(min_w);
+            if cs == 1 {
+                if let Some(slot) = col_min.get_mut(ci) { *slot = (*slot).max(min_w); }
+                if let Some(slot) = col_max.get_mut(ci) { *slot = (*slot).max(max_w); }
+                if is_fixed {
+                    if let Some(fslot) = col_fixed.get_mut(ci) { *fslot = true; }
+                }
+            } else {
+                min_spans.push((ci, cs, min_w));
+                max_spans.push((ci, cs, max_w));
+            }
+            ci = end;
         }
     }
+    apply_table_colspan_widths(&mut col_min, &min_spans, col_gap, Some(&col_fixed));
+    apply_table_colspan_widths(&mut col_max, &max_spans, col_gap, Some(&col_fixed));
+    for (mx, &mn) in col_max.iter_mut().zip(col_min.iter()) {
+        *mx = (*mx).max(mn);
+    }
+    let h_gaps = if col_max.is_empty() {
+        0
+    } else {
+        col_gap.saturating_mul(col_max.len().saturating_add(1) as u32)
+    };
+    let avail_w = inner.w.saturating_sub(h_gaps);
+    let sum_max: u32 = col_max.iter().copied().sum();
+    let sum_min: u32 = col_min.iter().copied().sum();
+    let col_w = if sum_max > avail_w && sum_max > 0 {
+        let no_fixed = vec![false; col_min.len()];
+        if sum_min >= avail_w {
+            let mut out = vec![0; col_min.len()];
+            distribute_weighted_slack(&mut out, &col_min, &no_fixed, avail_w);
+            out
+        } else {
+            let mut out = col_min.clone();
+            let slack: Vec<u32> = col_max
+                .iter()
+                .zip(col_min.iter())
+                .map(|(mx, mn)| mx.saturating_sub(*mn))
+                .collect();
+            let extra = avail_w.saturating_sub(sum_min);
+            distribute_weighted_slack(&mut out, &slack, &no_fixed, extra);
+            out
+        }
+    } else if tbl_has_w && sum_max < avail_w {
+        let weights = col_max.clone();
+        let mut out = col_max;
+        let extra = avail_w.saturating_sub(sum_max);
+        distribute_weighted_slack(&mut out, &weights, &col_fixed, extra);
+        out
+    } else {
+        col_max
+    };
     let has_html_border = ctx
         .doc
         .get_attr(tid, "border")
         .is_some_and(|b| !b.trim().is_empty() && b.trim() != "0");
-    let mut cy = inner.y;
-    for cells in grid {
-        let mut rh = 24u32;
-        for (ci, &cell) in cells.iter().enumerate() {
-            let cw = col_w.get(ci).copied().unwrap_or(0);
+    let row_bg_w = col_w
+        .iter()
+        .copied()
+        .sum::<u32>()
+        .saturating_add(col_gap.saturating_mul(col_w.len().saturating_sub(1) as u32));
+    let mut cy = inner.y.saturating_add(row_gap);
+    for (rid, cells) in rows_and_cells {
+        let tr_st = ctx.style(rid).clone();
+        let mut rh = tr_st.height.unwrap_or(0);
+        let mut ci = 0usize;
+        for &cell in &cells {
+            let cs = cell_colspan(ctx.doc, cell);
+            let cw = span_track_width(&col_w, ci, cs, col_gap);
             rh = rh.max(measure_v2(ctx, cell, cw, child_frame.depth).1);
+            ci = ci.saturating_add(cs);
         }
-        let mut cx = inner.x;
+        let row_x = inner.x.saturating_add(col_gap);
+        if !tbl_vis_hidden && !tr_st.visibility_hidden && tr_st.background.a > 0
+            && row_bg_w > 0 && rh > 0
+        {
+            if let Some(sr) = clip_signed_rect_to_u32(
+                (row_x as i32).saturating_add(frame.tx),
+                (cy as i32).saturating_add(frame.ty),
+                row_bg_w,
+                rh,
+            ) {
+                let row_op = frame.eff_opacity * tr_st.opacity;
+                if let Some(scaled) = scale_color_opacity(tr_st.background, row_op) {
+                    ctx.push_paint(
+                        &border_path,
+                        frame.clip,
+                        frame.ellipsis,
+                        PaintCmd::FillRect { rect: sr, color: scaled, radius: 0 },
+                    );
+                }
+            }
+        }
+        let mut cx = row_x;
         let mut actual_rh = rh;
-        for (ci, &cell) in cells.iter().enumerate() {
-            let cw = col_w.get(ci).copied().unwrap_or(0);
+        let mut ci = 0usize;
+        for &cell in &cells {
+            let cs = cell_colspan(ctx.doc, cell);
+            let cw = span_track_width(&col_w, ci, cs, col_gap);
             let rect = RectU32 { x: cx, y: cy, w: cw, h: rh };
             let cst = ctx.style(cell);
             let is_dark = u16::from(cst.color.r) + u16::from(cst.color.g) + u16::from(cst.color.b) > 380;
@@ -604,9 +699,10 @@ pub(crate) fn layout_table(
             }
             let used_h = layout_node(ctx, cell, rect, cb, Some((cw, rh)), &child_frame);
             actual_rh = actual_rh.max(used_h);
-            cx = cx.saturating_add(cw);
+            cx = cx.saturating_add(cw).saturating_add(col_gap);
+            ci = ci.saturating_add(cs);
         }
-        cy = cy.saturating_add(actual_rh);
+        cy = cy.saturating_add(actual_rh).saturating_add(row_gap);
     }
     cy.saturating_sub(inner.y)
 }

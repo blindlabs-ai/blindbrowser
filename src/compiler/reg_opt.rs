@@ -14,7 +14,9 @@ const F_RBC: u8 = F_RB | F_RC;
 const fn op_reg_reads(op: u8) -> u8 {
     match op {
         8..=29 | 44..=46 | 59 | 61 | 72 | 74..=76 | 79 | 84 | 86 => F_RBC,
-        3 | 30..=33 | 41..=43 | 57 | 58 | 60 | 65 | 73 | 77 | 78 | 82 | 83 | 89 | 94 | 95 => F_RB,
+        3 | 30..=33 | 41..=43 | 57 | 58 | 60 | 65 | 73 | 77 | 78 | 82 | 83 | 89 | 94 | 95 | 96 => {
+            F_RB
+        }
         _ => 0,
     }
 }
@@ -432,11 +434,41 @@ impl OptState<'_> {
     }
 }
 
+fn has_loop_op(ops: &[Inst]) -> bool {
+    let mut pc = 0usize;
+    while let Some(&inst) = ops.get(pc) {
+        let op = RegOp::from_u8(inst.op_u8());
+        let step = if op.is_some_and(RegOp::is_wide_op) { 2 } else { 1 };
+        match op {
+            Some(RegOp::ForLoopRange) => return true,
+            Some(RegOp::Jump | RegOp::JumpIfFalse | RegOp::JumpIfTrue | RegOp::JumpIfNullish)
+                if inst.sbx() < 0 =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        pc = pc.saturating_add(step);
+    }
+    false
+}
+
 /// Runs Dominator-CFG + guarded alias-slice GVN, copy-forwarding, constant folding, and fine-grained capture tracking.
 pub(crate) fn optimize_func_ops_ctx(ops: &mut [Inst], consts: &[JsWord], captured_regs: [u64; 4]) {
-    if ops.len() < 2 { return; }
+    if ops.len() < 6 { return; }
+    if !has_loop_op(ops) && ops.len() > 256 { return; }
     let blocks = build_cfg(ops);
     if blocks.is_empty() { return; }
+    let mut state = OptState {
+        ops, consts, captured_regs, epochs: [0u32; 8], reg_ver: [1u64; 256],
+        copy_alias: [None; 256], const_facts: [None; 256], last_gvn_key: [None; 256], next_ver: 1,
+        gvn: HashMap::new(), gvn_undo: Vec::new(), ver_undo: Vec::new(),
+        alias_undo: Vec::new(), fact_undo: Vec::new(), key_undo: Vec::new(),
+    };
+    if blocks.len() == 1 {
+        state.optimize_block(&blocks[0]);
+        return;
+    }
     let (rpo, rpo_num) = compute_rpo(&blocks);
     let idom = compute_idom(&blocks, &rpo, &rpo_num);
     let mut dom_children = vec![Vec::new(); blocks.len()];
@@ -445,12 +477,6 @@ pub(crate) fn optimize_func_ops_ctx(ops: &mut [Inst], consts: &[JsWord], capture
             if let Some(ch) = dom_children.get_mut(d) { ch.push(b); }
         }
     }
-    let mut state = OptState {
-        ops, consts, captured_regs, epochs: [0u32; 8], reg_ver: [1u64; 256],
-        copy_alias: [None; 256], const_facts: [None; 256], last_gvn_key: [None; 256], next_ver: 1,
-        gvn: HashMap::new(), gvn_undo: Vec::new(), ver_undo: Vec::new(),
-        alias_undo: Vec::new(), fact_undo: Vec::new(), key_undo: Vec::new(),
-    };
     let mut dfs = vec![DfsFrame {
         block: 0, child_idx: usize::MAX, gvn_mark: 0, ver_mark: 0, alias_mark: 0, fact_mark: 0, key_mark: 0, prev_epochs: [0u32; 8],
     }];

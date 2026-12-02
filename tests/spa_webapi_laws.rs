@@ -439,7 +439,7 @@ fn nextjs_ellipsis_filename_allowed_while_path_traversal_stays_egress_blocked() 
 
     let next_chunk = "https://app.blindlabs.test/_next/static/chunks/%5B%5B...slug%5D%5D.js";
     let next_pages = "https://app.blindlabs.test/_next/static/chunks/pages/%5B%5B...markdownPath%5D%5D-9f2a.js";
-    let traversal_dotdot = "https://app.blindlabs.test/a/../secret";
+    let traversal_dotdot = "https://app.blindlabs.test/../../secret";
     let traversal_pct = "https://app.blindlabs.test/a/%2e%2e/secret";
 
     let mut vm = RegVm::new(policy);

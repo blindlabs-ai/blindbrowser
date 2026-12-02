@@ -686,7 +686,13 @@ impl ModuleGraphState {
     }
 
     pub(crate) fn resolve_specifier(&self, raw_spec: &str, parent_url: &str) -> String {
-        self.import_map.resolve(raw_spec, parent_url)
+        let out = self.import_map.resolve(raw_spec, parent_url);
+        if !url_has_path_smuggling(&out) {
+            if let Some(canon) = crate::webapi::webapi_url::canonicalize_http_url(&out) {
+                return canon;
+            }
+        }
+        out
     }
 
     pub(crate) fn register_source(&mut self, key: String, base_url: &str, source: String) -> Vec<String> {

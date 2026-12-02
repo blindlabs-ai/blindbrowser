@@ -671,11 +671,14 @@ fn parse_var_decl_with_names(p: &mut RParser) -> Result<(RStmt, Vec<String>), Js
 
 fn parse_func_decl(p: &mut RParser, is_async: bool) -> Result<RStmt, JsTrap> {
     p.req_tok(&RegTok::Function)?;
-    let _ = p.eat(&RegTok::Star);
+    let is_generator = p.eat(&RegTok::Star);
     let name = p.expect_ident()?;
-    let (params, prologue) = p.parse_params()?;
-    let body = prepend_stmts(prologue, p.parse_block()?);
-    Ok(RStmt::FuncDecl { name, params, body, is_async })
+    let (params, body) = p.with_generator(is_generator, |p| {
+        let (params, prologue) = p.parse_params()?;
+        let body = prepend_stmts(prologue, p.parse_block()?);
+        Ok::<_, JsTrap>((params, body))
+    })?;
+    Ok(RStmt::FuncDecl { name, params, body, is_async, is_generator })
 }
 
 pub(crate) fn parse_class_body(p: &mut RParser) -> Result<(Vec<ClassField>, Vec<ClassMethod>), JsTrap> {
@@ -710,12 +713,24 @@ pub(crate) fn parse_class_body(p: &mut RParser) -> Result<(Vec<ClassField>, Vec<
         } else {
             ClassMethodKind::Normal
         };
-        let _ = p.eat(&RegTok::Star);
+        let is_generator = p.eat(&RegTok::Star);
         let (mname, computed_key) = p.parse_class_prop_key()?;
         if matches!(p.peek(), RegTok::LParen) {
-            let (params, prologue) = p.parse_params()?;
-            let body = prepend_stmts(prologue, p.parse_block()?);
-            methods.push(ClassMethod { name: mname, computed_key, params, body, is_async, is_static, kind });
+            let (params, body) = p.with_generator(is_generator, |p| {
+                let (params, prologue) = p.parse_params()?;
+                let body = prepend_stmts(prologue, p.parse_block()?);
+                Ok::<_, JsTrap>((params, body))
+            })?;
+            methods.push(ClassMethod {
+                name: mname,
+                computed_key,
+                params,
+                body,
+                is_async,
+                is_generator,
+                is_static,
+                kind,
+            });
         } else {
             let init = if p.eat(&RegTok::Eq) { Some(parse_assign_expr(p)?) } else { None };
             let _ = p.eat(&RegTok::Semi);

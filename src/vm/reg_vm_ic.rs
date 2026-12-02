@@ -1,10 +1,10 @@
 //! Heap allocation, Hidden-Class Inline Cache property access, and closure capture.
 
 use crate::constants::vm_sentinels::{
-    CLS_WEBSOCKET, MAX_PROXY_DEPTH, PREFIX_GET, PREFIX_SET, PROM_ID_TAG_LIMIT, REGEX_MAX_DEPTH,
-    REGEX_MAX_OPS, REGEX_MAX_STEPS, REGEX_MAX_UNROLL, SENTINEL_CHAR, SENTINEL_PROTO,
-    SLOT_HIGH_BIT, SLOT_LEN_MASK, SLOT_TAG_ARR, SLOT_TAG_MAP, SLOT_TAG_MASK, SLOT_TAG_SET,
-    SLOT_TAG_U8A, U31_MAX,
+    CLS_ELEMENT, CLS_WEBSOCKET, MAX_PROXY_DEPTH, PREFIX_GET, PREFIX_SET, PROM_ID_TAG_LIMIT,
+    REGEX_MAX_DEPTH, REGEX_MAX_OPS, REGEX_MAX_STEPS, REGEX_MAX_UNROLL, SENTINEL_CHAR,
+    SENTINEL_PROTO, SLOT_HIGH_BIT, SLOT_LEN_MASK, SLOT_TAG_ARR, SLOT_TAG_MAP, SLOT_TAG_MASK,
+    SLOT_TAG_SET, SLOT_TAG_U8A, U31_MAX,
 };
 use crate::constants::webapi::FN_METHODS;
 use crate::html_dom::Document;
@@ -12,10 +12,18 @@ use crate::nanbox::{AllocSiteFeedback, HostBuiltin, JsWord, ProtoTier, ShapeId, 
 use crate::reg_bytecode::ClassSpec;
 use crate::reg_vm::{BuiltInProtoKind, Microtask, NativeFn, PromHandler, RegClosure, RegPromise, RegVm};
 use crate::zero_js_ast::{is_forbidden_global, JsTrap};
+use super::reg_gc::{M_ARR, M_CLS, M_MAP, M_NAT, M_OBJ, M_PROM, M_SET, M_U8A};
 
 impl RegVm {
-    pub(crate) fn check_heap(&self) -> Result<(), JsTrap> {
-        if self.heap_len() >= self.policy.max_heap_objects {
+    pub(crate) fn check_heap(&mut self) -> Result<(), JsTrap> {
+        let max_heap = self.policy.max_heap_objects;
+        if self.heap_len() >= max_heap {
+            if max_heap > 0 {
+                let _ = self.collect_garbage();
+                if self.heap_len() < max_heap {
+                    return Ok(());
+                }
+            }
             return Err(JsTrap::HeapLimitExceeded);
         }
         Ok(())
@@ -61,8 +69,8 @@ impl RegVm {
         } else {
             0
         };
-        let id = self.objects.len() as u32;
-        self.objects.push(ShapeObj {
+        let tier = if sealed_proto { ProtoTier::PrimordialCore } else { ProtoTier::UserCtor };
+        let obj = ShapeObj {
             shape: self.shapes.empty_shape(),
             slots: if pre_cap > 0 { Vec::with_capacity(pre_cap) } else { Vec::new() },
             frozen: false,
@@ -71,11 +79,11 @@ impl RegVm {
             class_id,
             proto,
             sealed_proto,
-            proto_tier: if sealed_proto { ProtoTier::PrimordialCore } else { ProtoTier::UserCtor },
+            proto_tier: tier,
             is_user_proto,
             alloc_site,
-        });
-        Ok(JsWord::from_obj_id(id))
+        };
+        self.alloc_slot(M_OBJ, |s| &mut s.objects, obj).map(JsWord::from_obj_id)
     }
 
     pub(crate) fn get_or_create_alloc_site(&mut self, proto_id: u32, pc: usize) -> u32 {
@@ -125,24 +133,49 @@ impl RegVm {
         }
     }
 
-    fn alloc_slot<T>(&mut self, get_vec: impl FnOnce(&mut Self) -> &mut Vec<T>, item: T) -> Result<u32, JsTrap> {
+    fn alloc_slot<T>(
+        &mut self,
+        gc_kind: usize,
+        get_vec: impl FnOnce(&mut Self) -> &mut Vec<T>,
+        item: T,
+    ) -> Result<u32, JsTrap> {
         self.check_heap()?;
+        let free_id = self.gc.pop_free(gc_kind);
         let vec = get_vec(self);
+        if let Some(id) = free_id {
+            if let Some(slot) = vec.get_mut(id as usize) {
+                *slot = item;
+                return Ok(id);
+            }
+        }
         let id = vec.len() as u32;
         vec.push(item);
         Ok(id)
     }
 
     pub(crate) fn alloc_arr(&mut self, items: Vec<JsWord>) -> Result<JsWord, JsTrap> {
-        self.alloc_slot(|s| &mut s.arrays, items).map(JsWord::from_arr_id)
+        self.alloc_slot(M_ARR, |s| &mut s.arrays, items).map(JsWord::from_arr_id)
     }
 
     pub(crate) fn alloc_native(&mut self, nf: NativeFn) -> Result<JsWord, JsTrap> {
-        self.alloc_slot(|s| &mut s.native_fns, nf).map(JsWord::from_nat_id)
+        self.alloc_slot(M_NAT, |s| &mut s.native_fns, nf).map(JsWord::from_nat_id)
     }
 
     fn alloc_promise(&mut self, settled: bool, rejected: bool, value: JsWord) -> Result<u32, JsTrap> {
-        self.alloc_slot(|s| &mut s.promises, RegPromise { settled, rejected, value, handlers: Vec::new() })
+        let item = RegPromise { settled, rejected, value, handlers: Vec::new() };
+        self.alloc_slot(M_PROM, |s| &mut s.promises, item)
+    }
+
+    pub(crate) fn alloc_map(&mut self) -> Result<u32, JsTrap> {
+        self.alloc_slot(M_MAP, |s| &mut s.maps, Vec::new())
+    }
+
+    pub(crate) fn alloc_set(&mut self) -> Result<u32, JsTrap> {
+        self.alloc_slot(M_SET, |s| &mut s.sets, Vec::new())
+    }
+
+    pub(crate) fn alloc_u8a(&mut self, bytes: Vec<u8>) -> Result<JsWord, JsTrap> {
+        self.alloc_slot(M_U8A, |s| &mut s.u8arrays, bytes).map(JsWord::from_u8a_id)
     }
 
     pub(crate) fn make_pending_promise(&mut self) -> Result<u32, JsTrap> {
@@ -277,9 +310,13 @@ impl RegVm {
         ups
     }
 
-    fn alloc_closure_with_upvals(&mut self, proto_id: u32, upvals: Vec<u32>) -> Result<JsWord, JsTrap> {
-        self.alloc_slot(|s| &mut s.closures, RegClosure { proto_id, upvals, props_obj: None })
-            .map(JsWord::from_func_id)
+    fn alloc_closure_with_upvals(
+        &mut self,
+        proto_id: u32,
+        upvals: Vec<u32>,
+    ) -> Result<JsWord, JsTrap> {
+        let item = RegClosure { proto_id, upvals, props_obj: None };
+        self.alloc_slot(M_CLS, |s| &mut s.closures, item).map(JsWord::from_func_id)
     }
 
     pub(crate) fn alloc_closure_stack(
@@ -408,15 +445,69 @@ impl RegVm {
             .or_else(|| Self::fn_prop_key(w).and_then(|k| self.fn_props.get(&k).copied()))
     }
 
+    fn container_proto_oid(&mut self, w: JsWord) -> Result<Option<u32>, JsTrap> {
+        let ctor = if w.as_arr_id().is_some() {
+            Some(JsWord::from_host(HostBuiltin::Array))
+        } else if w.as_map_id().is_some() {
+            Some(JsWord::from_host(HostBuiltin::MapCtor))
+        } else if w.as_set_id().is_some() {
+            Some(JsWord::from_host(HostBuiltin::SetCtor))
+        } else if w.as_u8a_id().is_some() {
+            Some(JsWord::from_host(HostBuiltin::Uint8ArrayCtor))
+        } else if w.as_prom_id().is_some() {
+            Some(JsWord::from_host(HostBuiltin::Promise))
+        } else if self.is_callable_word(w)
+            && !w.as_class_id().is_some_and(|cid| self.resolve_parent_word(cid).is_some())
+        {
+            self.find_nat_ctor_word("Function", |f| matches!(f, NativeFn::FunctionCtor))
+        } else {
+            None
+        };
+        let Some(c) = ctor else { return Ok(None); };
+        Ok(self.resolve_proto_prop_mut(c)?.and_then(|p| p.as_obj_id()))
+    }
+
+    pub(crate) fn backing_arr_prop(&self, oid: u32, name: &str) -> Option<JsWord> {
+        let aid = self.fn_props_back.get(&oid).and_then(|w| w.as_arr_id())?;
+        let arr = self.arrays.get(aid as usize)?;
+        if name == "length" {
+            return Some(JsWord::from_int(arr.len() as i32));
+        }
+        name.parse::<usize>().ok().and_then(|i| arr.get(i).copied())
+    }
+
+    pub(crate) fn get_obj_prop_on_chain(&self, oid: u32, name: &str) -> Option<JsWord> {
+        let sym = self.syms.get(name);
+        let mut cur = Some(oid);
+        for _ in 0..32 {
+            let id = cur?;
+            if let Some(s) = sym {
+                if let Some(v) = self.get_obj_slot_sym(id, s) {
+                    return Some(v);
+                }
+            }
+            if let Some(v) = self.backing_arr_prop(id, name) {
+                return Some(v);
+            }
+            cur = self.objects.get(id as usize).and_then(|o| o.proto);
+        }
+        None
+    }
+
     pub(crate) fn ensure_callable_props_oid(&mut self, w: JsWord) -> Result<Option<u32>, JsTrap> {
         if let Some(oid) = self.get_callable_props_oid(w) { return Ok(Some(oid)); }
         let fid = w.as_func_id().filter(|&f| (f as usize) < self.closures.len());
         let key = Self::fn_prop_key(w);
         if fid.is_none() && key.is_none() { return Ok(None); }
-        let oid = self.alloc_obj(None)?.as_obj_id();
+        let proto = self.container_proto_oid(w)?;
+        let oid = self.alloc_obj_with_proto(None, proto, false, false)?.as_obj_id();
         if let Some(id) = oid {
-            if let Some(f) = fid { if let Some(cl) = self.closures.get_mut(f as usize) { cl.props_obj = Some(id); } }
-            else if let Some(k) = key { self.fn_props.insert(k, id); }
+            if let Some(f) = fid {
+                if let Some(cl) = self.closures.get_mut(f as usize) { cl.props_obj = Some(id); }
+            } else if let Some(k) = key {
+                self.fn_props.insert(k, id);
+                self.fn_props_back.insert(id, w);
+            }
         }
         Ok(oid)
     }
@@ -555,12 +646,27 @@ impl RegVm {
                     return Ok(pw);
                 }
             }
+            if obj.as_obj_id().is_none() {
+                if let Some(pw) = crate::reg_intrinsics::reg_webapi::webapi_proto_for_non_obj(
+                    self, obj, doc,
+                )? {
+                    return Ok(pw);
+                }
+            }
             if let Some(poid) = self.objects.get(oid as usize).and_then(|o| o.proto) {
                 return Ok(JsWord::from_obj_id(poid));
             }
             if obj.as_obj_id().is_some() {
                 if self.builtin_proto_kinds.get(&oid) == Some(&BuiltInProtoKind::Object) {
                     return Ok(JsWord::NULL);
+                }
+                if let Some(cid) = self.objects.get(oid as usize).and_then(|o| o.class_id) {
+                    let ctor = JsWord::from_class_id(cid);
+                    if self.is_user_class(ctor).is_some() {
+                        if let Some(p) = self.get_or_create_user_proto(ctor)? {
+                            return Ok(p);
+                        }
+                    }
                 }
                 return Ok(self
                     .resolve_proto_prop_mut(JsWord::from_host(HostBuiltin::Object))?
@@ -671,20 +777,46 @@ impl RegVm {
         false
     }
 
+    pub(crate) fn is_allowed_user_proto_obj(&self, val: JsWord) -> bool {
+        if val == JsWord::NULL {
+            return true;
+        }
+        if val.as_host() == Some(HostBuiltin::Window) {
+            return false;
+        }
+        val.as_obj_id().is_some_and(|oid| {
+            !self.proxy_targets.contains_key(&oid) && self.objects.get(oid as usize).is_some()
+        })
+    }
+
     pub(crate) fn can_write_user_proto(&self, obj: JsWord, val: JsWord) -> bool {
+        if obj.as_host() == Some(HostBuiltin::Window) {
+            return false;
+        }
         if self.user_ctor_key(obj).is_some() && self.is_allowed_super_ctor_proto(val) {
             return true;
         }
         if obj.as_elem_id().is_some() && self.is_allowed_user_proto_target(val) {
             return true;
         }
+        let is_web_wrapper = obj.as_obj_id().is_some_and(|oid| {
+            self.objects
+                .get(oid as usize)
+                .and_then(|o| o.class_id)
+                .is_some_and(|cid| self.is_user_class(JsWord::from_class_id(cid)).is_none())
+        });
+        if is_web_wrapper {
+            return self.is_allowed_user_proto_target(val);
+        }
         let is_mutable_user_obj = obj.as_obj_id().is_some_and(|oid| {
             !self.proxy_targets.contains_key(&oid)
+                && !self.is_intrinsic_proto(oid as usize)
                 && self.objects.get(oid as usize).is_some_and(|o| {
                     o.proto_tier == ProtoTier::UserCtor && !o.sealed_proto && !o.frozen
                 })
         });
-        is_mutable_user_obj && self.is_allowed_user_proto_target(val)
+        is_mutable_user_obj
+            && (self.is_allowed_user_proto_obj(val) || self.is_allowed_user_proto_target(val))
     }
 
     pub(crate) fn try_write_user_ctor_super_proto(&mut self, obj: JsWord, val: JsWord) -> Result<bool, JsTrap> {
@@ -704,7 +836,9 @@ impl RegVm {
         }) else {
             return Ok(false);
         };
-        let proto_oid = if let Some(poid) = val.as_obj_id() {
+        let proto_oid = if val == JsWord::NULL {
+            None
+        } else if let Some(poid) = val.as_obj_id() {
             Some(poid)
         } else {
             self.ensure_callable_props_oid(val)?
@@ -749,7 +883,7 @@ impl RegVm {
                 NativeFn::NumberCtor => BuiltInProtoKind::Number,
                 NativeFn::BooleanCtor => BuiltInProtoKind::Boolean,
                 NativeFn::BigIntCtor => BuiltInProtoKind::BigInt,
-                NativeFn::SymbolCtor => BuiltInProtoKind::Object,
+                NativeFn::SymbolCtor => BuiltInProtoKind::Symbol,
                 _ => return None,
             };
             return Some((nid & SLOT_LEN_MASK, kind));
@@ -892,6 +1026,9 @@ impl RegVm {
         }
         self.builtin_protos.insert(key, oid);
         self.builtin_proto_kinds.insert(oid, kind);
+        if proto_tier == ProtoTier::PrimordialCore {
+            self.intrinsic_proto_oids.insert(oid);
+        }
         Ok(Some(proto_w))
     }
 
@@ -936,7 +1073,7 @@ impl RegVm {
             "trimLeft", "trimRight", "toLowerCase", "toUpperCase", "indexOf", "lastIndexOf",
             "includes", "replace", "replaceAll", "match", "matchAll", "search", "charAt",
             "charCodeAt", "codePointAt", "startsWith", "endsWith", "padStart", "padEnd",
-            "repeat", "concat", "localeCompare", "at", "Symbol(Symbol.iterator)",
+            "repeat", "concat", "localeCompare", "normalize", "at", "Symbol(Symbol.iterator)",
         ];
         const FUNCTION_METHODS: &[&str] = FN_METHODS;
         const REGEXP_METHODS: &[&str] = &["test", "exec", "toString"];
@@ -947,8 +1084,11 @@ impl RegVm {
         ];
         const SET_METHODS: &[&str] = &[
             "add", "has", "delete", "clear", "forEach", "keys", "values", "entries",
+            "union", "intersection", "difference", "symmetricDifference",
+            "isSubsetOf", "isSupersetOf", "isDisjointFrom",
             "Symbol(Symbol.iterator)",
         ];
+        const SYMBOL_METHODS: &[&str] = &["toString", "valueOf", "description"];
         const U8A_METHODS: &[&str] = &[
             "slice", "subarray", "set", "fill", "forEach", "map", "filter", "reduce",
             "indexOf", "includes", "join", "Symbol(Symbol.iterator)",
@@ -981,6 +1121,7 @@ impl RegVm {
             BuiltInProtoKind::Promise => PROMISE_METHODS,
             BuiltInProtoKind::Map => MAP_METHODS,
             BuiltInProtoKind::Set => SET_METHODS,
+            BuiltInProtoKind::Symbol => SYMBOL_METHODS,
             BuiltInProtoKind::Uint8Array => U8A_METHODS,
             BuiltInProtoKind::Date => DATE_METHODS,
             BuiltInProtoKind::Number => NUMBER_METHODS,
@@ -1030,7 +1171,18 @@ impl RegVm {
                 self.set_sealed_proto_slot(oid, sym, fw)?;
                 return Ok(Some(fw));
             }
-            if let Some(static_name) = crate::reg_intrinsics::reg_webapi::webapi_class_method_name(self, cid, name) {
+            let web_method =
+                crate::reg_intrinsics::reg_webapi::webapi_class_method_name(self, cid, name)
+                    .or_else(|| {
+                        let is_elem = self
+                            .classes
+                            .get(cid as usize)
+                            .is_some_and(|c| self.syms.resolve(c.name) == CLS_ELEMENT);
+                        is_elem
+                            .then(|| crate::webapi::webapi_elem::elem_ns_method_name(name))
+                            .flatten()
+                    });
+            if let Some(static_name) = web_method {
                 let fn_w = self.alloc_native(NativeFn::ProtoTearOff {
                     kind: BuiltInProtoKind::WebClass(cid),
                     method: static_name,
@@ -1056,8 +1208,10 @@ impl RegVm {
             kind: eff_kind,
             method: static_name,
         })?;
-        let sym = self.syms.intern(static_name);
-        self.set_sealed_proto_slot(oid, sym, fn_w)?;
+        if !(eff_kind == BuiltInProtoKind::Symbol && static_name == "description") {
+            let sym = self.syms.intern(static_name);
+            self.set_sealed_proto_slot(oid, sym, fn_w)?;
+        }
         Ok(Some(fn_w))
     }
 
@@ -1165,6 +1319,11 @@ impl RegVm {
         }
         if self.objects.get(oid as usize).is_some_and(|o| o.sealed_proto) {
             if let Some(mw) = self.get_builtin_proto_method_mut(oid, prop_name)? {
+                if prop_name == "description"
+                    && self.builtin_proto_kinds.get(&oid) == Some(&BuiltInProtoKind::Symbol)
+                {
+                    return self.call_word(mw, JsWord::from_obj_id(oid), &[], doc);
+                }
                 return Ok(mw);
             }
         }
@@ -1178,6 +1337,9 @@ impl RegVm {
             let Some(po) = self.objects.get(poid as usize) else { break; };
             if let Some(slot) = self.shapes.lookup(po.shape, sym) {
                 return Ok(po.slots.get(usize::from(slot)).copied().unwrap_or(JsWord::UNDEFINED));
+            }
+            if let Some(v) = self.backing_arr_prop(poid, prop_name) {
+                return Ok(v);
             }
             if let Some(pid) = po.class_id.and_then(|cid| self.lookup_class_method(cid, sym))
                 .or_else(|| self.user_proto_method_pid(poid, sym))
@@ -1197,6 +1359,11 @@ impl RegVm {
             let (is_sealed, next_proto) = (po.sealed_proto, po.proto);
             if is_sealed {
                 if let Some(mw) = self.get_builtin_proto_method_mut(poid, prop_name)? {
+                    if prop_name == "description"
+                        && self.builtin_proto_kinds.get(&poid) == Some(&BuiltInProtoKind::Symbol)
+                    {
+                        return self.call_word(mw, JsWord::from_obj_id(oid), &[], doc);
+                    }
                     return Ok(mw);
                 }
             }
@@ -1294,8 +1461,18 @@ impl RegVm {
                 _ => Ok(None),
             },
             Some(NativeFn::StringCtor) => match name {
-                "fromCharCode" => Ok(Some(self.alloc_native(NativeFn::ProtoTearOff { kind: BuiltInProtoKind::String, method: "__static_fromCharCode" })?)),
-                "fromCodePoint" => Ok(Some(self.alloc_native(NativeFn::ProtoTearOff { kind: BuiltInProtoKind::String, method: "__static_fromCodePoint" })?)),
+                "fromCharCode" => Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
+                    kind: BuiltInProtoKind::String,
+                    method: "__static_fromCharCode",
+                })?)),
+                "fromCodePoint" => Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
+                    kind: BuiltInProtoKind::String,
+                    method: "__static_fromCodePoint",
+                })?)),
+                "raw" => Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
+                    kind: BuiltInProtoKind::String,
+                    method: "__static_raw",
+                })?)),
                 _ => Ok(None),
             },
             Some(NativeFn::BigIntCtor) => match name {

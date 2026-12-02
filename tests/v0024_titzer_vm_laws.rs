@@ -21,9 +21,9 @@ fn eval_str(vm: &mut RegVm, src: &str) -> String {
 #[test]
 fn law1_reg_op_meta_96_parity() {
     assert_eq!(RegVm::new(JsPolicy::default()).heap_len(), 0);
-    assert_eq!(REG_OP_META.len(), 96);
+    assert_eq!(REG_OP_META.len(), 97);
 
-    for i in 0..96u8 {
+    for i in 0..97u8 {
         let meta = REG_OP_META[usize::from(i)];
         assert_eq!(meta.op, i, "REG_OP_META[{i}] op mismatch");
         let op = RegOp::from_u8(i).expect("valid opcode");
@@ -32,7 +32,7 @@ fn law1_reg_op_meta_96_parity() {
         assert_eq!(RegOp::meta_u8(i), Some(meta));
         assert_eq!(op.is_wide_op(), (meta.flags & OP_IS_WIDE) != 0);
     }
-    assert!(RegOp::meta_u8(96).is_none());
+    assert!(RegOp::meta_u8(97).is_none());
 
     let pure_meta = RegOp::LoadInt.meta();
     let alloc_meta = RegOp::NewObj.meta();

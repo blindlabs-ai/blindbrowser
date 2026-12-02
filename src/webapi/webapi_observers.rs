@@ -428,6 +428,31 @@ pub(crate) fn flush_microtask_observers_counted(
     Ok(stats)
 }
 
+pub fn deliver_intersection_observers(
+    vm: &mut RegVm,
+    doc: &mut Document,
+    bounds: &std::collections::HashMap<crate::html_dom::NodeId, crate::css_layout::RectU32>,
+    viewport: (u32, u32),
+) -> usize {
+    let vw = viewport.0.max(1);
+    let vh = viewport.1.max(1);
+    vm.viewport_w = vw;
+    vm.viewport_h = vh;
+    vm.layout_bounds.clear();
+    for (&nid, &r) in bounds {
+        vm.layout_bounds.insert(nid as u32, (r.x, r.y, r.w, r.h));
+    }
+    match eval_intersection_observers(vm, doc, vw as f32, vh as f32, |nid| {
+        bounds.get(&nid).map(|r| (r.x, r.y, r.w, r.h))
+    }) {
+        Ok(cnt) => cnt,
+        Err(trap) => {
+            vm.blocked_traps.push(trap);
+            0
+        }
+    }
+}
+
 pub(crate) fn evaluate_viewport_observers(
     vm: &mut RegVm,
     doc: &mut Document,
@@ -441,8 +466,24 @@ pub(crate) fn evaluate_viewport_observers(
     for r in &layout.hit_regions {
         vm.layout_bounds.entry(r.node_id as u32).or_insert((r.x, r.y, r.w, r.h));
     }
+    let int_total = eval_intersection_observers(vm, doc, viewport_w, viewport_h, |nid| {
+        layout.bounds_of(nid)
+    })?;
+    let res_total = eval_resize_observers(vm, doc, layout)?;
+    Ok((int_total, res_total))
+}
+
+fn eval_intersection_observers<F>(
+    vm: &mut RegVm,
+    doc: &mut Document,
+    viewport_w: f32,
+    viewport_h: f32,
+    mut lookup_bounds: F,
+) -> Result<usize, JsTrap>
+where
+    F: FnMut(crate::html_dom::NodeId) -> Option<(u32, u32, u32, u32)>,
+{
     let mut int_total: usize = 0;
-    let mut res_total: usize = 0;
     let ios = vm
         .syms
         .get(KEY_IO_INSTANCES)
@@ -457,7 +498,7 @@ pub(crate) fn evaluate_viewport_observers(
             continue;
         };
         let (base_rx0, base_ry0, base_rx1, base_ry1) = if let Some(reid) = vm.get_obj_prop_by_name(oid, "root").and_then(|w| w.as_elem_id()) {
-            let (rx, ry, rw, rh) = layout.bounds_of(reid as usize).unwrap_or((0, 0, 0, 0));
+            let (rx, ry, rw, rh) = lookup_bounds(reid as usize).unwrap_or((0, 0, 0, 0));
             (f64::from(rx), f64::from(ry), f64::from(rx) + f64::from(rw), f64::from(ry) + f64::from(rh))
         } else {
             (0.0, 0.0, f64::from(viewport_w), f64::from(viewport_h))
@@ -488,7 +529,7 @@ pub(crate) fn evaluate_viewport_observers(
             let Some(toid) = t_word.as_obj_id() else { continue };
             let Some(elem) = vm.get_obj_prop_by_name(toid, "elem") else { continue };
             let Some(eid) = elem.as_elem_id() else { continue };
-            let bounds = layout.bounds_of(eid as usize);
+            let bounds = lookup_bounds(eid as usize);
             let (tx, ty, tw, th) = bounds.unwrap_or((0, 0, 0, 0));
             let (tx0, ty0, tw_f, th_f) = (f64::from(tx), f64::from(ty), f64::from(tw), f64::from(th));
             let (tx1, ty1) = (tx0 + tw_f, ty0 + th_f);
@@ -513,16 +554,24 @@ pub(crate) fn evaluate_viewport_observers(
             };
             let bucket = threshold_bucket(geom_isect, ratio, &thresholds);
             let is_isect = geom_isect && (ratio + 1e-9 >= min_threshold || min_threshold == 0.0);
+            let ir_nonempty = is_isect && iw > 0.0 && ih > 0.0;
             let prev_isect = vm.get_obj_prop_by_name(toid, "last_isect").unwrap_or(JsWord::NULL);
             let prev_bucket = vm
                 .get_obj_prop_by_name(toid, "last_bucket")
                 .and_then(|w| w.as_int())
                 .unwrap_or(-2);
+            let prev_ir_nonempty = vm
+                .get_obj_prop_by_name(toid, "last_ir_nonempty")
+                .is_some_and(|w| w == JsWord::TRUE);
             let next_isect = JsWord::from_bool(is_isect);
-            if prev_isect == JsWord::NULL || bucket != prev_bucket {
+            if prev_isect == JsWord::NULL
+                || bucket != prev_bucket
+                || (ir_nonempty && !prev_ir_nonempty)
+            {
                 vm.set_obj_prop_name(t_word, "last_isect", next_isect)?;
                 vm.set_obj_prop_name(t_word, "last_ratio", JsWord::from_f64(ratio))?;
                 vm.set_obj_prop_name(t_word, "last_bucket", JsWord::from_int(bucket))?;
+                vm.set_obj_prop_name(t_word, "last_ir_nonempty", JsWord::from_bool(ir_nonempty))?;
                 let entry = vm.alloc_obj(None)?;
                 let bcr = make_dom_rect_obj(vm, tx0, ty0, tw_f, th_f)?;
                 let ir = make_dom_rect_obj(vm, ix0, iy0, iw, ih)?;
@@ -547,6 +596,15 @@ pub(crate) fn evaluate_viewport_observers(
             let _ = vm.call_word(cb, io, &[arr_w, io], Some(doc))?;
         }
     }
+    Ok(int_total)
+}
+
+fn eval_resize_observers(
+    vm: &mut RegVm,
+    doc: &mut Document,
+    layout: &crate::css_layout::LayoutScene,
+) -> Result<usize, JsTrap> {
+    let mut res_total: usize = 0;
     let ros = vm
         .syms
         .get(KEY_RO_INSTANCES)
@@ -599,6 +657,6 @@ pub(crate) fn evaluate_viewport_observers(
             let _ = vm.call_word(cb, ro, &[arr_w, ro], Some(doc))?;
         }
     }
-    Ok((int_total, res_total))
+    Ok(res_total)
 }
 

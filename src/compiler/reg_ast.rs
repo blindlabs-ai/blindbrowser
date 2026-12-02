@@ -79,9 +79,17 @@ pub enum RExpr {
     Spread(Box<RExpr>),
     Array(Vec<RExpr>),
     Object(Vec<(String, RExpr)>),
-    Func { name: Option<String>, params: Vec<String>, body: Vec<RStmt>, is_async: bool, is_arrow: bool },
+    Func {
+        name: Option<String>,
+        params: Vec<String>,
+        body: Vec<RStmt>,
+        is_async: bool,
+        is_generator: bool,
+        is_arrow: bool,
+    },
     Unary { op: RUnOp, expr: Box<RExpr> },
     Await(Box<RExpr>),
+    Yield { expr: Option<Box<RExpr>>, delegate: bool },
     Binary { op: RBinOp, left: Box<RExpr>, right: Box<RExpr> },
     Seq(Vec<RExpr>),
     Block { stmts: Vec<RStmt>, value: Box<RExpr> },
@@ -126,6 +134,7 @@ pub struct ClassMethod {
     pub params: Vec<String>,
     pub body: Vec<RStmt>,
     pub is_async: bool,
+    pub is_generator: bool,
     pub is_static: bool,
     pub kind: ClassMethodKind,
 }
@@ -156,7 +165,13 @@ pub enum RStmt {
         star_ns: Option<Option<String>>,
     },
     VarDecl { pat: Pattern, is_const: bool, init: RExpr },
-    FuncDecl { name: String, params: Vec<String>, body: Vec<RStmt>, is_async: bool },
+    FuncDecl {
+        name: String,
+        params: Vec<String>,
+        body: Vec<RStmt>,
+        is_async: bool,
+        is_generator: bool,
+    },
     ClassDecl {
         name: String,
         parent: Option<String>,
@@ -193,11 +208,20 @@ pub struct RParser {
     pub depth: usize,
     pub gen_seq: u32,
     pub allow_in: bool,
+    pub in_generator: bool,
 }
 
 pub fn parse_reg_program(src: &str) -> Result<RProgram, JsTrap> {
     let (toks, nl) = lex_reg(src)?;
-    let mut p = RParser { toks, nl, pos: 0, depth: 0, gen_seq: 0, allow_in: true };
+    let mut p = RParser {
+        toks,
+        nl,
+        pos: 0,
+        depth: 0,
+        gen_seq: 0,
+        allow_in: true,
+        in_generator: false,
+    };
     let mut stmts = Vec::new();
     while !matches!(p.peek(), RegTok::Eof) {
         stmts.push(parse_reg_stmt(&mut p)?);
@@ -207,7 +231,15 @@ pub fn parse_reg_program(src: &str) -> Result<RProgram, JsTrap> {
 
 pub(crate) fn parse_reg_expr_str(src: &str) -> Result<RExpr, JsTrap> {
     let (toks, nl) = lex_reg(src)?;
-    let mut p = RParser { toks, nl, pos: 0, depth: 0, gen_seq: 0, allow_in: true };
+    let mut p = RParser {
+        toks,
+        nl,
+        pos: 0,
+        depth: 0,
+        gen_seq: 0,
+        allow_in: true,
+        in_generator: false,
+    };
     let e = parse_reg_expr(&mut p)?;
     if !matches!(p.peek(), RegTok::Eof) {
         return Err(JsTrap::ParseError(format!("unexpected token: {:?}", p.peek())));
@@ -225,6 +257,13 @@ impl RParser {
         self.allow_in = true;
         let res = f(self);
         self.allow_in = prev;
+        res
+    }
+    pub fn with_generator<T>(&mut self, is_gen: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.in_generator;
+        self.in_generator = is_gen;
+        let res = f(self);
+        self.in_generator = prev;
         res
     }
     pub fn leave(&mut self) { self.depth = self.depth.saturating_sub(1); }

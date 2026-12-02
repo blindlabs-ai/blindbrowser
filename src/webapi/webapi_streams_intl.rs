@@ -636,6 +636,7 @@ fn init_date_time_format_opts(
     let hour = opt_oid.and_then(|o| read_opt_str(vm, o, "hour"));
     let minute = opt_oid.and_then(|o| read_opt_str(vm, o, "minute"));
     let second = opt_oid.and_then(|o| read_opt_str(vm, o, "second"));
+    let date_style = opt_oid.and_then(|o| read_opt_str(vm, o, "dateStyle"));
     if year.is_none()
         && month.is_none()
         && day.is_none()
@@ -643,9 +644,23 @@ fn init_date_time_format_opts(
         && minute.is_none()
         && second.is_none()
     {
-        year = Some("numeric".to_string());
-        month = Some("numeric".to_string());
-        day = Some("numeric".to_string());
+        match date_style.as_deref() {
+            Some("medium") => {
+                year = Some("numeric".to_string());
+                month = Some("short".to_string());
+                day = Some("numeric".to_string());
+            }
+            Some("long" | "full") => {
+                year = Some("numeric".to_string());
+                month = Some("long".to_string());
+                day = Some("numeric".to_string());
+            }
+            _ => {
+                year = Some("numeric".to_string());
+                month = Some("numeric".to_string());
+                day = Some("numeric".to_string());
+            }
+        }
     }
     if let Some(v) = year {
         set_str_prop(vm, inst, KEY_INTL_OPT_DT_YEAR, &v)?;
@@ -899,7 +914,14 @@ fn date_time_format_parts(
 ) -> Result<Vec<(&'static str, String)>, JsTrap> {
     let ms = match args.first().copied() {
         None | Some(JsWord::UNDEFINED) => unix_epoch_ms().floor(),
-        Some(w) => vm.to_num(w),
+        Some(w) => w
+            .as_obj_id()
+            .and_then(|d_oid| {
+                vm.get_obj_prop_by_name(d_oid, crate::constants::webapi::KEY_DATE_MS)
+                    .or_else(|| vm.get_obj_prop_by_name(d_oid, "__date_ms"))
+                    .and_then(|v| v.as_f64().or_else(|| v.as_int().map(f64::from)))
+            })
+            .unwrap_or_else(|| vm.to_num(w)),
     };
     let Some((year, month, day, hour, min, sec, _, _)) = ms_to_utc_parts(ms) else {
         return Err(throw_range_error(vm, "Invalid time value".to_string()));

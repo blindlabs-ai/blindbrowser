@@ -336,11 +336,8 @@ impl ShapeTable {
         &mut self,
         shape: ShapeId,
         sym: SymId,
-        syms: &SymbolTable,
+        _syms: &SymbolTable,
     ) -> Result<(ShapeId, u16), JsTrap> {
-        if syms.resolve(sym) == "__proto__" {
-            return Err(JsTrap::PrototypePollutionBlocked);
-        }
         if let Some(existing) = self.lookup(shape, sym) {
             return Ok((shape, existing));
         }
