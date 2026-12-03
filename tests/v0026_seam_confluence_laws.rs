@@ -9,6 +9,8 @@
 //!   7. Bounded Detached CallFrame stack (`O(1)` native stack & bounded trap vs native overflow)
 //!   8. Stratified 4-Phase Event Loop (`Turn -> Microtask -> Timer -> Render` + knockout)
 //!   9. Single-Arena Functorial Equivalence (`DomArena` live/detached identity + knockout)
+//!  10. Primordial-Only Prototype Pollution Guard (`isPrimordial` + non-autoimmune + knockouts)
+//!  11. Re-Entrant Guest+Host Bisimulation, Host-Trace Replay, Uncatchable Trap & Knockouts
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +23,7 @@ use blindbrowser::{
 };
 
 pub const BLINDBROWSER_SEAM_CONFLUENCE_SHA256: &str =
-    "a2a86e0ee4faed41de324e58f4bf44eb1f31321b6cb5a4672cd833077309a807";
+    "6fcde5c4cb5440e921463a9717c0c5cc179c7989af00949f9d9f67da1bb97ea3";
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -168,8 +170,8 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         .filter(|line| line.trim_start().starts_with("theorem "))
         .count();
     assert!(
-        theorem_count >= 65,
-        "expected >= 65 Lean theorems in BlindBrowserSeamConfluence.lean, got {theorem_count}"
+        theorem_count >= 94,
+        "expected >= 94 Lean theorems in BlindBrowserSeamConfluence.lean, got {theorem_count}"
     );
 
     for theorem in [
@@ -232,6 +234,31 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         "dispatch_live_eq_detached_selector",
         "dual_repr_diverges_on_detached_url_utils",
         "dual_repr_diverges_on_detached_selector",
+        "writeProp_primordial_traps",
+        "writeProp_ok_preserves_primordials",
+        "stepWrite_preserves_primordials",
+        "applyWriteSeq_preserves_primordials",
+        "writeProp_non_primordial_succeeds",
+        "writeProp_non_primordial_commutes_primordial_read",
+        "writeProp_user_dunder_proto_and_ctor_succeed",
+        "unguarded_write_breaks_primordial_immutability",
+        "key_blacklist_falsely_blocks_user_proto_and_ctor",
+        "key_blacklist_leaks_primordial_non_forbidden_key",
+        "stepLive_trapped_absorbing",
+        "runLive_trapped_absorbing",
+        "host_trap_absorbing_no_fallthrough",
+        "throwCatchable_unwinds_to_handler",
+        "host_ret_branch_steering",
+        "reentrant_host_replay_bisim_aux",
+        "reentrant_host_replay_bisim",
+        "host_ret_branch_steering_witness",
+        "reentrant_callback_executes_listener_and_returns",
+        "domWriteFn_commutes_disjoint",
+        "domWriteFn_read_disjoint",
+        "commuting_host_read_write_confluence",
+        "dropped_host_ret_breaks_replay_bisim",
+        "trap_fallthrough_breaks_dom_preservation",
+        "oob_cap_dispatch_breaks_safety",
     ] {
         assert!(code_only.contains(theorem), "missing Lean theorem {theorem}");
     }
@@ -1657,4 +1684,684 @@ fn seam9_single_arena_functorial_equivalence_and_dual_repr_knockout() {
     assert_eq!(live_conn2, "true");
     assert_ne!(det_conn1, live_conn1);
     assert_ne!(live1, live2);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CapHeapModel {
+    primordial_limit: u32,
+    props: std::collections::BTreeMap<(u32, String), u64>,
+}
+
+impl CapHeapModel {
+    fn new(primordial_limit: u32) -> Self {
+        Self {
+            primordial_limit,
+            props: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn is_primordial(&self, obj_id: u32) -> bool {
+        obj_id < self.primordial_limit
+    }
+
+    fn write_prop(&mut self, obj_id: u32, key: &str, val: u64) -> Result<(), JsTrap> {
+        if self.is_primordial(obj_id) {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        self.props.insert((obj_id, key.to_string()), val);
+        Ok(())
+    }
+
+    fn unguarded_write_prop(&mut self, obj_id: u32, key: &str, val: u64) -> Result<(), JsTrap> {
+        self.props.insert((obj_id, key.to_string()), val);
+        Ok(())
+    }
+
+    fn key_blacklist_write_prop(
+        &mut self,
+        obj_id: u32,
+        key: &str,
+        val: u64,
+    ) -> Result<(), JsTrap> {
+        if matches!(key, "__proto__" | "prototype" | "constructor") {
+            return Err(JsTrap::PrototypePollutionBlocked);
+        }
+        self.props.insert((obj_id, key.to_string()), val);
+        Ok(())
+    }
+}
+
+#[test]
+fn seam10_primordial_only_guard_and_non_autoimmune_knockout() {
+    let mut rng = 0x5EA1_0029_CAFE_BABEu64;
+    let prim_keys = ["__proto__", "constructor", "prototype", "toString", "then"];
+
+    // 1. Inductive primordial immutability + non-autoimmune user object tolerance.
+    for round in 0..16 {
+        let mut heap = CapHeapModel::new(8);
+        let init_tag = splitmix64(&mut rng);
+        let prim_snap_before = heap.props.clone();
+
+        for step in 0..32 {
+            let r = splitmix64(&mut rng);
+            let obj_id = ((r >> 32) as u32) % 16;
+            let key = prim_keys[(r as usize) % prim_keys.len()];
+            let val = init_tag ^ (step as u64).wrapping_mul(0x9E37_79B9);
+            let res = heap.write_prop(obj_id, key, val);
+            if obj_id < 8 {
+                assert_eq!(res, Err(JsTrap::PrototypePollutionBlocked));
+            } else {
+                assert_eq!(res, Ok(()));
+                assert_eq!(heap.props.get(&(obj_id, key.to_string())), Some(&val));
+            }
+        }
+
+        // Primordial objects never acquire any mutated slots across arbitrary sequences.
+        for (&(oid, _), _) in &heap.props {
+            assert!(!heap.is_primordial(oid), "primordial {oid} mutated in round {round}");
+        }
+        assert!(prim_snap_before.is_empty());
+
+        // Counterfactual sensitivity on non-primordial user objects (including __proto__).
+        let v1 = splitmix64(&mut rng);
+        let v2 = v1 ^ 0xA5A5_5A5A_1122_3344;
+        assert_ne!(v1, v2);
+        let mut h1 = CapHeapModel::new(8);
+        let mut h2 = CapHeapModel::new(8);
+        assert_eq!(h1.write_prop(10, "__proto__", v1), Ok(()));
+        assert_eq!(h2.write_prop(10, "__proto__", v2), Ok(()));
+        assert_ne!(
+            h1.props.get(&(10, "__proto__".to_string())),
+            h2.props.get(&(10, "__proto__".to_string()))
+        );
+        assert_eq!(h1.write_prop(11, "constructor", v1), Ok(()));
+
+        // Paired Negative Knockout A: unguarded write breaks primordial immutability.
+        let mut ko_unguarded = CapHeapModel::new(8);
+        assert_eq!(ko_unguarded.unguarded_write_prop(0, "__proto__", v1), Ok(()));
+        assert_eq!(ko_unguarded.props.get(&(0, "__proto__".to_string())), Some(&v1));
+
+        // Paired Negative Knockout B: key-blacklist blocks user __proto__/constructor
+        // AND leaks non-forbidden primordial mutations (e.g., toString).
+        let mut ko_blacklist = CapHeapModel::new(8);
+        assert_eq!(
+            ko_blacklist.key_blacklist_write_prop(10, "__proto__", v1),
+            Err(JsTrap::PrototypePollutionBlocked)
+        );
+        assert_eq!(
+            ko_blacklist.key_blacklist_write_prop(10, "constructor", v1),
+            Err(JsTrap::PrototypePollutionBlocked)
+        );
+        assert_eq!(ko_blacklist.key_blacklist_write_prop(0, "toString", v1), Ok(()));
+        assert_eq!(ko_blacklist.props.get(&(0, "toString".to_string())), Some(&v1));
+    }
+
+    // 2. Live BrowserTab primordial immutability vs non-primordial user class prototype.
+    let mut tab = BrowserTab::new(640, 480);
+    tab.load_page(
+        "https://guard.test/",
+        "<!doctype html><html><body></body></html>",
+        "",
+        JsPolicy::default(),
+    )
+    .expect("load guard page");
+
+    for atk in [
+        "Object.prototype.polluted = 1;",
+        "Array.prototype.polluted = 2;",
+        "String.prototype.toHex = function(){ return 'x'; };",
+        "Function.prototype.polluted = 3;",
+    ] {
+        let res = tab.eval_zerojs(atk);
+        assert_eq!(
+            res,
+            Err(JsTrap::PrototypePollutionBlocked),
+            "primordial attack must trap: {atk}"
+        );
+    }
+
+    let x1 = (splitmix64(&mut rng) & 0xFFFF) | 1;
+    let x2 = x1 ^ 0x1357;
+    assert_ne!(x1, x2);
+    let mut user_js = |n: u64| -> JsVal {
+        tab.eval_zerojs(&format!(
+            "class Box {{ getTag() {{ return {n}; }} }} \
+             Box.prototype.customTag = {n} + 7; \
+             new Box().customTag;"
+        ))
+        .expect("non-primordial class prototype write must succeed")
+    };
+    let u1 = user_js(x1);
+    let u2 = user_js(x2);
+    assert_eq!(u1, JsVal::Num((x1 + 7) as f64));
+    assert_eq!(u2, JsVal::Num((x2 + 7) as f64));
+    assert_ne!(u1, u2);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostFrame {
+    CallRet(usize),
+    CatchHandler(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostReplyModel {
+    ret_val: u64,
+    mut_node: u32,
+    mut_val: u64,
+    fire_listener: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostInstr {
+    SetReg { dst: usize, val: u64 },
+    DomRead { node: u32, dst: usize },
+    DomWrite { node: u32, src: usize },
+    HostCall { cap_id: usize, dst: usize, listener_pc: usize },
+    BranchIf { reg: usize, target: usize },
+    PushCatch { handler_pc: usize },
+    ThrowCatchable,
+    ReturnFrame,
+    HostTrap,
+    Halt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostMachineModel {
+    pc: usize,
+    regs: [u64; 8],
+    dom: std::collections::BTreeMap<u32, u64>,
+    frames: Vec<HostFrame>,
+    trapped: bool,
+}
+
+impl HostMachineModel {
+    fn new() -> Self {
+        Self {
+            pc: 0,
+            regs: [0; 8],
+            dom: std::collections::BTreeMap::new(),
+            frames: Vec::new(),
+            trapped: false,
+        }
+    }
+
+    fn dom_get(&self, node: u32) -> u64 {
+        self.dom.get(&node).copied().unwrap_or(0)
+    }
+
+    fn apply_host_reply(&mut self, dst: usize, listener_pc: usize, r: HostReplyModel) {
+        self.regs[dst] = r.ret_val;
+        self.dom.insert(r.mut_node, r.mut_val);
+        if r.fire_listener {
+            self.frames.push(HostFrame::CallRet(self.pc + 1));
+            self.pc = listener_pc;
+        } else {
+            self.pc += 1;
+        }
+    }
+
+    fn apply_host_reply_drop_ret(&mut self, listener_pc: usize, r: HostReplyModel) {
+        self.dom.insert(r.mut_node, r.mut_val);
+        if r.fire_listener {
+            self.frames.push(HostFrame::CallRet(self.pc + 1));
+            self.pc = listener_pc;
+        } else {
+            self.pc += 1;
+        }
+    }
+
+    fn unwind_catch(&mut self) -> bool {
+        while let Some(frame) = self.frames.pop() {
+            if let HostFrame::CatchHandler(hpc) = frame {
+                self.pc = hpc;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn step_guest_non_host(&mut self, ins: HostInstr) {
+        match ins {
+            HostInstr::SetReg { dst, val } => {
+                self.regs[dst] = val;
+                self.pc += 1;
+            }
+            HostInstr::DomRead { node, dst } => {
+                self.regs[dst] = self.dom_get(node);
+                self.pc += 1;
+            }
+            HostInstr::DomWrite { node, src } => {
+                self.dom.insert(node, self.regs[src]);
+                self.pc += 1;
+            }
+            HostInstr::BranchIf { reg, target } => {
+                if self.regs[reg] == 0 {
+                    self.pc += 1;
+                } else {
+                    self.pc = target;
+                }
+            }
+            HostInstr::PushCatch { handler_pc } => {
+                self.frames.push(HostFrame::CatchHandler(handler_pc));
+                self.pc += 1;
+            }
+            HostInstr::ThrowCatchable => {
+                if !self.unwind_catch() {
+                    self.trapped = true;
+                }
+            }
+            HostInstr::ReturnFrame => {
+                if let Some(HostFrame::CallRet(ret_pc)) = self.frames.last().copied() {
+                    self.frames.pop();
+                    self.pc = ret_pc;
+                }
+            }
+            HostInstr::HostTrap | HostInstr::HostCall { .. } => {
+                self.trapped = true;
+            }
+            HostInstr::Halt => {}
+        }
+    }
+
+    fn step_live<F>(
+        &mut self,
+        prog: &[HostInstr],
+        cap_lim: usize,
+        max_frames: usize,
+        idx: usize,
+        oracle: &F,
+    ) -> Option<HostReplyModel>
+    where
+        F: Fn(usize, usize, &std::collections::BTreeMap<u32, u64>) -> HostReplyModel,
+    {
+        if self.trapped {
+            return None;
+        }
+        let ins = prog.get(self.pc).copied().unwrap_or(HostInstr::Halt);
+        match ins {
+            HostInstr::HostCall { cap_id, dst, listener_pc } => {
+                if cap_id < cap_lim && self.frames.len() < max_frames {
+                    let reply = oracle(idx, cap_id, &self.dom);
+                    self.apply_host_reply(dst, listener_pc, reply);
+                    Some(reply)
+                } else {
+                    self.trapped = true;
+                    None
+                }
+            }
+            other => {
+                self.step_guest_non_host(other);
+                None
+            }
+        }
+    }
+}
+
+fn run_live_and_record<F>(
+    prog: &[HostInstr],
+    cap_lim: usize,
+    max_frames: usize,
+    steps: usize,
+    oracle: F,
+) -> (HostMachineModel, Vec<HostReplyModel>)
+where
+    F: Fn(usize, usize, &std::collections::BTreeMap<u32, u64>) -> HostReplyModel,
+{
+    let mut st = HostMachineModel::new();
+    let mut trace = Vec::new();
+    for idx in 0..steps {
+        if let Some(ev) = st.step_live(prog, cap_lim, max_frames, idx, &oracle) {
+            trace.push(ev);
+        }
+    }
+    (st, trace)
+}
+
+fn run_replay_trace(
+    prog: &[HostInstr],
+    cap_lim: usize,
+    max_frames: usize,
+    steps: usize,
+    trace: &[HostReplyModel],
+    drop_host_ret: bool,
+) -> HostMachineModel {
+    let mut st = HostMachineModel::new();
+    let mut cursor = 0usize;
+    for _ in 0..steps {
+        if st.trapped {
+            continue;
+        }
+        let ins = prog.get(st.pc).copied().unwrap_or(HostInstr::Halt);
+        match ins {
+            HostInstr::HostCall { cap_id, dst, listener_pc } => {
+                if cap_id < cap_lim && st.frames.len() < max_frames {
+                    if let Some(&reply) = trace.get(cursor) {
+                        cursor += 1;
+                        if drop_host_ret {
+                            st.apply_host_reply_drop_ret(listener_pc, reply);
+                        } else {
+                            st.apply_host_reply(dst, listener_pc, reply);
+                        }
+                    } else {
+                        st.trapped = true;
+                    }
+                } else {
+                    st.trapped = true;
+                }
+            }
+            other => st.step_guest_non_host(other),
+        }
+    }
+    assert_eq!(cursor, trace.len(), "replay must consume exact minimal host trace");
+    st
+}
+
+#[test]
+fn seam11_reentrant_host_ret_branch_steering_and_replay_bisim() {
+    let mut rng = 0x5EA1_1100_ABCD_EF01u64;
+
+    // 1. 1-to-1 HostMachineModel conformance: re-entrant JS -> Host -> JS Listener -> Host ->
+    //    returnFrame -> hostRet-steered branchIf + minimal trace replay bisimulation + knockouts.
+    let prog = [
+        HostInstr::HostCall { cap_id: 0, dst: 1, listener_pc: 3 }, // 0: outer host call
+        HostInstr::BranchIf { reg: 1, target: 8 },                 // 1: branch on hostRet
+        HostInstr::Halt,                                           // 2: ret == 0 target
+        HostInstr::HostCall { cap_id: 1, dst: 2, listener_pc: 0 }, // 3: nested host call
+        HostInstr::DomRead { node: 10, dst: 3 },                   // 4: read disjoint node
+        HostInstr::DomWrite { node: 5, src: 2 },                   // 5: write listener node
+        HostInstr::DomWrite { node: 6, src: 3 },                   // 6: echo disjoint read
+        HostInstr::ReturnFrame,                                    // 7: unwind to pc=1
+        HostInstr::SetReg { dst: 4, val: 9001 },                   // 8: taken branch
+        HostInstr::DomWrite { node: 8, src: 4 },                   // 9: post-branch DOM write
+        HostInstr::Halt,                                           // 10
+    ];
+
+    for _ in 0..16 {
+        let s1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let s2 = s1 ^ 0x2468_ACE1;
+        assert_ne!(s1, s2);
+        let init_tag = splitmix64(&mut rng) | 1;
+
+        let make_oracle = |outer_ret: u64, inner_ret: u64| {
+            move |idx: usize, cap_id: usize, _dom: &std::collections::BTreeMap<u32, u64>| {
+                match (idx, cap_id) {
+                    (0, 0) => HostReplyModel {
+                        ret_val: outer_ret,
+                        mut_node: 1,
+                        mut_val: init_tag,
+                        fire_listener: true,
+                    },
+                    (_, 1) => HostReplyModel {
+                        ret_val: inner_ret,
+                        mut_node: 2,
+                        mut_val: inner_ret ^ 0x55,
+                        fire_listener: false,
+                    },
+                    _ => HostReplyModel {
+                        ret_val: 0,
+                        mut_node: 0,
+                        mut_val: 0,
+                        fire_listener: false,
+                    },
+                }
+            }
+        };
+
+        let (live_zero, trace_zero) = run_live_and_record(&prog, 4, 4, 11, make_oracle(0, s1));
+        let (live_taken, trace_taken) = run_live_and_record(&prog, 4, 4, 11, make_oracle(s1, s2));
+
+        // hostRet steers branchIf to distinct pc targets and DOM states.
+        assert_eq!(live_zero.pc, 2);
+        assert_eq!(live_taken.pc, 10);
+        assert_ne!(live_zero.pc, live_taken.pc);
+        assert_eq!(live_zero.dom_get(8), 0);
+        assert_eq!(live_taken.dom_get(8), 9001);
+        assert_eq!(live_taken.dom_get(5), s2);
+        assert!(live_taken.frames.is_empty() && !live_taken.trapped);
+
+        // Minimal trace records ONLY the 2 HostCall replies (no guest PCs or internal writes).
+        assert_eq!(trace_zero.len(), 2);
+        assert_eq!(trace_taken.len(), 2);
+        let replay_zero = run_replay_trace(&prog, 4, 4, 11, &trace_zero, false);
+        let replay_taken = run_replay_trace(&prog, 4, 4, 11, &trace_taken, false);
+        assert_eq!(replay_zero, live_zero);
+        assert_eq!(replay_taken, live_taken);
+
+        // Negative Knockout A: dropping hostRet during replay breaks bisimulation.
+        let bad_replay = run_replay_trace(&prog, 4, 4, 11, &trace_taken, true);
+        assert_eq!(bad_replay.pc, 2);
+        assert_eq!(bad_replay.dom_get(8), 0);
+        assert_ne!(bad_replay, live_taken);
+
+        // Negative Knockout C: out-of-bounds capability dispatch breaks capability safety.
+        let oob_prog = [HostInstr::HostCall { cap_id: 99, dst: 0, listener_pc: 0 }];
+        let mut safe_st = HostMachineModel::new();
+        let oob_oracle = |_: usize, _: usize, _: &std::collections::BTreeMap<u32, u64>| {
+            HostReplyModel { ret_val: 1, mut_node: 4, mut_val: s1, fire_listener: false }
+        };
+        let ev = safe_st.step_live(&oob_prog, 4, 4, 0, &oob_oracle);
+        assert!(ev.is_none() && safe_st.trapped && safe_st.dom_get(4) == 0);
+        let mut unchecked_st = HostMachineModel::new();
+        unchecked_st.apply_host_reply(0, 0, oob_oracle(0, 99, &unchecked_st.dom));
+        assert!(!unchecked_st.trapped && unchecked_st.dom_get(4) == s1);
+        assert_ne!(safe_st.dom_get(4), unchecked_st.dom_get(4));
+    }
+
+    // 2. Live BrowserTab re-entrant JS -> DOM Host -> JS Listener -> DOM Host -> branch steering.
+    let run_live_reentrant = |mode: &str, tag: u64| -> (String, String) {
+        let script = format!(
+            r##"
+            const probe = document.getElementById("host-probe");
+            const branchOut = document.getElementById("branch-out");
+            const listenerOut = document.getElementById("listener-out");
+            const nestedOut = document.getElementById("nested-out");
+            probe.setAttribute("data-mode", "{mode}");
+            probe.setAttribute("data-tag", "{tag}");
+            let traceLog = [];
+            nestedOut.addEventListener("inner-host", () => {{
+                const hostTag = document.querySelector("#host-probe").getAttribute("data-tag");
+                traceLog.push("inner:" + hostTag);
+                listenerOut.setAttribute("data-echo", hostTag);
+                nestedOut.textContent = "NESTED:" + hostTag;
+            }});
+            probe.addEventListener("outer-host", () => {{
+                const hostMode = document.querySelector("#host-probe").getAttribute("data-mode");
+                traceLog.push("outer:" + hostMode);
+                if (hostMode === "alpha") {{
+                    branchOut.setAttribute("data-branch", "taken_alpha");
+                    branchOut.textContent = "A:{tag}";
+                }} else {{
+                    branchOut.setAttribute("data-branch", "taken_beta");
+                    branchOut.textContent = "B:{tag}";
+                }}
+                nestedOut.dispatchEvent(new Event("inner-host"));
+            }});
+            probe.dispatchEvent(new Event("outer-host"));
+            [
+                traceLog.join(","),
+                branchOut.getAttribute("data-branch"),
+                branchOut.textContent,
+                listenerOut.getAttribute("data-echo"),
+                nestedOut.textContent
+            ].join("|")
+            "##
+        );
+        let run_once = || -> String {
+            let mut tab = BrowserTab::new(800, 600);
+            tab.load_page(
+                "https://reentrant.test/",
+                r#"<!doctype html><html><body>
+                   <div id="host-probe"></div>
+                   <div id="branch-out"></div>
+                   <div id="listener-out"></div>
+                   <div id="nested-out"></div>
+                   </body></html>"#,
+                "",
+                JsPolicy::default(),
+            )
+            .expect("load reentrant page");
+            eval_string(&mut tab, &script)
+        };
+        let live_out = run_once();
+        let replay_out = run_once();
+        (live_out, replay_out)
+    };
+
+    let s1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+    let s2 = s1 ^ 0x3C3C_5A5A;
+    assert_ne!(s1, s2);
+    let (live1, replay1) = run_live_reentrant("alpha", s1);
+    let (live2, replay2) = run_live_reentrant("beta", s2);
+    assert_eq!(live1, replay1, "fresh-tab replay must match live re-entrant execution");
+    assert_eq!(live2, replay2, "fresh-tab replay must match live re-entrant execution");
+    assert_eq!(
+        live1,
+        format!("outer:alpha,inner:{s1}|taken_alpha|A:{s1}|{s1}|NESTED:{s1}")
+    );
+    assert_eq!(
+        live2,
+        format!("outer:beta,inner:{s2}|taken_beta|B:{s2}|{s2}|NESTED:{s2}")
+    );
+    assert_ne!(live1, live2);
+}
+
+#[test]
+fn seam11_uncatchable_primordial_trap_non_fallthrough_knockout() {
+    let mut rng = 0x5EA1_11FF_CAFE_1234u64;
+
+    // 1. 1-to-1 HostMachineModel: absorbing HostTrap vs catchable ThrowCatchable + Knockout B.
+    for _ in 0..16 {
+        let seed_val = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let trap_prog = [
+            HostInstr::PushCatch { handler_pc: 3 },
+            HostInstr::HostTrap,
+            HostInstr::Halt,
+            HostInstr::SetReg { dst: 1, val: seed_val },
+            HostInstr::DomWrite { node: 9, src: 1 },
+            HostInstr::Halt,
+        ];
+        let mut good = HostMachineModel::new();
+        let no_op_oracle = |_: usize, _: usize, _: &std::collections::BTreeMap<u32, u64>| {
+            HostReplyModel { ret_val: 0, mut_node: 0, mut_val: 0, fire_listener: false }
+        };
+        for idx in 0..8 {
+            good.step_live(&trap_prog, 4, 4, idx, &no_op_oracle);
+        }
+        assert!(good.trapped);
+        assert_eq!(good.dom_get(9), 0);
+        assert_eq!(good.frames, vec![HostFrame::CatchHandler(3)]);
+
+        // Negative Knockout B: allowing HostTrap fallthrough into CatchHandler mutates DOM.
+        let mut bad = HostMachineModel::new();
+        for idx in 0..8 {
+            if !bad.trapped {
+                let ins = trap_prog.get(bad.pc).copied().unwrap_or(HostInstr::Halt);
+                if matches!(ins, HostInstr::HostTrap) {
+                    if !bad.unwind_catch() {
+                        bad.trapped = true;
+                    }
+                } else {
+                    bad.step_live(&trap_prog, 4, 4, idx, &no_op_oracle);
+                }
+            }
+        }
+        assert!(!bad.trapped);
+        assert_eq!(bad.dom_get(9), seed_val);
+        assert_ne!(bad.dom_get(9), good.dom_get(9));
+
+        // Contrast: normal JS ThrowCatchable DOES unwind into CatchHandler.
+        let catch_prog = [
+            HostInstr::PushCatch { handler_pc: 3 },
+            HostInstr::ThrowCatchable,
+            HostInstr::Halt,
+            HostInstr::SetReg { dst: 1, val: seed_val },
+            HostInstr::DomWrite { node: 9, src: 1 },
+            HostInstr::Halt,
+        ];
+        let (caught, _) = run_live_and_record(&catch_prog, 4, 4, 8, no_op_oracle);
+        assert!(!caught.trapped);
+        assert_eq!(caught.dom_get(9), seed_val);
+    }
+
+    // 2. Live BrowserTab uncatchable primordial trap non-fallthrough law (Negative Knockout).
+    let mut tab = BrowserTab::new(640, 480);
+    tab.load_page(
+        "https://trap.test/",
+        "<!doctype html><html><body></body></html>",
+        "",
+        JsPolicy::default(),
+    )
+    .expect("load trap page");
+
+    let exact_trap_js = r#"
+        try {
+            Object.defineProperty(Array.prototype, "pwn", { value: 1 });
+            document.body.setAttribute("data-leak", "1");
+        } catch (e) {
+            document.body.setAttribute("data-caught", "1");
+        } finally {
+            document.body.setAttribute("data-fin", "1");
+        }
+    "#;
+    let trap_res = tab.eval_zerojs(exact_trap_js);
+    assert_eq!(trap_res, Err(JsTrap::PrototypePollutionBlocked));
+
+    for attr in ["data-leak", "data-caught", "data-fin"] {
+        let got = tab
+            .eval_zerojs(&format!(r#"document.body.getAttribute("{attr}")"#))
+            .expect("inspect body attribute after uncatchable trap");
+        assert_eq!(
+            got,
+            JsVal::Null,
+            "uncatchable trap must prevent post-trap/catch/finally DOM write on {attr}"
+        );
+    }
+
+    // SplitMix64 counterfactual: catchable Error DOES run catch+finally, unlike primordial trap.
+    let c1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+    let c2 = c1 ^ 0x7711_3399;
+    assert_ne!(c1, c2);
+    for (idx, tag) in [c1, c2].into_iter().enumerate() {
+        let res = tab.eval_zerojs(&format!(
+            r#"try {{
+                Object.defineProperty(Object.prototype, "pwn_{tag:08x}", {{ value: {tag} }});
+                document.body.setAttribute("data-leak", "{tag}");
+            }} catch (e) {{
+                document.body.setAttribute("data-caught", "{tag}");
+            }} finally {{
+                document.body.setAttribute("data-fin", "{tag}");
+            }}"#
+        ));
+        assert_eq!(res, Err(JsTrap::PrototypePollutionBlocked));
+        assert_eq!(
+            tab.eval_zerojs(r#"document.body.getAttribute("data-caught")"#).unwrap(),
+            JsVal::Null,
+            "catch block must remain unreachable on primordial trap round {idx}"
+        );
+    }
+
+    let mut run_catchable = |tag: u64| -> String {
+        eval_string(
+            &mut tab,
+            &format!(
+                r#"try {{
+                    throw new Error("err_{tag:08x}");
+                }} catch (e) {{
+                    document.body.setAttribute("data-user-caught", "{tag}");
+                }} finally {{
+                    document.body.setAttribute("data-user-fin", "{tag}");
+                }}
+                [
+                    document.body.getAttribute("data-user-caught"),
+                    document.body.getAttribute("data-user-fin")
+                ].join("|")"#
+            ),
+        )
+    };
+    let u1 = run_catchable(c1);
+    let u2 = run_catchable(c2);
+    assert_eq!(u1, format!("{c1}|{c1}"));
+    assert_eq!(u2, format!("{c2}|{c2}"));
+    assert_ne!(u1, u2);
 }

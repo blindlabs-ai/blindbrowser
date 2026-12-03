@@ -10,6 +10,9 @@
     7. Bounded Detached CallFrame Stack Law (O(1) native stack + native recursion knockout)
     8. Stratified 4-Phase HTML Event-Loop Law (Turn -> Microtask -> Timer -> Render + knockout)
     9. Single-Arena Functorial Equivalence Law (DomArena live/detached identity + knockout)
+   10. Primordial-Only Prototype Pollution Guard & Non-Autoimmune Tolerance + knockouts
+   11. Small-Step Re-Entrant Guest+Host Bisimulation, Minimal Host-Trace Record/Replay,
+       Uncatchable Trap Non-Fallthrough & Disjoint DOM Confluence + knockouts
   Pure 7-bit ASCII, <= 100 cols, zero external imports, zero sorry, zero axiom, zero native_decide.
 -/
 
@@ -1725,6 +1728,861 @@ theorem dual_repr_diverges_on_detached_selector :
     Not (dualDispatch DualRepr.elemId (WebIdlOp.queryById "badge") cardSpec =
          dualDispatch DualRepr.objId (WebIdlOp.queryById "badge") cardSpec) := by
   refine And.intro rfl (And.intro rfl (And.intro rfl ?_))
+  intro h
+  cases h
+
+-- ============================================================================
+-- 10. Primordial-Only Prototype Pollution Guard & Non-Autoimmune Tolerance
+-- ============================================================================
+
+abbrev ObjId := Nat
+abbrev Key := String
+abbrev Val := Nat
+
+inductive GuardResult (alpha : Type) where
+  | ok (val : alpha)
+  | prototypePollutionBlocked
+  deriving DecidableEq, Repr
+
+abbrev PropWrite := Prod ObjId (Prod Key Val)
+
+structure HeapState where
+  isPrimordial : ObjId -> Bool
+  props : ObjId -> Key -> Option Val
+
+def writeProp (st : HeapState) (o : ObjId) (k : Key) (v : Val) :
+    GuardResult HeapState :=
+  if st.isPrimordial o then
+    GuardResult.prototypePollutionBlocked
+  else
+    GuardResult.ok
+      { isPrimordial := st.isPrimordial
+      , props := fun o' k' =>
+          if o' == o && k' == k then some v else st.props o' k' }
+
+def stepWrite (st : HeapState) (w : PropWrite) : GuardResult HeapState :=
+  writeProp st w.1 w.2.1 w.2.2
+
+def applyWriteSeq (st : HeapState) : List PropWrite -> HeapState
+  | [] => st
+  | w :: rest =>
+    match stepWrite st w with
+    | GuardResult.ok st' => applyWriteSeq st' rest
+    | GuardResult.prototypePollutionBlocked => applyWriteSeq st rest
+
+def PrimordialsPreserved (st0 st1 : HeapState) : Prop :=
+  st1.isPrimordial = st0.isPrimordial /\
+  forall o k, st0.isPrimordial o = true -> st1.props o k = st0.props o k
+
+theorem writeProp_primordial_traps (st : HeapState) (o : ObjId) (k : Key) (v : Val)
+    (hp : st.isPrimordial o = true) :
+    writeProp st o k v = GuardResult.prototypePollutionBlocked := by
+  simp [writeProp, hp]
+
+theorem writeProp_ok_preserves_primordials (st st' : HeapState)
+    (o : ObjId) (k : Key) (v : Val)
+    (hok : writeProp st o k v = GuardResult.ok st') :
+    PrimordialsPreserved st st' := by
+  unfold writeProp at hok
+  split at hok
+  { cases hok }
+  { next hnp =>
+    cases hok
+    refine And.intro rfl ?_
+    intro p kp hp
+    have hne : (p == o) = false := by
+      cases hpo : (p == o) with
+      | false => rfl
+      | true =>
+        have heq : p = o := beq_iff_eq.mp hpo
+        subst heq
+        rw [hp] at hnp
+        exact False.elim (hnp rfl)
+    simp [hne] }
+
+theorem stepWrite_preserves_primordials (st st' : HeapState) (w : PropWrite)
+    (hok : stepWrite st w = GuardResult.ok st') :
+    PrimordialsPreserved st st' :=
+  writeProp_ok_preserves_primordials st st' w.1 w.2.1 w.2.2 hok
+
+theorem applyWriteSeq_preserves_primordials (st : HeapState) (ws : List PropWrite) :
+    PrimordialsPreserved st (applyWriteSeq st ws) := by
+  induction ws generalizing st with
+  | nil =>
+    exact And.intro rfl (fun _ _ _ => rfl)
+  | cons w rest ih =>
+    unfold applyWriteSeq
+    cases hs : stepWrite st w with
+    | prototypePollutionBlocked =>
+      exact ih st
+    | ok st1 =>
+      have h1 := stepWrite_preserves_primordials st st1 w hs
+      have h2 := ih st1
+      refine And.intro (Eq.trans h2.1 h1.1) ?_
+      intro o k hp
+      have hp1 : st1.isPrimordial o = true := by
+        rw [h1.1]
+        exact hp
+      exact Eq.trans (h2.2 o k hp1) (h1.2 o k hp)
+
+theorem writeProp_non_primordial_succeeds (st : HeapState) (o : ObjId) (k : Key) (v : Val)
+    (hnp : st.isPrimordial o = false) :
+    exists st',
+      writeProp st o k v = GuardResult.ok st' /\
+      st'.props o k = some v /\
+      PrimordialsPreserved st st' := by
+  have hnot : Not (st.isPrimordial o = true) := by
+    rw [hnp]
+    intro h
+    cases h
+  let st' : HeapState :=
+    { isPrimordial := st.isPrimordial
+    , props := fun o' k' =>
+        if o' == o && k' == k then some v else st.props o' k' }
+  have hok : writeProp st o k v = GuardResult.ok st' := by
+    simp [writeProp, hnp, st']
+  refine Exists.intro st' (And.intro hok (And.intro ?_ ?_))
+  { simp [st'] }
+  { exact writeProp_ok_preserves_primordials st st' o k v hok }
+
+theorem writeProp_non_primordial_commutes_primordial_read
+    (st : HeapState) (o p : ObjId) (k kp : Key) (v : Val)
+    (hnp : st.isPrimordial o = false)
+    (hp : st.isPrimordial p = true) :
+    exists st',
+      writeProp st o k v = GuardResult.ok st' /\
+      st'.props p kp = st.props p kp := by
+  have hres := writeProp_non_primordial_succeeds st o k v hnp
+  cases hres with
+  | intro st' hs =>
+    exact Exists.intro st' (And.intro hs.1 (hs.2.2.2 p kp hp))
+
+theorem writeProp_user_dunder_proto_and_ctor_succeed
+    (st : HeapState) (o : ObjId) (v1 v2 : Val)
+    (hnp : st.isPrimordial o = false) :
+    (exists st1, writeProp st o "__proto__" v1 = GuardResult.ok st1 /\
+                 st1.props o "__proto__" = some v1) /\
+    (exists st2, writeProp st o "constructor" v2 = GuardResult.ok st2 /\
+                 st2.props o "constructor" = some v2) := by
+  have ha := writeProp_non_primordial_succeeds st o "__proto__" v1 hnp
+  have hb := writeProp_non_primordial_succeeds st o "constructor" v2 hnp
+  cases ha with
+  | intro s1 h1 =>
+    cases hb with
+    | intro s2 h2 =>
+      exact And.intro
+        (Exists.intro s1 (And.intro h1.1 h1.2.1))
+        (Exists.intro s2 (And.intro h2.1 h2.2.1))
+
+-- Paired negative knockouts:
+-- (1) Removing isPrimordial allows mutation of primordial objects.
+-- (2) Replacing isPrimordial with key-name-only blocking falsely traps user
+--     writes AND fails to protect primordials against non-forbidden keys.
+
+def unguardedWriteProp (st : HeapState) (o : ObjId) (k : Key) (v : Val) :
+    GuardResult HeapState :=
+  GuardResult.ok
+    { isPrimordial := st.isPrimordial
+    , props := fun o' k' =>
+        if o' == o && k' == k then some v else st.props o' k' }
+
+def isForbiddenPropKey (k : Key) : Bool :=
+  k == "__proto__" || k == "prototype" || k == "constructor"
+
+def keyOnlyWriteProp (st : HeapState) (o : ObjId) (k : Key) (v : Val) :
+    GuardResult HeapState :=
+  if isForbiddenPropKey k then
+    GuardResult.prototypePollutionBlocked
+  else
+    unguardedWriteProp st o k v
+
+theorem unguarded_write_breaks_primordial_immutability :
+    let st0 : HeapState :=
+      { isPrimordial := fun o => o == 0, props := fun _ _ => none }
+    st0.isPrimordial 0 = true /\
+    writeProp st0 0 "__proto__" 7 = GuardResult.prototypePollutionBlocked /\
+    exists st1,
+      unguardedWriteProp st0 0 "__proto__" 7 = GuardResult.ok st1 /\
+      Not (st1.props 0 "__proto__" = st0.props 0 "__proto__") := by
+  refine And.intro rfl (And.intro rfl ?_)
+  refine Exists.intro
+    { isPrimordial := fun o => o == 0
+    , props := fun o' k' => if o' == 0 && k' == "__proto__" then some 7 else none }
+    (And.intro rfl ?_)
+  intro h
+  simp at h
+
+theorem key_blacklist_falsely_blocks_user_proto_and_ctor :
+    let st0 : HeapState :=
+      { isPrimordial := fun o => o == 0, props := fun _ _ => none }
+    st0.isPrimordial 1 = false /\
+    keyOnlyWriteProp st0 1 "__proto__" 9 = GuardResult.prototypePollutionBlocked /\
+    keyOnlyWriteProp st0 1 "constructor" 11 = GuardResult.prototypePollutionBlocked /\
+    Not (writeProp st0 1 "__proto__" 9 = GuardResult.prototypePollutionBlocked) /\
+    Not (writeProp st0 1 "constructor" 11 = GuardResult.prototypePollutionBlocked) := by
+  refine And.intro rfl (And.intro rfl (And.intro rfl (And.intro ?_ ?_)))
+  { intro h; cases h }
+  { intro h; cases h }
+
+theorem key_blacklist_leaks_primordial_non_forbidden_key :
+    let st0 : HeapState :=
+      { isPrimordial := fun o => o == 0, props := fun _ _ => none }
+    st0.isPrimordial 0 = true /\
+    writeProp st0 0 "toString" 42 = GuardResult.prototypePollutionBlocked /\
+    exists st1,
+      keyOnlyWriteProp st0 0 "toString" 42 = GuardResult.ok st1 /\
+      st1.props 0 "toString" = some 42 /\
+      Not (st1.props 0 "toString" = st0.props 0 "toString") := by
+  refine And.intro rfl (And.intro rfl ?_)
+  refine Exists.intro
+    { isPrimordial := fun o => o == 0
+    , props := fun o' k' => if o' == 0 && k' == "toString" then some 42 else none }
+    (And.intro rfl (And.intro rfl ?_))
+  intro h
+  simp at h
+
+-- ============================================================================
+-- 11. Small-Step Re-Entrant Guest+Host Machine, Minimal Host-Trace Replay,
+--     Uncatchable Trap Non-Fallthrough & Disjoint DOM Confluence
+-- ============================================================================
+
+abbrev DomMem := Nat -> Nat
+
+def domWriteFn (dom : DomMem) (node val : Nat) : DomMem :=
+  fun n => if n == node then val else dom n
+
+def regWriteFn (regs : Nat -> Nat) (dst val : Nat) : Nat -> Nat :=
+  fun r => if r == dst then val else regs r
+
+inductive Frame where
+  | callRet (retPc : Nat)
+  | catchHandler (handlerPc : Nat)
+  deriving DecidableEq, Repr
+
+structure HostMachineState where
+  pc : Nat
+  regs : Nat -> Nat
+  dom : DomMem
+  frames : List Frame
+  trapped : Bool
+
+structure HostReply where
+  retVal : Nat
+  mutNode : Nat
+  mutVal : Nat
+  fireListener : Bool
+  deriving DecidableEq, Repr
+
+inductive Instr where
+  | nop
+  | setReg (dst val : Nat)
+  | domRead (node dst : Nat)
+  | domWrite (node src : Nat)
+  | hostCall (capId dst listenerPc : Nat)
+  | branchIf (reg target : Nat)
+  | pushCatch (handlerPc : Nat)
+  | popCatch
+  | throwCatchable
+  | returnFrame
+  | hostTrap (code : Nat)
+  | halt
+  deriving DecidableEq, Repr
+
+abbrev Program := Nat -> Instr
+abbrev HostOracle := Nat -> Nat -> DomMem -> HostReply
+
+def applyHostReply (st : HostMachineState) (dst listenerPc : Nat)
+    (reply : HostReply) : HostMachineState :=
+  let regs' := regWriteFn st.regs dst reply.retVal
+  let dom' := domWriteFn st.dom reply.mutNode reply.mutVal
+  if reply.fireListener then
+    { pc := listenerPc
+    , regs := regs'
+    , dom := dom'
+    , frames := Frame.callRet (st.pc + 1) :: st.frames
+    , trapped := false }
+  else
+    { pc := st.pc + 1
+    , regs := regs'
+    , dom := dom'
+    , frames := st.frames
+    , trapped := false }
+
+def unwindToCatch : List Frame -> Option (Prod Nat (List Frame))
+  | [] => none
+  | Frame.catchHandler hpc :: rest => some (hpc, rest)
+  | Frame.callRet _ :: rest => unwindToCatch rest
+
+def popTopCatch : List Frame -> List Frame
+  | Frame.catchHandler _ :: rest => rest
+  | fs => fs
+
+def stepGuestNonHost (ins : Instr) (st : HostMachineState) : HostMachineState :=
+  match ins with
+  | Instr.nop => { st with pc := st.pc + 1 }
+  | Instr.setReg dst val =>
+    { st with pc := st.pc + 1, regs := regWriteFn st.regs dst val }
+  | Instr.domRead node dst =>
+    { st with pc := st.pc + 1, regs := regWriteFn st.regs dst (st.dom node) }
+  | Instr.domWrite node src =>
+    { st with pc := st.pc + 1, dom := domWriteFn st.dom node (st.regs src) }
+  | Instr.hostCall _ _ _ => { st with trapped := true }
+  | Instr.branchIf reg target =>
+    if st.regs reg == 0 then
+      { st with pc := st.pc + 1 }
+    else
+      { st with pc := target }
+  | Instr.pushCatch hpc =>
+    { st with pc := st.pc + 1, frames := Frame.catchHandler hpc :: st.frames }
+  | Instr.popCatch =>
+    { st with pc := st.pc + 1, frames := popTopCatch st.frames }
+  | Instr.throwCatchable =>
+    match unwindToCatch st.frames with
+    | some (hpc, rest) => { st with pc := hpc, frames := rest }
+    | none => { st with trapped := true }
+  | Instr.returnFrame =>
+    match st.frames with
+    | Frame.callRet rpc :: rest => { st with pc := rpc, frames := rest }
+    | _ => st
+  | Instr.hostTrap _ => { st with trapped := true }
+  | Instr.halt => st
+
+def stepLive (P : Program) (capLim maxF : Nat) (O : HostOracle)
+    (idx : Nat) (st : HostMachineState) : HostMachineState :=
+  if st.trapped then
+    st
+  else
+    match P st.pc with
+    | Instr.hostCall capId dst listenerPc =>
+      if capId < capLim && st.frames.length < maxF then
+        applyHostReply st dst listenerPc (O idx capId st.dom)
+      else
+        { st with trapped := true }
+    | ins => stepGuestNonHost ins st
+
+def runLiveAux (P : Program) (capLim maxF : Nat) (O : HostOracle) :
+    Nat -> Nat -> HostMachineState -> HostMachineState
+  | 0, _, st => st
+  | k + 1, idx, st =>
+    runLiveAux P capLim maxF O k (idx + 1) (stepLive P capLim maxF O idx st)
+
+def runLive (P : Program) (capLim maxF : Nat) (O : HostOracle)
+    (st : HostMachineState) (n : Nat) : HostMachineState :=
+  runLiveAux P capLim maxF O n 0 st
+
+inductive TraceEntry where
+  | guestInternal
+  | hostEvent (reply : HostReply)
+  deriving DecidableEq, Repr
+
+def recordStep (P : Program) (capLim maxF : Nat) (O : HostOracle)
+    (idx : Nat) (st : HostMachineState) : Prod TraceEntry HostMachineState :=
+  if st.trapped then
+    (TraceEntry.guestInternal, st)
+  else
+    match P st.pc with
+    | Instr.hostCall capId dst listenerPc =>
+      if capId < capLim && st.frames.length < maxF then
+        let reply := O idx capId st.dom
+        (TraceEntry.hostEvent reply, applyHostReply st dst listenerPc reply)
+      else
+        (TraceEntry.guestInternal, { st with trapped := true })
+    | ins => (TraceEntry.guestInternal, stepGuestNonHost ins st)
+
+def recordTraceAux (P : Program) (capLim maxF : Nat) (O : HostOracle) :
+    Nat -> Nat -> HostMachineState -> List TraceEntry
+  | 0, _, _ => []
+  | k + 1, idx, st =>
+    let res := recordStep P capLim maxF O idx st
+    res.1 :: recordTraceAux P capLim maxF O k (idx + 1) res.2
+
+def recordTrace (P : Program) (capLim maxF : Nat) (O : HostOracle)
+    (st : HostMachineState) (n : Nat) : List TraceEntry :=
+  recordTraceAux P capLim maxF O n 0 st
+
+def reduceTrace : List TraceEntry -> List HostReply
+  | [] => []
+  | TraceEntry.guestInternal :: rest => reduceTrace rest
+  | TraceEntry.hostEvent reply :: rest => reply :: reduceTrace rest
+
+def runReplay (P : Program) (capLim maxF : Nat) :
+    Nat -> HostMachineState -> List HostReply -> HostMachineState
+  | 0, st, _ => st
+  | k + 1, st, trace =>
+    if st.trapped then
+      runReplay P capLim maxF k st trace
+    else
+      match P st.pc with
+      | Instr.hostCall capId dst listenerPc =>
+        if capId < capLim && st.frames.length < maxF then
+          match trace with
+          | reply :: rest =>
+            runReplay P capLim maxF k (applyHostReply st dst listenerPc reply) rest
+          | [] => { st with trapped := true }
+        else
+          runReplay P capLim maxF k { st with trapped := true } trace
+      | ins =>
+        runReplay P capLim maxF k (stepGuestNonHost ins st) trace
+
+theorem stepLive_trapped_absorbing (P : Program) (capLim maxF idx : Nat)
+    (O : HostOracle) (st : HostMachineState) (ht : st.trapped = true) :
+    stepLive P capLim maxF O idx st = st := by
+  simp [stepLive, ht]
+
+theorem runLive_trapped_absorbing (P : Program) (capLim maxF : Nat)
+    (O : HostOracle) (st : HostMachineState) (n : Nat) (ht : st.trapped = true) :
+    runLive P capLim maxF O st n = st := by
+  unfold runLive
+  have haux : forall k idx,
+      runLiveAux P capLim maxF O k idx st = st := by
+    intro k
+    induction k with
+    | zero => intro _; rfl
+    | succ m ih =>
+      intro idx
+      unfold runLiveAux
+      rw [stepLive_trapped_absorbing P capLim maxF idx O st ht]
+      exact ih (idx + 1)
+  exact haux n 0
+
+theorem host_trap_absorbing_no_fallthrough (P : Program) (capLim maxF : Nat)
+    (O : HostOracle) (st : HostMachineState) (code n : Nat)
+    (htrap : P st.pc = Instr.hostTrap code) :
+    let fin := runLive P capLim maxF O st (n + 1)
+    fin.trapped = true /\ fin.dom = st.dom /\ fin.frames = st.frames := by
+  cases hst : st.trapped with
+  | true =>
+    have hrun := runLive_trapped_absorbing P capLim maxF O st (n + 1) hst
+    dsimp
+    rw [hrun]
+    exact And.intro hst (And.intro rfl rfl)
+  | false =>
+    have hstep : stepLive P capLim maxF O 0 st = { st with trapped := true } := by
+      simp [stepLive, hst, htrap, stepGuestNonHost]
+    have hrun : runLive P capLim maxF O st (n + 1) = { st with trapped := true } := by
+      unfold runLive runLiveAux
+      rw [hstep]
+      have haux : forall k idx,
+          runLiveAux P capLim maxF O k idx { st with trapped := true } =
+            { st with trapped := true } := by
+        intro k
+        induction k with
+        | zero => intro _; rfl
+        | succ m ih =>
+          intro idx
+          unfold runLiveAux
+          rw [stepLive_trapped_absorbing P capLim maxF idx O { st with trapped := true } rfl]
+          exact ih (idx + 1)
+      exact haux n 1
+    dsimp
+    rw [hrun]
+    exact And.intro rfl (And.intro rfl rfl)
+
+theorem throwCatchable_unwinds_to_handler (P : Program) (capLim maxF idx hpc : Nat)
+    (O : HostOracle) (st : HostMachineState) (rest : List Frame)
+    (hnt : st.trapped = false)
+    (hf : st.frames = Frame.catchHandler hpc :: rest)
+    (hthr : P st.pc = Instr.throwCatchable) :
+    let st' := stepLive P capLim maxF O idx st
+    st'.trapped = false /\ st'.pc = hpc /\ st'.frames = rest := by
+  simp [stepLive, hnt, hthr, stepGuestNonHost, unwindToCatch, hf]
+
+theorem host_ret_branch_steering (P : Program) (capLim maxF : Nat)
+    (st : HostMachineState) (capId dst lpc target v : Nat)
+    (O1 O2 : HostOracle)
+    (hnt : st.trapped = false)
+    (hcap : capId < capLim)
+    (hf : st.frames.length < maxF)
+    (hc0 : P st.pc = Instr.hostCall capId dst lpc)
+    (hc1 : P (st.pc + 1) = Instr.branchIf dst target)
+    (hfl1 : (O1 0 capId st.dom).fireListener = false)
+    (hfl2 : (O2 0 capId st.dom).fireListener = false)
+    (hv1 : (O1 0 capId st.dom).retVal = 0)
+    (hv2 : (O2 0 capId st.dom).retVal = v + 1)
+    (htarg : Not (target = st.pc + 2)) :
+    (runLive P capLim maxF O1 st 2).pc = st.pc + 2 /\
+    (runLive P capLim maxF O2 st 2).pc = target /\
+    Not ((runLive P capLim maxF O1 st 2).pc =
+         (runLive P capLim maxF O2 st 2).pc) := by
+  have h1s0 :
+      stepLive P capLim maxF O1 0 st =
+        { pc := st.pc + 1
+        , regs := regWriteFn st.regs dst 0
+        , dom := domWriteFn st.dom (O1 0 capId st.dom).mutNode (O1 0 capId st.dom).mutVal
+        , frames := st.frames
+        , trapped := false } := by
+    simp [stepLive, hnt, hc0, hcap, hf, applyHostReply, hfl1, hv1]
+  have h2s0 :
+      stepLive P capLim maxF O2 0 st =
+        { pc := st.pc + 1
+        , regs := regWriteFn st.regs dst (v + 1)
+        , dom := domWriteFn st.dom (O2 0 capId st.dom).mutNode (O2 0 capId st.dom).mutVal
+        , frames := st.frames
+        , trapped := false } := by
+    simp [stepLive, hnt, hc0, hcap, hf, applyHostReply, hfl2, hv2]
+  have hreg0 : regWriteFn st.regs dst 0 dst = 0 := by
+    simp [regWriteFn]
+  have hreg1 : regWriteFn st.regs dst (v + 1) dst = v + 1 := by
+    simp [regWriteFn]
+  have hpc1 : (runLive P capLim maxF O1 st 2).pc = st.pc + 2 := by
+    unfold runLive runLiveAux
+    rw [h1s0]
+    unfold runLiveAux
+    simp [stepLive, hc1, stepGuestNonHost, hreg0, runLiveAux]
+  have hpc2 : (runLive P capLim maxF O2 st 2).pc = target := by
+    unfold runLive runLiveAux
+    rw [h2s0]
+    unfold runLiveAux
+    simp [stepLive, hc1, stepGuestNonHost, hreg1, runLiveAux]
+  refine And.intro hpc1 (And.intro hpc2 ?_)
+  rw [hpc1, hpc2]
+  intro h
+  exact htarg (Eq.symm h)
+
+theorem reentrant_host_replay_bisim_aux (P : Program) (capLim maxF : Nat)
+    (O : HostOracle) (n idx : Nat) (st : HostMachineState) (tail : List HostReply) :
+    runReplay P capLim maxF n st
+      (reduceTrace (recordTraceAux P capLim maxF O n idx st) ++ tail) =
+    runLiveAux P capLim maxF O n idx st := by
+  induction n generalizing idx st with
+  | zero =>
+    rfl
+  | succ k ih =>
+    unfold recordTraceAux recordStep runReplay runLiveAux stepLive
+    cases ht : st.trapped with
+    | true =>
+      simp [reduceTrace]
+      exact ih (idx + 1) st
+    | false =>
+      simp
+      cases hpc : P st.pc with
+      | hostCall capId dst listenerPc =>
+        dsimp
+        split
+        { simp [reduceTrace]
+          exact ih (idx + 1) (applyHostReply st dst listenerPc (O idx capId st.dom)) }
+        { simp [reduceTrace]
+          exact ih (idx + 1) { st with trapped := true } }
+      | nop =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost Instr.nop st)
+      | setReg dst val =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost (Instr.setReg dst val) st)
+      | domRead node dst =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost (Instr.domRead node dst) st)
+      | domWrite node src =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost (Instr.domWrite node src) st)
+      | branchIf reg target =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost (Instr.branchIf reg target) st)
+      | pushCatch hpc_ =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost (Instr.pushCatch hpc_) st)
+      | popCatch =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost Instr.popCatch st)
+      | throwCatchable =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost Instr.throwCatchable st)
+      | returnFrame =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost Instr.returnFrame st)
+      | hostTrap code =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost (Instr.hostTrap code) st)
+      | halt =>
+        simp [reduceTrace]
+        exact ih (idx + 1) (stepGuestNonHost Instr.halt st)
+
+theorem reentrant_host_replay_bisim (P : Program) (capLim maxF : Nat)
+    (O : HostOracle) (st : HostMachineState) (n : Nat) :
+    runReplay P capLim maxF n st (reduceTrace (recordTrace P capLim maxF O st n)) =
+    runLive P capLim maxF O st n := by
+  have h := reentrant_host_replay_bisim_aux P capLim maxF O n 0 st []
+  rw [List.append_nil] at h
+  exact h
+
+def reentrantProg (target : Nat) : Program
+  | 0 => Instr.hostCall 0 1 3
+  | 1 => Instr.branchIf 1 target
+  | 2 => Instr.halt
+  | 3 => Instr.setReg 2 77
+  | 4 => Instr.domWrite 5 2
+  | 5 => Instr.returnFrame
+  | 6 => Instr.setReg 3 99
+  | 7 => Instr.domWrite 8 3
+  | _ => Instr.halt
+
+def zeroState : HostMachineState :=
+  { pc := 0, regs := fun _ => 0, dom := fun _ => 0, frames := [], trapped := false }
+
+def reentrantOracle (rv : Nat) : HostOracle
+  | 0, 0, _ => { retVal := rv, mutNode := 1, mutVal := 11, fireListener := true }
+  | _, _, _ => { retVal := 0, mutNode := 0, mutVal := 0, fireListener := false }
+
+theorem host_ret_branch_steering_witness :
+    let prog := reentrantProg 6
+    let s1 := runLive prog 4 4 (reentrantOracle 0) zeroState 8
+    let s2 := runLive prog 4 4 (reentrantOracle 42) zeroState 8
+    s1.pc = 2 /\ s2.pc = 8 /\ s1.dom 8 = 0 /\ s2.dom 8 = 99 /\ Not (s1.pc = s2.pc) := by
+  dsimp
+  have hs1 :
+      runLive (reentrantProg 6) 4 4 (reentrantOracle 0) zeroState 8 =
+        { pc := 2
+        , regs := regWriteFn (regWriteFn zeroState.regs 1 0) 2 77
+        , dom := domWriteFn (domWriteFn zeroState.dom 1 11) 5 77
+        , frames := []
+        , trapped := false } := by
+    simp [runLive, runLiveAux, stepLive, stepGuestNonHost, reentrantProg,
+          reentrantOracle, zeroState, applyHostReply, regWriteFn]
+  have hs2 :
+      runLive (reentrantProg 6) 4 4 (reentrantOracle 42) zeroState 8 =
+        { pc := 8
+        , regs := regWriteFn (regWriteFn (regWriteFn zeroState.regs 1 42) 2 77) 3 99
+        , dom := domWriteFn (domWriteFn (domWriteFn zeroState.dom 1 11) 5 77) 8 99
+        , frames := []
+        , trapped := false } := by
+    simp [runLive, runLiveAux, stepLive, stepGuestNonHost, reentrantProg,
+          reentrantOracle, zeroState, applyHostReply, regWriteFn]
+  rw [hs1, hs2]
+  simp [domWriteFn, zeroState]
+
+theorem reentrant_callback_executes_listener_and_returns :
+    let prog := reentrantProg 6
+    let oracle := reentrantOracle 42
+    let trace := reduceTrace (recordTrace prog 4 4 oracle zeroState 8)
+    let live := runLive prog 4 4 oracle zeroState 8
+    let replay := runReplay prog 4 4 8 zeroState trace
+    trace.length = 1 /\
+    live.pc = 8 /\ live.frames = [] /\ live.trapped = false /\
+    live.dom 1 = 11 /\ live.dom 5 = 77 /\ live.dom 8 = 99 /\
+    replay = live := by
+  dsimp
+  have htr :
+      (reduceTrace (recordTrace (reentrantProg 6) 4 4 (reentrantOracle 42) zeroState 8)).length =
+      1 := by
+    simp [recordTrace, recordTraceAux, recordStep, reduceTrace, stepGuestNonHost,
+          reentrantProg, reentrantOracle, zeroState, applyHostReply, regWriteFn]
+  have hlive :
+      runLive (reentrantProg 6) 4 4 (reentrantOracle 42) zeroState 8 =
+        { pc := 8
+        , regs := regWriteFn (regWriteFn (regWriteFn zeroState.regs 1 42) 2 77) 3 99
+        , dom := domWriteFn (domWriteFn (domWriteFn zeroState.dom 1 11) 5 77) 8 99
+        , frames := []
+        , trapped := false } := by
+    simp [runLive, runLiveAux, stepLive, stepGuestNonHost, reentrantProg,
+          reentrantOracle, zeroState, applyHostReply, regWriteFn]
+  have hbis := reentrant_host_replay_bisim (reentrantProg 6) 4 4 (reentrantOracle 42) zeroState 8
+  refine And.intro htr ?_
+  rw [hlive]
+  refine And.intro rfl (And.intro rfl (And.intro rfl ?_))
+  refine And.intro (by simp [domWriteFn]) (And.intro (by simp [domWriteFn])
+    (And.intro (by simp [domWriteFn]) ?_))
+  rw [<- hlive]
+  exact hbis
+
+theorem domWriteFn_commutes_disjoint (dom : DomMem) (na nb va vb : Nat)
+    (hne : Not (na = nb)) :
+    domWriteFn (domWriteFn dom na va) nb vb =
+    domWriteFn (domWriteFn dom nb vb) na va := by
+  funext n
+  unfold domWriteFn
+  by_cases hnb : n = nb
+  { subst hnb
+    have hba : (n == na) = false := by
+      cases h : (n == na) with
+      | false => rfl
+      | true => exact False.elim (hne (Eq.symm (beq_iff_eq.mp h)))
+    simp [hba] }
+  { have hnb_b : (n == nb) = false := by
+      cases h : (n == nb) with
+      | false => rfl
+      | true => exact False.elim (hnb (beq_iff_eq.mp h))
+    simp [hnb_b] }
+
+theorem domWriteFn_read_disjoint (dom : DomMem) (na nb va : Nat)
+    (hne : Not (na = nb)) :
+    domWriteFn dom na va nb = dom nb := by
+  unfold domWriteFn
+  have hba : (nb == na) = false := by
+    cases h : (nb == na) with
+    | false => rfl
+    | true => exact False.elim (hne (Eq.symm (beq_iff_eq.mp h)))
+  simp [hba]
+
+theorem commuting_host_read_write_confluence (dom : DomMem)
+    (hostNode readNode writeNode hostVal writeVal : Nat)
+    (hneRead : Not (hostNode = readNode))
+    (hneWrite : Not (hostNode = writeNode)) :
+    let afterHost := domWriteFn dom hostNode hostVal
+    let readDuringListener := afterHost readNode
+    let afterListener := domWriteFn afterHost writeNode writeVal
+    let swapped := domWriteFn (domWriteFn dom writeNode writeVal) hostNode hostVal
+    readDuringListener = dom readNode /\ afterListener = swapped := by
+  exact And.intro
+    (domWriteFn_read_disjoint dom hostNode readNode hostVal hneRead)
+    (domWriteFn_commutes_disjoint dom hostNode writeNode hostVal writeVal hneWrite)
+
+-- Paired negative knockouts for Family 11:
+-- (a) Dropping hostRet during replay breaks bisimulation.
+-- (b) Allowing hostTrap fallthrough into catchHandler breaks DOM preservation.
+-- (c) Out-of-bounds capability dispatch breaks capability-table safety.
+
+def applyHostReplyDropRet (st : HostMachineState) (listenerPc : Nat)
+    (reply : HostReply) : HostMachineState :=
+  let dom' := domWriteFn st.dom reply.mutNode reply.mutVal
+  if reply.fireListener then
+    { pc := listenerPc
+    , regs := st.regs
+    , dom := dom'
+    , frames := Frame.callRet (st.pc + 1) :: st.frames
+    , trapped := false }
+  else
+    { pc := st.pc + 1
+    , regs := st.regs
+    , dom := dom'
+    , frames := st.frames
+    , trapped := false }
+
+def replayDropHostRet (P : Program) (capLim maxF : Nat) :
+    Nat -> HostMachineState -> List HostReply -> HostMachineState
+  | 0, st, _ => st
+  | k + 1, st, trace =>
+    if st.trapped then
+      replayDropHostRet P capLim maxF k st trace
+    else
+      match P st.pc with
+      | Instr.hostCall capId _ listenerPc =>
+        if capId < capLim && st.frames.length < maxF then
+          match trace with
+          | reply :: rest =>
+            replayDropHostRet P capLim maxF k (applyHostReplyDropRet st listenerPc reply) rest
+          | [] => { st with trapped := true }
+        else
+          replayDropHostRet P capLim maxF k { st with trapped := true } trace
+      | ins =>
+        replayDropHostRet P capLim maxF k (stepGuestNonHost ins st) trace
+
+theorem dropped_host_ret_breaks_replay_bisim :
+    let prog := reentrantProg 6
+    let oracle := reentrantOracle 42
+    let trace := reduceTrace (recordTrace prog 4 4 oracle zeroState 8)
+    let live := runLive prog 4 4 oracle zeroState 8
+    let badReplay := replayDropHostRet prog 4 4 8 zeroState trace
+    live.pc = 8 /\ live.dom 8 = 99 /\
+    badReplay.pc = 2 /\ badReplay.dom 8 = 0 /\
+    Not (badReplay.pc = live.pc) /\ Not (badReplay.dom 8 = live.dom 8) := by
+  dsimp
+  have hlive :
+      runLive (reentrantProg 6) 4 4 (reentrantOracle 42) zeroState 8 =
+        { pc := 8
+        , regs := regWriteFn (regWriteFn (regWriteFn zeroState.regs 1 42) 2 77) 3 99
+        , dom := domWriteFn (domWriteFn (domWriteFn zeroState.dom 1 11) 5 77) 8 99
+        , frames := []
+        , trapped := false } := by
+    simp [runLive, runLiveAux, stepLive, stepGuestNonHost, reentrantProg,
+          reentrantOracle, zeroState, applyHostReply, regWriteFn]
+  have hbad :
+      replayDropHostRet (reentrantProg 6) 4 4 8 zeroState
+        (reduceTrace (recordTrace (reentrantProg 6) 4 4 (reentrantOracle 42) zeroState 8)) =
+        { pc := 2
+        , regs := regWriteFn zeroState.regs 2 77
+        , dom := domWriteFn (domWriteFn zeroState.dom 1 11) 5 77
+        , frames := []
+        , trapped := false } := by
+    simp [recordTrace, recordTraceAux, recordStep, reduceTrace, replayDropHostRet,
+          stepGuestNonHost, reentrantProg, reentrantOracle, zeroState,
+          applyHostReply, applyHostReplyDropRet, regWriteFn]
+  rw [hlive, hbad]
+  simp [domWriteFn, zeroState]
+
+def stepWithTrapFallthrough (P : Program) (capLim maxF idx : Nat)
+    (O : HostOracle) (st : HostMachineState) : HostMachineState :=
+  if st.trapped then
+    st
+  else
+    match P st.pc with
+    | Instr.hostTrap _ =>
+      match unwindToCatch st.frames with
+      | some (hpc, rest) => { st with pc := hpc, frames := rest }
+      | none => { st with trapped := true }
+    | _ => stepLive P capLim maxF O idx st
+
+def runWithTrapFallthrough (P : Program) (capLim maxF : Nat) (O : HostOracle) :
+    Nat -> Nat -> HostMachineState -> HostMachineState
+  | 0, _, st => st
+  | k + 1, idx, st =>
+    runWithTrapFallthrough P capLim maxF O k (idx + 1)
+      (stepWithTrapFallthrough P capLim maxF idx O st)
+
+def trapTestProg : Program
+  | 0 => Instr.pushCatch 3
+  | 1 => Instr.hostTrap 7
+  | 2 => Instr.halt
+  | 3 => Instr.setReg 1 55
+  | 4 => Instr.domWrite 9 1
+  | _ => Instr.halt
+
+theorem trap_fallthrough_breaks_dom_preservation :
+    let oracle : HostOracle := fun _ _ _ =>
+      { retVal := 0, mutNode := 0, mutVal := 0, fireListener := false }
+    let good := runLive trapTestProg 4 4 oracle zeroState 5
+    let bad := runWithTrapFallthrough trapTestProg 4 4 oracle 5 0 zeroState
+    good.trapped = true /\ good.dom 9 = 0 /\
+    bad.trapped = false /\ bad.dom 9 = 55 /\
+    Not (bad.dom 9 = good.dom 9) := by
+  dsimp
+  have hgood :
+      runLive trapTestProg 4 4 (fun _ _ _ =>
+        { retVal := 0, mutNode := 0, mutVal := 0, fireListener := false }) zeroState 5 =
+        { pc := 1
+        , regs := zeroState.regs
+        , dom := zeroState.dom
+        , frames := [Frame.catchHandler 3]
+        , trapped := true } := by
+    simp [runLive, runLiveAux, stepLive, stepGuestNonHost, trapTestProg, zeroState]
+  have hbad :
+      runWithTrapFallthrough trapTestProg 4 4 (fun _ _ _ =>
+        { retVal := 0, mutNode := 0, mutVal := 0, fireListener := false }) 5 0 zeroState =
+        { pc := 5
+        , regs := regWriteFn zeroState.regs 1 55
+        , dom := domWriteFn zeroState.dom 9 55
+        , frames := []
+        , trapped := false } := by
+    simp [runWithTrapFallthrough, stepWithTrapFallthrough, stepLive, stepGuestNonHost,
+          unwindToCatch, trapTestProg, zeroState, regWriteFn]
+  rw [hgood, hbad]
+  simp [domWriteFn, zeroState]
+
+def stepUncheckedCap (P : Program) (maxF idx : Nat) (O : HostOracle)
+    (st : HostMachineState) : HostMachineState :=
+  if st.trapped then
+    st
+  else
+    match P st.pc with
+    | Instr.hostCall capId dst listenerPc =>
+      if st.frames.length < maxF then
+        applyHostReply st dst listenerPc (O idx capId st.dom)
+      else
+        { st with trapped := true }
+    | ins => stepGuestNonHost ins st
+
+def oobCapProg : Program
+  | 0 => Instr.hostCall 99 1 0
+  | _ => Instr.halt
+
+theorem oob_cap_dispatch_breaks_safety :
+    let oracle : HostOracle := fun _ _ _ =>
+      { retVal := 1, mutNode := 4, mutVal := 88, fireListener := false }
+    let good := stepLive oobCapProg 4 4 oracle 0 zeroState
+    let bad := stepUncheckedCap oobCapProg 4 0 oracle zeroState
+    good.trapped = true /\ good.dom 4 = 0 /\
+    bad.trapped = false /\ bad.dom 4 = 88 /\
+    Not (bad.dom 4 = good.dom 4) := by
+  refine And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl ?_)))
   intro h
   cases h
 

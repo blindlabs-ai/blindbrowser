@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::css_apply_v2::css_supports_condition;
 use crate::css_props::strip_css_comments;
 use crate::css_selectors::{selector_specificity, MediaEnv};
 
-use super::media::media_matches;
+use super::media::{container_matches, media_matches};
 use super::types::{CssDeclV2, CssRuleV2};
 
 pub fn parse_stylesheet_v2(css: &str, env: &MediaEnv) -> Vec<CssRuleV2> {
@@ -111,11 +112,27 @@ fn parse_blocks(
             }
             continue;
         }
-        if header.starts_with("@layer")
-            || header.starts_with("@supports")
-            || header.starts_with("@container")
-            || header.starts_with("@scope")
-        {
+        if let Some(cond) = header.strip_prefix("@supports") {
+            if cond.is_empty()
+                || cond.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+            {
+                if css_supports_condition(cond.trim()) {
+                    parse_blocks(body, env, out, depth.saturating_add(1), parent_sels);
+                }
+                continue;
+            }
+        }
+        if let Some(cond) = header.strip_prefix("@container") {
+            if cond.is_empty()
+                || cond.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+            {
+                if container_matches(cond.trim(), env) {
+                    parse_blocks(body, env, out, depth.saturating_add(1), parent_sels);
+                }
+                continue;
+            }
+        }
+        if header.starts_with("@layer") || header.starts_with("@scope") {
             parse_blocks(body, env, out, depth.saturating_add(1), parent_sels);
             continue;
         }
@@ -192,9 +209,14 @@ pub(crate) fn parse_decls_v2(part: &str) -> Vec<CssDeclV2> {
             } else {
                 (trimmed.to_string(), false)
             };
-            (!prop.is_empty() && !val.is_empty()).then_some(CssDeclV2 {
+            let final_val = if prop.starts_with("--") && val.is_empty() {
+                " ".to_string()
+            } else {
+                val
+            };
+            (!prop.is_empty() && !final_val.is_empty()).then_some(CssDeclV2 {
                 prop,
-                val,
+                val: final_val,
                 important,
             })
         })
@@ -202,8 +224,19 @@ pub(crate) fn parse_decls_v2(part: &str) -> Vec<CssDeclV2> {
 }
 
 pub fn resolve_var_expr(raw: &str, vars: &BTreeMap<String, String>, depth: usize) -> String {
-    if depth > 16 || !raw.contains("var(") {
-        return raw.to_string();
+    resolve_var_expr_opt(raw, vars, depth).unwrap_or_default()
+}
+
+pub(crate) fn resolve_var_expr_opt(
+    raw: &str,
+    vars: &BTreeMap<String, String>,
+    depth: usize,
+) -> Option<String> {
+    if !raw.contains("var(") {
+        return Some(raw.to_string());
+    }
+    if depth > 16 {
+        return None;
     }
     let mut cur = raw.to_string();
     let mut cursor = 0usize;
@@ -240,17 +273,13 @@ pub fn resolve_var_expr(raw: &str, vars: &BTreeMap<String, String>, depth: usize
         let (name, fb) = inner
             .split_once(',')
             .map_or((inner.trim(), None), |(n, f)| (n.trim(), Some(f.trim())));
-        let repl = if let Some(val) = vars.get(name).filter(|v| !v.is_empty()) {
-            let resolved = resolve_var_expr(val, vars, depth.saturating_add(1));
-            if resolved.is_empty() {
-                fb.map(|f| resolve_var_expr(f, vars, depth.saturating_add(1)))
-                    .unwrap_or_default()
-            } else {
-                resolved
-            }
-        } else {
-            fb.map(|f| resolve_var_expr(f, vars, depth.saturating_add(1)))
-                .unwrap_or_default()
+        let resolved_var = vars
+            .get(name)
+            .filter(|v| !v.is_empty())
+            .and_then(|val| resolve_var_expr_opt(val, vars, depth.saturating_add(1)));
+        let repl = match resolved_var {
+            Some(r) => r,
+            None => resolve_var_expr_opt(fb?, vars, depth.saturating_add(1))?,
         };
         let tail_start = pos.saturating_add(4).saturating_add(end_i).saturating_add(1);
         cur = format!(
@@ -261,7 +290,7 @@ pub fn resolve_var_expr(raw: &str, vars: &BTreeMap<String, String>, depth: usize
         );
         cursor = pos.saturating_add(repl.len());
     }
-    cur
+    Some(cur)
 }
 
 pub(crate) fn split_top_level(s: &str, sep: u8) -> Vec<&str> {

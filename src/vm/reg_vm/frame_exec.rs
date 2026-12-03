@@ -64,8 +64,12 @@ impl RegVm {
         let args_len = args.len();
         let reg_base = args_base.saturating_add(args_len);
         let new_vsp = reg_base.saturating_add(reg_len);
-        if self.value_stack.len() < new_vsp {
+        let old_len = self.value_stack.len();
+        if old_len < new_vsp {
             self.value_stack.resize(new_vsp, JsWord::UNDEFINED);
+            if reg_base < old_len {
+                self.value_stack[reg_base..old_len].fill(JsWord::UNDEFINED);
+            }
         } else {
             self.value_stack[reg_base..new_vsp].fill(JsWord::UNDEFINED);
         }

@@ -1,6 +1,7 @@
 //! Shared context and scalar length parsers for CSS property declaration application.
 
 use crate::css_cascade::StyleV2;
+use crate::css_layout::ColorRgba;
 use crate::css_selectors::MediaEnv;
 use crate::css_values::{eval_length_px, eval_length_px_opt};
 
@@ -9,6 +10,8 @@ pub(super) struct ApplyCtx<'a> {
     pub(super) ph_opt: Option<u32>,
     pub(super) parent_fs: u32,
     pub(super) parent_vis_hidden: bool,
+    pub(super) parent_color: ColorRgba,
+    pub(super) parent_color_scheme: Option<bool>,
     pub(super) env: &'a MediaEnv,
 }
 

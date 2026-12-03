@@ -156,7 +156,10 @@ fn try_call_subdoc_method(
         "hasFocus" => Ok(Some(JsWord::FALSE)),
         "getSelection" | "elementFromPoint" => Ok(Some(JsWord::NULL)),
         "elementsFromPoint" | "getAnimations" => Ok(Some(vm.alloc_arr(Vec::new())?)),
-        "write" | "writeln" => Ok(Some(JsWord::UNDEFINED)),
+        "write" | "writeln" => {
+            vm.record_usecounter_host_stub_noop();
+            Ok(Some(JsWord::UNDEFINED))
+        }
         _ => Ok(None),
     }
 }

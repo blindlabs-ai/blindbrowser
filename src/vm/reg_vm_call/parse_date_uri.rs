@@ -90,89 +90,235 @@ pub(super) fn date_parts_to_ms(vm: &RegVm, args: &[JsWord]) -> f64 {
     civil_parts_to_ms(y, m0, day, hour, min, sec, ms)
 }
 
+fn parse_month_name(tok: &str) -> Option<i64> {
+    let low = tok.trim_matches(',').to_ascii_lowercase();
+    match low.as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn strip_weekday_prefix(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    let Some(end) = trimmed.find([' ', '\t', ',']) else {
+        return trimmed;
+    };
+    let head = trimmed[..end].to_ascii_lowercase();
+    let is_wd = matches!(
+        head.as_str(),
+        "mon"
+            | "monday"
+            | "tue"
+            | "tuesday"
+            | "wed"
+            | "wednesday"
+            | "thu"
+            | "thursday"
+            | "fri"
+            | "friday"
+            | "sat"
+            | "saturday"
+            | "sun"
+            | "sunday"
+    );
+    if is_wd {
+        trimmed[end..].trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace())
+    } else {
+        trimmed
+    }
+}
+
+fn parse_tz_offset(off_str: &str, sign: f64) -> Option<f64> {
+    let off = off_str.trim();
+    if off.is_empty() {
+        return None;
+    }
+    let (oh, om) = if let Some((h, m)) = off.split_once(':') {
+        (h.parse::<f64>().ok()?, m.parse::<f64>().ok()?)
+    } else if off.len() == 4 && off.bytes().all(|b| b.is_ascii_digit()) {
+        (off[..2].parse::<f64>().ok()?, off[2..].parse::<f64>().ok()?)
+    } else if (1..=2).contains(&off.len()) && off.bytes().all(|b| b.is_ascii_digit()) {
+        (off.parse::<f64>().ok()?, 0.0)
+    } else {
+        return None;
+    };
+    if oh > 23.0 || om > 59.0 {
+        return None;
+    }
+    Some(sign * (oh * 3_600_000.0 + om * 60_000.0))
+}
+
+fn parse_tz_suffix(raw_tp: &str) -> (&str, f64) {
+    let mut tp = raw_tp.trim();
+    if tp.ends_with(')') {
+        if let Some(lp) = tp.rfind('(') {
+            tp = tp[..lp].trim_end();
+        }
+    }
+    if let Some(stripped) = tp.strip_suffix('Z').or_else(|| tp.strip_suffix('z')) {
+        return (stripped.trim_end(), 0.0);
+    }
+    for kw in ["GMT", "UTC", "gmt", "utc"] {
+        if let Some(idx) = tp.rfind(kw) {
+            let after = tp[idx + kw.len()..].trim();
+            if after.is_empty() {
+                return (tp[..idx].trim_end(), 0.0);
+            }
+            if let Some(sign_b) = after.as_bytes().first().copied() {
+                if sign_b == b'+' || sign_b == b'-' {
+                    let sign = if sign_b == b'-' { -1.0 } else { 1.0 };
+                    if let Some(off) = parse_tz_offset(&after[1..], sign) {
+                        return (tp[..idx].trim_end(), off);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pos) = tp.rfind(['+', '-']).filter(|&p| p > 0) {
+        let sign = if tp.as_bytes().get(pos) == Some(&b'-') { -1.0 } else { 1.0 };
+        if let Some(off) = parse_tz_offset(&tp[pos + 1..], sign) {
+            return (tp[..pos].trim_end(), off);
+        }
+    }
+    (tp, 0.0)
+}
+
+fn parse_time_and_tz(raw_tp: &str) -> Option<(f64, f64, f64, f64, f64)> {
+    let (tp, tz_offset_ms) = parse_tz_suffix(raw_tp);
+    if tp.is_empty() {
+        return Some((0.0, 0.0, 0.0, 0.0, tz_offset_ms));
+    }
+    let mut t_it = tp.split(':');
+    let hour = t_it.next()?.parse::<f64>().ok()?;
+    let min = t_it.next().map_or(Ok(0.0), |v| v.parse::<f64>()) .ok()?;
+    let (sec, ms) = if let Some(sec_s) = t_it.next() {
+        if let Some((ss, ms_s)) = sec_s.split_once('.') {
+            let s_val = ss.parse::<f64>().ok()?;
+            let mut padded = ms_s.chars().take(3).collect::<String>();
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            (s_val, padded.parse::<f64>().unwrap_or(0.0))
+        } else {
+            (sec_s.parse::<f64>().ok()?, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    };
+    if t_it.next().is_some() || hour > 24.0 || min >= 60.0 || sec >= 60.0 {
+        return None;
+    }
+    Some((hour, min, sec, ms, tz_offset_ms))
+}
+
+fn adjust_two_digit_year(y: i64, raw_tok: &str) -> i64 {
+    if raw_tok.len() <= 2 && (0..=99).contains(&y) {
+        if y < 50 { 2000 + y } else { 1900 + y }
+    } else {
+        y
+    }
+}
+
+fn parse_numeric_date_parts(date_part: &str, sep: char) -> Option<(i64, i64, f64)> {
+    let parts: Vec<&str> = date_part.split(sep).collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let p0 = parts.first()?.parse::<i64>().ok()?;
+    if parts.len() == 1 {
+        return Some((p0, 1, 1.0));
+    }
+    let p1 = parts.get(1)?.parse::<i64>().ok()?;
+    if parts.len() == 2 {
+        return ((1..=12).contains(&p1)).then_some((p0, p1, 1.0));
+    }
+    let p2_str = parts.get(2)?;
+    let p2 = p2_str.parse::<i64>().ok()?;
+    if sep == '/' && parts[0].len() <= 2 && p2_str.len() == 4 && (1..=12).contains(&p0) {
+        return ((1..=31).contains(&p1)).then_some((p2, p0, p1 as f64));
+    }
+    ((1..=12).contains(&p1) && (1..=31).contains(&p2)).then_some((p0, p1, p2 as f64))
+}
+
+fn parse_named_month_date(s: &str) -> Option<(i64, i64, f64, Option<String>)> {
+    let rest = strip_weekday_prefix(s);
+    let norm = rest.replace('-', " ");
+    let toks: Vec<&str> = norm
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if toks.len() < 3 {
+        return None;
+    }
+    let (year, month, day, time_idx) = if let Some(m) = parse_month_name(toks[0]) {
+        let d = toks[1].parse::<u32>().ok()?;
+        let y_raw = toks[2].parse::<i64>().ok()?;
+        (adjust_two_digit_year(y_raw, toks[2]), m, f64::from(d), 3)
+    } else if let Some(m) = parse_month_name(toks[1]) {
+        let d = toks[0].parse::<u32>().ok()?;
+        let y_raw = toks[2].parse::<i64>().ok()?;
+        (adjust_two_digit_year(y_raw, toks[2]), m, f64::from(d), 3)
+    } else if let Some(m) = parse_month_name(toks[1]) {
+        let _ = m;
+        return None;
+    } else {
+        return None;
+    };
+    if !(1..=31).contains(&(day as u32)) {
+        return None;
+    }
+    let time_str = (time_idx < toks.len()).then(|| toks[time_idx..].join(" "));
+    Some((year, month, day, time_str))
+}
+
 pub(super) fn parse_date_ms(raw: &str) -> f64 {
     let s = raw.trim();
     if s.is_empty() {
         return f64::NAN;
     }
+    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(year) = s.parse::<i64>() {
+            return civil_parts_to_ms_raw(year, 0, 1.0, 0.0, 0.0, 0.0, 0.0);
+        }
+    }
     if let Ok(n) = s.parse::<f64>() {
-        return n;
+        return time_clip(n);
     }
-    let (date_part, time_part) = match s.find(['T', 't', ' ']) {
-        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
-        None => (s, None),
-    };
-    let mut d_it = date_part.split('-');
-    let Some(y_str) = d_it.next() else { return f64::NAN; };
-    let Ok(year) = y_str.parse::<i64>() else { return f64::NAN; };
-    let month: i64 = match d_it.next() {
-        Some(ms) => match ms.parse::<i64>() {
-            Ok(v) if (1..=12).contains(&v) => v,
-            _ => return f64::NAN,
-        },
-        None => 1,
-    };
-    let day: f64 = match d_it.next() {
-        Some(ds) => match ds.parse::<u32>() {
-            Ok(v) if (1..=31).contains(&v) => f64::from(v),
-            _ => return f64::NAN,
-        },
-        None => 1.0,
-    };
-    let mut hour = 0.0;
-    let mut min = 0.0;
-    let mut sec = 0.0;
-    let mut ms = 0.0;
-    let mut tz_offset_ms = 0.0;
-    if let Some(mut tp) = time_part {
-        if let Some(stripped) = tp.strip_suffix('Z').or_else(|| tp.strip_suffix('z')) {
-            tp = stripped;
-        } else if let Some(pos) = tp.rfind(['+', '-']).filter(|&p| p > 0) {
-            let sign = if tp.as_bytes().get(pos) == Some(&b'-') { -1.0 } else { 1.0 };
-            let off_str = &tp[pos + 1..];
-            tp = &tp[..pos];
-            let (oh, om) = if let Some((h, m)) = off_str.split_once(':') {
-                (h.parse::<f64>().unwrap_or(0.0), m.parse::<f64>().unwrap_or(0.0))
-            } else if off_str.len() == 4 {
-                (
-                    off_str[..2].parse::<f64>().unwrap_or(0.0),
-                    off_str[2..].parse::<f64>().unwrap_or(0.0),
-                )
-            } else {
-                (off_str.parse::<f64>().unwrap_or(0.0), 0.0)
+    let (year, month, day, time_owned): (i64, i64, f64, Option<String>) =
+        if let Some(parsed) = parse_named_month_date(s) {
+            parsed
+        } else {
+            let (date_part, time_part) = match s.find(['T', 't', ' ']) {
+                Some(idx) => (&s[..idx], Some(s[idx + 1..].to_string())),
+                None => (s, None),
             };
-            tz_offset_ms = sign * (oh * 3_600_000.0 + om * 60_000.0);
-        }
-        let mut t_it = tp.split(':');
-        hour = t_it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-        min = t_it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-        if let Some(sec_s) = t_it.next() {
-            if let Some((ss, ms_s)) = sec_s.split_once('.') {
-                sec = ss.parse::<f64>().unwrap_or(0.0);
-                let mut padded = ms_s.chars().take(3).collect::<String>();
-                while padded.len() < 3 {
-                    padded.push('0');
-                }
-                ms = padded.parse::<f64>().unwrap_or(0.0);
-            } else {
-                sec = sec_s.parse::<f64>().unwrap_or(0.0);
-            }
-        }
-    }
-    let y_fix = if (0..=99).contains(&year) { year } else { year };
-    let y_adj = y_fix - i64::from(month <= 2);
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = (y_adj - era * 400) as u64;
-    let m_u = month as u64;
-    let doy = (153 * (if m_u > 2 { m_u - 3 } else { m_u + 9 }) + 2) / 5;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + (doe as i64) - 719_468 + (day as i64 - 1);
-    (days as f64) * 86_400_000.0
-        + hour * 3_600_000.0
-        + min * 60_000.0
-        + sec * 1_000.0
-        + ms
-        - tz_offset_ms
+            let sep = if date_part.contains('/') { '/' } else { '-' };
+            let Some((y, m, d)) = parse_numeric_date_parts(date_part, sep) else {
+                return f64::NAN;
+            };
+            (y, m, d, time_part)
+        };
+    let (hour, min, sec, ms, tz_offset_ms) = if let Some(ref tp) = time_owned {
+        let Some(parts) = parse_time_and_tz(tp) else {
+            return f64::NAN;
+        };
+        parts
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0)
+    };
+    let utc_ms = civil_parts_to_ms_raw(year, month - 1, day, hour, min, sec, ms);
+    time_clip(utc_ms - tz_offset_ms)
 }
 
 pub(super) fn js_parse_int(raw: &str, radix_opt: Option<f64>) -> f64 {

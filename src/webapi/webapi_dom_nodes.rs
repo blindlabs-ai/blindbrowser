@@ -345,14 +345,14 @@ pub(super) fn web_elem_event_op(
     }
 }
 
-fn is_detached_elem_node(vm: &RegVm, w: JsWord) -> bool {
+pub(super) fn is_detached_elem_node(vm: &RegVm, w: JsWord) -> bool {
     w.as_obj_id()
         .and_then(|oid| vm.get_obj_prop_by_name(oid, "nodeType"))
         .and_then(|v| v.as_int())
         == Some(1)
 }
 
-fn read_child_nodes(vm: &RegVm, oid: u32) -> Vec<JsWord> {
+pub(super) fn read_child_nodes(vm: &RegVm, oid: u32) -> Vec<JsWord> {
     vm.get_obj_prop_by_name(oid, "childNodes")
         .and_then(|w| w.as_arr_id())
         .and_then(|aid| vm.arrays.get(aid as usize))
@@ -394,7 +394,7 @@ fn reset_detached_child_links(vm: &mut RegVm, child: JsWord) -> Result<(), JsTra
     Ok(())
 }
 
-fn sync_detached_parent_links(
+pub(super) fn sync_detached_parent_links(
     vm: &mut RegVm,
     parent: JsWord,
     children: Vec<JsWord>,
@@ -442,7 +442,7 @@ fn sync_detached_parent_links(
     Ok(())
 }
 
-fn detach_from_parent(vm: &mut RegVm, node: JsWord) -> Result<(), JsTrap> {
+pub(super) fn detach_from_parent(vm: &mut RegVm, node: JsWord) -> Result<(), JsTrap> {
     let Some(oid) = node.as_obj_id() else {
         return Ok(());
     };
@@ -737,11 +737,19 @@ pub(super) fn call_web_node_elem_method(
         {
             Ok(super::webapi_url::get_detached_anchor_url_prop(vm, oid, "href"))
         }
+        "compareDocumentPosition" => {
+            super::webapi_dom_parser::compare_detached_doc_pos(vm, recv, oid, args)
+        }
+        "insertAdjacentHTML" | "insertAdjacentElement" | "insertAdjacentText" => {
+            super::webapi_dom_parser::call_detached_insert_adjacent(vm, recv, oid, name, args)
+        }
         "elementFromPoint" | "getSelection" => Ok(JsWord::NULL),
         "elementsFromPoint" | "getAnimations" => vm.alloc_arr(Vec::new()),
-        "insertAdjacentHTML" | "insertAdjacentElement" | "insertAdjacentText"
-        | "scrollIntoView" | "scrollTo" | "scroll" | "focus" | "blur" | "click"
-        | "load" | "setText" | "setValue" | "setStyle" => Ok(JsWord::UNDEFINED),
+        "scrollIntoView" | "scrollTo" | "scroll" | "focus" | "blur" | "click"
+        | "load" | "setText" | "setValue" | "setStyle" => {
+            vm.record_usecounter_host_stub_noop();
+            Ok(JsWord::UNDEFINED)
+        }
         "pause" => {
             if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() == Some("HTMLAudioElement") {
                 vm.set_obj_prop_name(recv, "paused", JsWord::TRUE)?;

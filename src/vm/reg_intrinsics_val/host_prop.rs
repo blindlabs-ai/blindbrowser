@@ -81,6 +81,13 @@ impl RegVm {
             "scrollX" | "pageXOffset" => JsWord::from_num(self.host_env.scroll_x),
             "scrollY" | "pageYOffset" => JsWord::from_num(self.host_env.scroll_y),
             "screenX" | "screenY" | "screenLeft" | "screenTop" | "length" => JsWord::from_int(0),
+            "constructor" => {
+                return Ok(self
+                    .syms
+                    .get("Window")
+                    .and_then(|s| self.globals.get(&s).copied())
+                    .unwrap_or(JsWord::UNDEFINED));
+            }
             "closed" => JsWord::FALSE,
             "origin" => self.get_location_prop("origin"),
             "history" => return crate::reg_intrinsics::reg_webapi::make_or_get_history(self),
@@ -152,6 +159,12 @@ impl RegVm {
             "fonts" => return Ok(Some(make_or_get_font_face_set(self)?)),
             "implementation" => return Ok(Some(make_or_get_dom_implementation(self)?)),
             "defaultView" => return Ok(Some(JsWord::from_host(HostBuiltin::Window))),
+            "constructor" => {
+                return Ok(self
+                    .syms
+                    .get("HTMLDocument")
+                    .and_then(|s| self.globals.get(&s).copied()));
+            }
             "location" => return Ok(Some(JsWord::from_host(HostBuiltin::Location))),
             "readyState" => return Ok(Some(self.alloc_str(self.doc_ready_state.to_string()))),
             "visibilityState" => return Ok(Some(self.alloc_str("visible".to_string()))),

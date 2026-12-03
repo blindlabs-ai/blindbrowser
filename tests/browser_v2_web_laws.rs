@@ -136,7 +136,8 @@ fn css3_specificity_combinators_vars_media_and_calc() {
     let mut cyc = BTreeMap::new();
     cyc.insert("--a".to_string(), "var(--b)".to_string());
     cyc.insert("--b".to_string(), "var(--a)".to_string());
-    assert!(!resolve_var_expr("var(--a)", &cyc, 0).is_empty());
+    assert!(resolve_var_expr("var(--a)", &cyc, 0).is_empty());
+    assert_eq!(resolve_var_expr("var(--a, #123456)", &cyc, 0), "#123456");
 }
 
 #[test]

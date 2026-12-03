@@ -86,7 +86,9 @@ impl RegVm {
         depth: usize,
     ) -> Result<JsWord, JsTrap> {
         self.check_prop_read_guard(obj, prop_name)?;
-        if prop_name == "__proto__" {
+        if prop_name == "__proto__"
+            && !obj.as_obj_id().is_some_and(|oid| self.is_null_proto_user_obj_read(oid))
+        {
             return self.resolve_dunder_proto_read(obj, doc.as_deref());
         }
         if prop_name == "prototype" {
@@ -284,7 +286,9 @@ impl RegVm {
         }
         let prop_name = self.syms.resolve(sym).to_string();
         self.check_prop_read_guard(obj, &prop_name)?;
-        if prop_name == "__proto__" {
+        if prop_name == "__proto__"
+            && !obj.as_obj_id().is_some_and(|oid| self.is_null_proto_user_obj_read(oid))
+        {
             return self.resolve_dunder_proto_read(obj, doc.as_deref());
         }
         if prop_name == "prototype" {

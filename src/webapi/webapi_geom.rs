@@ -222,7 +222,10 @@ pub(super) fn call_range_method(
             }
             Ok(out)
         }
-        "deleteContents" => Ok(JsWord::UNDEFINED),
+        "deleteContents" => {
+            vm.record_usecounter_host_stub_noop();
+            Ok(JsWord::UNDEFINED)
+        }
         "extractContents" | "createContextualFragment" => {
             let html = match args.first().copied() {
                 Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,

@@ -68,9 +68,15 @@ fn escape_json_str(s: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             other => out.push(other),
         }
     }
@@ -133,18 +139,104 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    fn parse_hex4(&mut self) -> Result<u16, JsTrap> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos.saturating_add(4))
+            .ok_or_else(|| JsTrap::ParseError("incomplete \\u escape".to_string()))?;
+        let mut val: u16 = 0;
+        for &b in slice {
+            let d = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return Err(JsTrap::ParseError("invalid \\u hex escape".to_string())),
+            };
+            val = (val << 4) | d;
+        }
+        self.pos = self.pos.saturating_add(4);
+        Ok(val)
+    }
+
+    fn push_utf8_chunk(&self, start: usize, end: usize, out: &mut String) -> Result<(), JsTrap> {
+        if start < end {
+            let chunk = self
+                .bytes
+                .get(start..end)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .ok_or_else(|| JsTrap::ParseError("invalid UTF-8 in JSON string".to_string()))?;
+            out.push_str(chunk);
+        }
+        Ok(())
+    }
+
     fn parse_str(&mut self) -> Result<String, JsTrap> {
         self.pos = self.pos.saturating_add(1);
         let mut out = String::new();
+        let mut chunk_start = self.pos;
         while self.pos < self.bytes.len() {
             let c = self.bytes.get(self.pos).copied().unwrap_or(0);
-            self.pos = self.pos.saturating_add(1);
-            if c == b'"' { return Ok(out); }
-            if c == b'\\' {
-                let e = self.bytes.get(self.pos).copied().unwrap_or(0);
+            if c == b'"' {
+                self.push_utf8_chunk(chunk_start, self.pos, &mut out)?;
                 self.pos = self.pos.saturating_add(1);
-                out.push(match e { b'n' => '\n', b'r' => '\r', b't' => '\t', b'"' => '"', b'\\' => '\\', x => char::from(x) });
-            } else { out.push(char::from(c)); }
+                return Ok(out);
+            }
+            if c == b'\\' {
+                self.push_utf8_chunk(chunk_start, self.pos, &mut out)?;
+                self.pos = self.pos.saturating_add(1);
+                let e = self
+                    .bytes
+                    .get(self.pos)
+                    .copied()
+                    .ok_or_else(|| JsTrap::ParseError("unterminated JSON escape".to_string()))?;
+                self.pos = self.pos.saturating_add(1);
+                match e {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let u1 = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&u1) {
+                            let has_low_esc = self.bytes.get(self.pos) == Some(&b'\\')
+                                && self.bytes.get(self.pos.saturating_add(1)) == Some(&b'u');
+                            if has_low_esc {
+                                let saved = self.pos;
+                                self.pos = self.pos.saturating_add(2);
+                                let u2 = self.parse_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&u2) {
+                                    let cp = 0x10000
+                                        + ((u32::from(u1) - 0xD800) << 10)
+                                        + (u32::from(u2) - 0xDC00);
+                                    out.push(
+                                        char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER),
+                                    );
+                                } else {
+                                    self.pos = saved;
+                                    out.push(char::REPLACEMENT_CHARACTER);
+                                }
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&u1) {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        } else {
+                            out.push(
+                                char::from_u32(u32::from(u1))
+                                    .unwrap_or(char::REPLACEMENT_CHARACTER),
+                            );
+                        }
+                    }
+                    other => out.push(char::from(other)),
+                }
+                chunk_start = self.pos;
+                continue;
+            }
+            self.pos = self.pos.saturating_add(1);
         }
         Err(JsTrap::ParseError("unterminated JSON string".to_string()))
     }

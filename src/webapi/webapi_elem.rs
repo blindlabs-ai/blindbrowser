@@ -509,6 +509,12 @@ pub(crate) fn try_call_elem_webapi_method(
         }
     }
     match name {
+        "insertAdjacentHTML" | "insertAdjacentElement" | "insertAdjacentText"
+        | "compareDocumentPosition" => {
+            return super::webapi_dom_parser::try_call_elem_nav_or_adjacent(
+                vm, recv, eid, name, args, doc,
+            );
+        }
         "attachShadow" => {
             let mode_str = args
                 .first()

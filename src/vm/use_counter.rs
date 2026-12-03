@@ -50,11 +50,28 @@ pub struct UseCounter {
     pub undefined_props: BTreeMap<String, u64>,
     pub overflow_caught_exceptions: u64,
     pub overflow_undefined_props: u64,
+    pub native_ops: u64,
+    pub host_real_calls: u64,
+    pub host_stub_noops: u64,
+    pub security_traps: u64,
+    host_stub_marked_in_call: bool,
 }
 
 impl UseCounter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns dynamic native work ratio:
+    /// `(native_ops + host_real_calls) / (native_ops + host_real_calls + host_stub_noops)`.
+    pub fn dynamic_native_ratio(&self) -> f64 {
+        let num = self.native_ops.saturating_add(self.host_real_calls);
+        let total = num.saturating_add(self.host_stub_noops);
+        if total == 0 {
+            1.0
+        } else {
+            num as f64 / total as f64
+        }
     }
 
     /// Records a caught `try/catch` exception normalized as `<kind>: <detail>`.
@@ -84,6 +101,9 @@ impl UseCounter {
         if prop.is_empty() {
             return;
         }
+        if is_host_dom_receiver_kind(&recv) {
+            self.host_stub_noops = self.host_stub_noops.saturating_add(1);
+        }
         let key = join_pair(&recv, &prop, ".");
         record_bounded(
             &mut self.undefined_props,
@@ -96,6 +116,7 @@ impl UseCounter {
     pub fn to_json(&self) -> String {
         let exc_total: u64 = self.caught_exceptions.values().copied().sum();
         let prop_total: u64 = self.undefined_props.values().copied().sum();
+        let dyn_ratio = self.dynamic_native_ratio();
         let mut out = String::with_capacity(1024);
         let _ = writeln!(out, "{{");
         let _ = writeln!(out, "  \"max_keys\": {MAX_USECOUNTER_KEYS},");
@@ -111,6 +132,11 @@ impl UseCounter {
             "  \"overflow_undefined_props\": {},",
             self.overflow_undefined_props
         );
+        let _ = writeln!(out, "  \"native_ops\": {},", self.native_ops);
+        let _ = writeln!(out, "  \"host_real_calls\": {},", self.host_real_calls);
+        let _ = writeln!(out, "  \"host_stub_noops\": {},", self.host_stub_noops);
+        let _ = writeln!(out, "  \"security_traps\": {},", self.security_traps);
+        let _ = writeln!(out, "  \"dynamic_native_ratio\": {dyn_ratio},");
         write_ranked_map(&mut out, "caught_exceptions", &self.caught_exceptions, true);
         write_ranked_map(&mut out, "undefined_props", &self.undefined_props, false);
         out.push('}');
@@ -135,9 +161,13 @@ impl RegVm {
                 uc.record_caught_exception("EvalError", "Dynamic code evaluation blocked");
             }
             JsTrap::PrototypePollutionBlocked => {
+                uc.security_traps = uc.security_traps.saturating_add(1);
                 uc.record_caught_exception("PrototypePollutionBlocked", "");
             }
-            JsTrap::EgressBlocked(msg) => uc.record_caught_exception("EgressBlocked", msg),
+            JsTrap::EgressBlocked(msg) => {
+                uc.security_traps = uc.security_traps.saturating_add(1);
+                uc.record_caught_exception("EgressBlocked", msg);
+            }
             JsTrap::FuelExhausted => uc.record_caught_exception("FuelExhausted", ""),
             JsTrap::HeapLimitExceeded => uc.record_caught_exception("HeapLimitExceeded", ""),
             JsTrap::RuntimeError(msg) => {
@@ -156,6 +186,124 @@ impl RegVm {
                 }
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_usecounter_security_trap(&mut self, trap: &JsTrap) {
+        if !matches!(
+            trap,
+            JsTrap::PrototypePollutionBlocked | JsTrap::EgressBlocked(_)
+        ) {
+            return;
+        }
+        if let Some(uc) = self.use_counter.as_mut() {
+            uc.security_traps = uc.security_traps.saturating_add(1);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_usecounter_host_stub_noop(&mut self) {
+        if let Some(uc) = self.use_counter.as_mut() {
+            uc.host_stub_noops = uc.host_stub_noops.saturating_add(1);
+            uc.host_stub_marked_in_call = true;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn usecounter_begin_host_call(&mut self) {
+        if let Some(uc) = self.use_counter.as_mut() {
+            uc.host_stub_marked_in_call = false;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn usecounter_finish_call_op(
+        &mut self,
+        op: crate::reg_bytecode::RegOp,
+        recv_or_callee: JsWord,
+        pushed_frame: bool,
+        out: JsWord,
+    ) {
+        use crate::reg_bytecode::RegOp;
+        let is_new = matches!(op, RegOp::NewCall | RegOp::NewCallSpread);
+        let is_host = !pushed_frame
+            && (self.usecounter_is_host_dom_word(recv_or_callee)
+                || (is_new && self.usecounter_is_host_dom_word(out)));
+        let Some(uc) = self.use_counter.as_mut() else {
+            return;
+        };
+        if uc.host_stub_marked_in_call {
+            uc.host_stub_marked_in_call = false;
+            return;
+        }
+        if is_host {
+            uc.host_real_calls = uc.host_real_calls.saturating_add(1);
+        } else {
+            uc.native_ops = uc.native_ops.saturating_add(1);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn usecounter_finish_other_op(
+        &mut self,
+        op: crate::reg_bytecode::RegOp,
+        target: JsWord,
+        out: JsWord,
+    ) {
+        use crate::reg_bytecode::RegOp;
+        let is_get_prop = matches!(
+            op,
+            RegOp::GetPropIC | RegOp::GetPropOpt | RegOp::GetPropICWide | RegOp::GetPropOptWide
+        );
+        let is_set_prop = matches!(op, RegOp::SetPropIC | RegOp::SetPropICWide);
+        let is_host_target = (is_get_prop || is_set_prop)
+            && self.usecounter_is_host_dom_word(target);
+        let Some(uc) = self.use_counter.as_mut() else {
+            return;
+        };
+        if is_get_prop && is_host_target {
+            if out != JsWord::UNDEFINED {
+                uc.host_real_calls = uc.host_real_calls.saturating_add(1);
+            }
+            return;
+        }
+        if is_set_prop && is_host_target {
+            uc.host_real_calls = uc.host_real_calls.saturating_add(1);
+            return;
+        }
+        uc.native_ops = uc.native_ops.saturating_add(1);
+    }
+
+    fn usecounter_is_host_dom_word(&self, w: JsWord) -> bool {
+        if let Some(h) = w.as_host() {
+            return matches!(
+                h,
+                HostBuiltin::Window
+                    | HostBuiltin::Document
+                    | HostBuiltin::Navigator
+                    | HostBuiltin::Location
+                    | HostBuiltin::Fetch
+                    | HostBuiltin::BlindFetch
+                    | HostBuiltin::SetTimeout
+                    | HostBuiltin::QueueMicrotask
+            );
+        }
+        if w.as_elem_id().is_some() {
+            return true;
+        }
+        if let Some(cid) = w.as_class_id() {
+            if let Some(c) = self.classes.get(cid as usize) {
+                let name = self.syms.resolve(c.name);
+                return is_host_dom_receiver_kind(name.strip_prefix('\x01').unwrap_or(name));
+            }
+        }
+        let kind = self.usecounter_receiver_kind(w);
+        is_host_dom_receiver_kind(kind)
     }
 
     #[cold]
@@ -401,6 +549,49 @@ pub fn should_ignore_prop_name(prop_name: &str) -> bool {
         return true;
     }
     prop_name.bytes().all(|b| b.is_ascii_digit())
+}
+
+const HOST_DOM_RECEIVER_KINDS: &[&str] = &[
+    "Window",
+    "Document",
+    "Element",
+    "Navigator",
+    "Location",
+    "ShadowRoot",
+    "DocumentFragment",
+    "Node",
+    "CharacterData",
+    "Text",
+    "Comment",
+    "Attr",
+    "SVGElement",
+    "MathMLElement",
+    "XMLDocument",
+    "DocumentType",
+    "DOMImplementation",
+    "DOMTokenList",
+    "NamedNodeMap",
+    "CSSStyleDeclaration",
+    "History",
+    "Screen",
+    "Storage",
+    "Performance",
+    "VisualViewport",
+    "Fetch",
+    "BlindFetch",
+    "FontFaceSet",
+    "Range",
+    "TreeWalker",
+    "Selection",
+    "Event",
+    "CustomEvent",
+    "EventTarget",
+];
+
+pub(crate) fn is_host_dom_receiver_kind(recv: &str) -> bool {
+    HOST_DOM_RECEIVER_KINDS.contains(&recv)
+        || recv.starts_with("HTML")
+        || recv.starts_with("SVG")
 }
 
 fn join_pair(left: &str, right: &str, sep: &str) -> String {

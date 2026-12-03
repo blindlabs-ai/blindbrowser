@@ -80,7 +80,9 @@ impl RegVm {
         }
         let key = self.format_word(idx);
         self.check_prop_read_guard(obj, &key)?;
-        if key == "__proto__" {
+        if key == "__proto__"
+            && !obj.as_obj_id().is_some_and(|oid| self.is_null_proto_user_obj_read(oid))
+        {
             return self.resolve_dunder_proto_read(obj, doc.as_deref());
         }
         if key.starts_with(SENTINEL_CHAR) {

@@ -91,6 +91,9 @@ impl RegVm {
                 let len = self.u8arrays.get(uid as usize).map_or(0, Vec::len);
                 return Ok(JsWord::from_int(len as i32));
             }
+            if let Some(len) = self.fn_arity_length(obj) {
+                return Ok(JsWord::from_int(len as i32));
+            }
         }
         if name == "size" {
             if let Some(mid) = obj.as_map_id() {

@@ -64,6 +64,8 @@ pub fn lex_reg(src: &str) -> Result<(Vec<RegTok>, Vec<bool>), JsTrap> {
 
     let mut paren_ctrl: Vec<bool> = Vec::new();
     let mut last_rparen_ctrl = false;
+    let mut brace_expr: Vec<bool> = Vec::new();
+    let mut last_rbrace_expr = false;
 
     if b.starts_with(b"\xef\xbb\xbf") {
         i = 3;
@@ -117,7 +119,7 @@ pub fn lex_reg(src: &str) -> Result<(Vec<RegTok>, Vec<bool>), JsTrap> {
             i = next;
             continue;
         }
-        if c == b'/' && !prev_ends_expr(out.last(), last_rparen_ctrl) {
+        if c == b'/' && !prev_ends_expr(out.last(), last_rparen_ctrl, last_rbrace_expr) {
             let (pat, flags, next) = read_regex(src, b, i)?;
             push_tok(&mut out, &mut nl_out, RegTok::Regex(pat, flags), &mut saw_nl);
             i = next;
@@ -163,11 +165,20 @@ pub fn lex_reg(src: &str) -> Result<(Vec<RegTok>, Vec<bool>), JsTrap> {
         }
         let (tok, step) = read_op(b, i)?;
         if tok == RegTok::LParen {
-            let is_ctrl = matches!(out.last(), Some(RegTok::If | RegTok::While | RegTok::For))
+            let len = out.len();
+            let is_for_await = matches!(out.last(), Some(RegTok::Await))
+                && len >= 2
+                && matches!(out.get(len.saturating_sub(2)), Some(RegTok::For));
+            let is_ctrl = is_for_await
+                || matches!(out.last(), Some(RegTok::If | RegTok::While | RegTok::For))
                 || matches!(out.last(), Some(RegTok::Ident(s)) if s == "with");
             paren_ctrl.push(is_ctrl);
         } else if tok == RegTok::RParen {
             last_rparen_ctrl = paren_ctrl.pop().unwrap_or(false);
+        } else if tok == RegTok::LBrace {
+            brace_expr.push(prev_lbrace_is_expr(out.last()));
+        } else if tok == RegTok::RBrace {
+            last_rbrace_expr = brace_expr.pop().unwrap_or(false);
         }
         push_tok(&mut out, &mut nl_out, tok, &mut saw_nl);
         i = i.saturating_add(step);
@@ -176,14 +187,34 @@ pub fn lex_reg(src: &str) -> Result<(Vec<RegTok>, Vec<bool>), JsTrap> {
     Ok((out, nl_out))
 }
 
-fn prev_ends_expr(prev: Option<&RegTok>, last_rparen_ctrl: bool) -> bool {
+fn prev_lbrace_is_expr(prev: Option<&RegTok>) -> bool {
+    matches!(prev, Some(RegTok::Ident(s)) if s == "yield")
+        || matches!(
+            prev,
+            Some(
+                RegTok::Eq | RegTok::LParen | RegTok::LBracket | RegTok::Comma | RegTok::Colon
+                    | RegTok::Question | RegTok::Return | RegTok::Throw | RegTok::Case
+                    | RegTok::Await | RegTok::Typeof | RegTok::Void
+                    | RegTok::Delete | RegTok::In | RegTok::Of | RegTok::Instanceof | RegTok::New
+                    | RegTok::Arrow | RegTok::Plus | RegTok::Minus | RegTok::Star
+                    | RegTok::StarStar | RegTok::Slash | RegTok::Percent | RegTok::Bang
+                    | RegTok::BitNot | RegTok::BitAnd | RegTok::BitOr | RegTok::BitXor
+                    | RegTok::Shl | RegTok::Shr | RegTok::Ushr | RegTok::Lt | RegTok::LtEq
+                    | RegTok::Gt | RegTok::GtEq | RegTok::EqEq | RegTok::EqEqEq | RegTok::BangEq
+                    | RegTok::BangEqEq | RegTok::AndAnd | RegTok::OrOr | RegTok::QQuestion
+            )
+        )
+}
+
+fn prev_ends_expr(prev: Option<&RegTok>, last_rparen_ctrl: bool, last_rbrace_expr: bool) -> bool {
     match prev {
         Some(RegTok::RParen) => !last_rparen_ctrl,
+        Some(RegTok::RBrace) => last_rbrace_expr,
         Some(RegTok::Ident(s)) => s != "yield",
         Some(
             RegTok::PrivateIdent(_) | RegTok::Num(_) | RegTok::BigInt(_) | RegTok::Str(_)
             | RegTok::Template(_) | RegTok::Regex(_, _) | RegTok::True | RegTok::False | RegTok::Null
-            | RegTok::Undefined | RegTok::This | RegTok::Super | RegTok::RBracket
+            | RegTok::Undefined | RegTok::This | RegTok::Super | RegTok::Async | RegTok::RBracket
             | RegTok::PlusPlus | RegTok::MinusMinus,
         ) => true,
         _ => false,
@@ -493,7 +524,12 @@ fn read_escape(src: &str, b: &[u8], esc_pos: usize) -> Result<(Option<char>, usi
         }
         _ => {
             let ch = src.get(esc_pos..).and_then(|s| s.chars().next()).unwrap_or('\0');
-            Ok((Some(ch), esc_pos.saturating_add(ch.len_utf8().max(1))))
+            let after = esc_pos.saturating_add(ch.len_utf8().max(1));
+            if matches!(ch, '\u{2028}' | '\u{2029}') {
+                Ok((None, after))
+            } else {
+                Ok((Some(ch), after))
+            }
         }
     }
 }
@@ -505,6 +541,9 @@ fn read_str(src: &str, b: &[u8], start: usize, q: u8) -> Result<(String, usize),
         let c = b.get(i).copied().unwrap_or(0);
         if c == q {
             return Ok((s, i.saturating_add(1)));
+        }
+        if c == b'\n' || c == b'\r' {
+            return Err(JsTrap::ParseError("unterminated string".to_string()));
         }
         if c == b'\\' {
             let (ch_opt, next) = read_escape(src, b, i.saturating_add(1))?;
@@ -552,20 +591,53 @@ fn scan_template_expr_end(
     start: usize,
     tpl_depth: usize,
 ) -> Result<usize, JsTrap> {
+    use crate::ts_strip_scan::{is_brace_expr_start, is_ctrl_paren_kw, prev_can_precede_regex};
+
     let mut i = start;
     let mut depth: usize = 1;
-    let mut prev_non_ws: u8 = 0;
+    let mut prev_word = String::new();
+    let mut prev_word_was_for = false;
+    let mut prev_punct: u8 = 0;
+    let mut prev_is_incdec = false;
+    let mut paren_ctrl: Vec<bool> = Vec::new();
+    let mut last_paren_ctrl = false;
+    let mut brace_expr: Vec<bool> = Vec::new();
+    let mut last_brace_expr = false;
+
     while i < b.len() && depth > 0 {
         let x = b.get(i).copied().unwrap_or(0);
         if x.is_ascii_whitespace() {
             i = i.saturating_add(1);
             continue;
         }
-        if x == b'/' && b.get(i.saturating_add(1)).copied() == Some(b'/') {
-            i = i.saturating_add(2);
-            while i < b.len() && b.get(i).copied().unwrap_or(0) != b'\n' {
-                i = i.saturating_add(1);
+        if x >= 0x80 {
+            let ch = src.get(i..).and_then(|s| s.chars().next()).unwrap_or('\0');
+            if ch.is_whitespace() || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{feff}') {
+                i = i.saturating_add(ch.len_utf8().max(1));
+                continue;
             }
+            if is_ident_start_char(ch) {
+                if let Some((ident, next)) = read_ident_slice(src, b, i)? {
+                    prev_word_was_for = prev_word == "for";
+                    prev_word = match ident {
+                        IdentSlice::Borrowed(w) => w.to_string(),
+                        IdentSlice::Escaped(s) => s,
+                    };
+                    prev_punct = 0;
+                    prev_is_incdec = false;
+                    i = next;
+                    continue;
+                }
+            }
+            prev_word.clear();
+            prev_word_was_for = false;
+            prev_punct = b'_';
+            prev_is_incdec = false;
+            i = i.saturating_add(ch.len_utf8().max(1));
+            continue;
+        }
+        if x == b'/' && b.get(i.saturating_add(1)).copied() == Some(b'/') {
+            i = skip_line_comment(src, b, i.saturating_add(2));
             continue;
         }
         if x == b'/' && b.get(i.saturating_add(1)).copied() == Some(b'*') {
@@ -573,49 +645,92 @@ fn scan_template_expr_end(
             continue;
         }
         if x == b'/'
-            && !prev_non_ws.is_ascii_alphanumeric()
-            && !matches!(prev_non_ws, b'_' | b'$' | b')' | b']' | b'"' | b'\'' | b'`' | b'/')
+            && prev_can_precede_regex(
+                &prev_word,
+                prev_punct,
+                prev_is_incdec,
+                last_paren_ctrl,
+                last_brace_expr,
+            )
         {
-            if let Ok((_, _, next)) = read_regex(src, b, i) {
-                i = next;
-                prev_non_ws = b'/';
-                continue;
-            }
+            let (_, _, next) = read_regex(src, b, i)?;
+            i = next;
+            prev_word.clear();
+            prev_word_was_for = false;
+            prev_punct = b'/';
+            prev_is_incdec = false;
+            continue;
         }
         if x == b'"' || x == b'\'' {
             i = crate::ts_strip_scan::scan_quoted_end(src, i, x)
                 .ok_or_else(|| JsTrap::ParseError("unterminated string".to_string()))?;
-            prev_non_ws = x;
+            prev_word.clear();
+            prev_word_was_for = false;
+            prev_punct = x;
+            prev_is_incdec = false;
             continue;
         }
         if x == b'`' {
             i = skip_nested_template(src, b, i, tpl_depth.saturating_add(1))?;
-            prev_non_ws = b'`';
+            prev_word.clear();
+            prev_word_was_for = false;
+            prev_punct = b'`';
+            prev_is_incdec = false;
+            continue;
+        }
+        if x.is_ascii_digit()
+            || (x == b'.'
+                && b.get(i.saturating_add(1)).copied().is_some_and(|d| d.is_ascii_digit()))
+        {
+            let (_, next) = read_num(src, b, i)?;
+            i = next;
+            prev_word.clear();
+            prev_word_was_for = false;
+            prev_punct = b'0';
+            prev_is_incdec = false;
+            continue;
+        }
+        if is_ident_start(x) || (x == b'\\' && b.get(i.saturating_add(1)).copied() == Some(b'u')) {
+            if let Some((ident, next)) = read_ident_slice(src, b, i)? {
+                prev_word_was_for = prev_word == "for";
+                prev_word = match ident {
+                    IdentSlice::Borrowed(w) => w.to_string(),
+                    IdentSlice::Escaped(s) => s,
+                };
+                prev_punct = 0;
+                prev_is_incdec = false;
+                i = next;
+                continue;
+            }
+        }
+        if matches!(x, b'+' | b'-') && b.get(i.saturating_add(1)).copied() == Some(x) {
+            prev_word.clear();
+            prev_word_was_for = false;
+            prev_punct = x;
+            prev_is_incdec = true;
+            i = i.saturating_add(2);
             continue;
         }
         if x == b'{' {
+            brace_expr.push(is_brace_expr_start(&prev_word, prev_punct));
             depth = depth.saturating_add(1);
-            prev_non_ws = b'{';
-            i = i.saturating_add(1);
-            continue;
-        }
-        if x == b'}' {
+        } else if x == b'}' {
             depth = depth.saturating_sub(1);
             if depth == 0 {
                 return Ok(i);
             }
-            prev_non_ws = b'}';
-            i = i.saturating_add(1);
-            continue;
+            last_brace_expr = brace_expr.pop().unwrap_or(false);
+        } else if x == b'(' {
+            let is_ctrl = prev_punct == 0 && is_ctrl_paren_kw(&prev_word, prev_word_was_for);
+            paren_ctrl.push(is_ctrl);
+        } else if x == b')' {
+            last_paren_ctrl = paren_ctrl.pop().unwrap_or(false);
         }
-        if x >= 0x80 {
-            let step = src.get(i..).and_then(|s| s.chars().next()).map_or(1, |ch| ch.len_utf8().max(1));
-            prev_non_ws = b'_';
-            i = i.saturating_add(step);
-        } else {
-            prev_non_ws = x;
-            i = i.saturating_add(1);
-        }
+        prev_word.clear();
+        prev_word_was_for = false;
+        prev_punct = x;
+        prev_is_incdec = false;
+        i = i.saturating_add(1);
     }
     Err(JsTrap::ParseError("unterminated template expr".to_string()))
 }

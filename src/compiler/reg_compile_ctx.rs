@@ -7,12 +7,21 @@ use crate::reg_bytecode::{
 };
 use crate::reg_compiler::compile_body_hoisted;
 use crate::zero_js_ast::JsTrap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 
 pub(crate) const SPILL_REG_FLOOR: u8 = 128;
 pub(crate) const ENV_SPILL_REG: u8 = 249;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalKind {
+    Param,
+    Var,
+    Lexical,
+    BlockFunc,
+    Catch,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum LocalSlot {
@@ -27,6 +36,7 @@ pub(crate) struct LocalVar {
     pub is_const: bool,
     pub captured: bool,
     pub scope_depth: usize,
+    pub kind: LocalKind,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +124,7 @@ pub(crate) struct Compiler<'a> {
     pub lazy_fns: Vec<(u32, Arc<crate::reg_compiler::LazyFnBody>)>,
     pub defer_inner: bool,
     pub stack: Vec<FuncBuilder>,
+    pub top_level_lexicals: HashSet<String>,
 }
 
 impl Compiler<'_> {
@@ -156,6 +167,7 @@ impl Compiler<'_> {
                 is_const: true,
                 captured: false,
                 scope_depth: 0,
+                kind: LocalKind::Param,
             });
             fb.reg_floor = 1;
             fb.next_reg = 1;
@@ -478,6 +490,15 @@ impl Compiler<'_> {
     }
 
     pub fn alloc_local_slot(&mut self, name: &str, is_const: bool) -> Result<LocalSlot, JsTrap> {
+        self.alloc_local_slot_kind(name, is_const, LocalKind::Lexical)
+    }
+
+    pub fn alloc_local_slot_kind(
+        &mut self,
+        name: &str,
+        is_const: bool,
+        kind: LocalKind,
+    ) -> Result<LocalSlot, JsTrap> {
         let (reg_floor, spill_limit) = {
             let fb = self.cur()?;
             (fb.reg_floor, SPILL_REG_FLOOR.max(fb.param_count.saturating_add(1)))
@@ -501,6 +522,7 @@ impl Compiler<'_> {
             is_const,
             captured: false,
             scope_depth,
+            kind,
         });
         Ok(slot)
     }
@@ -835,7 +857,7 @@ impl Compiler<'_> {
             fb.next_reg = 1;
         }
         for p in params {
-            let _ = self.alloc_local_slot(p, false)?;
+            let _ = self.alloc_local_slot_kind(p, false, LocalKind::Param)?;
         }
         compile_body_hoisted(self, body)?;
         let undef = self.alloc_reg()?;

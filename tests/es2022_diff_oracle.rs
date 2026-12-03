@@ -881,6 +881,98 @@ const ES2022_CASES: &[DiffCase] = &[
     ok("HM02_math_polyfill_commutes", "host_polyfill",
         "Math.poly = (a, b) => a + b; const direct = Math.poly(2, 3); const detached = (0, Math.poly)(2, 3); [typeof Math.poly, direct === detached, direct].join('|')",
         "function|true|5", "undefined|false|"),
+
+    // =========================================================================
+    // 15. ES2022 Lexer, Nested Templates, Regex-vs-Division & Escapes (10 cases)
+    // =========================================================================
+    ok("LX01_nested_tpl_depth4", "lexer_tpl",
+        "const n = 5; `${`a:${`${`b:${n + 1}`}`}`}`",
+        "a:b:6", ""),
+    ok("LX02_tpl_regex_with_braces_after_return", "lexer_tpl",
+        concat!(
+            "`${(() => { return /a{1,2}/.test('aa'); })()}|",
+            "${(() => { if (true) return /}/.test('}'); })()}`",
+        ),
+        "true|true", "false|false"),
+    ok("LX03_tpl_postfix_incdec_div_before_tpl", "lexer_tpl",
+        "let x = 10; let y = 20; `${x++ / 2}` + '|' + `${y-- / 4}` + '|' + x + '|' + y",
+        "5|5|11|19", "0|0|10|20"),
+    ok("LX04_tpl_trailing_dot_num_div_before_tpl", "lexer_tpl",
+        "`${1. / 2}` + '|' + `${3. / 2}`",
+        "0.5|1.5", "0|0"),
+    ok("LX05_tpl_obj_literal_braces_and_methods", "lexer_tpl",
+        "`${({ a: 7, m() { return '{}'; } }).a}|${({ k: 9 }).k}|${({ a: 1 }) / 2}`",
+        "7|9|NaN", "0|0|0"),
+    ok("LX06_tpl_escaped_backticks_and_dollar_brace", "lexer_tpl",
+        "`\\`ok\\`:\\${x}:${/`ok`/.test('`ok`')}`",
+        "`ok`:${x}:true", "false"),
+    ok("LX07_tagged_tpl_raw_vs_cooked_nested", "lexer_tpl",
+        concat!(
+            "const tag = (s, ...v) => s.raw.join('|') + '==' + s.join('|') + '::' + ",
+            "v.join(','); tag`a\\n${`x${1+2}`}\\t${/y/.test('y')}`",
+        ),
+        "a\\n|\\t|==a\n|\t|::x3,true", ""),
+    ok("LX08_regex_after_ctrl_parens_and_block", "lexer_tpl",
+        concat!(
+            "let a = false, b = false; if (true) /x/.test('x') && (a = true); ",
+            "if (false) {} /y/.test('y') && (b = true); [a, b].join('|')",
+        ),
+        "true|true", "false|false"),
+    ok("LX09_div_after_async_ident_and_block_obj", "lexer_tpl",
+        concat!(
+            "const async = 12; const d1 = async / 3; const d2 = ({ a: 1 } / 2); ",
+            "[d1, String(d2)].join('|')",
+        ),
+        "4|NaN", "0|0"),
+    ok("LX10_str_line_continuation_crlf_and_ls", "lexer_tpl",
+        "const s = 'A\\\nB\\\r\nC\\\u{2028}D'; s",
+        "ABCD", "A"),
+    ok("LX11_class_extends_as_ident_and_asi", "lexer_tpl",
+        concat!(
+            "class as { constructor(v) { this.x = v; } } ",
+            "var Rs = class extends as { constructor(v) { super(v); this.y = v + 1; } }; ",
+            "as.inc = n => n + 2; const k = 5\nas.inc(k); ",
+            "if (true) as.m = 9; const r = new Rs(7); ",
+            "[r.x, r.y, as.inc(5), as.m].join('|')",
+        ),
+        "7|8|7|9", "0|0|0|0"),
+    ok("AB01_sloppy_block_func_hoist_closure", "annexb_hoist",
+        concat!(
+            "(function(){ var k=({}).hasOwnProperty; return (function(){ ",
+            "if(true){ var l={pmr:function(){return k()}}; ",
+            "function k(){return 42} return l.pmr() } })() })()",
+        ),
+        "42", "undefined"),
+    ok("AB02_sloppy_block_func_outer_var_and_if_false", "annexb_hoist",
+        concat!(
+            "(function(){ var k=10; if(false){ function k(){return 99} } ",
+            "var a=k; if(true){ function k(){return 42} } ",
+            "return [a, k()].join('|') })()",
+        ),
+        "10|42", "99|10"),
+    ok("AB03_strict_block_func_isolation", "annexb_hoist",
+        concat!(
+            "(function(){ 'use strict'; var k=10; var f; ",
+            "if(true){ f=function(){return k()}; function k(){return 42} } ",
+            "return [k, f()].join('|') })()",
+        ),
+        "10|42", "42|42"),
+    ok("AB04_sloppy_block_func_outer_let_and_param", "annexb_hoist",
+        concat!(
+            "(function(p){ let lx=7; if(true){ function p(){return 1} ",
+            "function lx(){return 2} var r=[p(),lx()].join(':'); } ",
+            "return [p,lx,r].join('|') })(5)",
+        ),
+        "5|7|1:2", "1|2|1:2"),
+    ok("AB05_switch_and_nested_block_func_hoist", "annexb_hoist",
+        concat!(
+            "(function(){ var k=1; var f1,f2; ",
+            "switch(1){ case 1: f1=()=>k(); break; case 2: function k(){return 42} } ",
+            "if(true){ function k(){return 2} ",
+            "if(true){ f2=()=>k(); function k(){return 3} } } ",
+            "return [k(), f1(), f2()].join('|') })()",
+        ),
+        "3|42|3", "1|1|2"),
 ];
 
 const SIGNAL2_SECURITY_CASES: &[SecCase] = &[
@@ -954,12 +1046,12 @@ const records = input.split('\x1e').filter(Boolean);
       if (asyncFlag) {
         for (let i = 0; i < 8; i++) await Promise.resolve();
         await new Promise((r) => setTimeout(r, 0));
-        process.stdout.write(id + '\tOK\t' + String(ctx.__r) + '\n');
+        process.stdout.write(id + '\tOK\t' + String(ctx.__r) + '\x1e');
       } else {
-        process.stdout.write(id + '\tOK\t' + String(val) + '\n');
+        process.stdout.write(id + '\tOK\t' + String(val) + '\x1e');
       }
     } catch (e) {
-      process.stdout.write(id + '\tERR\t' + (e && e.message ? e.message : String(e)) + '\n');
+      process.stdout.write(id + '\tERR\t' + (e && e.message ? e.message : String(e)) + '\x1e');
     }
   }
 })();
@@ -992,7 +1084,10 @@ const records = input.split('\x1e').filter(Boolean);
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut by_id = std::collections::HashMap::new();
-    for line in stdout.lines() {
+    for line in stdout.split('\x1e') {
+        if line.is_empty() {
+            continue;
+        }
         let parts: Vec<&str> = line.splitn(3, '\t').collect();
         if parts.len() == 3 {
             by_id.insert(parts[0].to_string(), (parts[1].to_string(), parts[2].to_string()));

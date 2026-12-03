@@ -7,7 +7,7 @@ use crate::svg_parse::{
     attr_f32, is_svg_display_none, is_svg_visibility_hidden, mk_rect, mul_affine, parse_f32_list,
     parse_preserve_aspect_ratio, parse_svg_paths, parse_svg_transform, parse_viewbox,
     resolve_fill_rule, resolve_opacity_f32, resolve_paint_attr, scale_color_alpha, to_u32,
-    FillRule, PreserveAspectRatio, SvgCtx, ViewBox, AFFINE_IDENTITY,
+    DominantBaseline, FillRule, PreserveAspectRatio, SvgCtx, TextAnchor, ViewBox, AFFINE_IDENTITY,
 };
 
 fn get_preserve_aspect_ratio_attr(doc: &Document, id: NodeId) -> PreserveAspectRatio {
@@ -96,7 +96,8 @@ pub fn compile_svg_element_with_color(
         sw_raw,
         resolve_fill_rule(doc, svg_id, FillRule::NonZero),
         resolve_opacity_f32(doc, svg_id, "opacity", 1.0),
-    );
+    )
+    .inherit_text_style(doc, svg_id);
     let mut out = Vec::new();
     compile_svg_children(doc, svg_id, svg_id, root, &mut out, 0, 0);
     out
@@ -344,7 +345,8 @@ fn compile_svg_use(
                     1.0,
                     ctx.fill_rule,
                     ctx.opacity,
-                );
+                )
+                .with_parent_text(ctx);
                 sym_ctx.stroke_w = ctx.stroke_w;
                 compile_svg_children(
                     doc, svg_root, tid, sym_ctx, out, depth.saturating_add(1), use_depth.saturating_add(1),
@@ -410,7 +412,8 @@ fn compile_svg_node(
         fill_rule: resolve_fill_rule(doc, cid, parent.fill_rule),
         opacity: eff_opacity,
         ..parent
-    };
+    }
+    .inherit_text_style(doc, cid);
     let hidden = is_svg_visibility_hidden(doc, cid);
     let eff_fill = ctx.fill.map(|c| scale_color_alpha(c, ctx.opacity)).filter(|c| c.a > 0);
     let eff_stroke = ctx.stroke.map(|c| scale_color_alpha(c, ctx.opacity)).filter(|c| c.a > 0);
@@ -442,7 +445,8 @@ fn compile_svg_node(
                             attr_f32(doc, cid, "stroke-width", 1.0),
                             ctx.fill_rule,
                             ctx.opacity,
-                        );
+                        )
+                        .with_parent_text(ctx);
                         if !has_sw {
                             nested_ctx.stroke_w = ctx.stroke_w;
                         }
@@ -574,18 +578,35 @@ fn compile_svg_node(
             let trimmed = txt.trim();
             if !trimmed.is_empty() {
                 let (tx, ty) = ctx.tx(attr_f32(doc, cid, "x", 0.0), attr_f32(doc, cid, "y", 0.0));
+                let fs = to_u32(ctx.scale_axis(ctx.font_size, true)).max(8);
+                let fh = fs as f32;
+                let w = crate::css_text::text_width_px(trimmed, fs, ctx.font_bold) as f32;
+                let aligned_tx = match ctx.text_anchor {
+                    TextAnchor::Start => tx,
+                    TextAnchor::Middle => tx - w * 0.5,
+                    TextAnchor::End => tx - w,
+                };
+                let aligned_ty = match ctx.dominant_baseline {
+                    DominantBaseline::Central | DominantBaseline::Middle => ty - fh * 0.5,
+                    DominantBaseline::Hanging => ty,
+                    DominantBaseline::Auto => ty - fh * 0.8,
+                };
                 let dx0 = ctx.dst.x as f32;
                 let dy0 = ctx.dst.y as f32;
                 let dx1 = ctx.dst.x.saturating_add(ctx.dst.w) as f32;
                 let dy1 = ctx.dst.y.saturating_add(ctx.dst.h) as f32;
-                if tx >= dx0 && tx < dx1 && ty >= dy0 && ty <= dy1 {
+                if aligned_tx + w > dx0
+                    && aligned_tx < dx1
+                    && aligned_ty + fh > dy0
+                    && aligned_ty <= dy1
+                {
                     out.push(PaintCmd::TextRun {
-                        x: to_u32(tx),
-                        y: to_u32(ty),
+                        x: to_u32(aligned_tx),
+                        y: to_u32(aligned_ty),
                         text: trimmed.to_string(),
                         color: eff_fill.unwrap_or(ctx.current_color),
-                        font_size: to_u32(ctx.scale_axis(attr_f32(doc, cid, "font-size", 14.0), true)).max(8),
-                        bold: false,
+                        font_size: fs,
+                        bold: ctx.font_bold,
                     });
                 }
             }

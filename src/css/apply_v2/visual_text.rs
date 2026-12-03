@@ -2,13 +2,13 @@
 
 use crate::css_cascade::{StyleV2, TextAlign};
 use crate::css_layout::ColorRgba;
-use crate::css_props::parse_color;
+use crate::css_props::parse_color_with_scheme;
 use crate::css_selectors::MediaEnv;
 use crate::css_values::{eval_length_px, split_top_level};
 
 use super::types::ApplyCtx;
 
-fn extract_gradient_color(tok: &str) -> Option<ColorRgba> {
+fn extract_gradient_color(tok: &str, dark_mode: bool) -> Option<ColorRgba> {
     let open = tok.find('(')?;
     let prefix = &tok[..open];
     if !matches!(
@@ -25,7 +25,7 @@ fn extract_gradient_color(tok: &str) -> Option<ColorRgba> {
     let mut fallback = None;
     for stop in split_top_level(inner, b',') {
         for part in split_top_level(stop, b' ') {
-            if let Some(c) = parse_color(part) {
+            if let Some(c) = parse_color_with_scheme(part, dark_mode) {
                 if c.a == 255 {
                     return Some(c);
                 }
@@ -38,14 +38,14 @@ fn extract_gradient_color(tok: &str) -> Option<ColorRgba> {
     fallback
 }
 
-fn find_color_token(low: &str) -> Option<ColorRgba> {
-    if let Some(c) = parse_color(low) {
+fn find_color_token(low: &str, dark_mode: bool) -> Option<ColorRgba> {
+    if let Some(c) = parse_color_with_scheme(low, dark_mode) {
         return Some(c);
     }
     let layers = split_top_level(low, b',');
     for layer in layers.iter().rev() {
         for tok in split_top_level(layer, b' ') {
-            if let Some(c) = parse_color(tok) {
+            if let Some(c) = parse_color_with_scheme(tok, dark_mode) {
                 if c.a > 0 {
                     return Some(c);
                 }
@@ -54,7 +54,7 @@ fn find_color_token(low: &str) -> Option<ColorRgba> {
     }
     for layer in layers.iter().rev() {
         for tok in split_top_level(layer, b' ') {
-            if let Some(c) = extract_gradient_color(tok) {
+            if let Some(c) = extract_gradient_color(tok, dark_mode) {
                 return Some(c);
             }
         }
@@ -86,7 +86,13 @@ fn clear_border(st: &mut StyleV2) {
     st.border_width = 0;
 }
 
-fn apply_border_shorthand(st: &mut StyleV2, low: &str, pw: u32, env: &MediaEnv) -> bool {
+fn apply_border_shorthand(
+    st: &mut StyleV2,
+    low: &str,
+    pw: u32,
+    env: &MediaEnv,
+    dark_mode: bool,
+) -> bool {
     let toks = split_top_level(low, b' ');
     if toks.is_empty() || toks.len() > 3 {
         return false;
@@ -106,7 +112,7 @@ fn apply_border_shorthand(st: &mut StyleV2, low: &str, pw: u32, env: &MediaEnv) 
             }
         }
         if color.is_none() {
-            if let Some(c) = parse_color(tok) {
+            if let Some(c) = parse_color_with_scheme(tok, dark_mode) {
                 color = Some(c);
                 continue;
             }
@@ -182,13 +188,18 @@ fn apply_border_width_prop(
     true
 }
 
-fn apply_border_color_prop(st: &mut StyleV2, low: &str, max_toks: usize) -> bool {
+fn apply_border_color_prop(
+    st: &mut StyleV2,
+    low: &str,
+    max_toks: usize,
+    dark_mode: bool,
+) -> bool {
     let toks = split_top_level(low, b' ');
     if toks.is_empty() || toks.len() > max_toks {
         return false;
     }
     let Some(first_c) = toks.iter().try_fold(None, |acc, tok| {
-        let c = parse_color(tok)?;
+        let c = parse_color_with_scheme(tok, dark_mode)?;
         Some(acc.or(Some(c)))
     }) else {
         return false;
@@ -198,13 +209,25 @@ fn apply_border_color_prop(st: &mut StyleV2, low: &str, max_toks: usize) -> bool
 }
 
 fn apply_paint_border(st: &mut StyleV2, k: &str, low: &str, ctx: &ApplyCtx<'_>) -> Option<bool> {
+    let dark = st.color_scheme.unwrap_or(ctx.env.dark_mode);
     match k {
+        "color-scheme" => {
+            let cs = match low {
+                "dark" | "only dark" => Some(true),
+                "light" | "only light" => Some(false),
+                "normal" | "light dark" | "dark light" | "initial" => None,
+                "inherit" | "unset" => ctx.parent_color_scheme,
+                _ => return Some(false),
+            };
+            st.color_scheme = cs;
+            Some(true)
+        }
         "background" | "background-color" => {
-            if k == "background" && low == "none" {
+            if (k == "background" && low == "none") || matches!(low, "initial" | "unset") {
                 st.background = ColorRgba::TRANSPARENT;
                 return Some(true);
             }
-            let Some(c) = find_color_token(low) else {
+            let Some(c) = find_color_token(low, dark) else {
                 return Some(false);
             };
             if st.bg_clip_text && c.a > 0 {
@@ -228,19 +251,26 @@ fn apply_paint_border(st: &mut StyleV2, k: &str, low: &str, ctx: &ApplyCtx<'_>) 
             }
         }
         "color" | "-webkit-text-fill-color" => {
-            let Some(c) = parse_color(low) else {
-                return Some(false);
+            let c = if low == "initial" {
+                ColorRgba::BLACK
+            } else if matches!(low, "inherit" | "unset") {
+                ctx.parent_color
+            } else {
+                let Some(parsed) = parse_color_with_scheme(low, dark) else {
+                    return Some(false);
+                };
+                parsed
             };
             if !(st.bg_clip_text && c.a == 0) {
                 st.color = c;
             }
             Some(true)
         }
-        "border-color" => Some(apply_border_color_prop(st, low, 4)),
+        "border-color" => Some(apply_border_color_prop(st, low, 4, dark)),
         "border-top-color"
         | "border-right-color"
         | "border-bottom-color"
-        | "border-left-color" => Some(apply_border_color_prop(st, low, 1)),
+        | "border-left-color" => Some(apply_border_color_prop(st, low, 1, dark)),
         "border-style" => Some(apply_border_style_prop(st, low, 4)),
         "border-top-style"
         | "border-right-style"
@@ -252,7 +282,7 @@ fn apply_paint_border(st: &mut StyleV2, k: &str, low: &str, ctx: &ApplyCtx<'_>) 
         | "border-bottom-width"
         | "border-left-width" => Some(apply_border_width_prop(st, low, ctx.pw, ctx.env, 1)),
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
-            Some(apply_border_shorthand(st, low, ctx.pw, ctx.env))
+            Some(apply_border_shorthand(st, low, ctx.pw, ctx.env, dark))
         }
         "border-radius" => {
             let Some(r) = ctx.px_w(st, low) else {

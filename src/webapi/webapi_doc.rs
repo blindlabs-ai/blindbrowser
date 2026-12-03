@@ -121,8 +121,14 @@ pub(super) fn call_html_script_method(
     match name {
         "remove" | "setAttribute" | "removeAttribute" | "focus" | "blur" | "click"
         | "append" | "prepend" | "before" | "after" | "replaceWith"
-        | "insertAdjacentHTML" | "insertAdjacentElement" | "insertAdjacentText" => Ok(JsWord::UNDEFINED),
-        "getAttribute" | "closest" | "querySelector" | "getRootNode" => Ok(JsWord::NULL),
+        | "insertAdjacentHTML" | "insertAdjacentElement" | "insertAdjacentText" => {
+            vm.record_usecounter_host_stub_noop();
+            Ok(JsWord::UNDEFINED)
+        }
+        "getAttribute" | "closest" | "querySelector" | "getRootNode" => {
+            vm.record_usecounter_host_stub_noop();
+            Ok(JsWord::NULL)
+        }
         "hasAttribute" | "toggleAttribute" | "hasAttributes" | "matches"
         | "contains" | "isSameNode" | "isEqualNode" | "hasChildNodes" => Ok(JsWord::FALSE),
         "querySelectorAll" | "getAttributeNames" | "getClientRects" => vm.alloc_arr(Vec::new()),
@@ -370,7 +376,13 @@ pub(super) fn call_html_document_method(
             vm.alloc_arr(hits)
         }
         "getAnimations" => vm.alloc_arr(Vec::new()),
-        "write" | "writeln" => Ok(JsWord::UNDEFINED),
+        "compareDocumentPosition" => {
+            super::webapi_dom_parser::compare_host_doc_pos(vm, args, doc.as_deref())
+        }
+        "write" | "writeln" => {
+            vm.record_usecounter_host_stub_noop();
+            Ok(JsWord::UNDEFINED)
+        }
         _ => Err(JsTrap::TypeError(format!("unknown HTMLDocument.{name}"))),
     }
 }

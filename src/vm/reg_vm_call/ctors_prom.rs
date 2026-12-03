@@ -15,10 +15,22 @@ impl RegVm {
         } else {
             match args.first().copied() {
                 None | Some(JsWord::UNDEFINED) => epoch_ms(),
-                Some(w) if w.is_number() => w.to_num_lossy(),
+                Some(JsWord::NULL) => 0.0,
+                Some(w) if w.is_number() => time_clip(w.to_num_lossy()),
+                Some(JsWord::TRUE) => 1.0,
+                Some(JsWord::FALSE) => 0.0,
                 Some(w) => {
-                    let s = self.format_word(w);
-                    parse_date_ms(&s)
+                    if let Some(d_ms) = w.as_obj_id().and_then(|oid| {
+                        self.get_obj_prop_by_name(oid, crate::constants::webapi::KEY_DATE_MS)
+                            .or_else(|| self.get_obj_prop_by_name(oid, "__date_ms"))
+                            .filter(|v| v.is_number())
+                            .map(|v| v.to_num_lossy())
+                    }) {
+                        time_clip(d_ms)
+                    } else {
+                        let s = self.format_word(w);
+                        parse_date_ms(&s)
+                    }
                 }
             }
         };

@@ -27,7 +27,10 @@ use crate::css_measure::{
 use crate::css_text::{
     space_width_px, text_width_px_styled, truncate_text_ellipsis, wrap_text_lines_v2,
 };
-use crate::css::float_shelf::{establishes_bfc, step_text_ifc, FloatRect, FloatShelf, IfcState};
+use crate::css::float_shelf::{
+    establishes_bfc, inline_ends_with_collapsible_ws, step_text_ifc, FloatRect, FloatShelf,
+    IfcState,
+};
 use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::svg_canvas::compile_svg_element_with_color;
 
@@ -542,7 +545,7 @@ fn layout_block_with_shelf(
             let h = layout_node_with_shelf(ctx, cid, slot, cb, Some((mw, mh)), &child_frame, None);
             cur.ix = cur.ix.saturating_add(wm);
             cur.lh = cur.lh.max(h);
-            cur.pending_space = false;
+            cur.pending_space = inline_ends_with_collapsible_ws(ctx.doc, &ctx.styles, cid);
         } else {
             if cur.lh > 0 {
                 cur.cy = cur.cy.saturating_add(cur.lh);

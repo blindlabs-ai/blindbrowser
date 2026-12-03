@@ -2,7 +2,7 @@
 
 #[path = "apply_v2/mod.rs"]
 pub(crate) mod css_apply_v2;
-pub use css_apply_v2::css_supports_declaration;
+pub use css_apply_v2::{css_supports_condition, css_supports_declaration};
 pub mod css_cascade;
 pub(crate) mod css_flex;
 pub mod css_flex_table;

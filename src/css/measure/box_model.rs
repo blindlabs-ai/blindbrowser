@@ -15,7 +15,10 @@ use crate::css_text::{
     measure_text_single_line_fast, space_width_px, text_width_px_styled, wrap_text_lines_v2,
 };
 use crate::css_values::eval_length_px;
-use crate::css::float_shelf::{establishes_bfc, step_text_ifc, FloatRect, FloatShelf, IfcState};
+use crate::css::float_shelf::{
+    establishes_bfc, inline_ends_with_collapsible_ws, step_text_ifc, FloatRect, FloatShelf,
+    IfcState,
+};
 use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::svg_parse::parse_viewbox;
 
@@ -413,7 +416,7 @@ fn apply_child_measurement(ctx: &Ctx<'_>, frame: &mut MeasureFrame, w: u32, h: u
                     *ix = ix.saturating_add(sp_add).saturating_add(wm);
                     *lh = (*lh).max(mh);
                     frame.cw = frame.cw.max(*ix);
-                    *pending_space = false;
+                    *pending_space = inline_ends_with_collapsible_ws(ctx.doc, &ctx.styles, cid);
                 } else {
                     if *lh > 0 {
                         frame.cw = frame.cw.max(*ix);

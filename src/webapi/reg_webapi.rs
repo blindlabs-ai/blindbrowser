@@ -373,7 +373,7 @@ pub(crate) fn webapi_proto_for_non_obj(
     Ok(None)
 }
 
-pub(crate) const NODE_TYPE_CONSTS: [(&str, i32); 12] = [
+pub(crate) const NODE_TYPE_CONSTS: [(&str, i32); 18] = [
     ("ELEMENT_NODE", 1),
     ("ATTRIBUTE_NODE", 2),
     ("TEXT_NODE", 3),
@@ -386,6 +386,12 @@ pub(crate) const NODE_TYPE_CONSTS: [(&str, i32); 12] = [
     ("DOCUMENT_TYPE_NODE", 10),
     ("DOCUMENT_FRAGMENT_NODE", 11),
     ("NOTATION_NODE", 12),
+    ("DOCUMENT_POSITION_DISCONNECTED", 1),
+    ("DOCUMENT_POSITION_PRECEDING", 2),
+    ("DOCUMENT_POSITION_FOLLOWING", 4),
+    ("DOCUMENT_POSITION_CONTAINS", 8),
+    ("DOCUMENT_POSITION_CONTAINED_BY", 16),
+    ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32),
 ];
 
 pub(crate) fn node_type_const(name: &str) -> Option<JsWord> {
@@ -503,6 +509,23 @@ pub(crate) fn try_call_webapi_method(
             return Ok(Some(res));
         }
         return Ok(None);
+    }
+    if recv.as_host() == Some(HostBuiltin::Document) {
+        match name {
+            "write" | "writeln" => {
+                vm.record_usecounter_host_stub_noop();
+                return Ok(Some(JsWord::UNDEFINED));
+            }
+            "compareDocumentPosition" => {
+                let res = super::webapi_dom_parser::compare_host_doc_pos(
+                    vm,
+                    args,
+                    doc.as_deref(),
+                )?;
+                return Ok(Some(res));
+            }
+            _ => {}
+        }
     }
     if let Some(eid) = recv.as_elem_id() {
         return try_call_elem_webapi_method(vm, recv, eid, name, args, doc);

@@ -24,9 +24,11 @@ struct FlexItem {
     iw_item: u32,
     width_none: bool,
     fit_content: bool,
+    fixed_h: bool,
     flex_grow: u32,
     flex_shrink: f32,
     min_w: u32,
+    max_w: Option<u32>,
     margin_left_auto: bool,
     margin_right_auto: bool,
 }
@@ -269,6 +271,7 @@ pub(crate) fn layout_flex(
                 explicit_min_w,
                 overflow_hidden,
                 max_w,
+                fixed_h,
                 margin_left_auto,
                 margin_right_auto,
             ) = {
@@ -290,6 +293,7 @@ pub(crate) fn layout_flex(
                     cst.min_width.map(|w| w.saturating_add(hp)),
                     cst.overflow_hidden,
                     cst.max_width.map(|w| w.saturating_add(hp)),
+                    cst.height.is_some(),
                     cst.margin_left_auto,
                     cst.margin_right_auto,
                 )
@@ -310,7 +314,11 @@ pub(crate) fn layout_flex(
                 mw
             };
             let (cw, ch) = measure_v2_ex(ctx, cid, inner.w, child_frame.depth, shrink_kids);
-            let mut used_cw = cw_basis.unwrap_or(cw);
+            let mut used_cw = if is_row {
+                cw_basis.or(explicit_w).unwrap_or(cw)
+            } else {
+                explicit_w.unwrap_or(cw)
+            };
             if let Some(mx) = max_w { used_cw = used_cw.min(mx); }
             used_cw = used_cw.max(min_w);
             items.push(FlexItem {
@@ -322,9 +330,11 @@ pub(crate) fn layout_flex(
                 iw_item: used_cw.saturating_add(hm),
                 width_none,
                 fit_content,
+                fixed_h,
                 flex_grow,
                 flex_shrink,
                 min_w,
+                max_w,
                 margin_left_auto,
                 margin_right_auto,
             });
@@ -334,24 +344,33 @@ pub(crate) fn layout_flex(
         let mut cy = inner.y;
         let mut laid = 0usize;
         for item in &items {
-            let fw = if st.align == AlignV2::Stretch && item.width_none && !item.fit_content {
+            let mut fw = if st.align == AlignV2::Stretch && item.width_none && !item.fit_content {
                 inner.w.saturating_sub(item.hm)
             } else {
                 item.cw.min(inner.w)
             };
+            if let Some(mx) = item.max_w {
+                fw = fw.min(mx);
+            }
+            fw = fw.max(item.min_w);
             let item_inner_w = {
                 let ist = ctx.style(item.cid);
                 fw.saturating_sub(ist.padding[1]).saturating_sub(ist.padding[3])
             };
-            let _ = rebase_subtree_pct_widths(ctx, item.cid, item_inner_w);
+            let rebased = rebase_subtree_pct_widths(ctx, item.cid, item_inner_w);
+            let eff_ch = if !item.fixed_h && (fw != item.cw || rebased) {
+                measure_v2_ex(ctx, item.cid, fw, child_frame.depth, false).1
+            } else {
+                item.ch
+            };
             let x_off = match st.align {
                 AlignV2::Center => inner.w.saturating_sub(fw.saturating_add(item.hm)) / 2,
                 AlignV2::End => inner.w.saturating_sub(fw.saturating_add(item.hm)),
                 _ => 0,
             };
             if laid > 0 { cy = cy.saturating_add(st.row_gap); }
-            let slot = RectU32 { x: inner.x.saturating_add(x_off), y: cy, w: fw, h: item.ch };
-            let used_h = layout_node(ctx, item.cid, slot, cb, Some((fw, item.ch)), &child_frame);
+            let slot = RectU32 { x: inner.x.saturating_add(x_off), y: cy, w: fw, h: eff_ch };
+            let used_h = layout_node(ctx, item.cid, slot, cb, Some((fw, eff_ch)), &child_frame);
             cy = cy.saturating_add(used_h);
             laid = laid.saturating_add(1);
         }

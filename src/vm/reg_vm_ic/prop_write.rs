@@ -376,7 +376,11 @@ impl RegVm {
         }
         let prop = self.syms.resolve(sym).to_string();
         self.check_prop_write_guard_val(obj, &prop, val)?;
-        if prop == "__proto__" && self.try_write_user_ctor_super_proto(obj, val)? {
+        let is_null_proto = obj.as_obj_id().is_some_and(|oid| self.is_null_proto_user_obj(oid));
+        if prop == "__proto__"
+            && !is_null_proto
+            && self.try_write_user_ctor_super_proto(obj, val)?
+        {
             return Ok(());
         }
         if prop == "prototype" && self.write_user_ctor_prototype(obj, val)? {
@@ -480,7 +484,11 @@ impl RegVm {
         mut doc: Option<&mut Document>,
     ) -> Result<(), JsTrap> {
         self.check_prop_write_guard_val(obj, name, val)?;
-        if name == "__proto__" && self.try_write_user_ctor_super_proto(obj, val)? {
+        let is_null_proto = obj.as_obj_id().is_some_and(|oid| self.is_null_proto_user_obj(oid));
+        if name == "__proto__"
+            && !is_null_proto
+            && self.try_write_user_ctor_super_proto(obj, val)?
+        {
             return Ok(());
         }
         if name == "prototype" && self.write_user_ctor_prototype(obj, val)? {

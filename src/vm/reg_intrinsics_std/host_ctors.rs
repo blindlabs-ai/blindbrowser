@@ -142,7 +142,11 @@ pub(crate) fn new_std_ctor(
         HostBuiltin::Array => {
             if args.len() == 1 && args[0].is_number() {
                 let raw = vm.to_num(args[0]);
-                if !raw.is_finite() || raw < 0.0 || raw.fract() != 0.0 {
+                if !raw.is_finite()
+                    || raw < 0.0
+                    || raw.fract() != 0.0
+                    || raw > f64::from(u32::MAX)
+                {
                     return Err(JsTrap::TypeError("Invalid array length".to_string()));
                 }
                 let n = raw as usize;
@@ -741,7 +745,10 @@ pub(crate) fn call_host_method(
                 }),
                 "hasFocus" => Ok(JsWord::TRUE),
                 "getSelection" => Ok(JsWord::NULL),
-                "write" | "writeln" => Ok(JsWord::UNDEFINED),
+                "write" | "writeln" => {
+                    vm.record_usecounter_host_stub_noop();
+                    Ok(JsWord::UNDEFINED)
+                }
                 _ => Err(JsTrap::TypeError(format!("unknown document.{name}"))),
             }
         }

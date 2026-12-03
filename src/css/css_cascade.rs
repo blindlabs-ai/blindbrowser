@@ -12,7 +12,7 @@ use crate::css_apply_v2::apply_decl_v2;
 use crate::css_layout::ColorRgba;
 use crate::css_props::parse_color;
 use crate::css_selectors::{selector_matches_compiled, BucketKey, CompiledSelector};
-use crate::css_values::parse_decls_v2;
+use crate::css_values::{parse_decls_v2, resolve_var_expr_opt};
 use crate::html_dom::{Document, ElementData, NodeId};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -186,6 +186,7 @@ pub struct StyleV2 {
     pub clear_mode: ClearV2,
     pub clear_before: ClearV2,
     pub clear_after: ClearV2,
+    pub color_scheme: Option<bool>,
     pub custom_vars: Arc<BTreeMap<String, String>>,
 }
 
@@ -217,6 +218,7 @@ impl Default for StyleV2 {
             clear_mode: ClearV2::None,
             clear_before: ClearV2::None,
             clear_after: ClearV2::None,
+            color_scheme: None,
             custom_vars: empty_custom_vars(),
         }
     }
@@ -533,39 +535,63 @@ pub(crate) fn compute_style_v2_full_indexed(
     if ordered.iter().any(|d| d.prop.starts_with("--")) {
         let vars_mut = Arc::make_mut(&mut st.custom_vars);
         for d in &ordered {
-            if d.prop.starts_with("--") {
+            if !d.prop.starts_with("--") {
+                continue;
+            }
+            if d.val.eq_ignore_ascii_case("initial") {
+                vars_mut.remove(&d.prop);
+            } else if d.val.eq_ignore_ascii_case("inherit")
+                || d.val.eq_ignore_ascii_case("unset")
+            {
+                match parent.custom_vars.get(&d.prop) {
+                    Some(pv) => {
+                        vars_mut.insert(d.prop.clone(), pv.clone());
+                    }
+                    None => {
+                        vars_mut.remove(&d.prop);
+                    }
+                }
+            } else {
                 vars_mut.insert(d.prop.clone(), d.val.clone());
             }
         }
         if ordered.iter().any(|d| d.prop.starts_with("--") && d.val.contains("var(")) {
             let mut var_snap = vars_mut.clone();
             for d in &ordered {
-                if d.prop.starts_with("--") && d.val.contains("var(") {
+                if d.prop.starts_with("--")
+                    && d.val.contains("var(")
+                    && vars_mut.get(&d.prop).is_some_and(|cur| cur == &d.val)
+                {
                     let saved = match parent.custom_vars.get(&d.prop) {
                         Some(pv) => var_snap.insert(d.prop.clone(), pv.clone()),
                         None => var_snap.remove(&d.prop),
                     };
-                    let resolved = resolve_var_expr(&d.val, &var_snap, 0);
+                    let resolved_opt = resolve_var_expr_opt(&d.val, &var_snap, 0);
                     if let Some(old) = saved {
                         var_snap.insert(d.prop.clone(), old);
                     } else {
                         var_snap.remove(&d.prop);
                     }
-                    vars_mut.insert(d.prop.clone(), resolved);
+                    match resolved_opt {
+                        Some(resolved) => {
+                            vars_mut.insert(d.prop.clone(), resolved);
+                        }
+                        None => {
+                            vars_mut.remove(&d.prop);
+                        }
+                    }
                 }
             }
         }
     }
     for d in &ordered {
-        if d.prop == "font-size" || d.prop == "position" {
+        if matches!(d.prop.as_str(), "font-size" | "position" | "color-scheme") {
             let val: Cow<'_, str> = if d.val.contains("var(") {
                 Cow::Owned(resolve_var_expr(&d.val, &st.custom_vars, 0))
             } else {
                 Cow::Borrowed(d.val.as_str())
             };
-            apply_decl_v2(
-                &mut st, &d.prop, &val, pw, ph_opt, parent.font_size, parent.visibility_hidden, env,
-            );
+            apply_decl_v2(&mut st, &d.prop, &val, pw, ph_opt, parent, env);
         }
     }
     let mut eff_env_buf = None;
@@ -586,7 +612,9 @@ pub(crate) fn compute_style_v2_full_indexed(
         _ => ph_opt,
     };
     for d in &ordered {
-        if !d.prop.starts_with("--") && d.prop != "font-size" && d.prop != "position" {
+        if !d.prop.starts_with("--")
+            && !matches!(d.prop.as_str(), "font-size" | "position" | "color-scheme")
+        {
             if d.important {
                 if matches!(d.prop.as_str(), "color" | "-webkit-text-fill-color") {
                     st.has_important_color = true;
@@ -599,10 +627,7 @@ pub(crate) fn compute_style_v2_full_indexed(
             } else {
                 Cow::Borrowed(d.val.as_str())
             };
-            apply_decl_v2(
-                &mut st, &d.prop, &val, eff_pw, eff_ph, parent.font_size, parent.visibility_hidden,
-                eff_env,
-            );
+            apply_decl_v2(&mut st, &d.prop, &val, eff_pw, eff_ph, parent, eff_env);
         }
     }
     if let Some(idx) = index.filter(|ix| ix.len() == rules.len()) {
@@ -656,6 +681,7 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
         line_height_mult: p.line_height_mult, font_bold: p.font_bold, font_mono: p.font_mono,
         text_align: p.text_align, preserve_newlines: p.preserve_newlines, nowrap: p.nowrap,
         visibility_hidden: p.visibility_hidden,
+        color_scheme: p.color_scheme,
         custom_vars: Arc::clone(&p.custom_vars),
         ..StyleV2::default()
     };

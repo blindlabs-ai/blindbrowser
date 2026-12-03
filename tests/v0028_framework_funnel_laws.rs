@@ -689,3 +689,356 @@ fn funnel8_docs_engines_bikeshed_sphinx_rustdoc_counterfactual() {
     assert_eq!(d2, exp_docs(x2));
     assert_ne!(d1, d2);
 }
+
+#[test]
+fn funnel9_vue3_null_proto_descriptor_primordial_guard_counterfactual() {
+    assert_eq!(RegVm::new(JsPolicy::default()).heap_len(), 0);
+    let mut rng = 0x5630_3032_3909_0009u64;
+    let x1 = (splitmix64(&mut rng) & 0xFFFF) + 71;
+    let x2 = (splitmix64(&mut rng) & 0xFFFF) + 130_071;
+    assert_ne!(x1, x2);
+
+    let run_vue_guard = |seed: u64| -> (String, bool, JsTrap, JsTrap) {
+        let mut tab = BrowserTab::new(1024, 768);
+        let html = format!(
+            r#"<!doctype html><html><body>
+            <div id="vue-guard-out">init</div>
+            <script>
+              const nullMap = Object.create(null);
+              nullMap.constructor = "ctor_" + {seed};
+              Object.defineProperty(nullMap, "__proto__", {{
+                value: "nullp_{seed}",
+                writable: true,
+                configurable: true,
+                enumerable: true
+              }});
+              const baseProto = {{ role: "base_{seed}" }};
+              function Comp(v) {{ this.val = v; }}
+              Object.defineProperty(baseProto, "constructor", {{
+                value: Comp,
+                writable: true,
+                configurable: true
+              }});
+              const inst = {{ __proto__: baseProto, tag: "Vue_{seed}" }};
+              let log = "";
+              const rx = new Proxy({{ count: {seed}, label: "init" }}, {{
+                get(t, k, r) {{ return Reflect.get(t, k, r); }},
+                set(t, k, v, r) {{
+                  const ok = Reflect.set(t, k, v, r);
+                  log = k + "=" + v;
+                  return ok;
+                }}
+              }});
+              Object.assign(rx, {{ label: "VueGuard_{seed}" }});
+              document.getElementById("vue-guard-out").textContent =
+                rx.label + ":" + rx.count;
+              window.__fg9 = [
+                nullMap.constructor,
+                nullMap["__proto__"],
+                inst.role,
+                inst.constructor === Comp,
+                inst.tag,
+                rx.label,
+                log,
+                typeof ({{}}).polluted_{seed}
+              ].join("|");
+            </script></body></html>"#
+        );
+        tab.load_page("https://vuejs.blindlabs.test/guard", &html, "", JsPolicy::default())
+            .expect("load vue primordial guard funnel");
+        let _ = tab.tick_event_loop(1, 1024.0, 768.0, 4_000);
+        let out = eval_str(&mut tab, "window.__fg9");
+        let painted = has_paint_text(
+            &tab.layout().paint_cmds,
+            &format!("VueGuard_{seed}:{seed}"),
+        );
+        let prim_trap = tab
+            .eval_zerojs(&format!("({{}}).__proto__.polluted_{seed} = 1;"))
+            .expect_err("primordial Object.prototype mutation must trap");
+        let def_trap = tab
+            .eval_zerojs(&format!(
+                "Object.defineProperty(Object.prototype, 'polluted_{seed}', {{ value: {seed} }});"
+            ))
+            .expect_err("primordial defineProperty must trap");
+        (out, painted, prim_trap, def_trap)
+    };
+
+    let (v1, p1, t1, d1) = run_vue_guard(x1);
+    let (v2, p2, t2, d2) = run_vue_guard(x2);
+    assert!(p1 && p2, "Vue guard text must paint");
+    assert!(matches!(t1, JsTrap::PrototypePollutionBlocked));
+    assert!(matches!(t2, JsTrap::PrototypePollutionBlocked));
+    assert!(matches!(d1, JsTrap::PrototypePollutionBlocked));
+    assert!(matches!(d2, JsTrap::PrototypePollutionBlocked));
+    assert_eq!(
+        v1,
+        format!(
+            "ctor_{x1}|nullp_{x1}|base_{x1}|true|Vue_{x1}|VueGuard_{x1}|label=VueGuard_{x1}|\
+             undefined"
+        )
+    );
+    assert_eq!(
+        v2,
+        format!(
+            "ctor_{x2}|nullp_{x2}|base_{x2}|true|Vue_{x2}|VueGuard_{x2}|label=VueGuard_{x2}|\
+             undefined"
+        )
+    );
+    assert_ne!(v1, v2);
+}
+
+#[test]
+fn funnel10_angular_esbuild_nested_template_regex_div_counterfactual() {
+    assert_eq!(RegVm::new(JsPolicy::default()).heap_len(), 0);
+    let mut rng = 0x5630_3032_3910_0010u64;
+    let x1 = ((splitmix64(&mut rng) & 0xFFFF) + 81) * 2;
+    let x2 = ((splitmix64(&mut rng) & 0xFFFF) + 140_081) * 2;
+    assert_ne!(x1, x2);
+
+    let run_ng_lex = |seed: u64| -> (String, bool) {
+        let mut tab = BrowserTab::new(1024, 768);
+        let html = format!(
+            r#"<!doctype html><html><body>
+            <div id="ng-lex-out">pending</div>
+            <script>
+              const tag = (s, ...v) => s[0] + v.join(":") + s[1];
+              const c = (n) => `${{n/2}}:${{/^[a-z]+\/\d+$/.test(`ng/${{n}}`)}}:${{
+                `deep:${{((v)=>{{if(1)/ok/.test("ok");return/a\/b/.test("a/b")?(v+4)/2:0}})(n)}}:${{
+                  /\`ok\`/.test("`ok`")}}:${{{{k:n/2}}.k}}`
+              }}`;
+              const r = /^A-\d+$/;
+              const m = `Ng_{seed}=${{c({seed})}}:${{r.test(`A-{seed}`)}}`;
+              const g = tag`T(${{m}})`;
+              document.getElementById("ng-lex-out").textContent = g;
+              window.__fg10 = g;
+            </script></body></html>"#
+        );
+        tab.load_page("https://angular.blindlabs.test/lex", &html, "", JsPolicy::default())
+            .expect("load angular nested template lexer funnel");
+        let _ = tab.tick_event_loop(1, 1024.0, 768.0, 4_000);
+        let out = eval_str(&mut tab, "window.__fg10");
+        let painted = has_paint_text(
+            &tab.layout().paint_cmds,
+            &format!("Ng_{seed}={}", seed / 2),
+        );
+        (out, painted)
+    };
+
+    let (n1, p1) = run_ng_lex(x1);
+    let (n2, p2) = run_ng_lex(x2);
+    assert!(p1 && p2, "Angular lexer template text must paint");
+    let exp_ng_lex = |s: u64| {
+        format!(
+            "T(Ng_{s}={}:true:deep:{}:true:{}:true)",
+            s / 2,
+            (s + 4) / 2,
+            s / 2
+        )
+    };
+    assert_eq!(n1, exp_ng_lex(x1));
+    assert_eq!(n2, exp_ng_lex(x2));
+    assert_ne!(n1, n2);
+}
+
+#[test]
+fn funnel11_sphinx_jquery_noconflict_array_bounds_fragment_counterfactual() {
+    assert_eq!(RegVm::new(JsPolicy::default()).heap_len(), 0);
+    let mut rng = 0x5630_3032_3911_0011u64;
+    let x1 = (splitmix64(&mut rng) & 0xFFFF) + 91;
+    let x2 = (splitmix64(&mut rng) & 0xFFFF) + 150_091;
+    assert_ne!(x1, x2);
+
+    let run_sphinx = |seed: u64| -> (String, bool) {
+        let mut tab = BrowserTab::new(1024, 768);
+        let html = format!(
+            r##"<!doctype html><html><body>
+            <div id="sphinx-out"></div>
+            <script>
+              window.$ = {{ prior: "prev_{seed}" }};
+              window.jQuery = {{ prior: "jq_{seed}" }};
+              window._ = {{ prior: "us_{seed}" }};
+              (function(global) {{
+                const _$ = global.$;
+                const _jQuery = global.jQuery;
+                const _prevUs = global._;
+                function restArgs(func) {{
+                  const startIdx = func.length - 1;
+                  return function() {{
+                    const len = Math.max(arguments.length - startIdx, 0);
+                    const rest = Array(len);
+                    for (let i = 0; i < len; i += 1) rest[i] = arguments[i + startIdx];
+                    const args = Array(startIdx + 1);
+                    for (let i = 0; i < startIdx; i += 1) args[i] = arguments[i];
+                    args[startIdx] = rest;
+                    return func.apply(this, args);
+                  }};
+                }}
+                function usRoot(v) {{ return v; }}
+                usRoot.noConflict = function() {{
+                  global._ = _prevUs;
+                  return usRoot;
+                }};
+                usRoot.wrapRest = restArgs(function(head, rest) {{
+                  return head + ":" + rest.join(",");
+                }});
+                global._ = usRoot;
+                function jQ(sel) {{ return new jQ.fn.init(sel); }}
+                jQ.fn = jQ.prototype = {{ constructor: jQ }};
+                jQ.fn.init = function(sel) {{ this.sel = sel; }};
+                jQ.fn.init.prototype = jQ.fn;
+                jQ.noConflict = function(deep) {{
+                  if (global.$ === jQ) global.$ = _$;
+                  if (deep && global.jQuery === jQ) global.jQuery = _jQuery;
+                  return jQ;
+                }};
+                global.$ = global.jQuery = jQ;
+              }})(window);
+              const myUs = _.noConflict();
+              const myJq = jQuery.noConflict(true);
+              const emptyArr = new Array(0);
+              const sizedLen = ({seed} % 5) + 2;
+              const sizedArr = Array(sizedLen);
+              const multiArr = Array(1, {seed});
+              sizedArr[0] = "Sphinx_{seed}";
+              sizedArr.length = 2;
+              let negErr = false;
+              let fracErr = false;
+              try {{ new Array(-1); }} catch (e) {{ negErr = Boolean(e); }}
+              try {{ new Array(1.5); }} catch (e) {{ fracErr = Boolean(e); }}
+              const restRes = myUs.wrapRest("K", "a", "{seed}");
+              const frag = document.createDocumentFragment();
+              const h3 = document.createElement("h3");
+              h3.textContent = sizedArr[0];
+              const p = document.createElement("p");
+              p.textContent = "prior:" + window.$.prior + ":" + myJq("#sphinx-out").sel;
+              frag.appendChild(h3);
+              frag.appendChild(p);
+              const preLen = frag.childNodes.length;
+              const host = document.getElementById("sphinx-out");
+              host.appendChild(frag);
+              window.__fg11 = [
+                window.$.prior,
+                window.jQuery.prior,
+                window._.prior,
+                restRes,
+                myJq("#s").sel,
+                emptyArr.length,
+                sizedArr.length,
+                multiArr.length,
+                multiArr[1],
+                negErr,
+                fracErr,
+                preLen,
+                frag.childNodes.length,
+                host.textContent
+              ].join("|");
+            </script></body></html>"##
+        );
+        let url = "https://docs.kernel.org/filesystems/proc.html";
+        tab.load_page(url, &html, "", JsPolicy::default())
+            .expect("load sphinx jquery funnel");
+        let _ = tab.tick_event_loop(1, 1024.0, 768.0, 4_000);
+        let out = eval_str(&mut tab, "window.__fg11");
+        let painted = has_paint_text(&tab.layout().paint_cmds, &format!("Sphinx_{seed}"));
+        (out, painted)
+    };
+
+    let (s1, p1) = run_sphinx(x1);
+    let (s2, p2) = run_sphinx(x2);
+    assert!(p1 && p2, "Sphinx DocumentFragment text must paint");
+    let exp_sphinx = |s: u64| {
+        format!(
+            "prev_{s}|jq_{s}|us_{s}|K:a,{s}|#s|0|2|2|{s}|true|true|2|0|\
+             Sphinx_{s}prior:prev_{s}:#sphinx-out"
+        )
+    };
+    assert_eq!(s1, exp_sphinx(x1));
+    assert_eq!(s2, exp_sphinx(x2));
+    assert_ne!(s1, s2);
+}
+
+#[test]
+fn funnel12_ember_discourse_heritage_defineproperty_intl_counterfactual() {
+    assert_eq!(RegVm::new(JsPolicy::default()).heap_len(), 0);
+    let mut rng = 0x5630_3032_3912_0012u64;
+    let x1 = (splitmix64(&mut rng) & 0xFFFF) + 101;
+    let x2 = (splitmix64(&mut rng) & 0xFFFF) + 160_101;
+    assert_ne!(x1, x2);
+
+    let run_ember = |seed: u64| -> (String, bool, JsTrap, JsTrap) {
+        let mut tab = BrowserTab::new(1024, 768);
+        let html = format!(
+            r#"<!doctype html><html><body>
+            <div id="ember-out">loading</div>
+            <script>
+              function _inherits(sub, sup) {{
+                sub.prototype = Object.create(sup.prototype, {{
+                  constructor: {{ value: sub, writable: true, configurable: true }}
+                }});
+                Object.setPrototypeOf(sub, sup);
+              }}
+              function _defineProps(target, props) {{
+                for (let i = 0; i < props.length; i += 1) {{
+                  const d = props[i];
+                  d.enumerable = d.enumerable || false;
+                  d.configurable = true;
+                  Object.defineProperty(target, d.key, d);
+                }}
+              }}
+              function BaseComp(id) {{ this.id = id; }}
+              BaseComp.prototype.kind = function() {{ return "EmberBase"; }};
+              function TopicCard(id, score) {{
+                BaseComp.call(this, id);
+                this.score = score;
+              }}
+              _inherits(TopicCard, BaseComp);
+              _defineProps(TopicCard.prototype, [
+                {{ key: "constructor", value: TopicCard, writable: true }},
+                {{ key: "renderLabel", value: function() {{
+                  const nf = new Intl.NumberFormat("en-US");
+                  return this.kind() + ":" + this.id + ":" + nf.format(this.score);
+                }} }}
+              ]);
+              const card = new TopicCard("Disc_{seed}", {seed});
+              const rendered = card.renderLabel();
+              document.getElementById("ember-out").textContent = rendered;
+              window.__fg12 = [
+                card instanceof TopicCard,
+                card instanceof BaseComp,
+                card.constructor === TopicCard,
+                TopicCard.prototype.constructor === TopicCard,
+                self.constructor === Window,
+                rendered,
+                typeof ([]).evil_{seed}
+              ].join("|");
+            </script></body></html>"#
+        );
+        tab.load_page("https://discourse.blindlabs.test/t/1", &html, "", JsPolicy::default())
+            .expect("load ember discourse funnel");
+        let _ = tab.tick_event_loop(1, 1024.0, 768.0, 4_000);
+        let out = eval_str(&mut tab, "window.__fg12");
+        let painted = has_paint_text(&tab.layout().paint_cmds, &format!("Disc_{seed}"));
+        let arr_trap = tab
+            .eval_zerojs(&format!("Array.prototype.evil_{seed} = 1;"))
+            .expect_err("primordial Array.prototype mutation must trap");
+        let def_trap = tab
+            .eval_zerojs(&format!(
+                "Object.defineProperty(Array.prototype, 'evil_{seed}', {{ value: 1 }});"
+            ))
+            .expect_err("primordial Array.prototype defineProperty must trap");
+        (out, painted, arr_trap, def_trap)
+    };
+
+    let (e1, p1, t1, d1) = run_ember(x1);
+    let (e2, p2, t2, d2) = run_ember(x2);
+    assert!(p1 && p2, "Ember/Discourse rendered label must paint");
+    assert!(matches!(t1, JsTrap::PrototypePollutionBlocked));
+    assert!(matches!(t2, JsTrap::PrototypePollutionBlocked));
+    assert!(matches!(d1, JsTrap::PrototypePollutionBlocked));
+    assert!(matches!(d2, JsTrap::PrototypePollutionBlocked));
+    assert!(e1.starts_with(&format!("true|true|true|true|true|EmberBase:Disc_{x1}:")));
+    assert!(e2.starts_with(&format!("true|true|true|true|true|EmberBase:Disc_{x2}:")));
+    assert!(e1.ends_with("|undefined"));
+    assert!(e2.ends_with("|undefined"));
+    assert_ne!(e1, e2);
+}

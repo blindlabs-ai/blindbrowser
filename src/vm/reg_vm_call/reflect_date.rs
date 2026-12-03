@@ -52,7 +52,13 @@ impl RegVm {
                 let key = args.get(1).map(|&w| self.format_word(w)).unwrap_or_default();
                 let val = args.get(2).copied().unwrap_or(JsWord::UNDEFINED);
                 let receiver = args.get(3).copied().unwrap_or(target);
-                if key == "__proto__" && self.try_write_user_ctor_super_proto(target, val)? {
+                let is_null_p = target
+                    .as_obj_id()
+                    .is_some_and(|oid| self.is_null_proto_user_obj(oid));
+                if key == "__proto__"
+                    && !is_null_p
+                    && self.try_write_user_ctor_super_proto(target, val)?
+                {
                     return Ok(JsWord::TRUE);
                 }
                 self.check_prop_write_guard(target, &key)?;
@@ -314,8 +320,8 @@ impl RegVm {
         let ms = self
             .get_obj_prop_by_name(oid, crate::constants::webapi::KEY_DATE_MS)
             .or_else(|| self.get_obj_prop_by_name(oid, "__date_ms"))
-            .and_then(|w| w.as_f64())
-            .unwrap_or(f64::NAN);
+            .filter(|w| w.is_number())
+            .map_or(f64::NAN, |w| w.to_num_lossy());
         match method {
             "getTime" | "valueOf" => Ok(JsWord::from_f64(ms)),
             "setTime" => {

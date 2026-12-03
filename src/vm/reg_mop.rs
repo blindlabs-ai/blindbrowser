@@ -4,7 +4,7 @@
 use crate::constants::vm_sentinels::{PREFIX_CE_REG, PREFIX_GET, PREFIX_SET, SENTINEL_CHAR};
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, ProtoTier, SymId};
-use crate::reg_vm::RegVm;
+use crate::reg_vm::{NativeFn, RegVm};
 use crate::reg_vm_call::ClassStaticLookup;
 use crate::zero_js_ast::JsTrap;
 
@@ -16,9 +16,6 @@ pub(crate) enum PropDescKind {
 impl RegVm {
     pub(crate) fn check_prop_read_guard(&self, obj: JsWord, name: &str) -> Result<(), JsTrap> {
         if name == "__proto__" && !self.is_allowed_dunder_proto_read(obj) {
-            return Err(JsTrap::PrototypePollutionBlocked);
-        }
-        if name == "constructor" && obj.as_host() == Some(HostBuiltin::Window) {
             return Err(JsTrap::PrototypePollutionBlocked);
         }
         Ok(())
@@ -81,9 +78,117 @@ impl RegVm {
         self.check_write_guard_common(obj, name, None)
     }
 
+    fn is_null_proto_user_obj_inner(&self, oid: u32, require_mutable: bool) -> bool {
+        if self.proxy_targets.contains_key(&oid) || self.is_intrinsic_proto(oid as usize) {
+            return false;
+        }
+        let Some(proto_sym) = self.syms.get(crate::constants::vm_sentinels::SENTINEL_PROTO) else {
+            return false;
+        };
+        self.objects.get(oid as usize).is_some_and(|o| {
+            o.proto.is_none()
+                && o.proto_tier == ProtoTier::UserCtor
+                && !o.sealed_proto
+                && (!require_mutable || !o.frozen)
+                && o.class_id.is_none()
+                && self.get_obj_slot_sym(oid, proto_sym) == Some(JsWord::NULL)
+        })
+    }
+
+    pub(crate) fn is_null_proto_user_obj(&self, oid: u32) -> bool {
+        self.is_null_proto_user_obj_inner(oid, true)
+    }
+
+    pub(crate) fn is_null_proto_user_obj_read(&self, oid: u32) -> bool {
+        self.is_null_proto_user_obj_inner(oid, false)
+    }
+
+    pub(crate) fn fn_arity_length(&self, obj: JsWord) -> Option<usize> {
+        let mut cur = obj;
+        let mut sub = 0usize;
+        for _ in 0..8 {
+            if let Some(fid) = cur.as_func_id() {
+                let cl = self.closures.get(fid as usize)?;
+                let len = self
+                    .protos
+                    .get(cl.proto_id as usize)
+                    .map_or(0, |p| usize::from(p.code.param_count));
+                return Some(len.saturating_sub(sub));
+            }
+            if let Some(cid) = cur.as_class_id() {
+                if crate::reg_intrinsics::reg_webapi::is_singleton_class(self, cid) {
+                    return None;
+                }
+                let cls = self.classes.get(cid as usize)?;
+                let len = cls
+                    .ctor_proto
+                    .and_then(|pid| self.protos.get(pid as usize))
+                    .map_or(0, |p| usize::from(p.code.param_count));
+                return Some(len.saturating_sub(sub));
+            }
+            if let Some(nid) = cur.as_nat_id() {
+                let nat = self.native_fns.get(nid as usize)?;
+                if let NativeFn::BoundFn { func, bound_args, .. } = nat {
+                    sub = sub.saturating_add(bound_args.len());
+                    cur = *func;
+                    continue;
+                }
+                let len: usize = match nat {
+                    NativeFn::DateCtor => 7,
+                    NativeFn::RegExpCtor | NativeFn::ParseInt | NativeFn::ProxyCtor => 2,
+                    NativeFn::FunctionCtor
+                    | NativeFn::ErrorCtor(_)
+                    | NativeFn::StringCtor
+                    | NativeFn::NumberCtor
+                    | NativeFn::BooleanCtor
+                    | NativeFn::BigIntCtor
+                    | NativeFn::SymbolCtor
+                    | NativeFn::SymbolFor
+                    | NativeFn::SymbolKeyFor
+                    | NativeFn::IsNaN
+                    | NativeFn::IsFinite
+                    | NativeFn::ParseFloat
+                    | NativeFn::EncodeUriComponent
+                    | NativeFn::DecodeUriComponent
+                    | NativeFn::EncodeUri
+                    | NativeFn::DecodeUri
+                    | NativeFn::Escape
+                    | NativeFn::Unescape
+                    | NativeFn::PromiseResolve(_)
+                    | NativeFn::PromiseReject(_)
+                    | NativeFn::RegExpTest(_)
+                    | NativeFn::RegExpExec(_)
+                    | NativeFn::PromCombStep { .. } => 1,
+                    NativeFn::ReflectObj => return None,
+                    _ => 0,
+                };
+                return Some(len.saturating_sub(sub));
+            }
+            if let Some(h) = cur.as_host() {
+                let len: usize = match h {
+                    HostBuiltin::Object
+                    | HostBuiltin::Array
+                    | HostBuiltin::Promise
+                    | HostBuiltin::Fetch
+                    | HostBuiltin::BlindFetch
+                    | HostBuiltin::SetTimeout
+                    | HostBuiltin::QueueMicrotask => 1,
+                    HostBuiltin::Uint8ArrayCtor => 3,
+                    HostBuiltin::MapCtor | HostBuiltin::SetCtor => 0,
+                    _ => return None,
+                };
+                return Some(len.saturating_sub(sub));
+            }
+            return None;
+        }
+        None
+    }
+
     pub(crate) fn check_prop_write_guard_val(&self, obj: JsWord, name: &str, val: JsWord) -> Result<(), JsTrap> {
         if name == "__proto__" {
-            if self.can_write_user_proto(obj, val) {
+            if obj.as_obj_id().is_some_and(|oid| self.is_null_proto_user_obj(oid))
+                || self.can_write_user_proto(obj, val)
+            {
                 return Ok(());
             } else {
                 return Err(JsTrap::PrototypePollutionBlocked);
@@ -159,6 +264,9 @@ impl RegVm {
         }
         if this_val.as_host() == Some(HostBuiltin::Window) {
             return Ok(self.syms.get(prop).is_some_and(|sym| self.globals.contains_key(&sym)));
+        }
+        if prop == "length" && self.fn_arity_length(this_val).is_some() {
+            return Ok(true);
         }
         if let Some(oid) = self.get_callable_props_oid(this_val) {
             if self.obj_has_own_sym(oid, prop) {
@@ -284,6 +392,15 @@ impl RegVm {
                 return self.build_accessor_desc_from_pids(g_pid, s_pid, true);
             }
         }
+        if prop == "length" {
+            if let Some(len) = self.fn_arity_length(target) {
+                return self.build_prop_desc_word(
+                    PropDescKind::Data(JsWord::from_int(len as i32), false),
+                    false,
+                    true,
+                );
+            }
+        }
         Ok(JsWord::UNDEFINED)
     }
 
@@ -306,40 +423,31 @@ impl RegVm {
     }
 
     pub(crate) fn elem_webidl_iface_name(&self, eid: u32, doc: Option<&Document>) -> &'static str {
-        let d = doc.unwrap_or(&self.detached_dom);
-        let id = eid as usize;
-        if d.is_shadow_root(id) {
-            return "ShadowRoot";
-        }
-        if d.is_document_fragment(id) {
-            return "DocumentFragment";
-        }
-        if d.is_document_node(id) {
-            return if d.is_xml_node(id) { "XMLDocument" } else { "HTMLDocument" };
-        }
-        match d.element(id) {
-            Some(el) => match el.tag.as_str() {
-                "template" => "HTMLTemplateElement",
-                "slot" => "HTMLSlotElement",
-                "script" => "HTMLScriptElement",
-                "video" | "audio" => "HTMLMediaElement",
-                _ => "HTMLElement",
-            },
-            None if d.comment_data(id).is_some() => "Comment",
-            None if matches!(
-                d.node(id).map(|n| &n.kind),
-                Some(crate::html_dom::NodeKind::Text(_))
-            ) =>
-            {
-                "Text"
-            }
-            None => "Node",
-        }
+        crate::reg_intrinsics::reg_webapi::webapi_elem_iface_name(self, eid, doc)
     }
 
     fn elem_webidl_ctor(&self, eid: u32, doc: Option<&Document>) -> Option<JsWord> {
         let global_name = self.elem_webidl_iface_name(eid, doc);
         self.syms.get(global_name).and_then(|s| self.globals.get(&s)).copied()
+    }
+
+    fn resolve_elem_constructor(
+        &mut self,
+        eid: u32,
+        doc: Option<&mut Document>,
+    ) -> Result<Option<JsWord>, JsTrap> {
+        if let Some(proto_w) = self
+            .syms
+            .get(crate::constants::vm_sentinels::SENTINEL_PROTO)
+            .and_then(|ps| self.get_elem_expando(eid, ps))
+        {
+            if proto_w.as_obj_id().is_some() {
+                return self.get_prop_by_name_val(proto_w, "constructor", doc).map(Some);
+            }
+        }
+        Ok(self
+            .ce_ctor_for_elem(eid, doc.as_deref())
+            .or_else(|| self.elem_webidl_ctor(eid, doc.as_deref())))
     }
 
     fn is_same_webclass_tearoff(&self, sym: SymId, w: JsWord) -> bool {
@@ -594,6 +702,11 @@ impl RegVm {
                 self.try_get_ce_elem_prop(obj, eid, sym, prop_name, doc.as_deref_mut())?
             {
                 return Ok(v);
+            }
+            if prop_name == "constructor" {
+                if let Some(ctor) = self.resolve_elem_constructor(eid, doc.as_deref_mut())? {
+                    return Ok(ctor);
+                }
             }
             if let Some(tear) =
                 self.get_proto_tearoff_for_non_obj(obj, prop_name, doc.as_deref())?

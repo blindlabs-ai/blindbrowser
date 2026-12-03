@@ -116,7 +116,9 @@ pub(crate) fn parse_html_with_mode(html: &str, mode: HtmlParseMode) -> Document 
         if tag.is_empty() || skip_tag.is_some() {
             continue;
         }
-        if is_blocked_tag(&tag) {
+        let allow_base =
+            tag == "base" && matches!(mode, HtmlParseMode::Html5 { collect_scripts: true });
+        if is_blocked_tag(&tag) && !allow_base {
             doc.stats.stripped_tags = doc.stats.stripped_tags.saturating_add(1);
             if !self_close && !mode.is_void(&tag) {
                 skip_tag = Some(tag);

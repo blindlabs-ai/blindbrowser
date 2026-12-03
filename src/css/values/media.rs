@@ -27,8 +27,8 @@ fn has_nested_media_parens(inner: &str) -> bool {
 
 fn feature_px(name: &str, env: &MediaEnv) -> Option<(u32, f64)> {
     match name {
-        "width" => Some((env.viewport_w, f64::from(env.viewport_w))),
-        "height" => Some((env.viewport_h, f64::from(env.viewport_h))),
+        "width" | "inline-size" => Some((env.viewport_w, f64::from(env.viewport_w))),
+        "height" | "block-size" => Some((env.viewport_h, f64::from(env.viewport_h))),
         _ => None,
     }
 }
@@ -128,18 +128,30 @@ fn eval_media_feature(inner: &str, env: &MediaEnv) -> bool {
     };
     let (key, val) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
     match key.as_str() {
-        "max-width" => eval_length_f64(&val, Some(env.viewport_w), env.root_font_px, env, 0)
-            .is_some_and(|px| f64::from(env.viewport_w) <= px),
-        "min-width" => eval_length_f64(&val, Some(env.viewport_w), env.root_font_px, env, 0)
-            .is_some_and(|px| f64::from(env.viewport_w) >= px),
-        "max-height" => eval_length_f64(&val, Some(env.viewport_h), env.root_font_px, env, 0)
-            .is_some_and(|px| f64::from(env.viewport_h) <= px),
-        "min-height" => eval_length_f64(&val, Some(env.viewport_h), env.root_font_px, env, 0)
-            .is_some_and(|px| f64::from(env.viewport_h) >= px),
-        "width" => eval_length_f64(&val, Some(env.viewport_w), env.root_font_px, env, 0)
-            .is_some_and(|px| (f64::from(env.viewport_w) - px).abs() < 0.5),
-        "height" => eval_length_f64(&val, Some(env.viewport_h), env.root_font_px, env, 0)
-            .is_some_and(|px| (f64::from(env.viewport_h) - px).abs() < 0.5),
+        "max-width" | "max-inline-size" => {
+            eval_length_f64(&val, Some(env.viewport_w), env.root_font_px, env, 0)
+                .is_some_and(|px| f64::from(env.viewport_w) <= px)
+        }
+        "min-width" | "min-inline-size" => {
+            eval_length_f64(&val, Some(env.viewport_w), env.root_font_px, env, 0)
+                .is_some_and(|px| f64::from(env.viewport_w) >= px)
+        }
+        "max-height" | "max-block-size" => {
+            eval_length_f64(&val, Some(env.viewport_h), env.root_font_px, env, 0)
+                .is_some_and(|px| f64::from(env.viewport_h) <= px)
+        }
+        "min-height" | "min-block-size" => {
+            eval_length_f64(&val, Some(env.viewport_h), env.root_font_px, env, 0)
+                .is_some_and(|px| f64::from(env.viewport_h) >= px)
+        }
+        "width" | "inline-size" => {
+            eval_length_f64(&val, Some(env.viewport_w), env.root_font_px, env, 0)
+                .is_some_and(|px| (f64::from(env.viewport_w) - px).abs() < 0.5)
+        }
+        "height" | "block-size" => {
+            eval_length_f64(&val, Some(env.viewport_h), env.root_font_px, env, 0)
+                .is_some_and(|px| (f64::from(env.viewport_h) - px).abs() < 0.5)
+        }
         "prefers-color-scheme" => {
             (val == "dark" && env.dark_mode) || (val == "light" && !env.dark_mode)
         }
@@ -253,4 +265,30 @@ pub(crate) fn media_matches(cond: &str, env: &MediaEnv) -> bool {
     parts
         .into_iter()
         .any(|q| single_media_query_matches_depth(q, env, 0))
+}
+
+fn strip_container_name(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.starts_with('(') {
+        return trimmed;
+    }
+    let Some((first, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return trimmed;
+    };
+    if first.contains('(')
+        || first.eq_ignore_ascii_case("not")
+        || first.eq_ignore_ascii_case("and")
+        || first.eq_ignore_ascii_case("or")
+    {
+        return trimmed;
+    }
+    rest.trim_start()
+}
+
+pub(crate) fn container_matches(cond: &str, env: &MediaEnv) -> bool {
+    let query = strip_container_name(cond);
+    if query.is_empty() {
+        return false;
+    }
+    media_matches(query, env)
 }

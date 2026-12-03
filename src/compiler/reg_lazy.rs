@@ -4,8 +4,10 @@
 use crate::nanbox::SymId;
 use crate::reg_ast::{Pattern, RExpr, RStmt, RTarget, SwitchCase, TplAst};
 use crate::reg_bytecode::{Inst, RegOp, RegProto, RegProtoCode, UpvalDesc};
-use crate::reg_compile_ctx::{Compiler, UpvalAccess};
-use crate::reg_compiler::{compile_body_hoisted, for_each_lexical_binding, strip_var_pat};
+use crate::reg_compile_ctx::{Compiler, LocalKind, UpvalAccess};
+use crate::reg_compiler::{
+    compile_body_hoisted, for_each_block_func_decl, for_each_lexical_binding, strip_var_pat,
+};
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 use std::collections::{HashMap, HashSet};
@@ -103,6 +105,14 @@ impl<'a> Prescan<'a> {
         });
     }
 
+    fn collect_block_func_hoists(&mut self, root: &'a [RStmt]) {
+        if !self.track_upvals { return; }
+        let _ = for_each_block_func_decl(root, false, &mut |name, _, _, _, _| {
+            self.push_name(name);
+            Ok(())
+        });
+    }
+
     fn collect_var_hoists(&mut self, root: &'a [RStmt]) {
         if !self.track_upvals { return; }
         let mut stack: Vec<&'a [RStmt]> = vec![root];
@@ -145,6 +155,7 @@ impl<'a> Prescan<'a> {
     fn push_block(&mut self, stmts: &'a [RStmt], scoped: bool) {
         if scoped { self.work.push(Work::PopScope(self.names.len())); }
         self.collect_lexical_hoists(stmts);
+        self.collect_block_func_hoists(stmts);
         for s in stmts.iter().rev() { self.work.push(Work::Stmt(s)); }
     }
 
@@ -324,7 +335,10 @@ impl<'a> Prescan<'a> {
                 }
                 Work::SwitchCases(cases) => {
                     self.work.push(Work::PopScope(self.names.len()));
-                    for cs in cases { self.collect_lexical_hoists(&cs.body); }
+                    for cs in cases {
+                        self.collect_lexical_hoists(&cs.body);
+                        self.collect_block_func_hoists(&cs.body);
+                    }
                     for cs in cases.iter().rev() {
                         for s in cs.body.iter().rev() { self.work.push(Work::Stmt(s)); }
                         if let Some(ref t) = cs.test { self.work.push(Work::Expr(t)); }
@@ -403,6 +417,7 @@ pub(crate) fn ensure_proto_compiled(vm: &mut RegVm, proto_id: u32) -> Result<(),
         syms: &mut vm.syms, strings: &mut vm.strings, bigints: &mut vm.bigints,
         proto_base: pbase, class_base: cbase, protos: Vec::new(), classes: Vec::new(),
         lazy_fns: Vec::new(), defer_inner: true, stack: Vec::new(),
+        top_level_lexicals: HashSet::new(),
     };
     c.push_func(0, false, false);
     c.cur()?.owner_class = lazy.enclosing_class;
@@ -418,7 +433,7 @@ pub(crate) fn ensure_proto_compiled(vm: &mut RegVm, proto_id: u32) -> Result<(),
         fb.pre_upvals = lazy.captured_upvals.clone();
         if lazy.is_arrow { fb.reg_floor = 1; fb.next_reg = 1; }
     }
-    for p in &lazy.params { let _ = c.alloc_local_slot(p, false)?; }
+    for p in &lazy.params { let _ = c.alloc_local_slot_kind(p, false, LocalKind::Param)?; }
     compile_body_hoisted(&mut c, &lazy.body)?;
     let undef = c.alloc_reg()?;
     c.emit(Inst::abc(RegOp::LoadSpec, undef, 0, 0));

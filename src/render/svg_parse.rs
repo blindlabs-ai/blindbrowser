@@ -18,6 +18,21 @@ pub(crate) enum FillRule {
     EvenOdd,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextAnchor {
+    Start,
+    Middle,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DominantBaseline {
+    Auto,
+    Central,
+    Middle,
+    Hanging,
+}
+
 pub const AFFINE_IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 pub(crate) fn mul_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
@@ -220,6 +235,10 @@ pub(crate) struct SvgCtx {
     pub(crate) stroke_w: u32,
     pub(crate) fill_rule: FillRule,
     pub(crate) opacity: f32,
+    pub(crate) text_anchor: TextAnchor,
+    pub(crate) dominant_baseline: DominantBaseline,
+    pub(crate) font_size: f32,
+    pub(crate) font_bold: bool,
 }
 
 impl SvgCtx {
@@ -257,7 +276,27 @@ impl SvgCtx {
             stroke_w: (stroke_w_raw * sw_scale).round().max(1.0) as u32,
             fill_rule,
             opacity,
+            text_anchor: TextAnchor::Start,
+            dominant_baseline: DominantBaseline::Auto,
+            font_size: 14.0,
+            font_bold: false,
         }
+    }
+
+    pub(crate) fn inherit_text_style(mut self, doc: &Document, id: NodeId) -> Self {
+        self.text_anchor = resolve_text_anchor(doc, id, self.text_anchor);
+        self.dominant_baseline = resolve_dominant_baseline(doc, id, self.dominant_baseline);
+        self.font_size = resolve_svg_font_size(doc, id, self.font_size);
+        self.font_bold = resolve_svg_font_bold(doc, id, self.font_bold);
+        self
+    }
+
+    pub(crate) fn with_parent_text(mut self, parent: Self) -> Self {
+        self.text_anchor = parent.text_anchor;
+        self.dominant_baseline = parent.dominant_baseline;
+        self.font_size = parent.font_size;
+        self.font_bold = parent.font_bold;
+        self
     }
 
     pub(crate) fn map_vb(self, x: f32, y: f32) -> (f32, f32) {
@@ -741,6 +780,66 @@ pub(crate) fn resolve_fill_rule(doc: &Document, id: NodeId, parent: FillRule) ->
         Some(v) if v.eq_ignore_ascii_case("nonzero") => FillRule::NonZero,
         _ => parent,
     }
+}
+
+pub(crate) fn resolve_text_anchor(
+    doc: &Document,
+    id: NodeId,
+    parent: TextAnchor,
+) -> TextAnchor {
+    match svg_prop_str(doc, id, "text-anchor") {
+        Some(v) if v.eq_ignore_ascii_case("middle") => TextAnchor::Middle,
+        Some(v) if v.eq_ignore_ascii_case("end") => TextAnchor::End,
+        Some(v) if v.eq_ignore_ascii_case("start") => TextAnchor::Start,
+        _ => parent,
+    }
+}
+
+pub(crate) fn resolve_dominant_baseline(
+    doc: &Document,
+    id: NodeId,
+    parent: DominantBaseline,
+) -> DominantBaseline {
+    match svg_prop_str(doc, id, "dominant-baseline") {
+        Some(v) if v.eq_ignore_ascii_case("central") => DominantBaseline::Central,
+        Some(v) if v.eq_ignore_ascii_case("middle") => DominantBaseline::Middle,
+        Some(v)
+            if v.eq_ignore_ascii_case("hanging")
+                || v.eq_ignore_ascii_case("text-before-edge") =>
+        {
+            DominantBaseline::Hanging
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("auto")
+                || v.eq_ignore_ascii_case("alphabetic") =>
+        {
+            DominantBaseline::Auto
+        }
+        _ => parent,
+    }
+}
+
+pub(crate) fn resolve_svg_font_bold(doc: &Document, id: NodeId, parent: bool) -> bool {
+    match svg_prop_str(doc, id, "font-weight") {
+        Some(v) if v.eq_ignore_ascii_case("bold") || v.eq_ignore_ascii_case("bolder") => true,
+        Some(v) if v.eq_ignore_ascii_case("normal") || v.eq_ignore_ascii_case("lighter") => false,
+        Some(v) => v.trim().parse::<u32>().ok().map_or(parent, |n| n >= 600),
+        None => parent,
+    }
+}
+
+pub(crate) fn resolve_svg_font_size(doc: &Document, id: NodeId, parent: f32) -> f32 {
+    let Some(raw) = svg_prop_str(doc, id, "font-size") else {
+        return parent;
+    };
+    let t = raw.trim();
+    let parsed = if let Some(num) = t.strip_suffix("pt").or_else(|| t.strip_suffix("PT")) {
+        num.trim().parse::<f32>().ok().map(|v| v * (4.0 / 3.0))
+    } else {
+        let num = t.strip_suffix("px").or_else(|| t.strip_suffix("PX")).unwrap_or(t);
+        num.trim().parse::<f32>().ok()
+    };
+    parsed.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(parent)
 }
 
 pub(crate) fn resolve_opacity_f32(doc: &Document, id: NodeId, prop: &str, def: f32) -> f32 {

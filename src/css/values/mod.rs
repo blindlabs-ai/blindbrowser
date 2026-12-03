@@ -13,5 +13,5 @@ pub(crate) use grid_tracks::{
 };
 pub(crate) use media::media_matches;
 pub use stylesheet::{parse_stylesheet_v2, resolve_var_expr};
-pub(crate) use stylesheet::{parse_decls_v2, split_top_level};
+pub(crate) use stylesheet::{parse_decls_v2, resolve_var_expr_opt, split_top_level};
 pub use types::{CssDeclV2, CssRuleV2};

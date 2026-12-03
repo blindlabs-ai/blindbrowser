@@ -82,9 +82,6 @@ impl RegVm {
         if sym == self.sym_dunder_proto && !self.is_allowed_dunder_proto_read(recv) {
             return Err(JsTrap::PrototypePollutionBlocked);
         }
-        if sym == self.sym_constructor && recv.as_host() == Some(HostBuiltin::Window) {
-            return Err(JsTrap::PrototypePollutionBlocked);
-        }
         if let Some(oid) = recv.as_obj_id() {
             if !self.proxy_targets.is_empty() && self.proxy_targets.contains_key(&oid) {
                 let prop_name = self.syms.resolve(sym).to_string();

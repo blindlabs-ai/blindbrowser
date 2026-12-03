@@ -289,6 +289,14 @@ pub(crate) fn get_elem_extra_prop(
             let txt = vm.with_doc_ref(doc, |_vm, d| Ok(d.text_content(id)))?;
             Ok(vm.alloc_str(txt))
         }
+        "namespaceURI" => {
+            let is_el = vm.with_doc_ref(doc, |_vm, d| Ok(d.element(id).is_some()))?;
+            if is_el {
+                Ok(vm.alloc_str("http://www.w3.org/1999/xhtml".to_string()))
+            } else {
+                Ok(JsWord::NULL)
+            }
+        }
         _ => {
             let sym = vm.syms.intern(prop);
             vm.get_prop_non_obj(recv, sym, doc)
@@ -374,6 +382,9 @@ fn get_detached_node_prop(
             Some(t) => vm.alloc_str(t.to_ascii_lowercase()),
             None => JsWord::UNDEFINED,
         },
+        "namespaceURI" if is_elem => {
+            vm.alloc_str("http://www.w3.org/1999/xhtml".to_string())
+        }
         "innerText" => vm
             .get_obj_prop_by_name(oid, "textContent")
             .unwrap_or_else(|| vm.alloc_str(String::new())),

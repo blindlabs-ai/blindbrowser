@@ -1,9 +1,11 @@
 //! CSS 2.1 float shelf geometry, BFC containment, and unified inline/pre text cursor.
 
 use crate::css_cascade::{ClearV2, DisplayV2, FloatV2, PositionV2, StyleV2, TextAlign};
+use crate::css_measure::collect_composed_children;
 use crate::css_text::{
     measure_text_single_line_fast, space_width_px, text_width_px_styled, wrap_text_lines_v2,
 };
+use crate::html_dom::{Document, NodeId, NodeKind};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FloatRect {
@@ -372,4 +374,52 @@ pub(crate) fn step_text_ifc(
     if had_word {
         cur.pending_space = has_trail_ws;
     }
+}
+
+pub(crate) fn inline_ends_with_collapsible_ws(
+    doc: &Document,
+    styles: &[StyleV2],
+    cid: NodeId,
+) -> bool {
+    let Some(root_st) = styles.get(cid) else {
+        return false;
+    };
+    if root_st.display != DisplayV2::Inline || root_st.inline_flex || root_st.preserve_newlines {
+        return false;
+    }
+    let mut stack = vec![(cid, 0usize)];
+    while let Some((nid, depth)) = stack.pop() {
+        if depth > 48 {
+            continue;
+        }
+        let Some(node) = doc.node(nid) else {
+            continue;
+        };
+        match &node.kind {
+            NodeKind::Text(t) if !t.is_empty() => {
+                return t.chars().last().is_some_and(char::is_whitespace);
+            }
+            NodeKind::Text(_) | NodeKind::Comment(_) => {}
+            NodeKind::Element(_) | NodeKind::Document => {
+                if nid != cid {
+                    let Some(st) = styles.get(nid) else {
+                        continue;
+                    };
+                    if st.display == DisplayV2::None {
+                        continue;
+                    }
+                    if st.display != DisplayV2::Inline
+                        || st.inline_flex
+                        || st.preserve_newlines
+                    {
+                        return false;
+                    }
+                }
+                for child in collect_composed_children(doc, styles, nid) {
+                    stack.push((child, depth.saturating_add(1)));
+                }
+            }
+        }
+    }
+    false
 }

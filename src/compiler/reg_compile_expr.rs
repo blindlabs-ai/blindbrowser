@@ -3,7 +3,7 @@
 use crate::nanbox::JsWord;
 use crate::reg_ast::{RExpr, RUnOp, TplAst};
 use crate::reg_bytecode::{Inst, RegOp};
-use crate::reg_compile_ctx::{Compiler, LocalSlot, LocalVar};
+use crate::reg_compile_ctx::{Compiler, LocalKind, LocalSlot, LocalVar};
 use crate::reg_compile_ops::{
     compile_assign, compile_binary, compile_call, compile_call_slots, compile_opt_chain,
     compile_opt_delete, compile_update, has_opt_step, CALL_SPILL_THRESHOLD,
@@ -159,6 +159,7 @@ pub(crate) fn compile_expr(
                     is_const: true,
                     captured: false,
                     scope_depth,
+                    kind: LocalKind::Lexical,
                 })?;
                 let res = c.compile_func_body(params, body, *is_async, *is_generator);
                 let was_captured = c.pop_local()?.is_some_and(|lv| lv.captured);

@@ -78,7 +78,20 @@ fn parse_edges(s: &str) -> Edges {
 }
 
 pub fn parse_color(s: &str) -> Option<ColorRgba> {
+    parse_color_with_scheme(s, false)
+}
+
+pub fn parse_color_with_scheme(s: &str, dark_mode: bool) -> Option<ColorRgba> {
     let low = s.trim().to_ascii_lowercase();
+    if let Some(inner) = low.strip_prefix("light-dark(").and_then(|r| r.strip_suffix(')')) {
+        let parts = crate::css_values::split_top_level(inner, b',');
+        if parts.len() == 2 {
+            let light = parse_color_with_scheme(parts[0], dark_mode)?;
+            let dark = parse_color_with_scheme(parts[1], dark_mode)?;
+            return Some(if dark_mode { dark } else { light });
+        }
+        return None;
+    }
     if let Some(hex) = low.strip_prefix('#') {
         return parse_hex_color(hex);
     }
@@ -97,6 +110,31 @@ pub fn parse_color(s: &str) -> Option<ColorRgba> {
         "yellow" => Some(ColorRgba { r: 234, g: 179, b: 8, a: 255 }),
         "cyan" => Some(ColorRgba { r: 6, g: 182, b: 212, a: 255 }),
         "navy" => Some(ColorRgba { r: 30, g: 58, b: 138, a: 255 }),
+        "tan" => Some(ColorRgba { r: 210, g: 180, b: 140, a: 255 }),
+        "silver" => Some(ColorRgba { r: 192, g: 192, b: 192, a: 255 }),
+        "maroon" => Some(ColorRgba { r: 128, g: 0, b: 0, a: 255 }),
+        "purple" => Some(ColorRgba { r: 128, g: 0, b: 128, a: 255 }),
+        "fuchsia" | "magenta" => Some(ColorRgba { r: 255, g: 0, b: 255, a: 255 }),
+        "lime" => Some(ColorRgba { r: 0, g: 255, b: 0, a: 255 }),
+        "olive" => Some(ColorRgba { r: 128, g: 128, b: 0, a: 255 }),
+        "teal" => Some(ColorRgba { r: 0, g: 128, b: 128, a: 255 }),
+        "aqua" => Some(ColorRgba { r: 0, g: 255, b: 255, a: 255 }),
+        "pink" => Some(ColorRgba { r: 255, g: 192, b: 203, a: 255 }),
+        "brown" => Some(ColorRgba { r: 165, g: 42, b: 42, a: 255 }),
+        "gold" => Some(ColorRgba { r: 255, g: 215, b: 0, a: 255 }),
+        "indigo" => Some(ColorRgba { r: 75, g: 0, b: 130, a: 255 }),
+        "violet" => Some(ColorRgba { r: 238, g: 130, b: 238, a: 255 }),
+        "coral" => Some(ColorRgba { r: 255, g: 127, b: 80, a: 255 }),
+        "crimson" => Some(ColorRgba { r: 220, g: 20, b: 60, a: 255 }),
+        "khaki" => Some(ColorRgba { r: 240, g: 230, b: 140, a: 255 }),
+        "plum" => Some(ColorRgba { r: 221, g: 160, b: 221, a: 255 }),
+        "salmon" => Some(ColorRgba { r: 250, g: 128, b: 114, a: 255 }),
+        "sienna" => Some(ColorRgba { r: 160, g: 82, b: 45, a: 255 }),
+        "thistle" => Some(ColorRgba { r: 216, g: 191, b: 216, a: 255 }),
+        "tomato" => Some(ColorRgba { r: 255, g: 99, b: 71, a: 255 }),
+        "turquoise" => Some(ColorRgba { r: 64, g: 224, b: 208, a: 255 }),
+        "wheat" => Some(ColorRgba { r: 245, g: 222, b: 179, a: 255 }),
+        "rebeccapurple" => Some(ColorRgba { r: 102, g: 51, b: 153, a: 255 }),
         _ => None,
     }
 }
