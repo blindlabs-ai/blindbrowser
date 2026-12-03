@@ -4,7 +4,8 @@ use crate::html_dom::{dom_shadow::is_connected_to_document, Document, NodeKind};
 use crate::nanbox::{HostBuiltin, JsWord, SymId};
 use crate::reg_intrinsics::reg_webapi::{
     make_dom_token_list, make_named_node_map, make_or_get_css_style,
-    make_or_get_dom_implementation, make_or_get_dom_string_map, node_type_const,
+    make_or_get_dom_implementation, make_or_get_dom_string_map, webapi_elem_iface_name,
+    webidl_const,
 };
 use crate::reg_intrinsics_std::resolve_page_url;
 use crate::reg_vm::RegVm;
@@ -155,6 +156,9 @@ impl RegVm {
         let is_media = d
             .element(id)
             .is_some_and(|e| matches!(e.tag.as_str(), "audio" | "video"));
+        let is_img = d
+            .element(id)
+            .is_some_and(|e| e.tag.eq_ignore_ascii_case("img"));
         let found = match name {
             "textContent" | "innerText" => {
                 let s = d
@@ -229,9 +233,11 @@ impl RegVm {
                     .map_or_else(String::new, |e| e.classes.join(" ")),
             ))),
             "src" => Some(Ok(self.resolve_elem_src(d, id))),
-            "currentSrc" if is_media => Some(Ok(self.resolve_elem_src(d, id))),
+            "currentSrc" if is_media || is_img => Some(Ok(self.resolve_elem_src(d, id))),
+            "naturalWidth" | "naturalHeight" if is_img => Some(Ok(JsWord::from_int(0))),
+            "complete" if is_img => Some(Ok(JsWord::FALSE)),
             "paused" if is_media => Some(Ok(JsWord::TRUE)),
-            "ended" | "muted" | "loop" | "autoplay" if is_media => Some(Ok(JsWord::FALSE)),
+            "ended" | "muted" if is_media => Some(Ok(JsWord::FALSE)),
             "currentTime" | "readyState" if is_media => Some(Ok(JsWord::from_int(0))),
             "volume" if is_media => Some(Ok(JsWord::from_int(1))),
             "duration" if is_media => Some(Ok(JsWord::from_f64(f64::NAN))),
@@ -370,7 +376,7 @@ impl RegVm {
             {
                 Some(Ok(JsWord::NULL))
             }
-            "scrollLeft" | "scrollTop" | "tabIndex" => Some(Ok(JsWord::from_int(0))),
+            "scrollLeft" | "scrollTop" => Some(Ok(JsWord::from_int(0))),
             "clientWidth" | "offsetWidth" | "scrollWidth" => {
                 let (_, _, w, _) = self.elem_layout_rect(d, id);
                 Some(Ok(JsWord::from_int(w as i32)))
@@ -387,14 +393,9 @@ impl RegVm {
                 let (_, y, _, _) = self.elem_layout_rect(d, id);
                 Some(Ok(JsWord::from_int(y as i32)))
             }
-            "hidden" | "disabled" | "checked" | "selected" | "async" | "defer" => {
+            "checked" | "selected" => {
                 Some(Ok(JsWord::from_bool(d.has_attr(id, name))))
             }
-            "readOnly" => Some(Ok(JsWord::from_bool(d.has_attr(id, "readonly")))),
-            "noModule" => d
-                .element(id)
-                .filter(|e| e.tag == "script")
-                .map(|_| Ok(JsWord::from_bool(d.has_attr(id, "nomodule")))),
             "crossOrigin" => d
                 .element(id)
                 .filter(|e| {
@@ -404,20 +405,36 @@ impl RegVm {
                     Ok(d.get_attr(id, "crossorigin")
                         .map_or(JsWord::NULL, |s| self.alloc_str(s.to_string())))
                 }),
-            "type" | "title" | "name" | "role" | "alt" | "placeholder" | "rel" | "target" => {
+            "role" | "charset" => Some(Ok(self.alloc_str(
+                d.get_attr(id, name).unwrap_or("").to_string(),
+            ))),
+            "frameBorder" | "scrolling"
+                if d.element(id).is_some_and(|e| e.tag == "iframe") =>
+            {
                 Some(Ok(self.alloc_str(
-                    d.get_attr(id, name).unwrap_or("").to_string(),
+                    d.get_attr(id, &name.to_ascii_lowercase())
+                        .unwrap_or("")
+                        .to_string(),
                 )))
             }
             "text" => d
                 .element(id)
                 .filter(|e| matches!(e.tag.as_str(), "script" | "option" | "title" | "a"))
                 .map(|_| Ok(self.alloc_str(d.text_content(id)))),
-            _ => d
-                .element(id)
-                .and_then(|e| reflected_html_attr(&e.tag, name))
-                .map(|attr| Ok(self.alloc_str(d.get_attr(id, attr).unwrap_or("").to_string())))
-                .or_else(|| node_type_const(name).map(Ok)),
+            _ => {
+                let iface = webapi_elem_iface_name(self, id as u32, Some(d));
+                if let Some(w) = crate::webapi::webidl_reflect::reflect_get_word(
+                    self,
+                    id as u32,
+                    iface,
+                    name,
+                    Some(d),
+                ) {
+                    Some(Ok(w))
+                } else {
+                    webidl_const(iface, name).map(Ok)
+                }
+            }
         };
         match found {
             Some(res) => Ok(Some(res?)),
@@ -467,35 +484,6 @@ impl RegVm {
             .element(id)
             .is_some_and(|e| matches!(e.tag.as_str(), "html" | "body"));
         (0, 0, self.viewport_w, if is_root { self.viewport_h } else { 0 })
-    }
-}
-
-fn reflected_html_attr(tag: &str, prop: &str) -> Option<&'static str> {
-    match prop {
-        "content" if tag == "meta" => Some("content"),
-        "httpEquiv" if tag == "meta" => Some("http-equiv"),
-        "nonce" => Some("nonce"),
-        "charset" => Some("charset"),
-        "lang" => Some("lang"),
-        "dir" => Some("dir"),
-        "accessKey" => Some("accesskey"),
-        "as" if tag == "link" => Some("as"),
-        "media" if matches!(tag, "link" | "style" | "meta" | "source") => Some("media"),
-        "integrity" if matches!(tag, "script" | "link") => Some("integrity"),
-        "action" if tag == "form" => Some("action"),
-        "method" if tag == "form" => Some("method"),
-        "srcdoc" if tag == "iframe" => Some("srcdoc"),
-        "sandbox" if tag == "iframe" => Some("sandbox"),
-        "allow" if tag == "iframe" => Some("allow"),
-        "scrolling" if tag == "iframe" => Some("scrolling"),
-        "width" if tag == "iframe" => Some("width"),
-        "height" if tag == "iframe" => Some("height"),
-        "loading" if matches!(tag, "iframe" | "img") => Some("loading"),
-        "frameBorder" if tag == "iframe" => Some("frameborder"),
-        "referrerPolicy" if matches!(tag, "iframe" | "script" | "link" | "a" | "img") => {
-            Some("referrerpolicy")
-        }
-        _ => None,
     }
 }
 

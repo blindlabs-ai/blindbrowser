@@ -351,11 +351,10 @@ fn get_detached_node_prop(
     if let Some(v) = vm.get_obj_prop_by_name(oid, prop) {
         return Ok(v);
     }
-    let is_elem = matches!(
-        kind,
-        "Element" | "HTMLElement" | "SVGElement" | "MathMLElement" | "HTMLAnchorElement"
-            | "HTMLAreaElement"
-    );
+    let is_elem = (kind.starts_with("HTML")
+        && !matches!(kind, "HTMLCollection" | "HTMLDocument"))
+        || kind.starts_with("SVG")
+        || matches!(kind, "Element" | "MathMLElement");
     let is_doc_or_sr = matches!(kind, "Document" | "HTMLDocument" | "XMLDocument" | "ShadowRoot");
     let v = match prop {
         "childElementCount" => {
@@ -429,7 +428,25 @@ fn get_detached_node_prop(
         | "nextSibling" | "previousElementSibling" | "nextElementSibling"
         | "shadowRoot" => JsWord::NULL,
         "childNodes" | "children" => vm.alloc_arr(Vec::new())?,
-        _ => JsWord::UNDEFINED,
+        _ => {
+            if is_elem {
+                let attrs = read_kv_entries(vm, oid, KEY_WEB_ATTRS);
+                let base = vm.page_url.clone();
+                if let Some(rv) =
+                    super::webidl_reflect::reflect_get_attrs(&attrs, kind, prop, Some(&base))
+                {
+                    return Ok(match rv {
+                        super::webidl_reflect::ReflectVal::Str(s) => vm.alloc_str(s),
+                        super::webidl_reflect::ReflectVal::Bool(b) => JsWord::from_bool(b),
+                        super::webidl_reflect::ReflectVal::Long(n) => JsWord::from_int(n),
+                        super::webidl_reflect::ReflectVal::ULong(n) => {
+                            JsWord::from_num(f64::from(n))
+                        }
+                    });
+                }
+            }
+            JsWord::UNDEFINED
+        }
     };
     Ok(v)
 }
@@ -671,7 +688,19 @@ pub(crate) fn set_live_elem_proto_prop(
                 })?;
             }
         }
-        _ => {}
+        _ => {
+            if prop.eq_ignore_ascii_case("src") {
+                let s = vm.to_string_word(val, doc.as_deref_mut())?;
+                vm.with_doc_mut(doc.as_deref_mut(), |_vm, d| {
+                    let _ = d.set_attr(id, "src", &s);
+                    Ok(())
+                })?;
+                super::webapi_media::on_media_src_assigned(vm, id, &s, doc)?;
+            } else {
+                let iface = super::reg_webapi::webapi_elem_iface_name(vm, eid, doc.as_deref());
+                let _ = super::webidl_reflect::reflect_set_word(vm, eid, iface, prop, val, doc)?;
+            }
+        }
     }
     Ok(())
 }

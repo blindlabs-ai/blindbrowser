@@ -226,7 +226,11 @@ fn apply_set_attr(
                 "style" => el.inline_style = sanitize_inline_style(v),
                 _ => {}
             }
-            if let Some(existing) = el.attrs.iter_mut().find(|a| a.name == low) {
+            if let Some(existing) = el
+                .attrs
+                .iter_mut()
+                .find(|a| a.name.eq_ignore_ascii_case(&low))
+            {
                 existing.value = v.to_string();
             } else {
                 el.attrs.push(crate::html_dom::Attr {
@@ -243,7 +247,7 @@ fn apply_set_attr(
                 "style" => el.inline_style.clear(),
                 _ => {}
             }
-            el.attrs.retain(|a| a.name != low);
+            el.attrs.retain(|a| !a.name.eq_ignore_ascii_case(&low));
         }
     }
     let mut mask = DirtyMask::ATTR.union(DirtyMask::STYLE).union(DirtyMask::LAYOUT);

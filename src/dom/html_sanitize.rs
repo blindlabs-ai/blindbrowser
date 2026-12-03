@@ -116,13 +116,18 @@ pub(crate) fn parse_attrs(input: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut i: usize = 0;
     while i < bytes.len() {
-        while i < bytes.len() && bytes.get(i).copied().unwrap_or(0).is_ascii_whitespace() {
+        while i < bytes.len()
+            && bytes
+                .get(i)
+                .copied()
+                .is_some_and(|b| b.is_ascii_whitespace() || b == b'/')
+        {
             i = i.saturating_add(1);
         }
         let k_start = i;
         while i < bytes.len() {
             let b = bytes.get(i).copied().unwrap_or(0);
-            if b.is_ascii_whitespace() || b == b'=' {
+            if b.is_ascii_whitespace() || b == b'=' || b == b'/' {
                 break;
             }
             i = i.saturating_add(1);
@@ -136,7 +141,9 @@ pub(crate) fn parse_attrs(input: &str) -> Vec<(String, String)> {
             i = i.saturating_add(1);
         }
         if bytes.get(i).copied() != Some(b'=') {
-            out.push((key, String::new()));
+            if !out.iter().any(|(k, _)| k == &key) {
+                out.push((key, String::new()));
+            }
             continue;
         }
         i = i.saturating_add(1);
@@ -159,7 +166,9 @@ pub(crate) fn parse_attrs(input: &str) -> Vec<(String, String)> {
             }
             input.get(v_start..i).unwrap_or("").to_string()
         };
-        out.push((key, val));
+        if !out.iter().any(|(k, _)| k == &key) {
+            out.push((key, val));
+        }
     }
     out
 }

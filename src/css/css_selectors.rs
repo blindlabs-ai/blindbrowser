@@ -1,9 +1,61 @@
 //! CSS3 selector specificity, combinators (descendant/child/adjacent), attributes, and pseudos.
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
+
 use crate::css_values::split_top_level;
 use crate::html_dom::{shadow_root_ancestor, Document, DomNodeRole, NodeId, NodeKind};
 
 pub type Specificity = (u16, u16, u16);
+
+fn unescape_css_ident(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\\') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let mut j = i + 1;
+            let mut val: u32 = 0;
+            let mut hex_cnt = 0usize;
+            while j < bytes.len() && hex_cnt < 6 && bytes[j].is_ascii_hexdigit() {
+                let d = match bytes[j] {
+                    b'0'..=b'9' => (bytes[j] - b'0') as u32,
+                    b'a'..=b'f' => (bytes[j] - b'a' + 10) as u32,
+                    b'A'..=b'F' => (bytes[j] - b'A' + 10) as u32,
+                    _ => 0,
+                };
+                val = (val << 4) | d;
+                hex_cnt += 1;
+                j += 1;
+            }
+            if hex_cnt > 0 {
+                if j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if let Some(ch) = char::from_u32(val).filter(|&c| c != '\0') {
+                    out.push(ch);
+                }
+                i = j;
+                continue;
+            }
+            if let Some(ch) = raw.get(i + 1..).and_then(|s| s.chars().next()) {
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+        }
+        if let Some(ch) = raw.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Cow::Owned(out)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaEnv {
@@ -113,6 +165,8 @@ fn skip_bracket(bytes: &[u8], mut i: usize) -> usize {
         } else if quote != 0 {
             if b == b'\\' { esc = true; }
             else if b == quote { quote = 0; }
+        } else if b == b'\\' {
+            esc = true;
         } else if b == b'"' || b == b'\'' {
             quote = b;
         } else if b == b']' {
@@ -131,6 +185,8 @@ fn skip_ident(bytes: &[u8], mut i: usize) -> usize {
         } else if quote != 0 {
             if b == b'\\' { esc = true; }
             else if b == quote { quote = 0; }
+        } else if b == b'\\' {
+            esc = true;
         } else {
             if paren == 0 && bracket == 0 && matches!(b, b'#' | b'.' | b':' | b'[') {
                 break;
@@ -155,8 +211,8 @@ pub(crate) struct CompiledSelector {
 }
 
 pub(crate) enum BucketKey<'a> {
-    Id(&'a str),
-    Class(&'a str),
+    Id(Cow<'a, str>),
+    Class(Cow<'a, str>),
     Tag(String),
     Universal,
 }
@@ -173,9 +229,14 @@ impl CompiledSelector {
                 i = i.saturating_add(1);
                 continue;
             }
+            if b == b'\\' {
+                if start.is_none() { start = Some(i); }
+                esc = true;
+                i = i.saturating_add(1);
+                continue;
+            }
             if quote != 0 {
-                if b == b'\\' { esc = true; }
-                else if b == quote { quote = 0; }
+                if b == quote { quote = 0; }
                 i = i.saturating_add(1);
                 continue;
             }
@@ -242,7 +303,7 @@ impl CompiledSelector {
                 Some(b'*') => i = i.saturating_add(1),
                 Some(b'#') => {
                     let e = skip_ident(bytes, i.saturating_add(1));
-                    let s = raw.get(i.saturating_add(1)..e).unwrap_or("");
+                    let s = unescape_css_ident(raw.get(i.saturating_add(1)..e).unwrap_or(""));
                     if !s.is_empty() && found_id.is_none() {
                         found_id = Some(s);
                     }
@@ -250,18 +311,14 @@ impl CompiledSelector {
                 }
                 Some(b'.') => {
                     let e = skip_ident(bytes, i.saturating_add(1));
-                    let s = raw.get(i.saturating_add(1)..e).unwrap_or("");
+                    let s = unescape_css_ident(raw.get(i.saturating_add(1)..e).unwrap_or(""));
                     if !s.is_empty() && found_cls.is_none() {
                         found_cls = Some(s);
                     }
                     i = e;
                 }
                 Some(b'[') => {
-                    let mut e = i.saturating_add(1);
-                    while e < bytes.len() && bytes.get(e).copied() != Some(b']') {
-                        e = e.saturating_add(1);
-                    }
-                    i = e.saturating_add(1);
+                    i = skip_bracket(bytes, i.saturating_add(1));
                 }
                 Some(b':') => {
                     let is_double = bytes.get(i.saturating_add(1)) == Some(&b':');
@@ -270,7 +327,7 @@ impl CompiledSelector {
                 }
                 _ => {
                     let e = skip_ident(bytes, i);
-                    let s = raw.get(i..e).unwrap_or("");
+                    let s = unescape_css_ident(raw.get(i..e).unwrap_or(""));
                     if !s.is_empty() && found_tag.is_none() {
                         found_tag = Some(s.to_ascii_lowercase());
                     }
@@ -505,13 +562,14 @@ fn match_compound_depth(
             Some(b'*') => i = i.saturating_add(1),
             Some(b'#') => {
                 let e = skip_ident(bytes, i.saturating_add(1));
-                if el.id != raw.get(i.saturating_add(1)..e).unwrap_or("") { return false; }
+                let w = unescape_css_ident(raw.get(i.saturating_add(1)..e).unwrap_or(""));
+                if el.id != w.as_ref() { return false; }
                 i = e;
             }
             Some(b'.') => {
                 let e = skip_ident(bytes, i.saturating_add(1));
-                let w = raw.get(i.saturating_add(1)..e).unwrap_or("");
-                if !el.classes.iter().any(|c| c == w) { return false; }
+                let w = unescape_css_ident(raw.get(i.saturating_add(1)..e).unwrap_or(""));
+                if !el.classes.iter().any(|c| c == w.as_ref()) { return false; }
                 i = e;
             }
             Some(b'[') => {
@@ -531,7 +589,8 @@ fn match_compound_depth(
             }
             _ => {
                 let e = skip_ident(bytes, i);
-                if !el.tag.eq_ignore_ascii_case(raw.get(i..e).unwrap_or("")) { return false; }
+                let t = unescape_css_ident(raw.get(i..e).unwrap_or(""));
+                if !el.tag.eq_ignore_ascii_case(t.as_ref()) { return false; }
                 i = e;
             }
         }
@@ -579,18 +638,19 @@ fn match_has_arg(
             }
             continue;
         }
-        let mut stack: Vec<NodeId> = doc.node(id).map(|n| n.children.clone()).unwrap_or_default();
+        let mut queue: VecDeque<NodeId> =
+            doc.node(id).map(|n| n.children.iter().copied().collect()).unwrap_or_default();
         let mut visited: usize = 0;
-        while let Some(cid) = stack.pop() {
+        while let Some(cid) = queue.pop_front() {
             visited = visited.saturating_add(1);
-            if visited > 2048 { break; }
+            if visited > 8192 { break; }
             if doc.element(cid).is_some()
                 && selector_matches_in_scope_depth(doc, cid, sub, env, scope_root, depth.saturating_add(1))
             {
                 return true;
             }
             if let Some(cn) = doc.node(cid) {
-                stack.extend(cn.children.iter().copied());
+                queue.extend(cn.children.iter().copied());
             }
         }
     }

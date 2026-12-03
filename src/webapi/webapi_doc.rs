@@ -268,6 +268,10 @@ pub(super) fn call_html_document_method(
     if name == "createRange" {
         return make_document_range(vm, doc);
     }
+    if matches!(name, "createExpression" | "evaluate") {
+        return super::webapi_xpath::try_document_xpath_method(vm, name, args, doc)?
+            .ok_or_else(|| JsTrap::TypeError(format!("unknown HTMLDocument.{name}")));
+    }
     if name == "createElementNS" {
         let qname = match args.get(1).copied() {
             Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,

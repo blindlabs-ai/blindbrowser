@@ -307,15 +307,79 @@ pub(crate) fn webapi_elem_iface_name(
         return if d.is_xml_node(id) { "XMLDocument" } else { "HTMLDocument" };
     }
     if let Some(el) = d.element(id) {
+        if d.is_xml_node(id) {
+            return "Element";
+        }
         return match el.tag.as_str() {
+            "html" => "HTMLHtmlElement",
+            "head" => "HTMLHeadElement",
+            "title" => "HTMLTitleElement",
+            "base" => "HTMLBaseElement",
+            "link" => "HTMLLinkElement",
+            "meta" => "HTMLMetaElement",
+            "style" => "HTMLStyleElement",
+            "body" => "HTMLBodyElement",
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "HTMLHeadingElement",
+            "p" => "HTMLParagraphElement",
+            "hr" => "HTMLHRElement",
+            "pre" => "HTMLPreElement",
+            "blockquote" | "q" => "HTMLQuoteElement",
+            "ol" => "HTMLOListElement",
+            "ul" => "HTMLUListElement",
+            "menu" => "HTMLMenuElement",
+            "li" => "HTMLLIElement",
+            "dl" => "HTMLDListElement",
+            "div" => "HTMLDivElement",
             "a" => "HTMLAnchorElement",
             "area" => "HTMLAreaElement",
+            "data" => "HTMLDataElement",
+            "time" => "HTMLTimeElement",
+            "span" => "HTMLSpanElement",
+            "br" => "HTMLBRElement",
+            "ins" | "del" => "HTMLModElement",
+            "picture" => "HTMLPictureElement",
+            "source" => "HTMLSourceElement",
+            "img" => "HTMLImageElement",
+            "iframe" => "HTMLIFrameElement",
+            "embed" => "HTMLEmbedElement",
+            "object" => "HTMLObjectElement",
+            "video" => "HTMLVideoElement",
+            "audio" => "HTMLAudioElement",
+            "track" => "HTMLTrackElement",
+            "table" => "HTMLTableElement",
+            "caption" => "HTMLTableCaptionElement",
+            "col" | "colgroup" => "HTMLTableColElement",
+            "thead" | "tbody" | "tfoot" => "HTMLTableSectionElement",
+            "tr" => "HTMLTableRowElement",
+            "td" | "th" => "HTMLTableCellElement",
+            "form" => "HTMLFormElement",
+            "label" => "HTMLLabelElement",
+            "input" => "HTMLInputElement",
+            "button" => "HTMLButtonElement",
+            "select" => "HTMLSelectElement",
+            "datalist" => "HTMLDataListElement",
+            "optgroup" => "HTMLOptGroupElement",
+            "option" => "HTMLOptionElement",
+            "textarea" => "HTMLTextAreaElement",
+            "output" => "HTMLOutputElement",
+            "progress" => "HTMLProgressElement",
+            "meter" => "HTMLMeterElement",
+            "fieldset" => "HTMLFieldSetElement",
+            "legend" => "HTMLLegendElement",
+            "details" => "HTMLDetailsElement",
+            "dialog" => "HTMLDialogElement",
+            "script" => "HTMLScriptElement",
             "template" => "HTMLTemplateElement",
             "slot" => "HTMLSlotElement",
-            "script" => "HTMLScriptElement",
-            "audio" => "HTMLAudioElement",
-            "video" => "HTMLMediaElement",
-            _ => if d.is_xml_node(id) { "Element" } else { "HTMLElement" },
+            "canvas" => "HTMLCanvasElement",
+            "svg" => "SVGSVGElement",
+            "path" => "SVGPathElement",
+            "g" => "SVGGElement",
+            "text" => "SVGTextElement",
+            "rect" => "SVGRectElement",
+            "circle" => "SVGCircleElement",
+            "line" => "SVGLineElement",
+            _ => "HTMLElement",
         };
     }
     if d.is_comment(id) {
@@ -373,69 +437,81 @@ pub(crate) fn webapi_proto_for_non_obj(
     Ok(None)
 }
 
-pub(crate) const NODE_TYPE_CONSTS: [(&str, i32); 18] = [
-    ("ELEMENT_NODE", 1),
-    ("ATTRIBUTE_NODE", 2),
-    ("TEXT_NODE", 3),
-    ("CDATA_SECTION_NODE", 4),
-    ("ENTITY_REFERENCE_NODE", 5),
-    ("ENTITY_NODE", 6),
-    ("PROCESSING_INSTRUCTION_NODE", 7),
-    ("COMMENT_NODE", 8),
-    ("DOCUMENT_NODE", 9),
-    ("DOCUMENT_TYPE_NODE", 10),
-    ("DOCUMENT_FRAGMENT_NODE", 11),
-    ("NOTATION_NODE", 12),
-    ("DOCUMENT_POSITION_DISCONNECTED", 1),
-    ("DOCUMENT_POSITION_PRECEDING", 2),
-    ("DOCUMENT_POSITION_FOLLOWING", 4),
-    ("DOCUMENT_POSITION_CONTAINS", 8),
-    ("DOCUMENT_POSITION_CONTAINED_BY", 16),
-    ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32),
-];
-
-pub(crate) fn node_type_const(name: &str) -> Option<JsWord> {
-    NODE_TYPE_CONSTS
-        .iter()
-        .find(|&&(k, _)| k == name)
-        .map(|&(_, v)| JsWord::from_int(v))
+pub(crate) fn webidl_const_to_word(val: i64) -> JsWord {
+    if val == 0xFFFF_FFFF {
+        JsWord::from_int(-1)
+    } else if let Ok(n) = i32::try_from(val) {
+        JsWord::from_int(n)
+    } else {
+        JsWord::from_f64(val as f64)
+    }
 }
 
-pub(crate) fn is_node_class(vm: &RegVm, cid: u32) -> bool {
+pub(crate) fn webidl_const(iface: &str, name: &str) -> Option<JsWord> {
+    webidl_table::lookup_constant(iface, name).map(webidl_const_to_word)
+}
+
+pub(crate) fn node_type_const(name: &str) -> Option<JsWord> {
+    webidl_const("Node", name)
+}
+
+pub(crate) fn class_webidl_iface(vm: &RegVm, cid: u32) -> Option<&'static str> {
     let mut cur = Some(cid);
     for _ in 0..16 {
         let Some(c) = cur else { break };
         let Some(spec) = vm.classes.get(c as usize) else { break };
         let raw = vm.syms.resolve(spec.name);
         let iface = raw.strip_prefix('\x01').unwrap_or(raw);
-        if webidl_table::dag_inherits(iface, "Node") {
-            return true;
+        if let Some(&(canon, _)) = webidl_table::WEBIDL_DAG.iter().find(|&&(k, _)| k == iface) {
+            return Some(canon);
         }
         cur = spec
             .parent_name
             .and_then(|ps| vm.globals.get(&ps).copied())
             .and_then(|w| w.as_class_id());
     }
-    false
+    None
 }
 
-pub(crate) fn class_node_type_const(vm: &RegVm, cid: u32, name: &str) -> Option<JsWord> {
-    let val = node_type_const(name)?;
-    is_node_class(vm, cid).then_some(val)
+pub(crate) fn is_node_class(vm: &RegVm, cid: u32) -> bool {
+    class_webidl_iface(vm, cid).is_some_and(|iface| webidl_table::dag_inherits(iface, "Node"))
 }
 
-pub(crate) fn populate_node_proto_consts(vm: &mut RegVm, poid: u32) -> Result<(), JsTrap> {
-    super::webapi_dom_proto::ensure_dom_proto_accessors(vm)?;
-    if let Some(sym) = vm.syms.get("ELEMENT_NODE") {
-        if let Some(o) = vm.objects.get(poid as usize) {
-            if vm.shapes.lookup(o.shape, sym).is_some() {
-                return Ok(());
+pub(crate) fn class_webidl_const(vm: &RegVm, cid: u32, name: &str) -> Option<JsWord> {
+    let iface = class_webidl_iface(vm, cid)?;
+    webidl_const(iface, name)
+}
+
+pub(crate) fn populate_iface_proto_consts(
+    vm: &mut RegVm,
+    cid: u32,
+    poid: u32,
+) -> Result<(), JsTrap> {
+    let Some(iface) = class_webidl_iface(vm, cid) else {
+        return Ok(());
+    };
+    if webidl_table::dag_inherits(iface, "Node") {
+        super::webapi_dom_proto::ensure_dom_proto_accessors(vm)?;
+    }
+    let mut cur = Some(iface);
+    for _ in 0..16 {
+        let Some(name) = cur else { break };
+        if let Some(&(_, list)) = webidl_table::WEBIDL_CONSTANTS.iter().find(|&&(k, _)| k == name) {
+            let already = list.first().is_some_and(|&(first_k, _)| {
+                vm.syms.get(first_k).is_some_and(|sym| {
+                    vm.objects
+                        .get(poid as usize)
+                        .is_some_and(|o| vm.shapes.lookup(o.shape, sym).is_some())
+                })
+            });
+            if !already {
+                for &(k, v) in list {
+                    let sym = vm.syms.intern(k);
+                    vm.set_sealed_proto_slot(poid, sym, webidl_const_to_word(v))?;
+                }
             }
         }
-    }
-    for &(k, v) in &NODE_TYPE_CONSTS {
-        let sym = vm.syms.intern(k);
-        vm.set_sealed_proto_slot(poid, sym, JsWord::from_int(v))?;
+        cur = webidl_table::dag_parent(name);
     }
     Ok(())
 }
@@ -448,7 +524,7 @@ pub(crate) fn sync_node_proto_consts_if_materialized(vm: &mut RegVm) -> bool {
     let Some(&poid) = vm.builtin_protos.get(&key) else {
         return false;
     };
-    let _ = populate_node_proto_consts(vm, poid);
+    let _ = populate_iface_proto_consts(vm, node_cid, poid);
     true
 }
 
@@ -568,16 +644,16 @@ fn ensure_inst_proto(vm: &mut RegVm, inst: JsWord) -> Result<(), JsTrap> {
         if let Some(o) = vm.objects.get_mut(oid as usize) {
             o.proto = Some(poid);
         }
+        populate_iface_proto_consts(vm, cid, poid)?;
         if is_node_class(vm, cid) {
             if let Some(node_cid) = class_id_by_name(vm, "Node") {
                 if let Some(npoid) = vm
                     .resolve_proto_prop_mut(JsWord::from_class_id(node_cid))?
                     .and_then(|w| w.as_obj_id())
                 {
-                    populate_node_proto_consts(vm, npoid)?;
+                    populate_iface_proto_consts(vm, node_cid, npoid)?;
                 }
             }
-            populate_node_proto_consts(vm, poid)?;
         }
     }
     Ok(())

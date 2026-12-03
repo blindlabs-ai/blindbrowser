@@ -103,7 +103,8 @@ const endN = txtN.nextSibling;
 const boxTog1 = box.toggleAttribute("data-open");
 const boxTog2 = box.hasAttribute("data-open");
 const boxTog3 = box.toggleAttribute("data-open", false);
-const domOk = Object.getPrototypeOf(box) === HTMLElement.prototype
+const domOk = Object.getPrototypeOf(box) === HTMLDivElement.prototype
+  && (box instanceof HTMLElement)
   && (document instanceof HTMLDocument)
   && (document instanceof Document)
   && (document instanceof Node)

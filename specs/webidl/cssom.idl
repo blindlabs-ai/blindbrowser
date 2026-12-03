@@ -1,0 +1,188 @@
+// W3C CSSOM + Observers + Web Animations WebIDL Seed
+
+interface CSS {
+  static boolean supports(CSSOMString property, CSSOMString value);
+  static boolean supports(CSSOMString conditionText);
+  static CSSOMString escape(CSSOMString ident);
+};
+
+interface StyleSheet {
+  readonly attribute CSSOMString type;
+  readonly attribute USVString? href;
+  readonly attribute (Element or ProcessingInstruction)? ownerNode;
+  readonly attribute CSSStyleSheet? parentStyleSheet;
+  readonly attribute DOMString? title;
+  [SameObject, PutForwards=mediaText] readonly attribute MediaList media;
+  attribute boolean disabled;
+};
+
+interface CSSStyleSheet : StyleSheet {
+  constructor(optional CSSStyleSheetInit options = {});
+
+  readonly attribute CSSRule? ownerRule;
+  [SameObject] readonly attribute CSSRuleList cssRules;
+  unsigned long insertRule(CSSOMString rule, optional unsigned long index = 0);
+  undefined deleteRule(unsigned long index);
+
+  Promise<CSSStyleSheet> replace(USVString text);
+  undefined replaceSync(USVString text);
+};
+
+interface CSSRule {
+  attribute CSSOMString cssText;
+  readonly attribute CSSRule? parentRule;
+  readonly attribute CSSStyleSheet? parentStyleSheet;
+
+  const unsigned short STYLE_RULE = 1;
+  const unsigned short CHARSET_RULE = 2;
+  const unsigned short IMPORT_RULE = 3;
+  const unsigned short MEDIA_RULE = 4;
+  const unsigned short FONT_FACE_RULE = 5;
+  const unsigned short PAGE_RULE = 6;
+  const unsigned short KEYFRAMES_RULE = 7;
+  const unsigned short KEYFRAME_RULE = 8;
+  const unsigned short NAMESPACE_RULE = 10;
+  readonly attribute unsigned short type;
+};
+
+interface CSSStyleRule : CSSRule {
+  attribute CSSOMString selectorText;
+  [SameObject, PutForwards=cssText] readonly attribute CSSStyleDeclaration style;
+};
+
+interface CSSGroupingRule : CSSRule {
+  [SameObject] readonly attribute CSSRuleList cssRules;
+  unsigned long insertRule(CSSOMString rule, optional unsigned long index = 0);
+  undefined deleteRule(unsigned long index);
+};
+
+interface CSSConditionRule : CSSGroupingRule {
+  attribute CSSOMString conditionText;
+};
+
+interface CSSMediaRule : CSSConditionRule {
+  [SameObject, PutForwards=mediaText] readonly attribute MediaList media;
+};
+
+interface CSSLayerBlockRule : CSSGroupingRule {
+  readonly attribute CSSOMString name;
+};
+
+interface CSSStyleDeclaration {
+  [CEReactions] attribute CSSOMString cssText;
+  readonly attribute unsigned long length;
+  getter CSSOMString item(unsigned long index);
+  CSSOMString getPropertyValue(CSSOMString property);
+  CSSOMString getPropertyPriority(CSSOMString property);
+  [CEReactions] undefined setProperty(
+    CSSOMString property,
+    CSSOMString value,
+    optional CSSOMString priority = ""
+  );
+  [CEReactions] CSSOMString removeProperty(CSSOMString property);
+  readonly attribute CSSRule? parentRule;
+};
+
+interface MediaQueryList : EventTarget {
+  readonly attribute CSSOMString media;
+  readonly attribute boolean matches;
+  undefined addListener(EventListener? callback);
+  undefined removeListener(EventListener? callback);
+  attribute EventHandler onchange;
+};
+
+interface FontFaceSet : EventTarget {
+  readonly attribute Promise<FontFaceSet> ready;
+  readonly attribute FontFaceSetLoadStatus status;
+  FontFaceSet add(FontFace font);
+  boolean delete(FontFace font);
+  undefined clear();
+  boolean has(FontFace font);
+  Promise<sequence<FontFace>> load(CSSOMString font, optional CSSOMString text = " ");
+  boolean check(CSSOMString font, optional CSSOMString text = " ");
+};
+
+interface ResizeObserver {
+  constructor(ResizeObserverCallback callback);
+
+  undefined observe(Element target, optional ResizeObserverOptions options = {});
+  undefined unobserve(Element target);
+  undefined disconnect();
+};
+
+interface ResizeObserverEntry {
+  readonly attribute Element target;
+  readonly attribute DOMRectReadOnly contentRect;
+  readonly attribute sequence<ResizeObserverSize> borderBoxSize;
+  readonly attribute sequence<ResizeObserverSize> contentBoxSize;
+  readonly attribute sequence<ResizeObserverSize> devicePixelContentBoxSize;
+};
+
+interface IntersectionObserver {
+  constructor(
+    IntersectionObserverCallback callback,
+    optional IntersectionObserverInit options = {}
+  );
+
+  readonly attribute (Element or Document)? root;
+  readonly attribute DOMString rootMargin;
+  readonly attribute FrozenArray<double> thresholds;
+
+  undefined observe(Element target);
+  undefined unobserve(Element target);
+  undefined disconnect();
+  sequence<IntersectionObserverEntry> takeRecords();
+};
+
+interface IntersectionObserverEntry {
+  readonly attribute DOMHighResTimeStamp time;
+  readonly attribute DOMRectReadOnly? rootBounds;
+  readonly attribute DOMRectReadOnly boundingClientRect;
+  readonly attribute DOMRectReadOnly intersectionRect;
+  readonly attribute boolean isIntersecting;
+  readonly attribute double intersectionRatio;
+  readonly attribute Element target;
+};
+
+interface Animation : EventTarget {
+  constructor(optional AnimationEffect? effect = null, optional AnimationTimeline? timeline);
+
+  attribute DOMString id;
+  attribute AnimationEffect? effect;
+  attribute AnimationTimeline? timeline;
+  attribute double? startTime;
+  attribute double? currentTime;
+  attribute double playbackRate;
+  readonly attribute AnimationPlayState playState;
+  readonly attribute AnimationReplaceState replaceState;
+  readonly attribute boolean pending;
+  readonly attribute Promise<Animation> ready;
+  readonly attribute Promise<Animation> finished;
+  attribute EventHandler onfinish;
+  attribute EventHandler oncancel;
+  attribute EventHandler onremove;
+
+  undefined cancel();
+  undefined finish();
+  undefined play();
+  undefined pause();
+  undefined updatePlaybackRate(double playbackRate);
+  undefined reverse();
+  undefined persist();
+};
+
+interface TransitionEvent : Event {
+  constructor(DOMString type, optional TransitionEventInit transitionEventInitDict = {});
+
+  readonly attribute CSSOMString propertyName;
+  readonly attribute double elapsedTime;
+  readonly attribute CSSOMString pseudoElement;
+};
+
+interface AnimationEvent : Event {
+  constructor(DOMString type, optional AnimationEventInit animationEventInitDict = {});
+
+  readonly attribute CSSOMString animationName;
+  readonly attribute double elapsedTime;
+  readonly attribute CSSOMString pseudoElement;
+};

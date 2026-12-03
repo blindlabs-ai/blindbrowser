@@ -1,0 +1,196 @@
+// WHATWG Fetch + File API + Streams + Encoding + WebCrypto WebIDL Seed
+
+interface Headers {
+  constructor(optional HeadersInit init);
+
+  undefined append(ByteString name, ByteString value);
+  undefined delete(ByteString name);
+  ByteString? get(ByteString name);
+  sequence<ByteString> getSetCookie();
+  boolean has(ByteString name);
+  undefined set(ByteString name, ByteString value);
+  iterable<ByteString, ByteString>;
+};
+
+interface mixin Body {
+  readonly attribute ReadableStream? body;
+  readonly attribute boolean bodyUsed;
+  [NewObject] Promise<ArrayBuffer> arrayBuffer();
+  [NewObject] Promise<Blob> blob();
+  [NewObject] Promise<Uint8Array> bytes();
+  [NewObject] Promise<FormData> formData();
+  [NewObject] Promise<any> json();
+  [NewObject] Promise<USVString> text();
+};
+
+interface Request {
+  constructor(RequestInfo input, optional RequestInit init = {});
+
+  readonly attribute ByteString method;
+  readonly attribute USVString url;
+  [SameObject] readonly attribute Headers headers;
+  readonly attribute RequestDestination destination;
+  readonly attribute USVString referrer;
+  readonly attribute RequestMode mode;
+  readonly attribute RequestCredentials credentials;
+  readonly attribute RequestCache cache;
+  readonly attribute RequestRedirect redirect;
+  readonly attribute DOMString integrity;
+  readonly attribute boolean keepalive;
+  readonly attribute AbortSignal signal;
+
+  [NewObject] Request clone();
+};
+
+Request includes Body;
+
+interface Response {
+  constructor(optional BodyInit? body = null, optional ResponseInit init = {});
+
+  [NewObject] static Response error();
+  [NewObject] static Response redirect(USVString url, optional unsigned short status = 302);
+  [NewObject] static Response json(any data, optional ResponseInit init = {});
+
+  readonly attribute ResponseType type;
+  readonly attribute USVString url;
+  readonly attribute boolean redirected;
+  readonly attribute unsigned short status;
+  readonly attribute boolean ok;
+  readonly attribute ByteString statusText;
+  [SameObject] readonly attribute Headers headers;
+
+  [NewObject] Response clone();
+};
+
+Response includes Body;
+
+interface FormData {
+  constructor(optional HTMLFormElement form, optional HTMLElement? submitter = null);
+
+  undefined append(USVString name, USVString value);
+  undefined append(USVString name, Blob blobValue, optional USVString filename);
+  undefined delete(USVString name);
+  FormDataEntryValue? get(USVString name);
+  sequence<FormDataEntryValue> getAll(USVString name);
+  boolean has(USVString name);
+  undefined set(USVString name, USVString value);
+  undefined set(USVString name, Blob blobValue, optional USVString filename);
+  iterable<USVString, FormDataEntryValue>;
+};
+
+interface Blob {
+  constructor(optional sequence<BlobPart> blobParts, optional BlobPropertyBag options = {});
+
+  readonly attribute unsigned long long size;
+  readonly attribute DOMString type;
+
+  Blob slice(
+    optional [Clamp] long long start,
+    optional [Clamp] long long end,
+    optional DOMString contentType
+  );
+  [NewObject] ReadableStream stream();
+  [NewObject] Promise<USVString> text();
+  [NewObject] Promise<ArrayBuffer> arrayBuffer();
+  [NewObject] Promise<Uint8Array> bytes();
+};
+
+interface File : Blob {
+  constructor(
+    sequence<BlobPart> fileBits,
+    USVString fileName,
+    optional FilePropertyBag options = {}
+  );
+
+  readonly attribute DOMString name;
+  readonly attribute long long lastModified;
+};
+
+interface FileReader : EventTarget {
+  constructor();
+
+  undefined readAsArrayBuffer(Blob blob);
+  undefined readAsBinaryString(Blob blob);
+  undefined readAsText(Blob blob, optional DOMString encoding);
+  undefined readAsDataURL(Blob blob);
+  undefined abort();
+
+  const unsigned short EMPTY = 0;
+  const unsigned short LOADING = 1;
+  const unsigned short DONE = 2;
+
+  readonly attribute unsigned short readyState;
+  readonly attribute (DOMString or ArrayBuffer)? result;
+  readonly attribute DOMException? error;
+
+  attribute EventHandler onloadstart;
+  attribute EventHandler onprogress;
+  attribute EventHandler onload;
+  attribute EventHandler onabort;
+  attribute EventHandler onerror;
+  attribute EventHandler onloadend;
+};
+
+interface ReadableStream {
+  constructor(optional object underlyingSource, optional QueuingStrategy strategy = {});
+
+  readonly attribute boolean locked;
+
+  Promise<undefined> cancel(optional any reason);
+  ReadableStreamDefaultReader getReader(optional ReadableStreamGetReaderOptions options = {});
+  ReadableStream pipeThrough(
+    ReadableWritablePair transform,
+    optional StreamPipeOptions options = {}
+  );
+  Promise<undefined> pipeTo(
+    WritableStream destination,
+    optional StreamPipeOptions options = {}
+  );
+  sequence<ReadableStream> tee();
+};
+
+interface ReadableStreamDefaultController {
+  readonly attribute unrestricted double? desiredSize;
+  undefined close();
+  undefined enqueue(optional any chunk);
+  undefined error(optional any e);
+};
+
+interface ReadableStreamDefaultReader {
+  constructor(ReadableStream stream);
+
+  readonly attribute Promise<undefined> closed;
+  Promise<ReadableStreamReadResult> read();
+  undefined releaseLock();
+  Promise<undefined> cancel(optional any reason);
+};
+
+interface TextEncoder {
+  constructor();
+
+  readonly attribute DOMString encoding;
+  [NewObject] Uint8Array encode(optional USVString input = "");
+  TextEncoderEncodeIntoResult encodeInto(USVString source, Uint8Array destination);
+};
+
+interface TextDecoder {
+  constructor(optional DOMString label = "utf-8", optional TextDecoderOptions options = {});
+
+  readonly attribute DOMString encoding;
+  readonly attribute boolean fatal;
+  readonly attribute boolean ignoreBOM;
+
+  USVString decode(optional AllowSharedBufferSource input, optional TextDecodeOptions options = {});
+};
+
+interface Crypto {
+  [SameObject] readonly attribute SubtleCrypto subtle;
+  ArrayBufferView getRandomValues(ArrayBufferView array);
+  DOMString randomUUID();
+};
+
+interface SubtleCrypto {
+  Promise<any> encrypt(AlgorithmIdentifier algorithm, CryptoKey key, BufferSource data);
+  Promise<any> decrypt(AlgorithmIdentifier algorithm, CryptoKey key, BufferSource data);
+  Promise<any> digest(AlgorithmIdentifier algorithm, BufferSource data);
+};

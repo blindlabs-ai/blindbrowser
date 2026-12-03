@@ -13,6 +13,8 @@
    10. Primordial-Only Prototype Pollution Guard & Non-Autoimmune Tolerance + knockouts
    11. Small-Step Re-Entrant Guest+Host Bisimulation, Minimal Host-Trace Record/Replay,
        Uncatchable Trap Non-Fallthrough & Disjoint DOM Confluence + knockouts
+   12. Declarative WebIDL DAG Acyclicity, [Reflect] Content-Attribute Lens Laws,
+       Disjoint Attribute/Element Commutativity & Primordial Isolation + knockouts
   Pure 7-bit ASCII, <= 100 cols, zero external imports, zero sorry, zero axiom, zero native_decide.
 -/
 
@@ -2585,5 +2587,388 @@ theorem oob_cap_dispatch_breaks_safety :
   refine And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl ?_)))
   intro h
   cases h
+
+-- ============================================================================
+-- 12. Declarative WebIDL DAG Acyclicity, [Reflect] Content-Attribute Lens Laws,
+--     Disjoint Attribute/Element Commutativity & Primordial Isolation
+-- ============================================================================
+
+abbrev IfaceId := Nat
+abbrev ParentMap := IfaceId -> Option IfaceId
+abbrev RankMap := IfaceId -> Nat
+
+def RankDecreases (parentOf : ParentMap) (rank : RankMap) : Prop :=
+  forall i p, parentOf i = some p -> rank p < rank i
+
+def walkAncestors (parentOf : ParentMap) : Nat -> IfaceId -> Option IfaceId
+  | 0, i => parentOf i
+  | k + 1, i =>
+    match parentOf i with
+    | none => none
+    | some p => walkAncestors parentOf k p
+
+theorem webidl_dag_walk_terminates_ge (parentOf : ParentMap) (rank : RankMap)
+    (hdec : RankDecreases parentOf rank) :
+    forall steps i, rank i <= steps -> walkAncestors parentOf steps i = none := by
+  intro steps
+  induction steps with
+  | zero =>
+    intro i hle
+    unfold walkAncestors
+    cases hp : parentOf i with
+    | none => rfl
+    | some p =>
+      have hlt : rank p < rank i := hdec i p hp
+      have hzero : rank i = 0 := Nat.eq_zero_of_le_zero hle
+      rw [hzero] at hlt
+      exact False.elim (Nat.not_lt_zero (rank p) hlt)
+  | succ k ih =>
+    intro i hle
+    unfold walkAncestors
+    cases hp : parentOf i with
+    | none => rfl
+    | some p =>
+      have hlt : rank p < rank i := hdec i p hp
+      have hle' : rank p <= k := Nat.le_of_lt_succ (Nat.lt_of_lt_of_le hlt hle)
+      exact ih p hle'
+
+theorem webidl_dag_walk_terminates (parentOf : ParentMap) (rank : RankMap)
+    (hdec : RankDecreases parentOf rank) (i : IfaceId) :
+    walkAncestors parentOf (rank i) i = none :=
+  webidl_dag_walk_terminates_ge parentOf rank hdec (rank i) i (Nat.le_refl (rank i))
+
+inductive ReflectKind where
+  | rString
+  | rBool
+  | rLong
+  deriving DecidableEq, Repr
+
+abbrev ElemId := Nat
+abbrev AttrId := Nat
+abbrev AttrStore := ElemId -> AttrId -> Option Nat
+
+def setAttrRaw (s : AttrStore) (e : ElemId) (a : AttrId) (v : Option Nat) : AttrStore :=
+  fun e' a' => if e' == e && a' == a then v else s e' a'
+
+def encodeReflect : ReflectKind -> Nat -> Option Nat
+  | ReflectKind.rString, v => some v
+  | ReflectKind.rBool, b => if b == 0 then none else some 0
+  | ReflectKind.rLong, v => some v
+
+def reflectSet (k : ReflectKind) (s : AttrStore) (e : ElemId) (a : AttrId)
+    (v : Nat) : AttrStore :=
+  setAttrRaw s e a (encodeReflect k v)
+
+def reflectSetString (s : AttrStore) (e : ElemId) (a : AttrId) (v : Nat) : AttrStore :=
+  reflectSet ReflectKind.rString s e a v
+
+def reflectSetBool (s : AttrStore) (e : ElemId) (a : AttrId) (b : Bool) : AttrStore :=
+  reflectSet ReflectKind.rBool s e a (if b then 1 else 0)
+
+def reflectSetLong (s : AttrStore) (e : ElemId) (a : AttrId) (v : Nat) : AttrStore :=
+  reflectSet ReflectKind.rLong s e a v
+
+def reflectGetString (s : AttrStore) (e : ElemId) (a : AttrId) (dflt : Nat) : Nat :=
+  match s e a with
+  | some v => v
+  | none => dflt
+
+def reflectGetBool (s : AttrStore) (e : ElemId) (a : AttrId) : Bool :=
+  match s e a with
+  | some _ => true
+  | none => false
+
+def reflectGetLong (s : AttrStore) (e : ElemId) (a : AttrId) (dflt : Nat) : Nat :=
+  match s e a with
+  | some v => v
+  | none => dflt
+
+theorem webidl_reflect_string_put_get (s : AttrStore) (e : ElemId) (a : AttrId)
+    (v dflt : Nat) :
+    reflectGetString (reflectSetString s e a v) e a dflt = v := by
+  simp [reflectGetString, reflectSetString, reflectSet, setAttrRaw, encodeReflect]
+
+theorem webidl_reflect_string_put_put (s : AttrStore) (e : ElemId) (a : AttrId)
+    (v1 v2 : Nat) :
+    reflectSetString (reflectSetString s e a v1) e a v2 = reflectSetString s e a v2 := by
+  funext e' a'
+  unfold reflectSetString reflectSet setAttrRaw encodeReflect
+  by_cases h : (e' == e && a' == a)
+  { simp [h] }
+  { simp [h] }
+
+theorem webidl_reflect_bool_put_get (s : AttrStore) (e : ElemId) (a : AttrId) (b : Bool) :
+    reflectGetBool (reflectSetBool s e a b) e a = b := by
+  cases b <;>
+    simp [reflectGetBool, reflectSetBool, reflectSet, setAttrRaw, encodeReflect]
+
+theorem webidl_reflect_bool_remove_false (s : AttrStore) (e : ElemId) (a : AttrId) :
+    (reflectSetBool s e a false) e a = none /\
+    reflectSetBool (reflectSetBool s e a false) e a false = reflectSetBool s e a false /\
+    reflectSetBool (reflectSetBool s e a true) e a false = reflectSetBool s e a false := by
+  refine And.intro ?_ (And.intro ?_ ?_)
+  { simp [reflectSetBool, reflectSet, setAttrRaw, encodeReflect] }
+  { funext e' a'
+    unfold reflectSetBool reflectSet setAttrRaw encodeReflect
+    by_cases h : (e' == e && a' == a) <;> simp [h] }
+  { funext e' a'
+    unfold reflectSetBool reflectSet setAttrRaw encodeReflect
+    by_cases h : (e' == e && a' == a) <;> simp [h] }
+
+theorem webidl_reflect_long_put_get (s : AttrStore) (e : ElemId) (a : AttrId)
+    (v dflt : Nat) :
+    reflectGetLong (reflectSetLong s e a v) e a dflt = v := by
+  simp [reflectGetLong, reflectSetLong, reflectSet, setAttrRaw, encodeReflect]
+
+theorem webidl_reflect_long_put_put (s : AttrStore) (e : ElemId) (a : AttrId)
+    (v1 v2 : Nat) :
+    reflectSetLong (reflectSetLong s e a v1) e a v2 = reflectSetLong s e a v2 := by
+  funext e' a'
+  unfold reflectSetLong reflectSet setAttrRaw encodeReflect
+  by_cases h : (e' == e && a' == a) <;> simp [h]
+
+theorem webidl_reflect_disjoint_attr_commutes (s : AttrStore) (e : ElemId)
+    (a1 a2 : AttrId) (k1 k2 : ReflectKind) (v1 v2 : Nat)
+    (hne : Not (a1 = a2)) :
+    reflectSet k2 (reflectSet k1 s e a1 v1) e a2 v2 =
+    reflectSet k1 (reflectSet k2 s e a2 v2) e a1 v1 := by
+  funext e' a'
+  unfold reflectSet setAttrRaw
+  by_cases he : e' = e
+  { subst he
+    by_cases ha1 : a' = a1
+    { subst ha1
+      have h12 : (a' == a2) = false := by
+        cases h : (a' == a2) with
+        | false => rfl
+        | true => exact False.elim (hne (beq_iff_eq.mp h))
+      simp [h12] }
+    { have ha1f : (a' == a1) = false := by
+        cases h : (a' == a1) with
+        | false => rfl
+        | true => exact False.elim (ha1 (beq_iff_eq.mp h))
+      simp [ha1f] } }
+  { have hef : (e' == e) = false := by
+      cases h : (e' == e) with
+      | false => rfl
+      | true => exact False.elim (he (beq_iff_eq.mp h))
+    simp [hef] }
+
+theorem webidl_reflect_disjoint_elem_commutes (s : AttrStore) (e1 e2 : ElemId)
+    (a1 a2 : AttrId) (k1 k2 : ReflectKind) (v1 v2 : Nat)
+    (hne : Not (e1 = e2)) :
+    reflectSet k2 (reflectSet k1 s e1 a1 v1) e2 a2 v2 =
+    reflectSet k1 (reflectSet k2 s e2 a2 v2) e1 a1 v1 := by
+  funext e' a'
+  unfold reflectSet setAttrRaw
+  by_cases he1 : e' = e1
+  { subst he1
+    have h12 : (e' == e2) = false := by
+      cases h : (e' == e2) with
+      | false => rfl
+      | true => exact False.elim (hne (beq_iff_eq.mp h))
+    simp [h12] }
+  { have he1f : (e' == e1) = false := by
+      cases h : (e' == e1) with
+      | false => rfl
+      | true => exact False.elim (he1 (beq_iff_eq.mp h))
+    simp [he1f] }
+
+theorem webidl_reflect_disjoint_attr_read_invariant (s : AttrStore) (e : ElemId)
+    (a1 a2 : AttrId) (k : ReflectKind) (v : Nat) (hne : Not (a1 = a2)) :
+    (reflectSet k s e a1 v) e a2 = s e a2 := by
+  unfold reflectSet setAttrRaw
+  have h21 : (a2 == a1) = false := by
+    cases h : (a2 == a1) with
+    | false => rfl
+    | true => exact False.elim (hne (Eq.symm (beq_iff_eq.mp h)))
+  simp [h21]
+
+theorem webidl_reflect_disjoint_elem_read_invariant (s : AttrStore) (e1 e2 : ElemId)
+    (a1 a2 : AttrId) (k : ReflectKind) (v : Nat) (hne : Not (e1 = e2)) :
+    (reflectSet k s e1 a1 v) e2 a2 = s e2 a2 := by
+  unfold reflectSet setAttrRaw
+  have h21 : (e2 == e1) = false := by
+    cases h : (e2 == e1) with
+    | false => rfl
+    | true => exact False.elim (hne (Eq.symm (beq_iff_eq.mp h)))
+  simp [h21]
+
+structure WebIdlDesc where
+  targetProto : ObjId
+  propName : Key
+  descVal : Val
+  isConst : Bool
+  deriving DecidableEq, Repr
+
+def installWebIdlDesc (st : HeapState) (d : WebIdlDesc) : GuardResult HeapState :=
+  writeProp st d.targetProto d.propName d.descVal
+
+def installWebIdlDescs (st : HeapState) : List WebIdlDesc -> HeapState
+  | [] => st
+  | d :: rest =>
+    match installWebIdlDesc st d with
+    | GuardResult.ok st' => installWebIdlDescs st' rest
+    | GuardResult.prototypePollutionBlocked => installWebIdlDescs st rest
+
+theorem webidl_install_preserves_primordials (st : HeapState) (descs : List WebIdlDesc) :
+    PrimordialsPreserved st (installWebIdlDescs st descs) := by
+  induction descs generalizing st with
+  | nil =>
+    exact And.intro rfl (fun _ _ _ => rfl)
+  | cons d rest ih =>
+    unfold installWebIdlDescs installWebIdlDesc
+    cases hs : writeProp st d.targetProto d.propName d.descVal with
+    | prototypePollutionBlocked =>
+      exact ih st
+    | ok st1 =>
+      have h1 := writeProp_ok_preserves_primordials st st1 d.targetProto d.propName d.descVal hs
+      have h2 := ih st1
+      refine And.intro (Eq.trans h2.1 h1.1) ?_
+      intro o k hp
+      have hp1 : st1.isPrimordial o = true := by
+        rw [h1.1]
+        exact hp
+      exact Eq.trans (h2.2 o k hp1) (h1.2 o k hp)
+
+structure WebIdlEnv where
+  parentOf : ParentMap
+  ifaceConsts : IfaceId -> Key -> Option Val
+  attrs : AttrStore
+
+def lookupWebIdlConst (env : WebIdlEnv) : Nat -> IfaceId -> Key -> Option Val
+  | 0, i, k => env.ifaceConsts i k
+  | fuel + 1, i, k =>
+    match env.ifaceConsts i k with
+    | some v => some v
+    | none =>
+      match env.parentOf i with
+      | some p => lookupWebIdlConst env fuel p k
+      | none => none
+
+inductive AttrOp where
+  | write (e : ElemId) (a : AttrId) (kind : ReflectKind) (v : Nat)
+  deriving DecidableEq, Repr
+
+def applyAttrOp (env : WebIdlEnv) : AttrOp -> WebIdlEnv
+  | AttrOp.write e a kind v => { env with attrs := reflectSet kind env.attrs e a v }
+
+def applyAttrOps (env : WebIdlEnv) : List AttrOp -> WebIdlEnv
+  | [] => env
+  | op :: rest => applyAttrOps (applyAttrOp env op) rest
+
+theorem webidl_constant_immutable_lookup (env : WebIdlEnv)
+    (ops : List AttrOp) (fuel : Nat) (i : IfaceId) (k : Key) :
+    lookupWebIdlConst (applyAttrOps env ops) fuel i k =
+    lookupWebIdlConst env fuel i k := by
+  induction ops generalizing env fuel i with
+  | nil => rfl
+  | cons op rest ih =>
+    cases op with
+    | write e a kind v =>
+      have hstep :
+          forall f j,
+            lookupWebIdlConst { env with attrs := reflectSet kind env.attrs e a v } f j k =
+            lookupWebIdlConst env f j k := by
+        intro f
+        induction f with
+        | zero => intro j; rfl
+        | succ m ihm =>
+          intro j
+          unfold lookupWebIdlConst
+          dsimp
+          cases env.ifaceConsts j k with
+          | some val => rfl
+          | none =>
+            cases env.parentOf j with
+            | none => rfl
+            | some p => exact ihm p
+      calc
+        lookupWebIdlConst
+            (applyAttrOps { env with attrs := reflectSet kind env.attrs e a v } rest)
+            fuel i k
+          = lookupWebIdlConst { env with attrs := reflectSet kind env.attrs e a v }
+              fuel i k :=
+            ih { env with attrs := reflectSet kind env.attrs e a v } fuel i
+        _ = lookupWebIdlConst env fuel i k := hstep fuel i
+
+-- Paired negative knockouts for Family 12:
+-- (1) Cyclic WebIDL inheritance breaks strict rank descent and never terminates.
+-- (2) Broken boolean reflection storing a value on false fails PutGet soundness.
+-- (3) Installing a WebIDL descriptor directly onto a PrimordialCore target breaks isolation.
+
+theorem walkAncestors_cycle_invariant (parentOf : ParentMap) (a b : IfaceId)
+    (hab : parentOf a = some b) (hba : parentOf b = some a) :
+    forall k,
+      walkAncestors parentOf k a = some a \/ walkAncestors parentOf k a = some b := by
+  intro k
+  induction k generalizing a b with
+  | zero =>
+    exact Or.inr hab
+  | succ m ih =>
+    unfold walkAncestors
+    rw [hab]
+    have hswap := ih b a hba hab
+    cases hswap with
+    | inl hb => exact Or.inr hb
+    | inr ha => exact Or.inl ha
+
+theorem cyclic_webidl_parent_breaks_rank (parentOf : ParentMap) (a b : IfaceId)
+    (hab : parentOf a = some b) (hba : parentOf b = some a) :
+    (forall rank : RankMap, Not (RankDecreases parentOf rank)) /\
+    (forall k : Nat, Not (walkAncestors parentOf k a = none)) := by
+  refine And.intro ?_ ?_
+  { intro rank hdec
+    have h1 : rank b < rank a := hdec a b hab
+    have h2 : rank a < rank b := hdec b a hba
+    exact Nat.lt_irrefl (rank a) (Nat.lt_trans h2 h1) }
+  { intro k hnone
+    have hinv := walkAncestors_cycle_invariant parentOf a b hab hba k
+    cases hinv with
+    | inl ha =>
+      rw [ha] at hnone
+      cases hnone
+    | inr hb =>
+      rw [hb] at hnone
+      cases hnone }
+
+def brokenSetBool (s : AttrStore) (e : ElemId) (a : AttrId) (_b : Bool) : AttrStore :=
+  setAttrRaw s e a (some 0)
+
+theorem broken_bool_reflect_leaves_attr_on_false (s : AttrStore) (e : ElemId) (a : AttrId) :
+    (reflectSetBool s e a false) e a = none /\
+    reflectGetBool (reflectSetBool s e a false) e a = false /\
+    (brokenSetBool s e a false) e a = some 0 /\
+    reflectGetBool (brokenSetBool s e a false) e a = true /\
+    Not (reflectGetBool (brokenSetBool s e a false) e a = false) := by
+  refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)))
+  { simp [reflectSetBool, reflectSet, setAttrRaw, encodeReflect] }
+  { simp [reflectGetBool, reflectSetBool, reflectSet, setAttrRaw, encodeReflect] }
+  { simp [brokenSetBool, setAttrRaw] }
+  { simp [reflectGetBool, brokenSetBool, setAttrRaw] }
+  { intro h
+    simp [reflectGetBool, brokenSetBool, setAttrRaw] at h }
+
+def unguardedInstallWebIdlDesc (st : HeapState) (d : WebIdlDesc) : GuardResult HeapState :=
+  unguardedWriteProp st d.targetProto d.propName d.descVal
+
+theorem installing_webidl_on_primordial_breaks_isolation :
+    let st0 : HeapState :=
+      { isPrimordial := fun o => o == 0, props := fun _ _ => none }
+    let desc : WebIdlDesc :=
+      { targetProto := 0, propName := "id", descVal := 77, isConst := false }
+    st0.isPrimordial 0 = true /\
+    installWebIdlDesc st0 desc = GuardResult.prototypePollutionBlocked /\
+    exists st1,
+      unguardedInstallWebIdlDesc st0 desc = GuardResult.ok st1 /\
+      Not (PrimordialsPreserved st0 st1) := by
+  refine And.intro rfl (And.intro rfl ?_)
+  refine Exists.intro
+    { isPrimordial := fun o => o == 0
+    , props := fun o' k' => if o' == 0 && k' == "id" then some 77 else none }
+    (And.intro rfl ?_)
+  intro hpres
+  have h0 := hpres.2 0 "id" rfl
+  simp at h0
 
 end BlindBrowserSeamConfluence

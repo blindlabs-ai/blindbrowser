@@ -517,10 +517,10 @@ pub(crate) fn layout_grid(
     let mut item_heights = Vec::with_capacity(placement.items.len());
     for item in &placement.items {
         let sw = span_track_width(&tracks, item.col, item.col_span, st.col_gap);
-        let (_, ch) = measure_v2(ctx, item.cid, sw, child_frame.depth);
+        let (mw, ch) = measure_v2(ctx, item.cid, sw, child_frame.depth);
         let cst = ctx.style(item.cid);
         let mh = ch.saturating_add(cst.margin[0]).saturating_add(cst.margin[2]);
-        item_sizes.push((sw, ch));
+        item_sizes.push((sw, mw, ch));
         item_heights.push(mh);
     }
     let mut row_heights = Vec::new();
@@ -538,12 +538,19 @@ pub(crate) fn layout_grid(
         cy = cy.saturating_add(rh).saturating_add(st.row_gap);
     }
     for (idx, item) in placement.items.iter().enumerate() {
-        let (sw, ch) = item_sizes.get(idx).copied().unwrap_or((0, 0));
+        let (sw, mw, ch) = item_sizes.get(idx).copied().unwrap_or((0, 0, 0));
         let x = col_x.get(item.col).copied().unwrap_or(inner.x);
         let y = row_y.get(item.row).copied().unwrap_or(inner.y);
         let span_h = span_track_width(&row_heights, item.row, item.row_span, st.row_gap);
-        let slot = RectU32 { x, y, w: sw, h: span_h.max(ch) };
-        let _ = layout_node(ctx, item.cid, slot, cb, Some((sw, ch)), &child_frame);
+        let cst = ctx.style(item.cid);
+        let stretch_h = span_h.saturating_sub(cst.margin[0]).saturating_sub(cst.margin[2]);
+        let eff_h = if cst.height.is_none() && cst.aspect_ratio.is_none() {
+            ch.max(stretch_h)
+        } else {
+            ch
+        };
+        let slot = RectU32 { x, y, w: sw, h: span_h.max(eff_h) };
+        let _ = layout_node(ctx, item.cid, slot, cb, Some((mw, eff_h)), &child_frame);
     }
     let row_gaps = st.row_gap.saturating_mul(row_heights.len().saturating_sub(1) as u32);
     row_heights.iter().copied().sum::<u32>().saturating_add(row_gaps)

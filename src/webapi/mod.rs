@@ -35,6 +35,10 @@ pub mod webapi_url;
 pub(crate) mod webapi_weak;
 pub(crate) mod webapi_window;
 pub(crate) mod webapi_xhr;
+pub(crate) mod webapi_xpath;
+pub(crate) mod webapi_xpath_parse;
+pub mod webidl_coerce;
+pub mod webidl_reflect;
 pub mod webidl_table;
 
 #[cfg(test)]

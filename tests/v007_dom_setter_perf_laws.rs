@@ -276,7 +276,12 @@ fn ic_fast_path_preserves_proto_security_guards() {
     .expect("warm IC");
 
     let proto_read = vm
-        .eval_ts_with_doc("sp.__proto__ === HTMLElement.prototype", Some(&mut doc))
+        .eval_ts_with_doc(
+            "sp.__proto__ === HTMLSpanElement.prototype \
+             && Object.getPrototypeOf(HTMLSpanElement.prototype) === HTMLElement.prototype \
+             && (sp instanceof HTMLElement)",
+            Some(&mut doc),
+        )
         .expect("elem __proto__ read");
     assert_eq!(vm.word_to_jsval(proto_read), JsVal::Bool(true));
 

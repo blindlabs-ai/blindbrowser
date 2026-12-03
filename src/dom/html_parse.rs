@@ -1,11 +1,19 @@
 //! HTML5 and sanitized HTML tokenizer building an arena Document.
 
-use crate::html5_entities::{advance_past, decode_html_entities, find_tag_end, is_html5_void_tag};
+use crate::html5_entities::{
+    advance_past, decode_html_entities, decode_html_entities_in_attr, find_raw_close_end,
+    find_tag_end, is_html5_void_tag, replace_nul_fffd,
+};
 use crate::html5_forms::sync_form_controls;
-use crate::html5_tree::apply_implicit_close;
+use crate::html5_tree::{
+    adjust_svg_attr_name, adjust_svg_tag_name, append_or_foster_node, apply_implicit_close,
+    clear_active_fmt_to_marker, has_active_fmt_tag, in_svg_foreign_content, is_fmt_scope_marker,
+    is_formatting_tag, is_svg_breakout_tag, is_table_foster_host, pop_svg_scope,
+    reconstruct_active_fmt, run_adoption_agency, ActiveFmtEntry,
+};
 use crate::html_dom::{
-    assign_slots, shadow_root_ancestor, Document, DomNodeRole, NodeId, ScriptExecMode, ScriptTag,
-    ShadowMode,
+    assign_slots, shadow_root_ancestor, Document, DomNodeRole, NodeId, NodeKind, ScriptExecMode,
+    ScriptTag, ShadowMode,
 };
 use crate::html_sanitize::{
     decode_entities, is_allowed_script_attrs, is_blocked_tag, is_void_tag, parse_attrs,
@@ -22,7 +30,14 @@ impl HtmlParseMode {
     fn decode(self, raw: &str) -> String {
         match self {
             Self::Sanitized => decode_entities(raw),
-            Self::Html5 { .. } => decode_html_entities(raw),
+            Self::Html5 { .. } => decode_html_entities(&replace_nul_fffd(raw)),
+        }
+    }
+
+    fn decode_attr(self, raw: &str) -> String {
+        match self {
+            Self::Sanitized => decode_entities(raw),
+            Self::Html5 { .. } => decode_html_entities_in_attr(&replace_nul_fffd(raw)),
         }
     }
 
@@ -42,9 +57,36 @@ pub fn parse_html_sanitized(html: &str) -> Document {
     parse_html_with_mode(html, HtmlParseMode::Sanitized)
 }
 
+fn append_text_run(doc: &mut Document, stack: &[NodeId], text: &str, is_html5: bool) {
+    let parent = stack.last().copied().unwrap_or(doc.root);
+    let has_non_ws = text
+        .chars()
+        .any(|c| !c.is_whitespace() && !('\u{E000}'..='\u{F8FF}').contains(&c));
+    let foster = is_html5
+        && has_non_ws
+        && doc.element(parent).is_some_and(|e| is_table_foster_host(&e.tag));
+    if !foster {
+        if let Some(last_cid) = doc.node(parent).and_then(|n| n.children.last().copied()) {
+            if let Some(NodeKind::Text(ref mut prev)) =
+                doc.nodes.get_mut(last_cid).map(|n| &mut n.kind)
+            {
+                prev.push_str(text);
+                return;
+            }
+        }
+    }
+    let tid = doc.create_text(text);
+    if is_html5 && has_non_ws {
+        append_or_foster_node(doc, stack, tid, None);
+    } else {
+        let _ = doc.append_child(parent, tid);
+    }
+}
+
 pub(crate) fn parse_html_with_mode(html: &str, mode: HtmlParseMode) -> Document {
     let mut doc = Document::empty();
     let mut stack: Vec<NodeId> = vec![doc.root];
+    let mut active_fmt: Vec<ActiveFmtEntry> = Vec::new();
     let mut skip_tag: Option<String> = None;
     let bytes = html.as_bytes();
     let mut i: usize = 0;
@@ -59,9 +101,10 @@ pub(crate) fn parse_html_with_mode(html: &str, mode: HtmlParseMode) -> Document 
                 if let Some(raw) = html.get(start..i) {
                     let text = mode.decode(raw);
                     if !text.trim().is_empty() {
-                        let parent = stack.last().copied().unwrap_or(doc.root);
-                        let tid = doc.create_text(&text);
-                        let _ = doc.append_child(parent, tid);
+                        if mode.is_html5() && !in_svg_foreign_content(&doc, &stack) {
+                            reconstruct_active_fmt(&mut doc, &mut stack, &mut active_fmt);
+                        }
+                        append_text_run(&mut doc, &stack, &text, mode.is_html5());
                     }
                 }
             }
@@ -87,7 +130,12 @@ pub(crate) fn parse_html_with_mode(html: &str, mode: HtmlParseMode) -> Document 
             i = next_i;
             if skip_tag.is_none() {
                 let parent = stack.last().copied().unwrap_or(doc.root);
-                let cid = doc.create_comment(data);
+                let clean = if mode.is_html5() {
+                    replace_nul_fffd(data)
+                } else {
+                    std::borrow::Cow::Borrowed(data)
+                };
+                let cid = doc.create_comment(&clean);
                 let _ = doc.append_child(parent, cid);
             }
             continue;
@@ -96,7 +144,37 @@ pub(crate) fn parse_html_with_mode(html: &str, mode: HtmlParseMode) -> Document 
             i = advance_past(html, i.saturating_add(2), ">");
             continue;
         }
-        let end = find_tag_end(bytes, i.saturating_add(1));
+        let next_b = bytes.get(i.saturating_add(1)).copied();
+        if mode.is_html5() {
+            match next_b {
+                None => {
+                    if skip_tag.is_none() {
+                        append_text_run(&mut doc, &stack, "<", true);
+                    }
+                    break;
+                }
+                Some(b) if b != b'/' && !b.is_ascii_alphabetic() => {
+                    if skip_tag.is_none() {
+                        reconstruct_active_fmt(&mut doc, &mut stack, &mut active_fmt);
+                        append_text_run(&mut doc, &stack, "<", true);
+                    }
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                Some(b'/')
+                    if !bytes
+                        .get(i.saturating_add(2))
+                        .is_some_and(u8::is_ascii_alphabetic) =>
+                {
+                    i = advance_past(html, i.saturating_add(2), ">");
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = find_tag_end(bytes, i.saturating_add(1)) else {
+            break;
+        };
         let Some(inside) = html.get(i.saturating_add(1)..end) else {
             break;
         };
@@ -106,13 +184,20 @@ pub(crate) fn parse_html_with_mode(html: &str, mode: HtmlParseMode) -> Document 
             continue;
         }
         if let Some(close_name) = trimmed.strip_prefix('/') {
-            handle_close_tag(&mut doc, &mut stack, &mut skip_tag, close_name);
+            handle_close_tag(
+                &mut doc,
+                &mut stack,
+                &mut active_fmt,
+                &mut skip_tag,
+                close_name,
+                mode,
+            );
             continue;
         }
         let self_close = trimmed.ends_with('/');
         let body = trimmed.trim_end_matches('/').trim();
         let (tag_raw, attr_str) = split_tag_and_attrs(body);
-        let tag = tag_raw.to_ascii_lowercase();
+        let tag = replace_nul_fffd(tag_raw).to_ascii_lowercase();
         if tag.is_empty() || skip_tag.is_some() {
             continue;
         }
@@ -126,30 +211,84 @@ pub(crate) fn parse_html_with_mode(html: &str, mode: HtmlParseMode) -> Document 
             continue;
         }
         if tag == "script" || tag == "style" {
-            let close_pat = if tag == "script" { "</script" } else { "</style" };
-            let (raw_body, next_i) = read_raw_until_close(html, i, close_pat);
+            let (raw_body, next_i) = read_raw_until_close(html, i, &tag);
             i = next_i;
             let active_parent = stack.last().copied().unwrap_or(doc.root);
             handle_raw_block(&mut doc, active_parent, &tag, attr_str, raw_body, mode);
+            continue;
+        }
+        let mut in_svg = mode.is_html5() && in_svg_foreign_content(&doc, &stack);
+        if mode.is_html5() && !in_svg && (tag == "textarea" || tag == "title") {
+            let (raw_body, next_i) = read_raw_until_close(html, i, &tag);
+            i = next_i;
+            apply_implicit_close(&doc, &mut stack, &tag);
+            let parsed_attrs = parse_attrs(attr_str);
+            let (eid, _) =
+                append_parsed_element(&mut doc, &mut stack, &tag, parsed_attrs, mode, false);
+            let decoded_body = mode.decode(&raw_body);
+            if !decoded_body.is_empty() {
+                let tid = doc.create_text(&decoded_body);
+                let _ = doc.append_child(eid, tid);
+            }
             continue;
         }
         let parsed_attrs = parse_attrs(attr_str);
         if tag == "template"
             && try_attach_declarative_shadow(&mut doc, &mut stack, &parsed_attrs, self_close)
         {
+            active_fmt.push(ActiveFmtEntry::Marker);
             continue;
         }
-        if mode.is_html5() {
-            apply_implicit_close(&doc, &mut stack, &tag);
+        if in_svg && is_svg_breakout_tag(&tag) {
+            pop_svg_scope(&doc, &mut stack);
+            in_svg = false;
         }
-        let eid = append_parsed_element(&mut doc, &mut stack, &tag, parsed_attrs, mode);
+        if mode.is_html5() && !in_svg {
+            apply_implicit_close(&doc, &mut stack, &tag);
+            if is_formatting_tag(&tag) {
+                if tag == "a" && has_active_fmt_tag(&active_fmt, "a") {
+                    run_adoption_agency(&mut doc, &mut stack, &mut active_fmt, "a");
+                }
+                reconstruct_active_fmt(&mut doc, &mut stack, &mut active_fmt);
+            } else if !is_table_foster_host(&tag)
+                && !matches!(
+                    tag.as_str(),
+                    "html" | "head" | "body" | "meta" | "link" | "base" | "template" | "td" | "th"
+                        | "tr" | "tbody" | "thead" | "tfoot" | "caption" | "colgroup" | "col"
+                )
+            {
+                reconstruct_active_fmt(&mut doc, &mut stack, &mut active_fmt);
+            }
+        }
+        let (eid, decoded_attrs) =
+            append_parsed_element(&mut doc, &mut stack, &tag, parsed_attrs, mode, in_svg);
         if tag == "template" {
             let frag = doc.ensure_template_content(eid).unwrap_or(eid);
             if !self_close {
                 stack.push(frag);
+                active_fmt.push(ActiveFmtEntry::Marker);
             }
-        } else if !self_close && !mode.is_void(&tag) {
-            stack.push(eid);
+        } else {
+            let ack_self_close = self_close
+                && (!mode.is_html5()
+                    || mode.is_void(&tag)
+                    || in_svg
+                    || tag == "svg"
+                    || tag == "math");
+            if !ack_self_close && !mode.is_void(&tag) {
+                stack.push(eid);
+                if mode.is_html5() && !in_svg {
+                    if is_formatting_tag(&tag) {
+                        active_fmt.push(ActiveFmtEntry::Element {
+                            node_id: eid,
+                            tag,
+                            attrs: decoded_attrs,
+                        });
+                    } else if is_fmt_scope_marker(&tag) {
+                        active_fmt.push(ActiveFmtEntry::Marker);
+                    }
+                }
+            }
         }
     }
     if mode.is_html5() {
@@ -191,14 +330,47 @@ fn append_parsed_element(
     tag: &str,
     attrs: Vec<(String, String)>,
     mode: HtmlParseMode,
-) -> NodeId {
-    let parent = stack.last().copied().unwrap_or(doc.root);
-    let eid = doc.create_element(tag);
+    in_svg: bool,
+) -> (NodeId, Vec<(String, String)>) {
+    let eid = if in_svg {
+        let adj = adjust_svg_tag_name(tag).unwrap_or(tag);
+        doc.create_element_raw(adj, true)
+    } else {
+        doc.create_element(tag)
+    };
+    let mut decoded_attrs = Vec::with_capacity(attrs.len());
+    let adjust_svg_attrs = in_svg || (mode.is_html5() && tag == "svg");
     for (k, v) in attrs {
-        let _ = doc.set_attr(eid, &k, &mode.decode(&v));
+        let key_clean = replace_nul_fffd(&k).into_owned();
+        let val_decoded = mode.decode_attr(&v);
+        let _ = doc.set_attr(eid, &key_clean, &val_decoded);
+        let final_key = if adjust_svg_attrs {
+            if let Some(camel) = adjust_svg_attr_name(&key_clean) {
+                if let Some(el) = doc.element_mut(eid) {
+                    if let Some(a) = el
+                        .attrs
+                        .iter_mut()
+                        .find(|a| a.name.eq_ignore_ascii_case(&key_clean))
+                    {
+                        a.name = camel.to_string();
+                    }
+                }
+                camel.to_string()
+            } else {
+                key_clean
+            }
+        } else {
+            key_clean
+        };
+        decoded_attrs.push((final_key, val_decoded));
     }
-    let _ = doc.append_child(parent, eid);
-    eid
+    if mode.is_html5() {
+        append_or_foster_node(doc, stack, eid, Some(tag));
+    } else {
+        let parent = stack.last().copied().unwrap_or(doc.root);
+        let _ = doc.append_child(parent, eid);
+    }
+    (eid, decoded_attrs)
 }
 
 fn handle_raw_block(
@@ -309,16 +481,30 @@ fn handle_html5_script_block(
 fn handle_close_tag(
     doc: &mut Document,
     stack: &mut Vec<NodeId>,
+    active_fmt: &mut Vec<ActiveFmtEntry>,
     skip_tag: &mut Option<String>,
     close_name: &str,
+    mode: HtmlParseMode,
 ) {
-    let cname = close_name.trim().to_ascii_lowercase();
+    let cname = replace_nul_fffd(close_name).trim().to_ascii_lowercase();
     if skip_tag.as_deref() == Some(cname.as_str()) {
         *skip_tag = None;
         return;
     }
     if skip_tag.is_some() {
         return;
+    }
+    if mode.is_html5() && !in_svg_foreign_content(doc, stack) {
+        if cname == "br" {
+            let br = doc.create_element("br");
+            append_or_foster_node(doc, stack, br, Some("br"));
+            return;
+        }
+        if is_formatting_tag(&cname)
+            && run_adoption_agency(doc, stack, active_fmt, &cname)
+        {
+            return;
+        }
     }
     let mut pos = stack.len();
     while pos > 1 {
@@ -329,33 +515,35 @@ fn handle_close_tag(
         if cname == "template" {
             if let Some(DomNodeRole::ShadowRoot { host, .. }) = doc.node(nid).map(|n| n.node_role) {
                 stack.truncate(pos);
+                clear_active_fmt_to_marker(active_fmt);
                 assign_slots(doc, host);
                 return;
             }
             if doc.is_template_fragment(nid) {
                 stack.truncate(pos);
+                clear_active_fmt_to_marker(active_fmt);
                 return;
             }
+        } else if doc.is_template_fragment(nid) || doc.is_shadow_root(nid) {
+            return;
         }
-        if doc.element(nid).is_some_and(|e| e.tag == cname) {
+        if doc
+            .element(nid)
+            .is_some_and(|e| e.tag.eq_ignore_ascii_case(&cname))
+        {
+            if mode.is_html5() && is_fmt_scope_marker(&cname) {
+                clear_active_fmt_to_marker(active_fmt);
+            }
             stack.truncate(pos);
             return;
         }
     }
 }
 
-fn read_raw_until_close(html: &str, start: usize, close_pat: &str) -> (String, usize) {
-    let Some(rest) = html.get(start..) else {
-        return (String::new(), html.len());
-    };
-    match rest.to_ascii_lowercase().find(close_pat) {
-        Some(off) => {
-            let body = rest.get(..off).unwrap_or("").to_string();
-            let after_tag = advance_past(html, start.saturating_add(off), ">");
-            (body, after_tag)
-        }
-        None => (rest.to_string(), html.len()),
-    }
+fn read_raw_until_close(html: &str, start: usize, tag: &str) -> (String, usize) {
+    let (end_pos, after_tag) = find_raw_close_end(html, start, tag);
+    let body = html.get(start..end_pos).unwrap_or("").to_string();
+    (body, after_tag)
 }
 
 fn split_tag_and_attrs(body: &str) -> (&str, &str) {

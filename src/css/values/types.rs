@@ -13,5 +13,6 @@ pub struct CssDeclV2 {
 pub struct CssRuleV2 {
     pub selector: String,
     pub specificity: Specificity,
+    pub layer: u32,
     pub decls: Vec<CssDeclV2>,
 }

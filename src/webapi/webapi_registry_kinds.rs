@@ -47,6 +47,9 @@ use super::webapi_window::{
     call_trusted_value_method,
 };
 use super::webapi_xhr::call_xhr_method;
+use super::webapi_xpath::{
+    call_xpath_evaluator_method, call_xpath_expression_method, call_xpath_result_method,
+};
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
@@ -150,5 +153,8 @@ pub(super) const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "IntlCollator", call: call_intl_extra_method },
     WebApiKindDesc { kind: "IntlRelativeTimeFormat", call: call_intl_extra_method },
     WebApiKindDesc { kind: "IntlLocale", call: call_intl_extra_method },
+    WebApiKindDesc { kind: "XPathEvaluator", call: call_xpath_evaluator_method },
+    WebApiKindDesc { kind: "XPathExpression", call: call_xpath_expression_method },
+    WebApiKindDesc { kind: "XPathResult", call: call_xpath_result_method },
 ];
 

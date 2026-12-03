@@ -595,6 +595,14 @@ pub(crate) fn call_host_method(
         }
         HostBuiltin::Document => {
             let mut doc = doc;
+            if let Some(res) = crate::webapi::webapi_xpath::try_document_xpath_method(
+                vm,
+                name,
+                args,
+                doc.as_deref_mut(),
+            )? {
+                return Ok(res);
+            }
             if name == "createRange" {
                 return crate::reg_intrinsics::reg_webapi::make_document_range(vm, doc);
             }

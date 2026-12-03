@@ -189,6 +189,7 @@ fn modern_selectors_where_is_not_has_layer_nesting_and_media() {
           <a id="nested_link" href="https://example.org/app.rs" title="About Rust">Rust</a>
         </div>
         <div id="plain_card" class="card skip">Plain</div>
+        <section id="layer_card" class="card">Layered</section>
       </div>
     </body></html>"#;
     let doc = parse_html5(html);
@@ -223,20 +224,23 @@ fn modern_selectors_where_is_not_has_layer_nesting_and_media() {
     let h_id = doc.get_element_by_id("has_owner").expect("has_owner");
     let l_id = doc.get_element_by_id("nested_link").expect("nested_link");
     let p_id = doc.get_element_by_id("plain_card").expect("plain_card");
+    let lc_id = doc.get_element_by_id("layer_card").expect("layer_card");
 
     // :where() has 0 specificity -> div wins; :is(#id) has (1,0,0) -> :is() wins
     assert_eq!(s1280[w_id].color, ColorRgba { r: 0x00, g: 0x99, b: 0x00, a: 255 });
     assert_eq!(s1280[i_id].color, ColorRgba { r: 0x00, g: 0x00, b: 0xcc, a: 255 });
     assert_ne!(s1280[w_id].color, s1280[i_id].color);
 
-    // @layer theme beats @layer base, :not/:has/[~=]/[|=]/& nesting work, @media print ignored
+    // Unlayered div beats @layer theme on #plain_card; @layer theme beats base on #layer_card
     assert_eq!(s1280[h_id].display, DisplayV2::Block);
     assert_eq!(s1280[h_id].background, ColorRgba { r: 0x10, g: 0x20, b: 0x30, a: 255 });
     assert_eq!(s1280[h_id].padding, [10, 10, 10, 10]);
     assert_eq!(s1280[h_id].font_size, 30);
     assert_eq!(s1280[h_id].line_height, 45);
     assert_eq!(s1280[l_id].color, ColorRgba { r: 0xff, g: 0x99, b: 0x00, a: 255 });
-    assert_eq!(s1280[p_id].color, ColorRgba { r: 0x00, g: 0x77, b: 0xaa, a: 255 });
+    assert_eq!(s1280[p_id].color, ColorRgba { r: 0x00, g: 0x99, b: 0x00, a: 255 });
+    assert_eq!(s1280[lc_id].color, ColorRgba { r: 0x00, g: 0x77, b: 0xaa, a: 255 });
+    assert_ne!(s1280[p_id].color, s1280[lc_id].color);
     assert_ne!(s1280[p_id].background, s1280[h_id].background);
 
     // @media (max-width: calc(1300px - 10px)) counterfactual at 1280 vs 1400

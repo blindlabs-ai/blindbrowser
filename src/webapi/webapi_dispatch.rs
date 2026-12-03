@@ -6,7 +6,7 @@ use crate::constants::webapi::{
     CLS_CUSTOM_ELEMENTS, CLS_DATE, CLS_DOM_MATRIX, CLS_DOM_MATRIX_RO, CLS_DOM_RECT,
     CLS_DOM_RECT_RO, CLS_F32_ARR, CLS_F64_ARR, CLS_HTML_MEDIA_ELEMENT, CLS_I16_ARR, CLS_I32_ARR,
     CLS_I8_ARR, CLS_INTL, CLS_INTL_DTF, CLS_INTL_NF, CLS_LOCAL_STORAGE, CLS_MEDIA_SOURCE,
-    CLS_MESSAGE_CHANNEL, CLS_MESSAGE_PORT, CLS_NODE, CLS_NODE_FILTER, CLS_PERFORMANCE,
+    CLS_MESSAGE_CHANNEL, CLS_MESSAGE_PORT, CLS_PERFORMANCE,
     CLS_PERF_OBSERVER, CLS_SESSION_STORAGE, CLS_STORAGE, CLS_SYS_DISPATCH, CLS_U16_ARR,
     CLS_U32_ARR, CLS_U8C_ARR, CLS_URL, KEY_AB_IS_VIEW_FN, KEY_CSS_ESCAPE_FN, KEY_CSS_SUPPORTS_FN,
     KEY_INTL_DTF_CTOR, KEY_INTL_GCL_FN, KEY_INTL_NF_CTOR, KEY_INTL_SLO_FN, KEY_MS_IS_TYPE_FN,
@@ -14,7 +14,12 @@ use crate::constants::webapi::{
 };
 use crate::reg_intrinsics_std::is_object_proto_method;
 use super::reg_storage::{call_storage_method, storage_get_item_opt, storage_length};
-use super::reg_webapi::{HOOK_AB_IS_VIEW, HOOK_CSS_ESCAPE, HOOK_CSS_SUPPORTS, HOOK_CTOR_INTL_DTF, HOOK_CTOR_INTL_NF, HOOK_FINALLY_FULFILL, HOOK_FINALLY_REJECT, HOOK_INTL_GCL, HOOK_INTL_SLO, HOOK_MS_IS_TYPE, HOOK_URL_CREATE_OBJ, HOOK_URL_REVOKE_OBJ, get_or_install_intl_ctor, get_or_install_sys_fn, node_type_const};
+use super::reg_webapi::{
+    get_or_install_intl_ctor, get_or_install_sys_fn, HOOK_AB_IS_VIEW, HOOK_CSS_ESCAPE,
+    HOOK_CSS_SUPPORTS, HOOK_CTOR_INTL_DTF, HOOK_CTOR_INTL_NF, HOOK_FINALLY_FULFILL,
+    HOOK_FINALLY_REJECT, HOOK_INTL_GCL, HOOK_INTL_SLO, HOOK_MS_IS_TYPE, HOOK_URL_CREATE_OBJ,
+    HOOK_URL_REVOKE_OBJ,
+};
 use super::webapi_abort_ws::{create_abort_signal, fire_abort_on_signal};
 use super::webapi_crypto_text::{atob_impl, btoa_impl, decode_uri_impl, encode_uri_impl};
 use super::webapi_cssom::{make_media_query_list, make_or_get_css_style};
@@ -97,7 +102,6 @@ pub(crate) fn webapi_singleton_method_name(vm: &RegVm, cid: u32, name: &str) -> 
 pub(crate) fn get_class_singleton_prop(vm: &mut RegVm, cid: u32, name: &str) -> Option<JsWord> {
     let tag = vm.classes.get(cid as usize).map(|c| vm.syms.resolve(c.name).to_string())?;
     match tag.as_str() {
-        CLS_NODE => node_type_const(name),
         CLS_LOCAL_STORAGE => Some(if name == "length" {
             JsWord::from_int(storage_length(vm, true))
         } else {
@@ -108,25 +112,6 @@ pub(crate) fn get_class_singleton_prop(vm: &mut RegVm, cid: u32, name: &str) -> 
         } else {
             storage_get_item_opt(vm, false, name).map_or(JsWord::UNDEFINED, |v| vm.alloc_str(v))
         }),
-        CLS_NODE_FILTER => match name {
-            "SHOW_ALL" => Some(JsWord::from_int(-1)),
-            "SHOW_ELEMENT" => Some(JsWord::from_int(1)),
-            "SHOW_ATTRIBUTE" => Some(JsWord::from_int(2)),
-            "SHOW_TEXT" => Some(JsWord::from_int(4)),
-            "SHOW_CDATA_SECTION" => Some(JsWord::from_int(8)),
-            "SHOW_ENTITY_REFERENCE" => Some(JsWord::from_int(16)),
-            "SHOW_ENTITY" => Some(JsWord::from_int(32)),
-            "SHOW_PROCESSING_INSTRUCTION" => Some(JsWord::from_int(64)),
-            "SHOW_COMMENT" => Some(JsWord::from_int(128)),
-            "SHOW_DOCUMENT" => Some(JsWord::from_int(256)),
-            "SHOW_DOCUMENT_TYPE" => Some(JsWord::from_int(512)),
-            "SHOW_DOCUMENT_FRAGMENT" => Some(JsWord::from_int(1024)),
-            "SHOW_NOTATION" => Some(JsWord::from_int(2048)),
-            "FILTER_ACCEPT" => Some(JsWord::from_int(1)),
-            "FILTER_REJECT" => Some(JsWord::from_int(2)),
-            "FILTER_SKIP" => Some(JsWord::from_int(3)),
-            _ => None,
-        },
         CLS_URL => match name {
             "createObjectURL" => Some(get_or_install_sys_fn(vm, KEY_URL_CREATE_OBJ_FN, HOOK_URL_CREATE_OBJ, 1)),
             "revokeObjectURL" => Some(get_or_install_sys_fn(vm, KEY_URL_REVOKE_OBJ_FN, HOOK_URL_REVOKE_OBJ, 1)),

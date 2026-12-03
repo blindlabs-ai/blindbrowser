@@ -408,6 +408,28 @@ impl BrowserTab {
         true
     }
 
+    /// Writes host-decoded `<img>` load completion and natural dimensions directly to expandos.
+    pub fn set_img_load_state(&mut self, nid: NodeId, w: u32, h: u32, complete: bool) {
+        if !self
+            .doc
+            .element(nid)
+            .is_some_and(|e| e.tag.eq_ignore_ascii_case("img"))
+        {
+            return;
+        }
+        let eid = nid as u32;
+        let _ = self
+            .vm
+            .set_elem_expando_by_name(eid, "complete", JsWord::from_bool(complete));
+        let _ = self
+            .vm
+            .set_elem_expando_by_name(eid, "naturalWidth", JsWord::from_num(f64::from(w)));
+        let _ = self
+            .vm
+            .set_elem_expando_by_name(eid, "naturalHeight", JsWord::from_num(f64::from(h)));
+        self.invalidate_state_hash();
+    }
+
     pub fn form_submit_url(&self, trigger_nid: NodeId) -> Option<String> {
         build_form_submit_url(&self.doc, trigger_nid)
     }

@@ -11,6 +11,7 @@
 //!   9. Single-Arena Functorial Equivalence (`DomArena` live/detached identity + knockout)
 //!  10. Primordial-Only Prototype Pollution Guard (`isPrimordial` + non-autoimmune + knockouts)
 //!  11. Re-Entrant Guest+Host Bisimulation, Host-Trace Replay, Uncatchable Trap & Knockouts
+//!  12. Declarative WebIDL DAG Acyclicity, [Reflect] Lens Laws & Primordial Isolation
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +24,7 @@ use blindbrowser::{
 };
 
 pub const BLINDBROWSER_SEAM_CONFLUENCE_SHA256: &str =
-    "6fcde5c4cb5440e921463a9717c0c5cc179c7989af00949f9d9f67da1bb97ea3";
+    "f48fcd5a312356614b6da2ec5e9edd3b126bef0d114dafc463834bbe4949b4c2";
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -170,8 +171,8 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         .filter(|line| line.trim_start().starts_with("theorem "))
         .count();
     assert!(
-        theorem_count >= 94,
-        "expected >= 94 Lean theorems in BlindBrowserSeamConfluence.lean, got {theorem_count}"
+        theorem_count >= 111,
+        "expected >= 111 Lean theorems in BlindBrowserSeamConfluence.lean, got {theorem_count}"
     );
 
     for theorem in [
@@ -259,6 +260,24 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         "dropped_host_ret_breaks_replay_bisim",
         "trap_fallthrough_breaks_dom_preservation",
         "oob_cap_dispatch_breaks_safety",
+        "webidl_dag_walk_terminates_ge",
+        "webidl_dag_walk_terminates",
+        "webidl_reflect_string_put_get",
+        "webidl_reflect_string_put_put",
+        "webidl_reflect_bool_put_get",
+        "webidl_reflect_bool_remove_false",
+        "webidl_reflect_long_put_get",
+        "webidl_reflect_long_put_put",
+        "webidl_reflect_disjoint_attr_commutes",
+        "webidl_reflect_disjoint_elem_commutes",
+        "webidl_reflect_disjoint_attr_read_invariant",
+        "webidl_reflect_disjoint_elem_read_invariant",
+        "webidl_install_preserves_primordials",
+        "webidl_constant_immutable_lookup",
+        "walkAncestors_cycle_invariant",
+        "cyclic_webidl_parent_breaks_rank",
+        "broken_bool_reflect_leaves_attr_on_false",
+        "installing_webidl_on_primordial_breaks_isolation",
     ] {
         assert!(code_only.contains(theorem), "missing Lean theorem {theorem}");
     }
@@ -2364,4 +2383,443 @@ fn seam11_uncatchable_primordial_trap_non_fallthrough_knockout() {
     assert_eq!(u1, format!("{c1}|{c1}"));
     assert_eq!(u2, format!("{c2}|{c2}"));
     assert_ne!(u1, u2);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReflectKindModel {
+    String,
+    Bool,
+    Long,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttrStoreModel {
+    slots: std::collections::BTreeMap<(u32, u32), Option<u64>>,
+}
+
+impl AttrStoreModel {
+    fn new() -> Self {
+        Self { slots: std::collections::BTreeMap::new() }
+    }
+
+    fn raw_get(&self, elem: u32, attr: u32) -> Option<u64> {
+        self.slots.get(&(elem, attr)).copied().flatten()
+    }
+
+    fn set_raw(&mut self, elem: u32, attr: u32, val: Option<u64>) {
+        match val {
+            Some(v) => {
+                self.slots.insert((elem, attr), Some(v));
+            }
+            None => {
+                self.slots.remove(&(elem, attr));
+            }
+        }
+    }
+
+    fn encode_reflect(kind: ReflectKindModel, val: u64) -> Option<u64> {
+        match kind {
+            ReflectKindModel::String | ReflectKindModel::Long => Some(val),
+            ReflectKindModel::Bool => {
+                if val == 0 {
+                    None
+                } else {
+                    Some(0)
+                }
+            }
+        }
+    }
+
+    fn reflect_set(&mut self, kind: ReflectKindModel, elem: u32, attr: u32, val: u64) {
+        self.set_raw(elem, attr, Self::encode_reflect(kind, val));
+    }
+
+    fn reflect_get_string(&self, elem: u32, attr: u32, dflt: u64) -> u64 {
+        self.raw_get(elem, attr).unwrap_or(dflt)
+    }
+
+    fn reflect_get_bool(&self, elem: u32, attr: u32) -> bool {
+        self.raw_get(elem, attr).is_some()
+    }
+
+    fn reflect_get_long(&self, elem: u32, attr: u32, dflt: u64) -> u64 {
+        self.raw_get(elem, attr).unwrap_or(dflt)
+    }
+
+    fn broken_set_bool(&mut self, elem: u32, attr: u32, _b: bool) {
+        self.set_raw(elem, attr, Some(0));
+    }
+}
+
+fn walk_ancestors_model(
+    parent_of: &[Option<usize>],
+    steps: usize,
+    mut cur: usize,
+) -> Option<usize> {
+    if steps == 0 {
+        return parent_of[cur];
+    }
+    for _ in 0..=steps {
+        match parent_of[cur] {
+            None => return None,
+            Some(p) => cur = p,
+        }
+    }
+    Some(cur)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WebIdlDescModel {
+    target_proto: u32,
+    prop_name: String,
+    desc_val: u64,
+    is_const: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WebIdlEnvModel {
+    parent_of: Vec<Option<usize>>,
+    iface_consts: std::collections::BTreeMap<(usize, String), u64>,
+    attrs: AttrStoreModel,
+}
+
+impl WebIdlEnvModel {
+    fn lookup_const(&self, fuel: usize, mut iface: usize, key: &str) -> Option<u64> {
+        for step in 0..=fuel {
+            if let Some(&v) = self.iface_consts.get(&(iface, key.to_string())) {
+                return Some(v);
+            }
+            if step == fuel {
+                break;
+            }
+            iface = self.parent_of.get(iface).copied().flatten()?;
+        }
+        None
+    }
+}
+
+#[test]
+fn seam12_webidl_dag_and_reflect_lens_commutativity() {
+    let mut rng = 0x5EA1_1200_CAFE_D00Du64;
+
+    // 1. Ranked WebIDL inheritance DAG termination + cyclic rank knockout.
+    // 0: EventTarget, 1: Node, 2: Element, 3: HTMLElement, 4: HTMLMediaElement,
+    // 5: HTMLVideoElement, 6: Event, 7: UIEvent, 8: MouseEvent, 9: PointerEvent
+    let parent_of: [Option<usize>; 10] = [
+        None,
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        None,
+        Some(6),
+        Some(7),
+        Some(8),
+    ];
+    let rank: [usize; 10] = [0, 1, 2, 3, 4, 5, 0, 1, 2, 3];
+    for (i, p_opt) in parent_of.iter().enumerate() {
+        if let Some(p) = *p_opt {
+            assert!(rank[p] < rank[i], "ranked WebIDL DAG must strictly descend");
+        }
+        assert_eq!(
+            walk_ancestors_model(&parent_of, rank[i], i),
+            None,
+            "ancestor walk for iface {i} must terminate within rank[i] steps"
+        );
+    }
+
+    // Negative Knockout A: cyclic parent graph breaks rank descent and never terminates.
+    let cyclic_parents: [Option<usize>; 2] = [Some(1), Some(0)];
+    let mut rank_ok = true;
+    for (i, p_opt) in cyclic_parents.iter().enumerate() {
+        if let Some(p) = *p_opt {
+            if rank[p] >= rank[i] {
+                rank_ok = false;
+            }
+        }
+    }
+    assert!(!rank_ok, "cyclic WebIDL inheritance must violate strict rank descent");
+    for k in 0..16 {
+        assert!(
+            walk_ancestors_model(&cyclic_parents, k, 0).is_some(),
+            "cyclic WebIDL parent chain fails to terminate at step {k}"
+        );
+    }
+
+    // 2. [Reflect] lens PutGet, PutPut, boolean removal, disjoint commutation, and knockout.
+    for _ in 0..16 {
+        let s1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let s2 = s1 ^ 0x55AA_33CC;
+        assert_ne!(s1, s2);
+
+        let mut store = AttrStoreModel::new();
+        // String PutGet & PutPut
+        store.reflect_set(ReflectKindModel::String, 1, 10, s1);
+        assert_eq!(store.reflect_get_string(1, 10, 0), s1);
+        store.reflect_set(ReflectKindModel::String, 1, 10, s2);
+        assert_eq!(store.reflect_get_string(1, 10, 0), s2);
+        let mut store_direct = AttrStoreModel::new();
+        store_direct.reflect_set(ReflectKindModel::String, 1, 10, s2);
+        assert_eq!(store, store_direct);
+
+        // Boolean PutGet & idempotent false removal
+        store.reflect_set(ReflectKindModel::Bool, 1, 20, 1);
+        assert!(store.reflect_get_bool(1, 20));
+        assert_eq!(store.raw_get(1, 20), Some(0));
+        store.reflect_set(ReflectKindModel::Bool, 1, 20, 0);
+        assert!(!store.reflect_get_bool(1, 20));
+        assert_eq!(store.raw_get(1, 20), None);
+        let after_first_false = store.clone();
+        store.reflect_set(ReflectKindModel::Bool, 1, 20, 0);
+        assert_eq!(store, after_first_false);
+
+        // Long PutGet & PutPut
+        store.reflect_set(ReflectKindModel::Long, 1, 30, s1);
+        assert_eq!(store.reflect_get_long(1, 30, 9), s1);
+        store.reflect_set(ReflectKindModel::Long, 1, 30, s2);
+        assert_eq!(store.reflect_get_long(1, 30, 9), s2);
+
+        // Disjoint attribute commutation on same element (a1 != a2)
+        let mut ab = AttrStoreModel::new();
+        ab.reflect_set(ReflectKindModel::String, 2, 101, s1);
+        ab.reflect_set(ReflectKindModel::Bool, 2, 102, s2 & 1);
+        let mut ba = AttrStoreModel::new();
+        ba.reflect_set(ReflectKindModel::Bool, 2, 102, s2 & 1);
+        ba.reflect_set(ReflectKindModel::String, 2, 101, s1);
+        assert_eq!(ab, ba);
+        assert_eq!(ab.reflect_get_string(2, 101, 0), s1);
+
+        // Disjoint element commutation (e1 != e2)
+        let mut e12 = AttrStoreModel::new();
+        e12.reflect_set(ReflectKindModel::String, 7, 101, s1);
+        e12.reflect_set(ReflectKindModel::Long, 8, 101, s2);
+        let mut e21 = AttrStoreModel::new();
+        e21.reflect_set(ReflectKindModel::Long, 8, 101, s2);
+        e21.reflect_set(ReflectKindModel::String, 7, 101, s1);
+        assert_eq!(e12, e21);
+
+        // Negative Knockout B: broken boolean reflect leaves attribute on false.
+        let mut bad_bool = AttrStoreModel::new();
+        bad_bool.broken_set_bool(1, 20, false);
+        assert_eq!(bad_bool.raw_get(1, 20), Some(0));
+        assert!(bad_bool.reflect_get_bool(1, 20));
+        assert_ne!(bad_bool.reflect_get_bool(1, 20), false);
+    }
+
+    // 3. Live BrowserTab [Reflect] lens laws, disjoint commutation & inheritance chain.
+    let run_live_reflect = |tag_a: u64, tag_b: u64, swap_order: bool| -> String {
+        let mut tab = BrowserTab::new(800, 600);
+        tab.load_page(
+            "https://reflect.test/",
+            r#"<!doctype html><html><body><div id="e1"></div><span id="e2"></span></body></html>"#,
+            "",
+            JsPolicy::default(),
+        )
+        .expect("load reflect page");
+        let writes = if !swap_order {
+            format!(
+                r#"
+                e1.title = "ttl-{tag_a:08x}";
+                e1.className = "cls-{tag_b:08x}";
+                e1.hidden = true;
+                const hiddenMid = e1.hasAttribute("hidden");
+                e1.hidden = false;
+                e2.id = "sp-{tag_b:08x}";
+                e2.tabIndex = {idx};
+                "#,
+                idx = (tag_a % 97) + 1
+            )
+        } else {
+            format!(
+                r#"
+                e2.tabIndex = {idx};
+                e1.className = "cls-{tag_b:08x}";
+                e1.hidden = true;
+                const hiddenMid = e1.hasAttribute("hidden");
+                e1.title = "ttl-{tag_a:08x}";
+                e2.id = "sp-{tag_b:08x}";
+                e1.hidden = false;
+                "#,
+                idx = (tag_a % 97) + 1
+            )
+        };
+        let script = format!(
+            r#"
+            const e1 = document.getElementById("e1");
+            const e2 = document.getElementById("e2");
+            {writes}
+            const dagOk = (e1 instanceof HTMLElement)
+                && (e1 instanceof Element)
+                && (e1 instanceof Node)
+                && (e1 instanceof EventTarget)
+                && !(e1 instanceof Event);
+            [
+                String(dagOk),
+                e1.getAttribute("title"),
+                e1.title,
+                e1.getAttribute("class"),
+                e1.className,
+                String(hiddenMid),
+                String(e1.hidden),
+                String(e1.hasAttribute("hidden")),
+                e2.getAttribute("id"),
+                String(e2.tabIndex),
+                e2.getAttribute("tabindex")
+            ].join("|")
+            "#
+        );
+        eval_string(&mut tab, &script)
+    };
+
+    let s1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+    let s2 = s1 ^ 0x3A3A_C5C5;
+    assert_ne!(s1, s2);
+    let ab1 = run_live_reflect(s1, s2, false);
+    let ba1 = run_live_reflect(s1, s2, true);
+    let ab2 = run_live_reflect(s2, s1, false);
+    assert_eq!(ab1, ba1, "disjoint [Reflect] writes must commute in live BrowserTab");
+    assert_ne!(ab1, ab2, "SplitMix64 counterfactual inputs must separate live DOM reflection");
+    assert!(ab1.starts_with(&format!(
+        "true|ttl-{s1:08x}|ttl-{s1:08x}|cls-{s2:08x}|cls-{s2:08x}|true|false|false|sp-{s2:08x}|"
+    )));
+}
+
+#[test]
+fn seam12_webidl_install_primordial_isolation_knockout() {
+    let mut rng = 0x5EA1_12FF_BEEF_4321u64;
+
+    // 1. 1-to-1 WebIDL installer isolation + constant immutability + Knockout C.
+    for _ in 0..16 {
+        let v1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let v2 = v1 ^ 0x1E1E_7A7A;
+        assert_ne!(v1, v2);
+
+        let mut heap = CapHeapModel::new(8);
+        let descs = [
+            WebIdlDescModel {
+                target_proto: 0,
+                prop_name: "id".to_string(),
+                desc_val: v1,
+                is_const: false,
+            },
+            WebIdlDescModel {
+                target_proto: 10,
+                prop_name: "title".to_string(),
+                desc_val: v1,
+                is_const: false,
+            },
+            WebIdlDescModel {
+                target_proto: 11,
+                prop_name: "ELEMENT_NODE".to_string(),
+                desc_val: 1,
+                is_const: true,
+            },
+        ];
+
+        for d in &descs {
+            let res = heap.write_prop(d.target_proto, &d.prop_name, d.desc_val);
+            if heap.is_primordial(d.target_proto) {
+                assert_eq!(res, Err(JsTrap::PrototypePollutionBlocked));
+            } else {
+                assert_eq!(res, Ok(()));
+            }
+        }
+        for (&(oid, _), _) in &heap.props {
+            assert!(!heap.is_primordial(oid), "primordial {oid} must remain untouched");
+        }
+        assert_eq!(heap.props.get(&(10, "title".to_string())), Some(&v1));
+
+        // Counterfactual non-primordial WebIDL prototype install sensitivity.
+        let mut heap2 = CapHeapModel::new(8);
+        assert_eq!(heap2.write_prop(10, "title", v2), Ok(()));
+        assert_ne!(
+            heap.props.get(&(10, "title".to_string())),
+            heap2.props.get(&(10, "title".to_string()))
+        );
+
+        // Negative Knockout C: unguarded WebIDL install onto PrimordialCore breaks isolation.
+        let mut bad_heap = CapHeapModel::new(8);
+        assert_eq!(bad_heap.unguarded_write_prop(0, "id", v1), Ok(()));
+        assert_eq!(bad_heap.props.get(&(0, "id".to_string())), Some(&v1));
+
+        // WebIDL constant lookup remains invariant across arbitrary DOM [Reflect] mutations.
+        let mut env = WebIdlEnvModel {
+            parent_of: vec![None, Some(0), Some(1), Some(2)],
+            iface_consts: std::collections::BTreeMap::from([
+                ((1, "ELEMENT_NODE".to_string()), 1),
+                ((1, "TEXT_NODE".to_string()), 3),
+            ]),
+            attrs: AttrStoreModel::new(),
+        };
+        let c_before = env.lookup_const(3, 3, "ELEMENT_NODE");
+        env.attrs.reflect_set(ReflectKindModel::String, 1, 10, v1);
+        env.attrs.reflect_set(ReflectKindModel::Bool, 1, 20, 1);
+        env.attrs.reflect_set(ReflectKindModel::Long, 2, 30, v2);
+        let c_after = env.lookup_const(3, 3, "ELEMENT_NODE");
+        assert_eq!(c_before, Some(1));
+        assert_eq!(c_after, c_before);
+    }
+
+    // 2. Live BrowserTab PrimordialCore isolation & WebIDL constant immutability.
+    let mut tab = BrowserTab::new(640, 480);
+    tab.load_page(
+        "https://webidl-iso.test/",
+        r#"<!doctype html><html><body><div id="box"></div></body></html>"#,
+        "",
+        JsPolicy::default(),
+    )
+    .expect("load webidl isolation page");
+
+    for atk in [
+        "Object.defineProperty(Object.prototype, 'id', { value: 99 });",
+        "Array.prototype.hidden = true;",
+        "String.prototype.title = 'pwn';",
+        "Function.prototype.tabIndex = 7;",
+    ] {
+        assert_eq!(
+            tab.eval_zerojs(atk),
+            Err(JsTrap::PrototypePollutionBlocked),
+            "WebIDL write on PrimordialCore must trap: {atk}"
+        );
+    }
+
+    let c1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+    let c2 = c1 ^ 0x2929_4747;
+    assert_ne!(c1, c2);
+    let probe_const_and_user = |tag: u64| -> String {
+        let mut ptab = BrowserTab::new(640, 480);
+        ptab.load_page(
+            "https://webidl-iso.test/",
+            r#"<!doctype html><html><body><div id="box"></div></body></html>"#,
+            "",
+            JsPolicy::default(),
+        )
+        .expect("load webidl probe page");
+        eval_string(
+            &mut ptab,
+            &format!(
+                r#"
+                const box = document.getElementById("box");
+                box.id = "box-{tag:08x}";
+                box.hidden = true;
+                box.hidden = false;
+                class CustomWidget {{ getBase() {{ return 1; }} }}
+                CustomWidget.prototype.widgetTag = "{tag:08x}";
+                [
+                    String(Node.ELEMENT_NODE),
+                    String(Node.TEXT_NODE),
+                    box.id,
+                    String(box.hidden),
+                    new CustomWidget().widgetTag
+                ].join("|")
+                "#
+            ),
+        )
+    };
+    let o1 = probe_const_and_user(c1);
+    let o2 = probe_const_and_user(c2);
+    assert_eq!(o1, format!("1|3|box-{c1:08x}|false|{c1:08x}"));
+    assert_eq!(o2, format!("1|3|box-{c2:08x}|false|{c2:08x}"));
+    assert_ne!(o1, o2);
 }

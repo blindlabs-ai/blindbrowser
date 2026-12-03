@@ -11,13 +11,120 @@ use super::types::{CssDeclV2, CssRuleV2};
 
 pub fn parse_stylesheet_v2(css: &str, env: &MediaEnv) -> Vec<CssRuleV2> {
     let mut rules = Vec::new();
+    let mut layers = LayerTree::new();
     if css.contains("/*") {
         let stripped = strip_css_comments(css);
-        parse_blocks(&stripped, env, &mut rules, 0, None);
+        parse_blocks(&stripped, env, &mut rules, 0, None, &mut layers, 0);
     } else {
-        parse_blocks(css, env, &mut rules, 0, None);
+        parse_blocks(css, env, &mut rules, 0, None, &mut layers, 0);
+    }
+    let ranks = layers.flatten_ranks();
+    for r in &mut rules {
+        r.layer = ranks.get(r.layer as usize).copied().unwrap_or(u32::MAX);
     }
     rules
+}
+
+struct LayerNode {
+    children: Vec<(Option<String>, usize)>,
+}
+
+struct LayerTree {
+    nodes: Vec<LayerNode>,
+}
+
+impl LayerTree {
+    fn new() -> Self {
+        Self { nodes: vec![LayerNode { children: Vec::new() }] }
+    }
+
+    fn add_anon(&mut self, parent: usize) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(LayerNode { children: Vec::new() });
+        if let Some(p) = self.nodes.get_mut(parent) {
+            p.children.push((None, id));
+        }
+        id
+    }
+
+    fn register_dotted(&mut self, base: usize, name: &str) -> usize {
+        let mut cur = base;
+        for seg in name.split('.') {
+            let s = seg.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let existing = self
+                .nodes
+                .get(cur)
+                .and_then(|n| n.children.iter().find(|(k, _)| k.as_deref() == Some(s)))
+                .map(|&(_, id)| id);
+            cur = match existing {
+                Some(id) => id,
+                None => {
+                    let id = self.nodes.len();
+                    self.nodes.push(LayerNode { children: Vec::new() });
+                    if let Some(p) = self.nodes.get_mut(cur) {
+                        p.children.push((Some(s.to_string()), id));
+                    }
+                    id
+                }
+            };
+        }
+        cur
+    }
+
+    fn flatten_ranks(&self) -> Vec<u32> {
+        let mut ranks = vec![u32::MAX; self.nodes.len()];
+        let mut next_rank = 0u32;
+        fn visit(tree: &LayerTree, id: usize, ranks: &mut [u32], next: &mut u32) {
+            let children: Vec<usize> = tree
+                .nodes
+                .get(id)
+                .map(|n| n.children.iter().map(|&(_, c)| c).collect())
+                .unwrap_or_default();
+            for c in children {
+                visit(tree, c, ranks, next);
+            }
+            if id != 0 {
+                if let Some(slot) = ranks.get_mut(id) {
+                    *slot = *next;
+                    *next = next.saturating_add(1);
+                }
+            }
+        }
+        visit(self, 0, &mut ranks, &mut next_rank);
+        ranks
+    }
+}
+
+fn process_top_level_statements(stmts: &str, layers: &mut LayerTree, cur_layer: usize) {
+    for raw_st in split_top_level(stmts, b';') {
+        let st = raw_st.trim();
+        let Some(rest) = strip_at_kw(st, "@layer") else { continue };
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for name in split_top_level(trimmed, b',') {
+            let n = name.trim();
+            if !n.is_empty() {
+                let _ = layers.register_dotted(cur_layer, n);
+            }
+        }
+    }
+}
+
+fn strip_at_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    if s.len() < kw.len() || !s.get(..kw.len())?.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let rest = s.get(kw.len()..)?;
+    if rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(') {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 fn scan_brace(bytes: &[u8], start: usize, match_close: bool) -> Option<usize> {
@@ -26,10 +133,10 @@ fn scan_brace(bytes: &[u8], start: usize, match_close: bool) -> Option<usize> {
         let b = bytes[k];
         if esc {
             esc = false;
+        } else if b == b'\\' {
+            esc = true;
         } else if quote != 0 {
-            if b == b'\\' {
-                esc = true;
-            } else if b == quote {
+            if b == quote {
                 quote = 0;
             }
         } else {
@@ -75,6 +182,8 @@ fn parse_blocks(
     out: &mut Vec<CssRuleV2>,
     depth: usize,
     parent_sels: Option<&[&str]>,
+    layers: &mut LayerTree,
+    cur_layer: usize,
 ) {
     if depth > 8 {
         return;
@@ -84,8 +193,11 @@ fn parse_blocks(
     let mut direct_css = String::new();
     while i < bytes.len() {
         let Some(open) = scan_brace(bytes, i, false) else {
+            let tail = src.get(i..).unwrap_or("");
             if parent_sels.is_some() {
-                direct_css.push_str(src.get(i..).unwrap_or(""));
+                direct_css.push_str(tail);
+            } else {
+                process_top_level_statements(tail, layers, cur_layer);
             }
             break;
         };
@@ -98,6 +210,8 @@ fn parse_blocks(
             if parent_sels.is_some() {
                 direct_css.push_str(lead);
                 direct_css.push(';');
+            } else {
+                process_top_level_statements(lead, layers, cur_layer);
             }
         }
         let body_start = open.saturating_add(1);
@@ -106,34 +220,46 @@ fn parse_blocks(
         };
         let body = src.get(body_start..body_end).unwrap_or("");
         i = body_end.saturating_add(1);
-        if let Some(cond) = header.strip_prefix("@media") {
+        if let Some(cond) = strip_at_kw(header, "@media") {
             if media_matches(cond.trim(), env) {
-                parse_blocks(body, env, out, depth.saturating_add(1), parent_sels);
+                parse_blocks(
+                    body, env, out, depth.saturating_add(1), parent_sels, layers, cur_layer,
+                );
             }
             continue;
         }
-        if let Some(cond) = header.strip_prefix("@supports") {
-            if cond.is_empty()
-                || cond.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
-            {
-                if css_supports_condition(cond.trim()) {
-                    parse_blocks(body, env, out, depth.saturating_add(1), parent_sels);
-                }
-                continue;
+        if let Some(cond) = strip_at_kw(header, "@supports") {
+            if css_supports_condition(cond.trim()) {
+                parse_blocks(
+                    body, env, out, depth.saturating_add(1), parent_sels, layers, cur_layer,
+                );
             }
+            continue;
         }
-        if let Some(cond) = header.strip_prefix("@container") {
-            if cond.is_empty()
-                || cond.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
-            {
-                if container_matches(cond.trim(), env) {
-                    parse_blocks(body, env, out, depth.saturating_add(1), parent_sels);
-                }
-                continue;
+        if let Some(cond) = strip_at_kw(header, "@container") {
+            if container_matches(cond.trim(), env) {
+                parse_blocks(
+                    body, env, out, depth.saturating_add(1), parent_sels, layers, cur_layer,
+                );
             }
+            continue;
         }
-        if header.starts_with("@layer") || header.starts_with("@scope") {
-            parse_blocks(body, env, out, depth.saturating_add(1), parent_sels);
+        if let Some(layer_name) = strip_at_kw(header, "@layer") {
+            let lname = layer_name.trim();
+            let next_layer = if lname.is_empty() {
+                layers.add_anon(cur_layer)
+            } else {
+                layers.register_dotted(cur_layer, lname)
+            };
+            parse_blocks(
+                body, env, out, depth.saturating_add(1), parent_sels, layers, next_layer,
+            );
+            continue;
+        }
+        if strip_at_kw(header, "@scope").is_some() {
+            parse_blocks(
+                body, env, out, depth.saturating_add(1), parent_sels, layers, cur_layer,
+            );
             continue;
         }
         if header.starts_with('@') || header.is_empty() {
@@ -142,11 +268,11 @@ fn parse_blocks(
         if let Some(parents) = parent_sels {
             let nested = expand_nested_selectors(parents, header);
             let nested_refs: Vec<&str> = nested.iter().map(String::as_str).collect();
-            emit_rule_body(body, &nested_refs, env, out, depth);
+            emit_rule_body(body, &nested_refs, env, out, depth, layers, cur_layer);
         } else {
             let sels = split_top_level(header, b',');
             if !sels.is_empty() {
-                emit_rule_body(body, &sels, env, out, depth);
+                emit_rule_body(body, &sels, env, out, depth, layers, cur_layer);
             }
         }
     }
@@ -158,6 +284,7 @@ fn parse_blocks(
                     out.push(CssRuleV2 {
                         selector: sel.to_string(),
                         specificity: selector_specificity(sel),
+                        layer: cur_layer as u32,
                         decls: decls.clone(),
                     });
                 }
@@ -172,9 +299,11 @@ fn emit_rule_body(
     env: &MediaEnv,
     out: &mut Vec<CssRuleV2>,
     depth: usize,
+    layers: &mut LayerTree,
+    cur_layer: usize,
 ) {
     if body.contains('{') && depth < 8 {
-        parse_blocks(body, env, out, depth.saturating_add(1), Some(sels));
+        parse_blocks(body, env, out, depth.saturating_add(1), Some(sels), layers, cur_layer);
         return;
     }
     let decls = parse_decls_v2(body);
@@ -185,6 +314,7 @@ fn emit_rule_body(
         out.push(CssRuleV2 {
             selector: sel.to_string(),
             specificity: selector_specificity(sel),
+            layer: cur_layer as u32,
             decls: decls.clone(),
         });
     }
@@ -250,10 +380,10 @@ pub(crate) fn resolve_var_expr_opt(
         for (idx, &b) in after.as_bytes().iter().enumerate() {
             if esc {
                 esc = false;
+            } else if b == b'\\' {
+                esc = true;
             } else if quote != 0 {
-                if b == b'\\' {
-                    esc = true;
-                } else if b == quote {
+                if b == quote {
                     quote = 0;
                 }
             } else if b == b'"' || b == b'\'' {
@@ -301,10 +431,12 @@ pub(crate) fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
             esc = false;
             continue;
         }
+        if b == b'\\' {
+            esc = true;
+            continue;
+        }
         if quote != 0 {
-            if b == b'\\' {
-                esc = true;
-            } else if b == quote {
+            if b == quote {
                 quote = 0;
             }
             continue;

@@ -27,8 +27,12 @@ fn has_nested_media_parens(inner: &str) -> bool {
 
 fn feature_px(name: &str, env: &MediaEnv) -> Option<(u32, f64)> {
     match name {
-        "width" | "inline-size" => Some((env.viewport_w, f64::from(env.viewport_w))),
-        "height" | "block-size" => Some((env.viewport_h, f64::from(env.viewport_h))),
+        "width" | "inline-size" | "device-width" => {
+            Some((env.viewport_w, f64::from(env.viewport_w)))
+        }
+        "height" | "block-size" | "device-height" => {
+            Some((env.viewport_h, f64::from(env.viewport_h)))
+        }
         _ => None,
     }
 }
@@ -172,6 +176,13 @@ fn eval_media_atom(tok: &str, env: &MediaEnv, depth: usize) -> bool {
         return false;
     }
     if !tok.starts_with('(') {
+        if let Some(rest) = tok
+            .strip_prefix("not(")
+            .or_else(|| tok.strip_prefix("NOT("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return !single_media_query_matches_depth(rest, env, depth.saturating_add(1));
+        }
         return matches!(tok.to_ascii_lowercase().as_str(), "all" | "screen");
     }
     let Some(inner) = tok
@@ -185,7 +196,7 @@ fn eval_media_atom(tok: &str, env: &MediaEnv, depth: usize) -> bool {
         return false;
     }
     let low = inner.to_ascii_lowercase();
-    if low.starts_with("not ") || has_nested_media_parens(inner) {
+    if low.starts_with("not ") || low.starts_with("not(") || has_nested_media_parens(inner) {
         return single_media_query_matches_depth(inner, env, depth.saturating_add(1));
     }
     eval_media_feature(inner, env)
@@ -202,15 +213,15 @@ fn single_media_query_matches_depth(query: &str, env: &MediaEnv, depth: usize) -
     let mut negate = false;
     if q.len() >= 4
         && q.as_bytes()[..3].eq_ignore_ascii_case(b"not")
-        && q.as_bytes()[3].is_ascii_whitespace()
+        && (q.as_bytes()[3].is_ascii_whitespace() || q.as_bytes()[3] == b'(')
     {
         negate = true;
-        q = q[4..].trim_start();
+        q = q[3..].trim_start();
     } else if q.len() >= 5
         && q.as_bytes()[..4].eq_ignore_ascii_case(b"only")
-        && q.as_bytes()[4].is_ascii_whitespace()
+        && (q.as_bytes()[4].is_ascii_whitespace() || q.as_bytes()[4] == b'(')
     {
-        q = q[5..].trim_start();
+        q = q[4..].trim_start();
     }
     let toks = split_top_level(q, b' ');
     if toks.is_empty() {

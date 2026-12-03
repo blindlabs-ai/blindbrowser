@@ -1,0 +1,1155 @@
+// WHATWG HTML Living Standard + BOM + Web Platform WebIDL Seed
+
+interface HTMLDocument : Document {
+};
+
+interface DOMStringMap {
+  getter DOMString (DOMString name);
+  setter undefined (DOMString name, DOMString value);
+  deleter undefined (DOMString name);
+};
+
+interface HTMLElement : Element {
+  constructor();
+
+  [Reflect] attribute DOMString title;
+  [Reflect] attribute DOMString lang;
+  [ReflectBoolean] attribute boolean translate;
+  [Reflect] attribute DOMString dir;
+  [ReflectBoolean] attribute boolean hidden;
+  [ReflectBoolean] attribute boolean inert;
+  undefined click();
+  [Reflect] attribute DOMString accessKey;
+  [ReflectBoolean] attribute boolean draggable;
+  [ReflectBoolean] attribute boolean spellcheck;
+  [Reflect] attribute DOMString autocapitalize;
+  [Reflect] attribute DOMString inputMode;
+  [Reflect] attribute DOMString enterKeyHint;
+  [Reflect] attribute DOMString nonce;
+  [Reflect] attribute DOMString popover;
+  [ReflectLong=0] attribute long tabIndex;
+
+  [LegacyNullToEmptyString] attribute DOMString innerText;
+  [LegacyNullToEmptyString] attribute DOMString outerText;
+
+  ElementInternals attachInternals();
+  [SameObject] readonly attribute CSSStyleDeclaration style;
+  [SameObject] readonly attribute DOMStringMap dataset;
+
+  readonly attribute long offsetWidth;
+  readonly attribute long offsetHeight;
+  readonly attribute long offsetLeft;
+  readonly attribute long offsetTop;
+  readonly attribute Element? offsetParent;
+  readonly attribute long clientWidth;
+  readonly attribute long clientHeight;
+  readonly attribute long scrollWidth;
+  readonly attribute long scrollHeight;
+
+  undefined focus(optional FocusOptions options = {});
+  undefined blur();
+};
+
+interface HTMLUnknownElement : HTMLElement {
+};
+
+interface ElementInternals {
+  readonly attribute ShadowRoot? shadowRoot;
+  readonly attribute HTMLFormElement? form;
+  readonly attribute CustomStateSet states;
+  attribute DOMString? role;
+  readonly attribute ValidityState validity;
+  readonly attribute DOMString validationMessage;
+  readonly attribute boolean willValidate;
+  readonly attribute NodeList labels;
+
+  undefined setFormValue((File or USVString or FormData)? value, optional any state);
+  undefined setValidity(
+    optional ValidityStateFlags flags = {},
+    optional DOMString message,
+    optional HTMLElement anchor
+  );
+  boolean checkValidity();
+  boolean reportValidity();
+};
+
+interface HTMLHtmlElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLHeadElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLTitleElement : HTMLElement {
+  constructor();
+  attribute DOMString text;
+};
+
+interface HTMLBaseElement : HTMLElement {
+  constructor();
+  [ReflectURL] attribute USVString href;
+  [Reflect] attribute DOMString target;
+};
+
+interface HTMLLinkElement : HTMLElement {
+  constructor();
+  [ReflectBoolean] attribute boolean disabled;
+  [ReflectURL] attribute USVString href;
+  [Reflect] attribute DOMString? crossOrigin;
+  [Reflect] attribute DOMString rel;
+  [Reflect] attribute DOMString as;
+  [Reflect] attribute DOMString media;
+  [Reflect] attribute DOMString integrity;
+  [Reflect] attribute DOMString hreflang;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute DOMString referrerPolicy;
+  [Reflect] attribute DOMString fetchPriority;
+  [SameObject, PutForwards=value] readonly attribute DOMTokenList relList;
+};
+
+interface HTMLMetaElement : HTMLElement {
+  constructor();
+  [Reflect] attribute DOMString name;
+  [Reflect=http-equiv] attribute DOMString httpEquiv;
+  [Reflect] attribute DOMString content;
+  [Reflect] attribute DOMString media;
+};
+
+interface HTMLStyleElement : HTMLElement {
+  constructor();
+  [ReflectBoolean] attribute boolean disabled;
+  [Reflect] attribute DOMString media;
+  readonly attribute CSSStyleSheet? sheet;
+};
+
+interface HTMLBodyElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLHeadingElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLParagraphElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLHRElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLPreElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLQuoteElement : HTMLElement {
+  constructor();
+  [ReflectURL] attribute USVString cite;
+};
+
+interface HTMLOListElement : HTMLElement {
+  constructor();
+  [ReflectBoolean] attribute boolean reversed;
+  [ReflectLong=1] attribute long start;
+  [Reflect] attribute DOMString type;
+};
+
+interface HTMLUListElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLMenuElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLLIElement : HTMLElement {
+  constructor();
+  [ReflectLong=0] attribute long value;
+};
+
+interface HTMLDListElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLDivElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLAnchorElement : HTMLElement {
+  constructor();
+
+  [Reflect] attribute DOMString target;
+  [Reflect] attribute DOMString download;
+  [Reflect] attribute USVString ping;
+  [Reflect] attribute DOMString rel;
+  [SameObject, PutForwards=value] readonly attribute DOMTokenList relList;
+  [Reflect] attribute DOMString hreflang;
+  [Reflect] attribute DOMString type;
+  attribute DOMString text;
+  [Reflect] attribute DOMString referrerPolicy;
+  [ReflectURL] attribute USVString href;
+};
+
+HTMLAnchorElement includes URLUtils;
+
+interface HTMLAreaElement : HTMLElement {
+  constructor();
+
+  [Reflect] attribute DOMString alt;
+  [Reflect] attribute DOMString coords;
+  [Reflect] attribute DOMString shape;
+  [Reflect] attribute DOMString target;
+  [Reflect] attribute DOMString download;
+  [Reflect] attribute USVString ping;
+  [Reflect] attribute DOMString rel;
+  [SameObject, PutForwards=value] readonly attribute DOMTokenList relList;
+  [Reflect] attribute DOMString referrerPolicy;
+  [ReflectURL] attribute USVString href;
+};
+
+HTMLAreaElement includes URLUtils;
+
+interface HTMLDataElement : HTMLElement {
+  constructor();
+  [Reflect] attribute DOMString value;
+};
+
+interface HTMLTimeElement : HTMLElement {
+  constructor();
+  [Reflect] attribute DOMString dateTime;
+};
+
+interface HTMLSpanElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLBRElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLModElement : HTMLElement {
+  constructor();
+  [ReflectURL] attribute USVString cite;
+  [Reflect] attribute DOMString dateTime;
+};
+
+interface HTMLPictureElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLSourceElement : HTMLElement {
+  constructor();
+  [ReflectURL] attribute USVString src;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute USVString srcset;
+  [Reflect] attribute DOMString sizes;
+  [Reflect] attribute DOMString media;
+  [ReflectULong=0] attribute unsigned long width;
+  [ReflectULong=0] attribute unsigned long height;
+};
+
+interface HTMLImageElement : HTMLElement {
+  constructor();
+
+  [Reflect] attribute DOMString alt;
+  [ReflectURL] attribute USVString src;
+  [Reflect] attribute USVString srcset;
+  [Reflect] attribute DOMString sizes;
+  [Reflect] attribute DOMString? crossOrigin;
+  [Reflect] attribute DOMString useMap;
+  [ReflectBoolean] attribute boolean isMap;
+  [ReflectULong=0] attribute unsigned long width;
+  [ReflectULong=0] attribute unsigned long height;
+  readonly attribute unsigned long naturalWidth;
+  readonly attribute unsigned long naturalHeight;
+  readonly attribute boolean complete;
+  readonly attribute USVString currentSrc;
+  [Reflect] attribute DOMString referrerPolicy;
+  [Reflect] attribute DOMString decoding;
+  [Reflect] attribute DOMString loading;
+  [Reflect] attribute DOMString fetchPriority;
+};
+
+interface HTMLIFrameElement : HTMLElement {
+  constructor();
+
+  [ReflectURL] attribute USVString src;
+  [Reflect] attribute DOMString srcdoc;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute DOMString allow;
+  [ReflectBoolean] attribute boolean allowFullscreen;
+  [Reflect] attribute DOMString width;
+  [Reflect] attribute DOMString height;
+  [Reflect] attribute DOMString referrerPolicy;
+  [Reflect] attribute DOMString loading;
+  readonly attribute Document? contentDocument;
+  readonly attribute Window? contentWindow;
+};
+
+interface HTMLEmbedElement : HTMLElement {
+  constructor();
+  [ReflectURL] attribute USVString src;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute DOMString width;
+  [Reflect] attribute DOMString height;
+};
+
+interface HTMLObjectElement : HTMLElement {
+  constructor();
+  [ReflectURL] attribute USVString data;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute DOMString width;
+  [Reflect] attribute DOMString height;
+  readonly attribute HTMLFormElement? form;
+  readonly attribute Document? contentDocument;
+};
+
+interface HTMLMediaElement : HTMLElement {
+  const unsigned short NETWORK_EMPTY = 0;
+  const unsigned short NETWORK_IDLE = 1;
+  const unsigned short NETWORK_LOADING = 2;
+  const unsigned short NETWORK_NO_SOURCE = 3;
+
+  const unsigned short HAVE_NOTHING = 0;
+  const unsigned short HAVE_METADATA = 1;
+  const unsigned short HAVE_CURRENT_DATA = 2;
+  const unsigned short HAVE_FUTURE_DATA = 3;
+  const unsigned short HAVE_ENOUGH_DATA = 4;
+
+  [ReflectURL] attribute USVString src;
+  readonly attribute USVString currentSrc;
+  [Reflect] attribute DOMString? crossOrigin;
+  readonly attribute unsigned short networkState;
+  [Reflect] attribute DOMString preload;
+  readonly attribute unsigned short readyState;
+  readonly attribute boolean seeking;
+  attribute double currentTime;
+  readonly attribute unrestricted double duration;
+  readonly attribute boolean paused;
+  attribute double defaultPlaybackRate;
+  attribute double playbackRate;
+  readonly attribute boolean ended;
+  [ReflectBoolean] attribute boolean autoplay;
+  [ReflectBoolean] attribute boolean loop;
+  [ReflectBoolean] attribute boolean controls;
+  attribute double volume;
+  attribute boolean muted;
+  [ReflectBoolean=muted] attribute boolean defaultMuted;
+
+  undefined load();
+  CanPlayTypeResult canPlayType(DOMString type);
+  Promise<undefined> play();
+  undefined pause();
+};
+
+interface HTMLVideoElement : HTMLMediaElement {
+  constructor();
+  [ReflectULong=0] attribute unsigned long width;
+  [ReflectULong=0] attribute unsigned long height;
+  readonly attribute unsigned long videoWidth;
+  readonly attribute unsigned long videoHeight;
+  [ReflectURL] attribute USVString poster;
+  [ReflectBoolean] attribute boolean playsInline;
+};
+
+interface HTMLAudioElement : HTMLMediaElement {
+  constructor();
+};
+
+interface HTMLTrackElement : HTMLElement {
+  constructor();
+
+  const unsigned short NONE = 0;
+  const unsigned short LOADING = 1;
+  const unsigned short LOADED = 2;
+  const unsigned short ERROR = 3;
+
+  [Reflect] attribute DOMString kind;
+  [ReflectURL] attribute USVString src;
+  [Reflect] attribute DOMString srclang;
+  [Reflect] attribute DOMString label;
+  [ReflectBoolean] attribute boolean default;
+  readonly attribute unsigned short readyState;
+};
+
+interface HTMLTableElement : HTMLElement {
+  constructor();
+  attribute HTMLTableCaptionElement? caption;
+  attribute HTMLTableSectionElement? tHead;
+  attribute HTMLTableSectionElement? tFoot;
+  [SameObject] readonly attribute HTMLCollection tBodies;
+  [SameObject] readonly attribute HTMLCollection rows;
+};
+
+interface HTMLTableCaptionElement : HTMLElement {
+  constructor();
+};
+
+interface HTMLTableColElement : HTMLElement {
+  constructor();
+  [ReflectULong=1] attribute unsigned long span;
+};
+
+interface HTMLTableSectionElement : HTMLElement {
+  constructor();
+  [SameObject] readonly attribute HTMLCollection rows;
+};
+
+interface HTMLTableRowElement : HTMLElement {
+  constructor();
+  readonly attribute long rowIndex;
+  readonly attribute long sectionRowIndex;
+  [SameObject] readonly attribute HTMLCollection cells;
+};
+
+interface HTMLTableCellElement : HTMLElement {
+  constructor();
+  [ReflectULong=1] attribute unsigned long colSpan;
+  [ReflectULong=1] attribute unsigned long rowSpan;
+  [Reflect] attribute DOMString headers;
+  readonly attribute long cellIndex;
+  [Reflect] attribute DOMString scope;
+  [Reflect] attribute DOMString abbr;
+};
+
+interface HTMLFormElement : HTMLElement {
+  constructor();
+
+  [Reflect=accept-charset] attribute DOMString acceptCharset;
+  [ReflectURL] attribute USVString action;
+  [Reflect] attribute DOMString autocomplete;
+  [Reflect] attribute DOMString enctype;
+  [Reflect=enctype] attribute DOMString encoding;
+  [Reflect] attribute DOMString method;
+  [Reflect] attribute DOMString name;
+  [ReflectBoolean] attribute boolean noValidate;
+  [Reflect] attribute DOMString target;
+  [Reflect] attribute DOMString rel;
+
+  [SameObject] readonly attribute HTMLCollection elements;
+  readonly attribute unsigned long length;
+  undefined submit();
+  undefined reset();
+  boolean checkValidity();
+  boolean reportValidity();
+};
+
+interface HTMLLabelElement : HTMLElement {
+  constructor();
+  readonly attribute HTMLFormElement? form;
+  [Reflect=for] attribute DOMString htmlFor;
+  readonly attribute HTMLElement? control;
+};
+
+interface HTMLInputElement : HTMLElement {
+  constructor();
+
+  [Reflect] attribute DOMString accept;
+  [Reflect] attribute DOMString alt;
+  [Reflect] attribute DOMString autocomplete;
+  [ReflectBoolean] attribute boolean defaultChecked;
+  attribute boolean checked;
+  [Reflect] attribute DOMString dirName;
+  [ReflectBoolean] attribute boolean disabled;
+  readonly attribute HTMLFormElement? form;
+  [ReflectURL] attribute USVString formAction;
+  [Reflect] attribute DOMString formEnctype;
+  [Reflect] attribute DOMString formMethod;
+  [ReflectBoolean] attribute boolean formNoValidate;
+  [Reflect] attribute DOMString formTarget;
+  [ReflectULong=0] attribute unsigned long height;
+  attribute boolean indeterminate;
+  readonly attribute HTMLDataListElement? list;
+  [Reflect] attribute DOMString max;
+  [ReflectLong=-1] attribute long maxLength;
+  [Reflect] attribute DOMString min;
+  [ReflectLong=-1] attribute long minLength;
+  [ReflectBoolean] attribute boolean multiple;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute DOMString pattern;
+  [Reflect] attribute DOMString placeholder;
+  [ReflectBoolean] attribute boolean readOnly;
+  [ReflectBoolean] attribute boolean required;
+  [ReflectULong=20] attribute unsigned long size;
+  [ReflectURL] attribute USVString src;
+  [Reflect] attribute DOMString step;
+  [Reflect] attribute DOMString type;
+  [Reflect=value] attribute DOMString defaultValue;
+  attribute DOMString value;
+  [ReflectULong=0] attribute unsigned long width;
+  readonly attribute ValidityState validity;
+  readonly attribute DOMString validationMessage;
+  readonly attribute boolean willValidate;
+  readonly attribute NodeList? labels;
+
+  boolean checkValidity();
+  boolean reportValidity();
+  undefined setCustomValidity(DOMString error);
+  undefined select();
+};
+
+interface HTMLButtonElement : HTMLElement {
+  constructor();
+
+  [ReflectBoolean] attribute boolean disabled;
+  readonly attribute HTMLFormElement? form;
+  [ReflectURL] attribute USVString formAction;
+  [Reflect] attribute DOMString formEnctype;
+  [Reflect] attribute DOMString formMethod;
+  [ReflectBoolean] attribute boolean formNoValidate;
+  [Reflect] attribute DOMString formTarget;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute DOMString value;
+  readonly attribute ValidityState validity;
+  readonly attribute DOMString validationMessage;
+  readonly attribute boolean willValidate;
+  readonly attribute NodeList labels;
+
+  boolean checkValidity();
+  boolean reportValidity();
+};
+
+interface HTMLSelectElement : HTMLElement {
+  constructor();
+
+  [Reflect] attribute DOMString autocomplete;
+  [ReflectBoolean] attribute boolean disabled;
+  readonly attribute HTMLFormElement? form;
+  [ReflectBoolean] attribute boolean multiple;
+  [Reflect] attribute DOMString name;
+  [ReflectBoolean] attribute boolean required;
+  [ReflectULong=0] attribute unsigned long size;
+  readonly attribute DOMString type;
+  readonly attribute HTMLCollection options;
+  attribute unsigned long length;
+  readonly attribute HTMLCollection selectedOptions;
+  attribute long selectedIndex;
+  attribute DOMString value;
+  readonly attribute ValidityState validity;
+  readonly attribute DOMString validationMessage;
+  readonly attribute boolean willValidate;
+  readonly attribute NodeList labels;
+
+  boolean checkValidity();
+  boolean reportValidity();
+};
+
+interface HTMLDataListElement : HTMLElement {
+  constructor();
+  [SameObject] readonly attribute HTMLCollection options;
+};
+
+interface HTMLOptGroupElement : HTMLElement {
+  constructor();
+  [ReflectBoolean] attribute boolean disabled;
+  [Reflect] attribute DOMString label;
+};
+
+interface HTMLOptionElement : HTMLElement {
+  constructor();
+  [ReflectBoolean] attribute boolean disabled;
+  readonly attribute HTMLFormElement? form;
+  [Reflect] attribute DOMString label;
+  [ReflectBoolean=selected] attribute boolean defaultSelected;
+  attribute boolean selected;
+  [Reflect] attribute DOMString value;
+  attribute DOMString text;
+  readonly attribute long index;
+};
+
+interface HTMLTextAreaElement : HTMLElement {
+  constructor();
+
+  [Reflect] attribute DOMString autocomplete;
+  [ReflectULong=20] attribute unsigned long cols;
+  [Reflect] attribute DOMString dirName;
+  [ReflectBoolean] attribute boolean disabled;
+  readonly attribute HTMLFormElement? form;
+  [ReflectLong=-1] attribute long maxLength;
+  [ReflectLong=-1] attribute long minLength;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute DOMString placeholder;
+  [ReflectBoolean] attribute boolean readOnly;
+  [ReflectBoolean] attribute boolean required;
+  [ReflectULong=2] attribute unsigned long rows;
+  [Reflect] attribute DOMString wrap;
+  readonly attribute DOMString type;
+  attribute DOMString defaultValue;
+  attribute DOMString value;
+  readonly attribute unsigned long textLength;
+  readonly attribute ValidityState validity;
+  readonly attribute DOMString validationMessage;
+  readonly attribute boolean willValidate;
+  readonly attribute NodeList labels;
+
+  boolean checkValidity();
+  boolean reportValidity();
+  undefined select();
+};
+
+interface HTMLOutputElement : HTMLElement {
+  constructor();
+  [Reflect=for] attribute DOMString htmlFor;
+  readonly attribute HTMLFormElement? form;
+  [Reflect] attribute DOMString name;
+  readonly attribute DOMString type;
+  attribute DOMString defaultValue;
+  attribute DOMString value;
+  readonly attribute ValidityState validity;
+  readonly attribute DOMString validationMessage;
+  readonly attribute boolean willValidate;
+  readonly attribute NodeList labels;
+};
+
+interface HTMLProgressElement : HTMLElement {
+  constructor();
+  attribute double value;
+  attribute double max;
+  readonly attribute double position;
+  readonly attribute NodeList labels;
+};
+
+interface HTMLMeterElement : HTMLElement {
+  constructor();
+  attribute double value;
+  attribute double min;
+  attribute double max;
+  attribute double low;
+  attribute double high;
+  attribute double optimum;
+  readonly attribute NodeList labels;
+};
+
+interface HTMLFieldSetElement : HTMLElement {
+  constructor();
+  [ReflectBoolean] attribute boolean disabled;
+  readonly attribute HTMLFormElement? form;
+  [Reflect] attribute DOMString name;
+  readonly attribute DOMString type;
+  [SameObject] readonly attribute HTMLCollection elements;
+  readonly attribute boolean willValidate;
+  readonly attribute ValidityState validity;
+  readonly attribute DOMString validationMessage;
+};
+
+interface HTMLLegendElement : HTMLElement {
+  constructor();
+  readonly attribute HTMLFormElement? form;
+};
+
+interface HTMLDetailsElement : HTMLElement {
+  constructor();
+  [Reflect] attribute DOMString name;
+  [ReflectBoolean] attribute boolean open;
+};
+
+interface HTMLDialogElement : HTMLElement {
+  constructor();
+  [ReflectBoolean] attribute boolean open;
+  attribute DOMString returnValue;
+  undefined show();
+  undefined showModal();
+  undefined close(optional DOMString returnValue);
+};
+
+interface HTMLScriptElement : HTMLElement {
+  constructor();
+  [ReflectURL] attribute USVString src;
+  [Reflect] attribute DOMString type;
+  [ReflectBoolean] attribute boolean noModule;
+  [ReflectBoolean] attribute boolean async;
+  [ReflectBoolean] attribute boolean defer;
+  [Reflect] attribute DOMString? crossOrigin;
+  attribute DOMString text;
+  [Reflect] attribute DOMString integrity;
+  [Reflect] attribute DOMString referrerPolicy;
+  [Reflect] attribute DOMString fetchPriority;
+};
+
+interface HTMLTemplateElement : HTMLElement {
+  constructor();
+  readonly attribute DocumentFragment content;
+};
+
+interface HTMLSlotElement : HTMLElement {
+  constructor();
+  [Reflect] attribute DOMString name;
+  sequence<Node> assignedNodes(optional AssignedNodesOptions options = {});
+  sequence<Element> assignedElements(optional AssignedNodesOptions options = {});
+  undefined assign((Element or Text)... nodes);
+};
+
+interface HTMLCanvasElement : HTMLElement {
+  constructor();
+  [ReflectULong=300] attribute unsigned long width;
+  [ReflectULong=150] attribute unsigned long height;
+  RenderingContext? getContext(DOMString contextId, optional any options = null);
+  USVString toDataURL(optional DOMString type = "image/png", optional any quality);
+};
+
+interface CanvasRenderingContext2D {
+  readonly attribute HTMLCanvasElement canvas;
+  attribute (DOMString or CanvasGradient or CanvasPattern) fillStyle;
+  attribute (DOMString or CanvasGradient or CanvasPattern) strokeStyle;
+  attribute double lineWidth;
+  attribute DOMString font;
+  undefined save();
+  undefined restore();
+  undefined clearRect(
+    unrestricted double x, unrestricted double y, unrestricted double w, unrestricted double h
+  );
+  undefined fillRect(
+    unrestricted double x, unrestricted double y, unrestricted double w, unrestricted double h
+  );
+  undefined strokeRect(
+    unrestricted double x, unrestricted double y, unrestricted double w, unrestricted double h
+  );
+  undefined beginPath();
+  undefined closePath();
+  undefined moveTo(unrestricted double x, unrestricted double y);
+  undefined lineTo(unrestricted double x, unrestricted double y);
+  undefined fill();
+  undefined stroke();
+};
+
+interface Window : EventTarget {
+  readonly attribute Window window;
+  readonly attribute Window self;
+  [SameObject] readonly attribute Document document;
+  attribute DOMString name;
+  [PutForwards=href] readonly attribute Location location;
+  readonly attribute History history;
+  readonly attribute CustomElementRegistry customElements;
+  readonly attribute boolean closed;
+  readonly attribute Window top;
+  readonly attribute Window parent;
+  readonly attribute Window frames;
+  readonly attribute Navigator navigator;
+  readonly attribute Screen screen;
+  readonly attribute Storage localStorage;
+  readonly attribute Storage sessionStorage;
+  readonly attribute Performance performance;
+  readonly attribute Crypto crypto;
+  readonly attribute TrustedTypePolicyFactory trustedTypes;
+  readonly attribute USVString origin;
+  readonly attribute double devicePixelRatio;
+  readonly attribute long innerWidth;
+  readonly attribute long innerHeight;
+
+  MediaQueryList matchMedia(CSSOMString query);
+  CSSStyleDeclaration getComputedStyle(Element elt, optional CSSOMString? pseudoElt);
+  undefined scrollTo(optional ScrollToOptions options = {});
+  undefined scroll(optional ScrollToOptions options = {});
+  undefined scrollBy(optional ScrollToOptions options = {});
+  undefined focus();
+  undefined blur();
+};
+
+interface Location {
+  stringifier attribute USVString href;
+  readonly attribute USVString origin;
+  attribute USVString protocol;
+  attribute USVString host;
+  attribute USVString hostname;
+  attribute USVString port;
+  attribute USVString pathname;
+  attribute USVString search;
+  attribute USVString hash;
+
+  undefined assign(USVString url);
+  undefined replace(USVString url);
+  undefined reload();
+};
+
+interface History {
+  readonly attribute unsigned long length;
+  attribute ScrollRestoration scrollRestoration;
+  readonly attribute any state;
+  undefined go(optional long delta = 0);
+  undefined back();
+  undefined forward();
+  undefined pushState(any data, DOMString unused, optional USVString? url = null);
+  undefined replaceState(any data, DOMString unused, optional USVString? url = null);
+};
+
+interface Navigator {
+  readonly attribute DOMString appCodeName;
+  readonly attribute DOMString appName;
+  readonly attribute DOMString appVersion;
+  readonly attribute DOMString platform;
+  readonly attribute DOMString product;
+  readonly attribute DOMString productSub;
+  readonly attribute DOMString userAgent;
+  readonly attribute DOMString language;
+  readonly attribute FrozenArray<DOMString> languages;
+  readonly attribute boolean onLine;
+  readonly attribute unsigned long long hardwareConcurrency;
+};
+
+interface Screen {
+  readonly attribute long availWidth;
+  readonly attribute long availHeight;
+  readonly attribute long width;
+  readonly attribute long height;
+  readonly attribute unsigned long colorDepth;
+  readonly attribute unsigned long pixelDepth;
+};
+
+interface Storage {
+  readonly attribute unsigned long length;
+  DOMString? key(unsigned long index);
+  getter DOMString? getItem(DOMString key);
+  setter undefined setItem(DOMString key, DOMString value);
+  deleter undefined removeItem(DOMString key);
+  undefined clear();
+};
+
+interface CustomElementRegistry {
+  undefined define(
+    DOMString name,
+    CustomElementConstructor constructor,
+    optional ElementDefinitionOptions options = {}
+  );
+  (CustomElementConstructor or undefined) get(DOMString name);
+  Promise<CustomElementConstructor> whenDefined(DOMString name);
+  undefined upgrade(Node root);
+};
+
+interface MessageChannel {
+  constructor();
+  readonly attribute MessagePort port1;
+  readonly attribute MessagePort port2;
+};
+
+interface MessagePort : EventTarget {
+  undefined postMessage(any message, optional sequence<object> transfer = []);
+  undefined start();
+  undefined close();
+  attribute EventHandler onmessage;
+};
+
+interface MediaSource : EventTarget {
+  constructor();
+  readonly attribute SourceBufferList sourceBuffers;
+  readonly attribute ReadyState readyState;
+  attribute unrestricted double duration;
+  SourceBuffer addSourceBuffer(DOMString type);
+  undefined endOfStream(optional EndOfStreamError error);
+  static boolean isTypeSupported(DOMString type);
+};
+
+interface SourceBuffer : EventTarget {
+  readonly attribute boolean updating;
+  attribute double timestampOffset;
+  undefined appendBuffer(BufferSource data);
+  undefined abort();
+};
+
+interface SubmitEvent : Event {
+  constructor(DOMString type, optional SubmitEventInit eventInitDict = {});
+  readonly attribute HTMLElement? submitter;
+};
+
+interface FormDataEvent : Event {
+  constructor(DOMString type, FormDataEventInit eventInitDict);
+  readonly attribute FormData formData;
+};
+
+interface PopStateEvent : Event {
+  constructor(DOMString type, optional PopStateEventInit eventInitDict = {});
+  readonly attribute any state;
+};
+
+interface PageTransitionEvent : Event {
+  constructor(DOMString type, optional PageTransitionEventInit eventInitDict = {});
+  readonly attribute boolean persisted;
+};
+
+interface HashChangeEvent : Event {
+  constructor(DOMString type, optional HashChangeEventInit eventInitDict = {});
+  readonly attribute USVString oldURL;
+  readonly attribute USVString newURL;
+};
+
+interface MessageEvent : Event {
+  constructor(DOMString type, optional MessageEventInit eventInitDict = {});
+  readonly attribute any data;
+  readonly attribute USVString origin;
+  readonly attribute DOMString lastEventId;
+  readonly attribute MessageEventSource? source;
+  readonly attribute FrozenArray<MessagePort> ports;
+};
+
+interface ErrorEvent : Event {
+  constructor(DOMString type, optional ErrorEventInit eventInitDict = {});
+  readonly attribute DOMString message;
+  readonly attribute USVString filename;
+  readonly attribute unsigned long lineno;
+  readonly attribute unsigned long colno;
+  readonly attribute any error;
+};
+
+interface PromiseRejectionEvent : Event {
+  constructor(DOMString type, PromiseRejectionEventInit eventInitDict);
+  readonly attribute Promise<any> promise;
+  readonly attribute any reason;
+};
+
+interface CloseEvent : Event {
+  constructor(DOMString type, optional CloseEventInit eventInitDict = {});
+  readonly attribute boolean wasClean;
+  readonly attribute unsigned short code;
+  readonly attribute DOMString reason;
+};
+
+interface StorageEvent : Event {
+  constructor(DOMString type, optional StorageEventInit eventInitDict = {});
+  readonly attribute DOMString? key;
+  readonly attribute DOMString? oldValue;
+  readonly attribute DOMString? newValue;
+  readonly attribute USVString url;
+  readonly attribute Storage? storageArea;
+};
+
+interface TrustedHTML {
+  stringifier;
+  DOMString toJSON();
+};
+
+interface TrustedScript {
+  stringifier;
+  DOMString toJSON();
+};
+
+interface TrustedScriptURL {
+  stringifier;
+  USVString toJSON();
+};
+
+interface TrustedTypePolicy {
+  readonly attribute DOMString name;
+  TrustedHTML createHTML(DOMString input, any... arguments);
+  TrustedScript createScript(DOMString input, any... arguments);
+  TrustedScriptURL createScriptURL(DOMString input, any... arguments);
+};
+
+interface TrustedTypePolicyFactory {
+  TrustedTypePolicy createPolicy(
+    DOMString policyName,
+    optional TrustedTypePolicyOptions policyOptions = {}
+  );
+  boolean isHTML(any value);
+  boolean isScript(any value);
+  boolean isScriptURL(any value);
+  readonly attribute TrustedHTML emptyHTML;
+  readonly attribute TrustedScript emptyScript;
+};
+
+interface Performance : EventTarget {
+  readonly attribute DOMHighResTimeStamp timeOrigin;
+  DOMHighResTimeStamp now();
+  undefined mark(DOMString markName, optional PerformanceMarkOptions markOptions = {});
+  undefined measure(
+    DOMString measureName,
+    optional (DOMString or PerformanceMeasureOptions) startOrOptions = {},
+    optional DOMString endMark
+  );
+  PerformanceEntryList getEntriesByType(DOMString type);
+  PerformanceEntryList getEntriesByName(DOMString name, optional DOMString type);
+  undefined clearMarks(optional DOMString markName);
+  undefined clearMeasures(optional DOMString measureName);
+};
+
+interface PerformanceObserver {
+  constructor(PerformanceObserverCallback callback);
+  undefined observe(optional PerformanceObserverInit options = {});
+  undefined disconnect();
+  PerformanceEntryList takeRecords();
+};
+
+interface PerformanceEntry {
+  readonly attribute DOMString name;
+  readonly attribute DOMString entryType;
+  readonly attribute DOMHighResTimeStamp startTime;
+  readonly attribute DOMHighResTimeStamp duration;
+  object toJSON();
+};
+
+// ECMAScript Standard Built-In Binary & Collection Interfaces
+interface ArrayBuffer {
+  constructor(unsigned long long byteLength);
+  readonly attribute unsigned long long byteLength;
+  ArrayBuffer slice(long long begin, optional long long end);
+  static boolean isView(any arg);
+};
+
+interface DataView {
+  constructor(
+    ArrayBuffer buffer,
+    optional unsigned long long byteOffset = 0,
+    optional unsigned long long byteLength
+  );
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  byte getInt8(unsigned long long byteOffset);
+  octet getUint8(unsigned long long byteOffset);
+  short getInt16(unsigned long long byteOffset, optional boolean littleEndian = false);
+  unsigned short getUint16(unsigned long long byteOffset, optional boolean littleEndian = false);
+  long getInt32(unsigned long long byteOffset, optional boolean littleEndian = false);
+  unsigned long getUint32(unsigned long long byteOffset, optional boolean littleEndian = false);
+  unrestricted float getFloat32(
+    unsigned long long byteOffset, optional boolean littleEndian = false
+  );
+  unrestricted double getFloat64(
+    unsigned long long byteOffset, optional boolean littleEndian = false
+  );
+  long long getBigInt64(unsigned long long byteOffset, optional boolean littleEndian = false);
+  unsigned long long getBigUint64(
+    unsigned long long byteOffset, optional boolean littleEndian = false
+  );
+  undefined setInt8(unsigned long long byteOffset, byte value);
+  undefined setUint8(unsigned long long byteOffset, octet value);
+  undefined setInt16(
+    unsigned long long byteOffset, short value, optional boolean littleEndian = false
+  );
+  undefined setUint16(
+    unsigned long long byteOffset, unsigned short value, optional boolean littleEndian = false
+  );
+  undefined setInt32(
+    unsigned long long byteOffset, long value, optional boolean littleEndian = false
+  );
+  undefined setUint32(
+    unsigned long long byteOffset, unsigned long value, optional boolean littleEndian = false
+  );
+  undefined setFloat32(
+    unsigned long long byteOffset, unrestricted float value, optional boolean littleEndian = false
+  );
+  undefined setFloat64(
+    unsigned long long byteOffset, unrestricted double value, optional boolean littleEndian = false
+  );
+  undefined setBigInt64(
+    unsigned long long byteOffset, long long value, optional boolean littleEndian = false
+  );
+  undefined setBigUint64(
+    unsigned long long byteOffset, unsigned long long value, optional boolean littleEndian = false
+  );
+};
+
+interface Int8Array {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  Int8Array slice(optional long long start, optional long long end);
+  Int8Array subarray(optional long long begin, optional long long end);
+};
+
+interface Uint8ClampedArray {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  Uint8ClampedArray slice(optional long long start, optional long long end);
+  Uint8ClampedArray subarray(optional long long begin, optional long long end);
+};
+
+interface Int16Array {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  Int16Array slice(optional long long start, optional long long end);
+  Int16Array subarray(optional long long begin, optional long long end);
+};
+
+interface Uint16Array {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  Uint16Array slice(optional long long start, optional long long end);
+  Uint16Array subarray(optional long long begin, optional long long end);
+};
+
+interface Int32Array {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  Int32Array slice(optional long long start, optional long long end);
+  Int32Array subarray(optional long long begin, optional long long end);
+};
+
+interface Uint32Array {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  Uint32Array slice(optional long long start, optional long long end);
+  Uint32Array subarray(optional long long begin, optional long long end);
+};
+
+interface Float32Array {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  Float32Array slice(optional long long start, optional long long end);
+  Float32Array subarray(optional long long begin, optional long long end);
+};
+
+interface Float64Array {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  Float64Array slice(optional long long start, optional long long end);
+  Float64Array subarray(optional long long begin, optional long long end);
+};
+
+interface BigInt64Array {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  BigInt64Array slice(optional long long start, optional long long end);
+  BigInt64Array subarray(optional long long begin, optional long long end);
+};
+
+interface BigUint64Array {
+  readonly attribute ArrayBuffer buffer;
+  readonly attribute unsigned long long byteLength;
+  readonly attribute unsigned long long byteOffset;
+  readonly attribute unsigned long long length;
+  BigUint64Array slice(optional long long start, optional long long end);
+  BigUint64Array subarray(optional long long begin, optional long long end);
+};
+
+interface WeakMap {
+  undefined delete(object key);
+  any get(object key);
+  boolean has(object key);
+  WeakMap set(object key, any value);
+};
+
+interface WeakRef {
+  constructor(object target);
+  any deref();
+};
+
+interface WeakSet {
+  WeakSet add(object value);
+  undefined delete(object value);
+  boolean has(object value);
+};
+
+interface Date {
+  constructor();
+};
+
+interface Intl {
+};

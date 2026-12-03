@@ -1,0 +1,852 @@
+// WHATWG DOM Living Standard + SVG2 Core + DOM Parsing + Geometry WebIDL Seed
+
+interface Event {
+  constructor(DOMString type, optional EventInit eventInitDict = {});
+
+  readonly attribute DOMString type;
+  readonly attribute EventTarget? target;
+  readonly attribute EventTarget? srcElement;
+  readonly attribute EventTarget? currentTarget;
+  sequence<EventTarget> composedPath();
+
+  const unsigned short NONE = 0;
+  const unsigned short CAPTURING_PHASE = 1;
+  const unsigned short AT_TARGET = 2;
+  const unsigned short BUBBLING_PHASE = 3;
+  readonly attribute unsigned short eventPhase;
+
+  undefined stopPropagation();
+  attribute boolean cancelBubble;
+  undefined stopImmediatePropagation();
+
+  readonly attribute boolean bubbles;
+  readonly attribute boolean cancelable;
+  attribute boolean returnValue;
+  undefined preventDefault();
+  readonly attribute boolean defaultPrevented;
+  readonly attribute boolean composed;
+
+  readonly attribute boolean isTrusted;
+  readonly attribute double timeStamp;
+
+  undefined initEvent(
+    DOMString type,
+    optional boolean bubbles = false,
+    optional boolean cancelable = false
+  );
+};
+
+interface CustomEvent : Event {
+  constructor(DOMString type, optional CustomEventInit eventInitDict = {});
+
+  readonly attribute any detail;
+
+  undefined initCustomEvent(
+    DOMString type,
+    optional boolean bubbles = false,
+    optional boolean cancelable = false,
+    optional any detail = null
+  );
+};
+
+interface EventTarget {
+  constructor();
+
+  undefined addEventListener(
+    DOMString type,
+    EventListener? callback,
+    optional (AddEventListenerOptions or boolean) options = {}
+  );
+  undefined removeEventListener(
+    DOMString type,
+    EventListener? callback,
+    optional (EventListenerOptions or boolean) options = {}
+  );
+  boolean dispatchEvent(Event event);
+};
+
+interface AbortController {
+  constructor();
+
+  [SameObject] readonly attribute AbortSignal signal;
+
+  undefined abort(optional any reason);
+};
+
+interface AbortSignal : EventTarget {
+  static AbortSignal abort(optional any reason);
+  static AbortSignal timeout(unsigned long long milliseconds);
+  static AbortSignal any(sequence<AbortSignal> signals);
+
+  readonly attribute boolean aborted;
+  readonly attribute any reason;
+  undefined throwIfAborted();
+
+  attribute EventHandler onabort;
+};
+
+interface mixin NonElementParentNode {
+  Element? getElementById(DOMString elementId);
+};
+
+interface mixin DocumentOrShadowRoot {
+  readonly attribute Element? activeElement;
+  [SameObject] readonly attribute StyleSheetList styleSheets;
+  attribute sequence<CSSStyleSheet> adoptedStyleSheets;
+  readonly attribute Element? fullscreenElement;
+  readonly attribute Element? pointerLockElement;
+  Element? elementFromPoint(double x, double y);
+  sequence<Element> elementsFromPoint(double x, double y);
+  Selection? getSelection();
+  sequence<Animation> getAnimations();
+};
+
+interface mixin ParentNode {
+  [SameObject] readonly attribute HTMLCollection children;
+  readonly attribute Element? firstElementChild;
+  readonly attribute Element? lastElementChild;
+  readonly attribute unsigned long childElementCount;
+
+  undefined prepend((Node or DOMString)... nodes);
+  undefined append((Node or DOMString)... nodes);
+  undefined replaceChildren((Node or DOMString)... nodes);
+
+  Element? querySelector(DOMString selectors);
+  [NewObject] NodeList querySelectorAll(DOMString selectors);
+};
+
+interface mixin NonDocumentTypeChildNode {
+  readonly attribute Element? previousElementSibling;
+  readonly attribute Element? nextElementSibling;
+};
+
+interface mixin ChildNode {
+  undefined before((Node or DOMString)... nodes);
+  undefined after((Node or DOMString)... nodes);
+  undefined replaceWith((Node or DOMString)... nodes);
+  undefined remove();
+};
+
+interface mixin Slottable {
+  readonly attribute HTMLSlotElement? assignedSlot;
+};
+
+interface NodeList {
+  getter Node? item(unsigned long index);
+  readonly attribute unsigned long length;
+  iterable<Node>;
+};
+
+interface HTMLCollection {
+  readonly attribute unsigned long length;
+  getter Element? item(unsigned long index);
+  getter Element? namedItem(DOMString name);
+};
+
+interface MutationObserver {
+  constructor(MutationCallback callback);
+
+  undefined observe(Node target, optional MutationObserverInit options = {});
+  undefined disconnect();
+  sequence<MutationRecord> takeRecords();
+};
+
+interface MutationRecord {
+  readonly attribute DOMString type;
+  [SameObject] readonly attribute Node target;
+  [SameObject] readonly attribute NodeList addedNodes;
+  [SameObject] readonly attribute NodeList removedNodes;
+  readonly attribute Node? previousSibling;
+  readonly attribute Node? nextSibling;
+  readonly attribute DOMString? attributeName;
+  readonly attribute DOMString? attributeNamespace;
+  readonly attribute DOMString? oldValue;
+};
+
+interface Node : EventTarget {
+  const unsigned short ELEMENT_NODE = 1;
+  const unsigned short ATTRIBUTE_NODE = 2;
+  const unsigned short TEXT_NODE = 3;
+  const unsigned short CDATA_SECTION_NODE = 4;
+  const unsigned short ENTITY_REFERENCE_NODE = 5;
+  const unsigned short ENTITY_NODE = 6;
+  const unsigned short PROCESSING_INSTRUCTION_NODE = 7;
+  const unsigned short COMMENT_NODE = 8;
+  const unsigned short DOCUMENT_NODE = 9;
+  const unsigned short DOCUMENT_TYPE_NODE = 10;
+  const unsigned short DOCUMENT_FRAGMENT_NODE = 11;
+  const unsigned short NOTATION_NODE = 12;
+
+  readonly attribute unsigned short nodeType;
+  readonly attribute DOMString nodeName;
+
+  readonly attribute USVString baseURI;
+
+  readonly attribute boolean isConnected;
+  readonly attribute Document? ownerDocument;
+  Node getRootNode(optional GetRootNodeOptions options = {});
+  readonly attribute Node? parentNode;
+  readonly attribute Element? parentElement;
+  boolean hasChildNodes();
+  [SameObject] readonly attribute NodeList childNodes;
+  readonly attribute Node? firstChild;
+  readonly attribute Node? lastChild;
+  readonly attribute Node? previousSibling;
+  readonly attribute Node? nextSibling;
+
+  attribute DOMString? nodeValue;
+  attribute DOMString? textContent;
+  undefined normalize();
+
+  [NewObject] Node cloneNode(optional boolean subtree = false);
+  boolean isEqualNode(Node? otherNode);
+  boolean isSameNode(Node? otherNode);
+
+  const unsigned short DOCUMENT_POSITION_DISCONNECTED = 0x01;
+  const unsigned short DOCUMENT_POSITION_PRECEDING = 0x02;
+  const unsigned short DOCUMENT_POSITION_FOLLOWING = 0x04;
+  const unsigned short DOCUMENT_POSITION_CONTAINS = 0x08;
+  const unsigned short DOCUMENT_POSITION_CONTAINED_BY = 0x10;
+  const unsigned short DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 0x20;
+  unsigned short compareDocumentPosition(Node other);
+  boolean contains(Node? other);
+
+  DOMString? lookupPrefix(DOMString? namespace);
+  DOMString? lookupNamespaceURI(DOMString? prefix);
+  boolean isDefaultNamespace(DOMString? namespace);
+
+  Node insertBefore(Node node, Node? child);
+  Node appendChild(Node node);
+  Node replaceChild(Node node, Node child);
+  Node removeChild(Node child);
+};
+
+interface Document : Node {
+  constructor();
+
+  [SameObject] readonly attribute DOMImplementation implementation;
+  readonly attribute USVString URL;
+  readonly attribute USVString documentURI;
+  readonly attribute DOMString compatMode;
+  readonly attribute DOMString characterSet;
+  readonly attribute DOMString charset;
+  readonly attribute DOMString inputEncoding;
+  readonly attribute DOMString contentType;
+
+  readonly attribute DocumentType? doctype;
+  readonly attribute Element? documentElement;
+  readonly attribute HTMLHeadElement? head;
+  attribute HTMLElement? body;
+  attribute DOMString title;
+  readonly attribute DOMString readyState;
+  attribute DOMString cookie;
+
+  HTMLCollection getElementsByTagName(DOMString qualifiedName);
+  HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString localName);
+  HTMLCollection getElementsByClassName(DOMString classNames);
+  NodeList getElementsByName(DOMString elementName);
+
+  [NewObject] Element createElement(
+    DOMString localName,
+    optional (DOMString or ElementCreationOptions) options = {}
+  );
+  [NewObject] Element createElementNS(
+    DOMString? namespace,
+    DOMString qualifiedName,
+    optional (DOMString or ElementCreationOptions) options = {}
+  );
+  [NewObject] DocumentFragment createDocumentFragment();
+  [NewObject] Text createTextNode(DOMString data);
+  [NewObject] CDATASection createCDATASection(DOMString data);
+  [NewObject] Comment createComment(DOMString data);
+  [NewObject] ProcessingInstruction createProcessingInstruction(
+    DOMString target,
+    DOMString data
+  );
+
+  Node importNode(Node node, optional boolean subtree = false);
+  Node adoptNode(Node node);
+
+  [NewObject] Attr createAttribute(DOMString localName);
+  [NewObject] Attr createAttributeNS(DOMString? namespace, DOMString qualifiedName);
+  [NewObject] Event createEvent(DOMString interface);
+  [NewObject] Range createRange();
+
+  [NewObject] NodeIterator createNodeIterator(
+    Node root,
+    optional unsigned long whatToShow = 0xFFFFFFFF,
+    optional NodeFilter? filter = null
+  );
+  [NewObject] TreeWalker createTreeWalker(
+    Node root,
+    optional unsigned long whatToShow = 0xFFFFFFFF,
+    optional NodeFilter? filter = null
+  );
+
+  boolean hasFocus();
+  undefined write(DOMString... text);
+  undefined writeln(DOMString... text);
+  [NewObject] XPathExpression createExpression(
+    DOMString expression,
+    optional object? resolver = null
+  );
+  XPathResult evaluate(
+    DOMString expression,
+    Node contextNode,
+    optional object? resolver = null,
+    optional unsigned short type = 0,
+    optional XPathResult? result = null
+  );
+};
+
+Document includes NonElementParentNode;
+Document includes ParentNode;
+Document includes DocumentOrShadowRoot;
+
+interface XMLDocument : Document {};
+
+interface DOMImplementation {
+  [NewObject] DocumentType createDocumentType(
+    DOMString qualifiedName,
+    DOMString publicId,
+    DOMString systemId
+  );
+  [NewObject] XMLDocument createDocument(
+    DOMString? namespace,
+    DOMString qualifiedName,
+    optional DocumentType? doctype = null
+  );
+  [NewObject] Document createHTMLDocument(optional DOMString title);
+  boolean hasFeature();
+};
+
+interface DocumentType : Node {
+  readonly attribute DOMString name;
+  readonly attribute DOMString publicId;
+  readonly attribute DOMString systemId;
+};
+
+DocumentType includes ChildNode;
+
+interface DocumentFragment : Node {
+  constructor();
+};
+
+DocumentFragment includes NonElementParentNode;
+DocumentFragment includes ParentNode;
+
+interface ShadowRoot : DocumentFragment {
+  readonly attribute DOMString mode;
+  readonly attribute boolean delegatesFocus;
+  readonly attribute DOMString slotAssignment;
+  readonly attribute Element host;
+  attribute EventHandler onslotchange;
+};
+
+ShadowRoot includes DocumentOrShadowRoot;
+
+interface Element : Node {
+  readonly attribute DOMString? namespaceURI;
+  readonly attribute DOMString? prefix;
+  readonly attribute DOMString localName;
+  readonly attribute DOMString tagName;
+
+  [Reflect] attribute DOMString id;
+  [Reflect=class] attribute DOMString className;
+  [SameObject, PutForwards=value] readonly attribute DOMTokenList classList;
+  [Reflect] attribute DOMString slot;
+
+  attribute DOMString innerHTML;
+  attribute DOMString outerHTML;
+
+  boolean hasAttributes();
+  [SameObject] readonly attribute NamedNodeMap attributes;
+  sequence<DOMString> getAttributeNames();
+  DOMString? getAttribute(DOMString qualifiedName);
+  DOMString? getAttributeNS(DOMString? namespace, DOMString localName);
+  undefined setAttribute(DOMString qualifiedName, DOMString value);
+  undefined setAttributeNS(DOMString? namespace, DOMString qualifiedName, DOMString value);
+  undefined removeAttribute(DOMString qualifiedName);
+  undefined removeAttributeNS(DOMString? namespace, DOMString localName);
+  boolean toggleAttribute(DOMString qualifiedName, optional boolean force);
+  boolean hasAttribute(DOMString qualifiedName);
+  boolean hasAttributeNS(DOMString? namespace, DOMString localName);
+
+  Attr? getAttributeNode(DOMString qualifiedName);
+  Attr? getAttributeNodeNS(DOMString? namespace, DOMString localName);
+  Attr? setAttributeNode(Attr attr);
+  Attr? setAttributeNodeNS(Attr attr);
+  Attr removeAttributeNode(Attr attr);
+
+  ShadowRoot attachShadow(ShadowRootInit init);
+  readonly attribute ShadowRoot? shadowRoot;
+
+  Element? closest(DOMString selectors);
+  boolean matches(DOMString selectors);
+  boolean webkitMatchesSelector(DOMString selectors);
+
+  HTMLCollection getElementsByTagName(DOMString qualifiedName);
+  HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString localName);
+  HTMLCollection getElementsByClassName(DOMString classNames);
+
+  Element? insertAdjacentElement(DOMString where, Element element);
+  undefined insertAdjacentText(DOMString where, DOMString data);
+  undefined insertAdjacentHTML(DOMString position, DOMString text);
+
+  undefined scrollIntoView(optional (boolean or ScrollIntoViewOptions) arg = {});
+  undefined scroll(optional ScrollToOptions options = {});
+  undefined scrollTo(optional ScrollToOptions options = {});
+  DOMRect getBoundingClientRect();
+  DOMRectList getClientRects();
+  Animation animate(object? keyframes, optional (double or KeyframeAnimationOptions) options = {});
+};
+
+Element includes ParentNode;
+Element includes NonDocumentTypeChildNode;
+Element includes ChildNode;
+Element includes Slottable;
+
+interface NamedNodeMap {
+  readonly attribute unsigned long length;
+  getter Attr? item(unsigned long index);
+  getter Attr? getNamedItem(DOMString qualifiedName);
+  Attr? getNamedItemNS(DOMString? namespace, DOMString localName);
+  Attr? setNamedItem(Attr attr);
+  Attr? setNamedItemNS(Attr attr);
+  Attr removeNamedItem(DOMString qualifiedName);
+  Attr removeNamedItemNS(DOMString? namespace, DOMString localName);
+};
+
+interface Attr : Node {
+  readonly attribute DOMString? namespaceURI;
+  readonly attribute DOMString? prefix;
+  readonly attribute DOMString localName;
+  readonly attribute DOMString name;
+  attribute DOMString value;
+  readonly attribute Element? ownerElement;
+  readonly attribute boolean specified;
+};
+
+interface CharacterData : Node {
+  attribute DOMString data;
+  readonly attribute unsigned long length;
+  DOMString substringData(unsigned long offset, unsigned long count);
+  undefined appendData(DOMString data);
+  undefined insertData(unsigned long offset, DOMString data);
+  undefined deleteData(unsigned long offset, unsigned long count);
+  undefined replaceData(unsigned long offset, unsigned long count, DOMString data);
+};
+
+CharacterData includes NonDocumentTypeChildNode;
+CharacterData includes ChildNode;
+
+interface Text : CharacterData {
+  constructor(optional DOMString data = "");
+
+  [NewObject] Text splitText(unsigned long offset);
+  readonly attribute DOMString wholeText;
+};
+
+Text includes Slottable;
+
+interface CDATASection : Text {
+};
+
+interface ProcessingInstruction : CharacterData {
+  readonly attribute DOMString target;
+};
+
+interface Comment : CharacterData {
+  constructor(optional DOMString data = "");
+};
+
+interface AbstractRange {
+  readonly attribute Node startContainer;
+  readonly attribute unsigned long startOffset;
+  readonly attribute Node endContainer;
+  readonly attribute unsigned long endOffset;
+  readonly attribute boolean collapsed;
+};
+
+interface StaticRange : AbstractRange {
+  constructor(StaticRangeInit init);
+};
+
+interface Range : AbstractRange {
+  constructor();
+
+  readonly attribute Node commonAncestorContainer;
+
+  undefined setStart(Node node, unsigned long offset);
+  undefined setEnd(Node node, unsigned long offset);
+  undefined setStartBefore(Node node);
+  undefined setStartAfter(Node node);
+  undefined setEndBefore(Node node);
+  undefined setEndAfter(Node node);
+  undefined collapse(optional boolean toStart = false);
+  undefined selectNode(Node node);
+  undefined selectNodeContents(Node node);
+
+  const unsigned short START_TO_START = 0;
+  const unsigned short START_TO_END = 1;
+  const unsigned short END_TO_END = 2;
+  const unsigned short END_TO_START = 3;
+  short compareBoundaryPoints(unsigned short how, Range sourceRange);
+
+  undefined deleteContents();
+  [NewObject] DocumentFragment extractContents();
+  [NewObject] DocumentFragment cloneContents();
+  undefined insertNode(Node node);
+  undefined surroundContents(Node newParent);
+
+  [NewObject] Range cloneRange();
+  undefined detach();
+
+  boolean isPointInRange(Node node, unsigned long offset);
+  short comparePoint(Node node, unsigned long offset);
+  boolean intersectsNode(Node node);
+  DocumentFragment createContextualFragment(DOMString string);
+  DOMRect getBoundingClientRect();
+
+  stringifier;
+};
+
+interface Selection {
+  readonly attribute Node? anchorNode;
+  readonly attribute unsigned long anchorOffset;
+  readonly attribute Node? focusNode;
+  readonly attribute unsigned long focusOffset;
+  readonly attribute boolean isCollapsed;
+  readonly attribute unsigned long rangeCount;
+  readonly attribute DOMString type;
+  Range getRangeAt(unsigned long index);
+  undefined addRange(Range range);
+  undefined removeRange(Range range);
+  undefined removeAllRanges();
+  undefined empty();
+  undefined collapse(Node? node, optional unsigned long offset = 0);
+  undefined setPosition(Node? node, optional unsigned long offset = 0);
+  undefined collapseToStart();
+  undefined collapseToEnd();
+  undefined extend(Node node, optional unsigned long offset = 0);
+  undefined selectAllChildren(Node node);
+  undefined deleteFromDocument();
+  boolean containsNode(Node node, optional boolean allowPartialContainment = false);
+  stringifier DOMString ();
+};
+
+interface NodeIterator {
+  [SameObject] readonly attribute Node root;
+  readonly attribute Node referenceNode;
+  readonly attribute boolean pointerBeforeReferenceNode;
+  readonly attribute unsigned long whatToShow;
+  readonly attribute NodeFilter? filter;
+
+  Node? nextNode();
+  Node? previousNode();
+  undefined detach();
+};
+
+interface TreeWalker {
+  [SameObject] readonly attribute Node root;
+  readonly attribute unsigned long whatToShow;
+  readonly attribute NodeFilter? filter;
+  attribute Node currentNode;
+
+  Node? parentNode();
+  Node? firstChild();
+  Node? lastChild();
+  Node? previousSibling();
+  Node? nextSibling();
+  Node? previousNode();
+  Node? nextNode();
+};
+
+interface NodeFilter {
+  const unsigned short FILTER_ACCEPT = 1;
+  const unsigned short FILTER_REJECT = 2;
+  const unsigned short FILTER_SKIP = 3;
+
+  const unsigned long SHOW_ALL = 0xFFFFFFFF;
+  const unsigned long SHOW_ELEMENT = 0x1;
+  const unsigned long SHOW_ATTRIBUTE = 0x2;
+  const unsigned long SHOW_TEXT = 0x4;
+  const unsigned long SHOW_CDATA_SECTION = 0x8;
+  const unsigned long SHOW_ENTITY_REFERENCE = 0x10;
+  const unsigned long SHOW_ENTITY = 0x20;
+  const unsigned long SHOW_PROCESSING_INSTRUCTION = 0x40;
+  const unsigned long SHOW_COMMENT = 0x80;
+  const unsigned long SHOW_DOCUMENT = 0x100;
+  const unsigned long SHOW_DOCUMENT_TYPE = 0x200;
+  const unsigned long SHOW_DOCUMENT_FRAGMENT = 0x400;
+  const unsigned long SHOW_NOTATION = 0x800;
+
+  unsigned short acceptNode(Node node);
+};
+
+interface DOMTokenList {
+  readonly attribute unsigned long length;
+  getter DOMString? item(unsigned long index);
+  boolean contains(DOMString token);
+  undefined add(DOMString... tokens);
+  undefined remove(DOMString... tokens);
+  boolean toggle(DOMString token, optional boolean force);
+  boolean replace(DOMString token, DOMString newToken);
+  boolean supports(DOMString token);
+  stringifier attribute DOMString value;
+  iterable<DOMString>;
+};
+
+interface DOMParser {
+  constructor();
+  [NewObject] Document parseFromString(DOMString string, DOMString type);
+};
+
+interface XMLSerializer {
+  constructor();
+  DOMString serializeToString(Node root);
+};
+
+interface DOMException {
+  constructor(optional DOMString message = "", optional DOMString name = "Error");
+  readonly attribute DOMString name;
+  readonly attribute DOMString message;
+  readonly attribute unsigned short code;
+
+  const unsigned short INDEX_SIZE_ERR = 1;
+  const unsigned short HIERARCHY_REQUEST_ERR = 3;
+  const unsigned short WRONG_DOCUMENT_ERR = 4;
+  const unsigned short INVALID_CHARACTER_ERR = 5;
+  const unsigned short NO_MODIFICATION_ALLOWED_ERR = 7;
+  const unsigned short NOT_FOUND_ERR = 8;
+  const unsigned short NOT_SUPPORTED_ERR = 9;
+  const unsigned short INVALID_STATE_ERR = 11;
+  const unsigned short SYNTAX_ERR = 12;
+  const unsigned short INVALID_MODIFICATION_ERR = 13;
+  const unsigned short NAMESPACE_ERR = 14;
+  const unsigned short INVALID_ACCESS_ERR = 15;
+  const unsigned short TYPE_MISMATCH_ERR = 17;
+  const unsigned short SECURITY_ERR = 18;
+  const unsigned short NETWORK_ERR = 19;
+  const unsigned short ABORT_ERR = 20;
+  const unsigned short URL_MISMATCH_ERR = 21;
+  const unsigned short QUOTA_EXCEEDED_ERR = 22;
+  const unsigned short TIMEOUT_ERR = 23;
+  const unsigned short INVALID_NODE_TYPE_ERR = 24;
+  const unsigned short DATA_CLONE_ERR = 25;
+};
+
+interface DOMRectReadOnly {
+  constructor(
+    optional double x = 0,
+    optional double y = 0,
+    optional double width = 0,
+    optional double height = 0
+  );
+
+  readonly attribute double x;
+  readonly attribute double y;
+  readonly attribute double width;
+  readonly attribute double height;
+  readonly attribute double top;
+  readonly attribute double right;
+  readonly attribute double bottom;
+  readonly attribute double left;
+  object toJSON();
+};
+
+interface DOMRect : DOMRectReadOnly {
+  constructor(
+    optional double x = 0,
+    optional double y = 0,
+    optional double width = 0,
+    optional double height = 0
+  );
+
+  attribute double x;
+  attribute double y;
+  attribute double width;
+  attribute double height;
+};
+
+interface DOMMatrixReadOnly {
+  constructor(optional (DOMString or sequence<double>) init);
+
+  readonly attribute double a;
+  readonly attribute double b;
+  readonly attribute double c;
+  readonly attribute double d;
+  readonly attribute double e;
+  readonly attribute double f;
+  readonly attribute double m11;
+  readonly attribute double m12;
+  readonly attribute double m13;
+  readonly attribute double m14;
+  readonly attribute double m21;
+  readonly attribute double m22;
+  readonly attribute double m23;
+  readonly attribute double m24;
+  readonly attribute double m31;
+  readonly attribute double m32;
+  readonly attribute double m33;
+  readonly attribute double m34;
+  readonly attribute double m41;
+  readonly attribute double m42;
+  readonly attribute double m43;
+  readonly attribute double m44;
+  readonly attribute boolean is2D;
+  readonly attribute boolean isIdentity;
+};
+
+interface DOMMatrix : DOMMatrixReadOnly {
+  constructor(optional (DOMString or sequence<double>) init);
+
+  attribute double a;
+  attribute double b;
+  attribute double c;
+  attribute double d;
+  attribute double e;
+  attribute double f;
+  attribute double m11;
+  attribute double m12;
+  attribute double m13;
+  attribute double m14;
+  attribute double m21;
+  attribute double m22;
+  attribute double m23;
+  attribute double m24;
+  attribute double m31;
+  attribute double m32;
+  attribute double m33;
+  attribute double m34;
+  attribute double m41;
+  attribute double m42;
+  attribute double m43;
+  attribute double m44;
+};
+
+interface SVGElement : Element {
+  [SameObject] readonly attribute SVGSVGElement? ownerSVGElement;
+  [SameObject] readonly attribute SVGElement? viewportElement;
+  [SameObject] readonly attribute CSSStyleDeclaration style;
+  [SameObject] readonly attribute DOMStringMap dataset;
+  attribute long tabIndex;
+  undefined focus();
+  undefined blur();
+};
+
+interface SVGGraphicsElement : SVGElement {
+  DOMRect getBBox();
+  DOMMatrix? getCTM();
+  DOMMatrix? getScreenCTM();
+};
+
+interface SVGGeometryElement : SVGGraphicsElement {
+  boolean isPointInFill(optional DOMPointInit point = {});
+  boolean isPointInStroke(optional DOMPointInit point = {});
+  double getTotalLength();
+};
+
+interface SVGSVGElement : SVGGraphicsElement {
+  [Reflect] attribute DOMString x;
+  [Reflect] attribute DOMString y;
+  [Reflect] attribute DOMString width;
+  [Reflect] attribute DOMString height;
+};
+
+interface SVGPathElement : SVGGeometryElement {
+  [Reflect] attribute DOMString d;
+};
+
+interface SVGGElement : SVGGraphicsElement {
+};
+
+interface SVGTextContentElement : SVGGraphicsElement {
+  long getNumberOfChars();
+  double getComputedTextLength();
+};
+
+interface SVGTextPositioningElement : SVGTextContentElement {
+  [Reflect] attribute DOMString x;
+  [Reflect] attribute DOMString y;
+};
+
+interface SVGTextElement : SVGTextPositioningElement {
+};
+
+interface SVGRectElement : SVGGeometryElement {
+  [Reflect] attribute DOMString x;
+  [Reflect] attribute DOMString y;
+  [Reflect] attribute DOMString width;
+  [Reflect] attribute DOMString height;
+  [Reflect] attribute DOMString rx;
+  [Reflect] attribute DOMString ry;
+};
+
+interface SVGCircleElement : SVGGeometryElement {
+  [Reflect] attribute DOMString cx;
+  [Reflect] attribute DOMString cy;
+  [Reflect] attribute DOMString r;
+};
+
+interface SVGLineElement : SVGGeometryElement {
+  [Reflect] attribute DOMString x1;
+  [Reflect] attribute DOMString y1;
+  [Reflect] attribute DOMString x2;
+  [Reflect] attribute DOMString y2;
+};
+
+interface MathMLElement : Element {
+  [SameObject] readonly attribute CSSStyleDeclaration style;
+  [SameObject] readonly attribute DOMStringMap dataset;
+  attribute long tabIndex;
+  undefined focus();
+  undefined blur();
+};
+
+interface XPathResult {
+  const unsigned short ANY_TYPE = 0;
+  const unsigned short NUMBER_TYPE = 1;
+  const unsigned short STRING_TYPE = 2;
+  const unsigned short BOOLEAN_TYPE = 3;
+  const unsigned short UNORDERED_NODE_ITERATOR_TYPE = 4;
+  const unsigned short ORDERED_NODE_ITERATOR_TYPE = 5;
+  const unsigned short UNORDERED_NODE_SNAPSHOT_TYPE = 6;
+  const unsigned short ORDERED_NODE_SNAPSHOT_TYPE = 7;
+  const unsigned short ANY_UNORDERED_NODE_TYPE = 8;
+  const unsigned short FIRST_ORDERED_NODE_TYPE = 9;
+
+  readonly attribute unsigned short resultType;
+  readonly attribute double numberValue;
+  readonly attribute DOMString stringValue;
+  readonly attribute boolean booleanValue;
+  readonly attribute Node? singleNodeValue;
+  readonly attribute boolean invalidIteratorState;
+  readonly attribute unsigned long snapshotLength;
+
+  Node? iterateNext();
+  Node? snapshotItem(unsigned long index);
+};
+
+interface XPathExpression {
+  XPathResult evaluate(
+    Node contextNode,
+    optional unsigned short type = 0,
+    optional XPathResult? result = null
+  );
+};
+
+interface XPathEvaluator {
+  constructor();
+  [NewObject] XPathExpression createExpression(
+    DOMString expression,
+    optional object? resolver = null
+  );
+  XPathResult evaluate(
+    DOMString expression,
+    Node contextNode,
+    optional object? resolver = null,
+    optional unsigned short type = 0,
+    optional XPathResult? result = null
+  );
+};

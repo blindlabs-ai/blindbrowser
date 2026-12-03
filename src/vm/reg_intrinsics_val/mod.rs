@@ -9,7 +9,7 @@ use crate::constants::vm_sentinels::{SENTINEL_CHAR, SLOT_LEN_MASK, SLOT_TAG_MASK
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, SymId};
 use crate::reg_intrinsics::reg_webapi::{
-    class_node_type_const, get_class_singleton_prop, is_node_class, populate_node_proto_consts,
+    class_webidl_const, get_class_singleton_prop, is_node_class, populate_iface_proto_consts,
     webapi_u8a_ctor_prop, webapi_u8a_prop,
 };
 use crate::reg_vm::{NativeFn, RegVm};
@@ -72,8 +72,8 @@ impl RegVm {
                 if let (Some(cid), Some(poid)) = (obj.as_class_id(), p.as_obj_id()) {
                     if is_node_class(self, cid) {
                         self.maybe_sync_node_proto_consts();
-                        populate_node_proto_consts(self, poid)?;
                     }
+                    populate_iface_proto_consts(self, cid, poid)?;
                 }
                 return Ok(p);
             }
@@ -138,7 +138,7 @@ impl RegVm {
             if let Some(val) = get_class_singleton_prop(self, cid, &name) {
                 return Ok(val);
             }
-            if let Some(val) = class_node_type_const(self, cid, &name) {
+            if let Some(val) = class_webidl_const(self, cid, &name) {
                 return Ok(val);
             }
         }

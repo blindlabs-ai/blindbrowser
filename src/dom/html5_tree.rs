@@ -5,7 +5,7 @@ pub use crate::html5_entities::{decode_html_entities, is_html5_void_tag};
 pub use crate::html5_forms::{extract_forms, FormField, FormModel};
 
 use crate::constants::dom_css::{BLOCK_SCOPE_CLOSE_TAGS, P_SCOPE_BARRIER_TAGS, TABLE_SCOPE_TAGS};
-use crate::html5_entities::{advance_past, find_tag_end};
+use crate::html5_entities::{advance_past, find_raw_close_end, find_tag_end};
 use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::html_parse::{parse_html_with_mode, HtmlParseMode};
 use crate::html_sanitize::parse_html_comment;
@@ -57,7 +57,12 @@ fn mark_fragment_whitespace(html: &str, mark: char) -> Option<String> {
             i = advance_past(html, i.saturating_add(2), ">");
             continue;
         }
-        let end = find_tag_end(bytes, i.saturating_add(1));
+        let next_b = bytes.get(i.saturating_add(1)).copied().unwrap_or(0);
+        if next_b != b'/' && !next_b.is_ascii_alphabetic() {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let end = find_tag_end(bytes, i.saturating_add(1)).unwrap_or(html.len());
         let inside = html.get(i.saturating_add(1)..end).unwrap_or("");
         i = end.saturating_add(1).min(html.len());
         let body = inside.trim().trim_end_matches('/').trim();
@@ -65,19 +70,8 @@ fn mark_fragment_whitespace(html: &str, mark: char) -> Option<String> {
             .split(|c: char| c.is_ascii_whitespace())
             .next()
             .unwrap_or("");
-        let close_pat = if tag.eq_ignore_ascii_case("script") {
-            Some("</script")
-        } else if tag.eq_ignore_ascii_case("style") {
-            Some("</style")
-        } else {
-            None
-        };
-        if let Some(pat) = close_pat {
-            if let Some(off) = html.get(i..).and_then(|r| r.to_ascii_lowercase().find(pat)) {
-                i = advance_past(html, i.saturating_add(off), ">");
-            } else {
-                i = html.len();
-            }
+        if tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style") {
+            i = find_raw_close_end(html, i, tag).1;
         }
     }
     out.map(|mut buf| {
@@ -136,16 +130,48 @@ pub(crate) fn apply_implicit_close(doc: &Document, stack: &mut Vec<NodeId>, next
         pop_in_scope(doc, stack, &["p"], P_SCOPE_BARRIER_TAGS);
     }
     match next_tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            pop_in_scope(
+                doc,
+                stack,
+                &["h1", "h2", "h3", "h4", "h5", "h6"],
+                &["div", "section", "article", "aside", "nav", "body", "table", "td", "th"],
+            );
+        }
         "li" => pop_in_scope(doc, stack, &["li"], &["ul", "ol", "menu"]),
         "dt" | "dd" => pop_in_scope(doc, stack, &["dt", "dd"], &["dl"]),
         "option" => pop_in_scope(doc, stack, &["option"], &["select", "optgroup"]),
         "optgroup" => pop_in_scope(doc, stack, &["option", "optgroup"], &["select"]),
         "td" | "th" => pop_in_scope(doc, stack, &["td", "th"], &["tr", "table"]),
-        "tr" => pop_in_scope(doc, stack, &["td", "th", "tr"], &["thead", "tbody", "tfoot", "table"]),
-        "thead" | "tbody" | "tfoot" => {
+        "tr" => {
+            pop_to_table_ctx(doc, stack, &["table", "thead", "tbody", "tfoot"]);
+            pop_in_scope(doc, stack, &["td", "th", "tr"], &["thead", "tbody", "tfoot", "table"]);
+        }
+        "caption" | "colgroup" | "thead" | "tbody" | "tfoot" => {
+            pop_to_table_ctx(doc, stack, &["table"]);
             pop_in_scope(doc, stack, TABLE_SCOPE_TAGS, &["table"]);
         }
         _ => {}
+    }
+}
+
+fn pop_to_table_ctx(doc: &Document, stack: &mut Vec<NodeId>, ctx_tags: &[&str]) {
+    let mut pos = stack.len();
+    while pos > 1 {
+        pos = pos.saturating_sub(1);
+        let Some(nid) = stack.get(pos).copied() else {
+            continue;
+        };
+        if doc.is_shadow_root(nid) || doc.is_template_fragment(nid) {
+            return;
+        }
+        if doc
+            .element(nid)
+            .is_some_and(|el| ctx_tags.iter().any(|&t| el.tag.eq_ignore_ascii_case(t)))
+        {
+            stack.truncate(pos.saturating_add(1));
+            return;
+        }
     }
 }
 
@@ -162,13 +188,412 @@ fn pop_in_scope(doc: &Document, stack: &mut Vec<NodeId>, targets: &[&str], barri
         let Some(el) = doc.element(nid) else {
             continue;
         };
-        if targets.iter().any(|&t| t == el.tag) {
+        if targets.iter().any(|&t| el.tag.eq_ignore_ascii_case(t)) {
             stack.truncate(pos);
             return;
         }
-        if barriers.iter().any(|&b| b == el.tag) {
+        if el.tag.eq_ignore_ascii_case("foreignobject")
+            || barriers.iter().any(|&b| el.tag.eq_ignore_ascii_case(b))
+        {
             return;
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ActiveFmtEntry {
+    Marker,
+    Element {
+        node_id: NodeId,
+        tag: String,
+        attrs: Vec<(String, String)>,
+    },
+}
+
+pub(crate) fn is_formatting_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "b"
+            | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "nobr"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
+    )
+}
+
+pub(crate) fn is_fmt_scope_marker(tag: &str) -> bool {
+    matches!(
+        tag,
+        "applet" | "caption" | "marquee" | "object" | "table" | "td" | "th" | "template"
+    )
+}
+
+fn is_special_block_tag(tag: &str) -> bool {
+    BLOCK_SCOPE_CLOSE_TAGS.contains(&tag)
+        || TABLE_SCOPE_TAGS.contains(&tag)
+        || matches!(tag, "caption" | "colgroup" | "template")
+}
+
+pub(crate) fn clear_active_fmt_to_marker(active: &mut Vec<ActiveFmtEntry>) {
+    while let Some(entry) = active.pop() {
+        if matches!(entry, ActiveFmtEntry::Marker) {
+            break;
+        }
+    }
+}
+
+pub(crate) fn has_active_fmt_tag(active: &[ActiveFmtEntry], tag: &str) -> bool {
+    for entry in active.iter().rev() {
+        match entry {
+            ActiveFmtEntry::Marker => return false,
+            ActiveFmtEntry::Element { tag: t, .. } if t == tag => return true,
+            ActiveFmtEntry::Element { .. } => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn is_table_foster_host(tag: &str) -> bool {
+    matches!(tag, "table" | "tbody" | "thead" | "tfoot" | "tr" | "colgroup")
+}
+
+pub(crate) fn is_allowed_in_table_host(host_tag: &str, child_tag: &str) -> bool {
+    match host_tag {
+        "table" => matches!(
+            child_tag,
+            "caption" | "colgroup" | "thead" | "tbody" | "tfoot" | "tr" | "script" | "style"
+                | "template"
+        ),
+        "tbody" | "thead" | "tfoot" => {
+            matches!(child_tag, "tr" | "script" | "style" | "template")
+        }
+        "tr" => matches!(child_tag, "td" | "th" | "script" | "style" | "template"),
+        "colgroup" => matches!(child_tag, "col" | "template"),
+        _ => true,
+    }
+}
+
+pub(crate) fn find_foster_target(
+    doc: &Document,
+    stack: &[NodeId],
+) -> Option<(NodeId, Option<NodeId>)> {
+    let mut pos = stack.len();
+    while pos > 1 {
+        pos = pos.saturating_sub(1);
+        let nid = stack.get(pos).copied()?;
+        if doc.is_shadow_root(nid) || doc.is_template_fragment(nid) {
+            return None;
+        }
+        if doc.element(nid).is_some_and(|e| e.tag == "table") {
+            if let Some(parent) = doc.node(nid).and_then(|n| n.parent) {
+                return Some((parent, Some(nid)));
+            }
+            return stack.get(pos.saturating_sub(1)).copied().map(|p| (p, None));
+        }
+    }
+    None
+}
+
+pub(crate) fn append_or_foster_node(
+    doc: &mut Document,
+    stack: &[NodeId],
+    nid: NodeId,
+    child_tag: Option<&str>,
+) {
+    let parent = stack.last().copied().unwrap_or(doc.root);
+    let need_foster = doc.element(parent).is_some_and(|el| {
+        is_table_foster_host(&el.tag)
+            && child_tag.is_none_or(|ct| !is_allowed_in_table_host(&el.tag, ct))
+    });
+    if need_foster {
+        if let Some((foster_parent, before_table)) = find_foster_target(doc, stack) {
+            if doc.insert_before(foster_parent, nid, before_table).is_ok() {
+                return;
+            }
+        }
+    }
+    let _ = doc.append_child(parent, nid);
+}
+
+pub(crate) fn reconstruct_active_fmt(
+    doc: &mut Document,
+    stack: &mut Vec<NodeId>,
+    active: &mut Vec<ActiveFmtEntry>,
+) {
+    if active.is_empty() {
+        return;
+    }
+    let mut start = active.len();
+    while start > 0 {
+        let prev = start.saturating_sub(1);
+        match active.get(prev) {
+            Some(ActiveFmtEntry::Marker) | None => break,
+            Some(ActiveFmtEntry::Element { node_id, .. }) => {
+                if stack.contains(node_id) {
+                    break;
+                }
+                start = prev;
+            }
+        }
+    }
+    for idx in start..active.len() {
+        let Some(ActiveFmtEntry::Element { tag, attrs, .. }) = active.get(idx).cloned() else {
+            continue;
+        };
+        let eid = doc.create_element(&tag);
+        for (k, v) in &attrs {
+            let _ = doc.set_attr(eid, k, v);
+        }
+        append_or_foster_node(doc, stack, eid, Some(&tag));
+        stack.push(eid);
+        if let Some(ActiveFmtEntry::Element { node_id, .. }) = active.get_mut(idx) {
+            *node_id = eid;
+        }
+    }
+}
+
+pub(crate) fn run_adoption_agency(
+    doc: &mut Document,
+    stack: &mut Vec<NodeId>,
+    active: &mut Vec<ActiveFmtEntry>,
+    cname: &str,
+) -> bool {
+    let mut active_idx: Option<usize> = None;
+    for (idx, entry) in active.iter().enumerate().rev() {
+        match entry {
+            ActiveFmtEntry::Marker => break,
+            ActiveFmtEntry::Element { tag, .. } if tag == cname => {
+                active_idx = Some(idx);
+                break;
+            }
+            ActiveFmtEntry::Element { .. } => {}
+        }
+    }
+    let Some(a_idx) = active_idx else {
+        return false;
+    };
+    let Some(ActiveFmtEntry::Element { node_id: fmt_id, tag: fmt_tag, attrs: fmt_attrs }) =
+        active.get(a_idx).cloned()
+    else {
+        return false;
+    };
+    let Some(fmt_pos) = stack.iter().position(|&nid| nid == fmt_id) else {
+        active.remove(a_idx);
+        return true;
+    };
+    let fb_pos = stack
+        .iter()
+        .enumerate()
+        .skip(fmt_pos.saturating_add(1))
+        .find_map(|(idx, &nid)| {
+            doc.element(nid)
+                .filter(|el| is_special_block_tag(&el.tag))
+                .map(|_| idx)
+        });
+    let Some(fb_idx) = fb_pos else {
+        stack.truncate(fmt_pos);
+        active.remove(a_idx);
+        return true;
+    };
+    let fb_id = stack[fb_idx];
+    let common_parent = doc
+        .node(fmt_id)
+        .and_then(|n| n.parent)
+        .or_else(|| stack.get(fmt_pos.saturating_sub(1)).copied())
+        .unwrap_or(doc.root);
+    let next_sib = doc.next_sibling(fmt_id);
+    let _ = doc.insert_before(common_parent, fb_id, next_sib);
+    let existing_kids = doc
+        .node(fb_id)
+        .map(|n| n.children.clone())
+        .unwrap_or_default();
+    let clone_fmt = doc.create_element(&fmt_tag);
+    for (k, v) in &fmt_attrs {
+        let _ = doc.set_attr(clone_fmt, k, v);
+    }
+    for kid in existing_kids {
+        let _ = doc.append_child(clone_fmt, kid);
+    }
+    let _ = doc.append_child(fb_id, clone_fmt);
+    active.remove(a_idx);
+    stack.truncate(fb_idx.saturating_add(1));
+    if fmt_pos < stack.len() {
+        stack.remove(fmt_pos);
+    }
+    true
+}
+
+pub(crate) fn in_svg_foreign_content(doc: &Document, stack: &[NodeId]) -> bool {
+    for &nid in stack.iter().skip(1).rev() {
+        if doc.is_shadow_root(nid) || doc.is_template_fragment(nid) {
+            return false;
+        }
+        let Some(el) = doc.element(nid) else {
+            continue;
+        };
+        if el.tag.eq_ignore_ascii_case("svg") {
+            return true;
+        }
+        if el.tag.eq_ignore_ascii_case("foreignobject")
+            || el.tag.eq_ignore_ascii_case("desc")
+            || el.tag.eq_ignore_ascii_case("title")
+        {
+            return false;
+        }
+    }
+    false
+}
+
+pub(crate) fn pop_svg_scope(doc: &Document, stack: &mut Vec<NodeId>) {
+    let mut pos = stack.len();
+    while pos > 1 {
+        pos = pos.saturating_sub(1);
+        let Some(nid) = stack.get(pos).copied() else {
+            continue;
+        };
+        if doc.is_shadow_root(nid) || doc.is_template_fragment(nid) {
+            return;
+        }
+        if doc
+            .element(nid)
+            .is_some_and(|el| el.tag.eq_ignore_ascii_case("svg"))
+        {
+            stack.truncate(pos);
+            return;
+        }
+    }
+}
+
+pub(crate) fn is_svg_breakout_tag(low: &str) -> bool {
+    matches!(
+        low,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    )
+}
+
+pub(crate) fn adjust_svg_tag_name(low: &str) -> Option<&'static str> {
+    match low {
+        "altglyph" => Some("altGlyph"),
+        "altglyphdef" => Some("altGlyphDef"),
+        "altglyphitem" => Some("altGlyphItem"),
+        "animatecolor" => Some("animateColor"),
+        "animatemotion" => Some("animateMotion"),
+        "animatetransform" => Some("animateTransform"),
+        "clippath" => Some("clipPath"),
+        "feblend" => Some("feBlend"),
+        "fecolormatrix" => Some("feColorMatrix"),
+        "fecomponenttransfer" => Some("feComponentTransfer"),
+        "fecomposite" => Some("feComposite"),
+        "feconvolvematrix" => Some("feConvolveMatrix"),
+        "fediffuselighting" => Some("feDiffuseLighting"),
+        "fedisplacementmap" => Some("feDisplacementMap"),
+        "fedistantlight" => Some("feDistantLight"),
+        "fedropshadow" => Some("feDropShadow"),
+        "feflood" => Some("feFlood"),
+        "fefunca" => Some("feFuncA"),
+        "fefuncb" => Some("feFuncB"),
+        "fefuncg" => Some("feFuncG"),
+        "fefuncr" => Some("feFuncR"),
+        "fegaussianblur" => Some("feGaussianBlur"),
+        "feimage" => Some("feImage"),
+        "femerge" => Some("feMerge"),
+        "femergenode" => Some("feMergeNode"),
+        "femorphology" => Some("feMorphology"),
+        "feoffset" => Some("feOffset"),
+        "fepointlight" => Some("fePointLight"),
+        "fespecularlighting" => Some("feSpecularLighting"),
+        "fespotlight" => Some("feSpotLight"),
+        "fetile" => Some("feTile"),
+        "feturbulence" => Some("feTurbulence"),
+        "foreignobject" => Some("foreignObject"),
+        "glyphref" => Some("glyphRef"),
+        "lineargradient" => Some("linearGradient"),
+        "radialgradient" => Some("radialGradient"),
+        "textpath" => Some("textPath"),
+        _ => None,
+    }
+}
+
+pub(crate) fn adjust_svg_attr_name(low: &str) -> Option<&'static str> {
+    match low {
+        "attributename" => Some("attributeName"),
+        "attributetype" => Some("attributeType"),
+        "basefrequency" => Some("baseFrequency"),
+        "clippathunits" => Some("clipPathUnits"),
+        "gradienttransform" => Some("gradientTransform"),
+        "gradientunits" => Some("gradientUnits"),
+        "markerheight" => Some("markerHeight"),
+        "markerunits" => Some("markerUnits"),
+        "markerwidth" => Some("markerWidth"),
+        "numoctaves" => Some("numOctaves"),
+        "pathlength" => Some("pathLength"),
+        "patterncontentunits" => Some("patternContentUnits"),
+        "patterntransform" => Some("patternTransform"),
+        "patternunits" => Some("patternUnits"),
+        "preserveaspectratio" => Some("preserveAspectRatio"),
+        "refx" => Some("refX"),
+        "refy" => Some("refY"),
+        "repeatcount" => Some("repeatCount"),
+        "repeatdur" => Some("repeatDur"),
+        "spreadmethod" => Some("spreadMethod"),
+        "startoffset" => Some("startOffset"),
+        "stddeviation" => Some("stdDeviation"),
+        "targetx" => Some("targetX"),
+        "targety" => Some("targetY"),
+        "textlength" => Some("textLength"),
+        "viewbox" => Some("viewBox"),
+        "zoomandpan" => Some("zoomAndPan"),
+        _ => None,
     }
 }
 

@@ -310,8 +310,10 @@ impl RuleIndex {
         for (ord, r) in rules.iter().enumerate() {
             let cs = CompiledSelector::parse(&r.selector);
             match cs.rightmost_bucket() {
-                BucketKey::Id(id) => idx.by_id.entry(id.to_string()).or_default().push(ord),
-                BucketKey::Class(cls) => idx.by_class.entry(cls.to_string()).or_default().push(ord),
+                BucketKey::Id(id) => idx.by_id.entry(id.into_owned()).or_default().push(ord),
+                BucketKey::Class(cls) => {
+                    idx.by_class.entry(cls.into_owned()).or_default().push(ord);
+                }
                 BucketKey::Tag(tag) => idx.by_tag.entry(tag).or_default().push(ord),
                 BucketKey::Universal => idx.universal.push(ord),
             }
@@ -460,14 +462,14 @@ fn push_rule_decls<'a>(
     imp_orig: u8,
     ord: usize,
     r: &'a CssRuleV2,
-    norm: &mut Vec<(u8, Specificity, usize, &'a CssDeclV2)>,
-    imp: &mut Vec<(u8, Specificity, usize, &'a CssDeclV2)>,
+    norm: &mut Vec<(u8, u32, Specificity, usize, &'a CssDeclV2)>,
+    imp: &mut Vec<(u8, u32, Specificity, usize, &'a CssDeclV2)>,
 ) {
     for d in &r.decls {
         if d.important {
-            imp.push((imp_orig, r.specificity, ord, d));
+            imp.push((imp_orig, u32::MAX - r.layer, r.specificity, ord, d));
         } else {
-            norm.push((norm_orig, r.specificity, ord, d));
+            norm.push((norm_orig, r.layer, r.specificity, ord, d));
         }
     }
 }
@@ -521,16 +523,16 @@ pub(crate) fn compute_style_v2_full_indexed(
             }
         }
     }
-    norm.sort_by_key(|(orig, s, o, _)| (*orig, *s, *o));
-    imp.sort_by_key(|(orig, s, o, _)| (*orig, *s, *o));
+    norm.sort_by_key(|(orig, lay, s, o, _)| (*orig, *lay, *s, *o));
+    imp.sort_by_key(|(orig, lay, s, o, _)| (*orig, *lay, *s, *o));
     let inline = doc
         .element(id)
         .filter(|e| !e.inline_style.is_empty())
         .map(|e| parse_decls_v2(&e.inline_style))
         .unwrap_or_default();
-    let mut ordered: Vec<&CssDeclV2> = norm.into_iter().map(|(_, _, _, d)| d).collect();
+    let mut ordered: Vec<&CssDeclV2> = norm.into_iter().map(|(_, _, _, _, d)| d).collect();
     ordered.extend(inline.iter().filter(|d| !d.important));
-    ordered.extend(imp.into_iter().map(|(_, _, _, d)| d));
+    ordered.extend(imp.into_iter().map(|(_, _, _, _, d)| d));
     ordered.extend(inline.iter().filter(|d| d.important));
     if ordered.iter().any(|d| d.prop.starts_with("--")) {
         let vars_mut = Arc::make_mut(&mut st.custom_vars);

@@ -101,9 +101,11 @@ fn law2_elem_and_document_constructor_webidl_ce_setprototypeof_counterfactual() 
             const desc = Object.getOwnPropertyDescriptor(inp.constructor.prototype, "value");
             const descOk = desc === undefined || typeof desc === "object";
             const webidlOk =
-                inp.constructor === HTMLElement &&
+                inp.constructor === HTMLInputElement &&
+                (inp instanceof HTMLElement) &&
                 lnk.constructor === HTMLAnchorElement &&
-                dv.constructor === HTMLElement &&
+                dv.constructor === HTMLDivElement &&
+                (dv instanceof HTMLElement) &&
                 document.constructor === HTMLDocument;
             const instOk =
                 (inp instanceof inp.constructor) &&

@@ -71,32 +71,14 @@ impl RegVm {
             ("className", ElemPropKind::Attr("class")),
             ("src", ElemPropKind::Attr("src")),
             ("href", ElemPropKind::Attr("href")),
-            ("type", ElemPropKind::Attr("type")),
-            ("async", ElemPropKind::Attr("async")),
-            ("defer", ElemPropKind::Attr("defer")),
-            ("nonce", ElemPropKind::Attr("nonce")),
             ("crossOrigin", ElemPropKind::Attr("crossorigin")),
-            ("rel", ElemPropKind::Attr("rel")),
             ("charset", ElemPropKind::Attr("charset")),
-            ("title", ElemPropKind::Attr("title")),
             ("role", ElemPropKind::Attr("role")),
-            ("name", ElemPropKind::Attr("name")),
-            ("placeholder", ElemPropKind::Attr("placeholder")),
-            ("alt", ElemPropKind::Attr("alt")),
-            ("width", ElemPropKind::Attr("width")),
-            ("height", ElemPropKind::Attr("height")),
-            ("srcdoc", ElemPropKind::Attr("srcdoc")),
-            ("sandbox", ElemPropKind::Attr("sandbox")),
-            ("allow", ElemPropKind::Attr("allow")),
             ("frameBorder", ElemPropKind::Attr("frameborder")),
             ("scrolling", ElemPropKind::Attr("scrolling")),
-            ("loading", ElemPropKind::Attr("loading")),
-            ("referrerPolicy", ElemPropKind::Attr("referrerpolicy")),
             ("scrollLeft", ElemPropKind::NonNegNumExpando),
             ("scrollTop", ElemPropKind::NonNegNumExpando),
             ("tabIndex", ElemPropKind::IntAttrExpando("tabindex")),
-            ("hidden", ElemPropKind::BoolAttr("hidden")),
-            ("disabled", ElemPropKind::BoolAttr("disabled")),
             ("checked", ElemPropKind::BoolAttr("checked")),
             ("selected", ElemPropKind::BoolAttr("selected")),
         ];
@@ -244,6 +226,21 @@ impl RegVm {
                     })?;
                 }
             }
+            return Ok(());
+        }
+        let iface = crate::webapi::reg_webapi::webapi_elem_iface_name(
+            self,
+            eid_u32,
+            doc.as_deref(),
+        );
+        if crate::webapi::webidl_reflect::reflect_set_word(
+            self,
+            eid_u32,
+            iface,
+            prop,
+            val,
+            doc,
+        )? {
             return Ok(());
         }
         let oid = self.ensure_elem_expando_oid(eid_u32)?;

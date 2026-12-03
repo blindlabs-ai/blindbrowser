@@ -180,7 +180,7 @@ impl Document {
         }
         el.attrs
             .iter()
-            .find(|a| a.name == low)
+            .find(|a| a.name.eq_ignore_ascii_case(&low))
             .map(|a| a.value.as_str())
     }
 
@@ -193,7 +193,7 @@ impl Document {
             !trimmed.is_empty() && el.classes.iter().any(|c| c == trimmed)
         } else {
             let low = trimmed.to_ascii_lowercase();
-            el.attrs.iter().any(|a| a.name == low)
+            el.attrs.iter().any(|a| a.name.eq_ignore_ascii_case(&low))
         }
     }
 
