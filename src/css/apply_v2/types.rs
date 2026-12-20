@@ -1,14 +1,18 @@
 //! Shared context and scalar length parsers for CSS property declaration application.
 
-use crate::css_cascade::StyleV2;
+use crate::css_cascade::{DisplayV2, StyleV2};
 use crate::css_layout::ColorRgba;
 use crate::css_selectors::MediaEnv;
 use crate::css_values::{eval_length_px, eval_length_px_opt};
 
 pub(super) struct ApplyCtx<'a> {
+    pub(super) tag: &'a str,
+    pub(super) ua_display: DisplayV2,
     pub(super) pw: u32,
     pub(super) ph_opt: Option<u32>,
     pub(super) parent_fs: u32,
+    pub(super) parent_display: DisplayV2,
+    pub(super) parent_inline_flex: bool,
     pub(super) parent_vis_hidden: bool,
     pub(super) parent_color: ColorRgba,
     pub(super) parent_color_scheme: Option<bool>,

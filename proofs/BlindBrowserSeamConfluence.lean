@@ -15,6 +15,8 @@
        Uncatchable Trap Non-Fallthrough & Disjoint DOM Confluence + knockouts
    12. Declarative WebIDL DAG Acyclicity, [Reflect] Content-Attribute Lens Laws,
        Disjoint Attribute/Element Commutativity & Primordial Isolation + knockouts
+   13. WHATWG Entity Prefix-Trie Longest-Match Determinism, WebIDL Non-Node Receiver
+       Brand Safety & Arity/Coercion Primordial Preservation + knockouts
   Pure 7-bit ASCII, <= 100 cols, zero external imports, zero sorry, zero axiom, zero native_decide.
 -/
 
@@ -2970,5 +2972,783 @@ theorem installing_webidl_on_primordial_breaks_isolation :
   intro hpres
   have h0 := hpres.2 0 "id" rfl
   simp at h0
+
+-- ============================================================================
+-- 13. WHATWG Entity Prefix-Trie Longest-Match Determinism, WebIDL Non-Node
+--     Receiver Brand Safety, and Arity/Coercion Primordial Preservation
+-- ============================================================================
+
+-- (a) Finite longest-match WHATWG entity prefix-trie lookup & passthrough
+
+inductive EntityTrie where
+  | node (val : Option Nat) (edges : List (Prod Nat EntityTrie))
+  deriving Repr
+
+def lookupEdge (b : Nat) : List (Prod Nat EntityTrie) -> Option EntityTrie
+  | [] => none
+  | (k, child) :: rest => if k == b then some child else lookupEdge b rest
+
+def trieTerminal : EntityTrie -> Option Nat
+  | EntityTrie.node v _ => v
+
+def trieEdges : EntityTrie -> List (Prod Nat EntityTrie)
+  | EntityTrie.node _ es => es
+
+def walkTrieNode (t : EntityTrie) : List Nat -> Option EntityTrie
+  | [] => some t
+  | b :: rest =>
+    match lookupEdge b (trieEdges t) with
+    | some child => walkTrieNode child rest
+    | none => none
+
+def walkTriePrefix (t : EntityTrie) (bs : List Nat) : Option Nat :=
+  match walkTrieNode t bs with
+  | some node => trieTerminal node
+  | none => none
+
+theorem walkTrieNode_append (t : EntityTrie) (a b : List Nat) :
+    walkTrieNode t (a ++ b) =
+      match walkTrieNode t a with
+      | some u => walkTrieNode u b
+      | none => none := by
+  induction a generalizing t with
+  | nil => simp [walkTrieNode]
+  | cons x xs ih =>
+    change
+      (match lookupEdge x (trieEdges t) with
+       | some child => walkTrieNode child (xs ++ b)
+       | none => none) =
+      match
+        (match lookupEdge x (trieEdges t) with
+         | some child => walkTrieNode child xs
+         | none => none) with
+      | some u => walkTrieNode u b
+      | none => none
+    cases lookupEdge x (trieEdges t) with
+    | none => rfl
+    | some child => exact ih child
+
+def longestMatchAux (t : EntityTrie) (best : Option (Prod Nat Nat)) (depth : Nat) :
+    List Nat -> Option (Prod Nat Nat)
+  | [] =>
+    match trieTerminal t with
+    | some v => some (depth, v)
+    | none => best
+  | b :: rest =>
+    let best' :=
+      match trieTerminal t with
+      | some v => some (depth, v)
+      | none => best
+    match lookupEdge b (trieEdges t) with
+    | some child => longestMatchAux child best' (depth + 1) rest
+    | none => best'
+
+def longestMatch (t : EntityTrie) (bs : List Nat) : Option (Prod Nat Nat) :=
+  longestMatchAux t none 0 bs
+
+def firstMatchAux (t : EntityTrie) (depth : Nat) : List Nat -> Option (Prod Nat Nat)
+  | [] =>
+    match trieTerminal t with
+    | some v => some (depth, v)
+    | none => none
+  | b :: rest =>
+    match trieTerminal t with
+    | some v => some (depth, v)
+    | none =>
+      match lookupEdge b (trieEdges t) with
+      | some child => firstMatchAux child (depth + 1) rest
+      | none => none
+
+def firstMatch (t : EntityTrie) (bs : List Nat) : Option (Prod Nat Nat) :=
+  firstMatchAux t 0 bs
+
+def decodeEntitiesAux (t : EntityTrie) : Nat -> List Nat -> List Nat
+  | _, [] => []
+  | skip + 1, _ :: rest => decodeEntitiesAux t skip rest
+  | 0, b :: rest =>
+    if b == 38 then
+      match longestMatch t rest with
+      | some (0, _) => b :: decodeEntitiesAux t 0 rest
+      | some (k + 1, cp) => cp :: decodeEntitiesAux t (k + 1) rest
+      | none => b :: decodeEntitiesAux t 0 rest
+    else
+      b :: decodeEntitiesAux t 0 rest
+
+def decodeEntities (t : EntityTrie) (bs : List Nat) : List Nat :=
+  decodeEntitiesAux t 0 bs
+
+def NoTrieHit (t : EntityTrie) : List Nat -> Prop
+  | [] => True
+  | b :: rest =>
+    (b = 38 -> longestMatch t rest = none) /\ NoTrieHit t rest
+
+theorem longestMatchAux_mono (t : EntityTrie) (k0 v0 d : Nat) (bs : List Nat) :
+    k0 <= d ->
+    exists k1 v1,
+      longestMatchAux t (some (k0, v0)) d bs = some (k1, v1) /\ k0 <= k1 := by
+  intro hk0
+  induction bs generalizing t k0 v0 d with
+  | nil =>
+    unfold longestMatchAux
+    cases trieTerminal t with
+    | none => exact Exists.intro k0 (Exists.intro v0 (And.intro rfl (Nat.le_refl k0)))
+    | some v => exact Exists.intro d (Exists.intro v (And.intro rfl hk0))
+  | cons b rest ih =>
+    unfold longestMatchAux
+    dsimp
+    cases ht : trieTerminal t with
+    | none =>
+      dsimp
+      cases hl : lookupEdge b (trieEdges t) with
+      | none => exact Exists.intro k0 (Exists.intro v0 (And.intro rfl (Nat.le_refl k0)))
+      | some child =>
+        exact ih child k0 v0 (d + 1) (Nat.le_trans hk0 (Nat.le_succ d))
+    | some v =>
+      dsimp
+      cases hl : lookupEdge b (trieEdges t) with
+      | none => exact Exists.intro d (Exists.intro v (And.intro rfl hk0))
+      | some child =>
+        have hres := ih child d v (d + 1) (Nat.le_succ d)
+        cases hres with
+        | intro k1 hrest =>
+          cases hrest with
+          | intro v1 hp =>
+            exact Exists.intro k1 (Exists.intro v1 (And.intro hp.1 (Nat.le_trans hk0 hp.2)))
+
+theorem longestMatchAux_prefix_ge (t : EntityTrie) (best : Option (Prod Nat Nat)) (d : Nat)
+    (p suffix : List Nat) (vp : Nat)
+    (hp : walkTriePrefix t p = some vp) :
+    exists k v,
+      longestMatchAux t best d (p ++ suffix) = some (k, v) /\ d + p.length <= k := by
+  induction p generalizing t best d with
+  | nil =>
+    simp [walkTriePrefix, walkTrieNode] at hp
+    cases suffix with
+    | nil =>
+      simp [longestMatchAux, hp]
+    | cons b rest =>
+      unfold longestMatchAux
+      simp [hp]
+      cases hl : lookupEdge b (trieEdges t) with
+      | none =>
+        simp
+      | some child =>
+        have hm := longestMatchAux_mono child d vp (d + 1) rest (Nat.le_succ d)
+        cases hm with
+        | intro k1 hrest =>
+          cases hrest with
+          | intro v1 hv1 =>
+            change Exists (fun k =>
+              (Exists (fun v =>
+                longestMatchAux child (some (d, vp)) (d + 1) rest = some (k, v))) /\ d <= k)
+            exact Exists.intro k1 (And.intro (Exists.intro v1 hv1.1) hv1.2)
+  | cons b p' ih =>
+    simp [walkTriePrefix, walkTrieNode] at hp
+    cases hl : lookupEdge b (trieEdges t) with
+    | none =>
+      rw [hl] at hp
+      cases hp
+    | some child =>
+      rw [hl] at hp
+      unfold longestMatchAux
+      dsimp
+      rw [hl]
+      dsimp
+      have hp' : walkTriePrefix child p' = some vp := by
+        simpa [walkTriePrefix] using hp
+      have hsub := ih child (match trieTerminal t with | some v => some (d, v) | none => best)
+        (d + 1) hp'
+      cases hsub with
+      | intro k hrest =>
+        cases hrest with
+        | intro v hv =>
+          refine Exists.intro k (Exists.intro v (And.intro hv.1 ?_))
+          omega
+
+theorem longestMatchAux_sound (t root : EntityTrie)
+    (prefixAcc : List Nat) (best : Option (Prod Nat Nat)) (bs : List Nat)
+    (k v : Nat)
+    (hnode : walkTrieNode root prefixAcc = some t)
+    (hbest : forall kb vb, best = some (kb, vb) ->
+      kb <= prefixAcc.length /\
+      exists pb, pb.length = kb /\ walkTriePrefix root pb = some vb /\
+        (prefixAcc ++ bs).take kb = pb)
+    (hres : longestMatchAux t best prefixAcc.length bs = some (k, v)) :
+    k <= prefixAcc.length + bs.length /\
+    exists pk, pk.length = k /\ walkTriePrefix root pk = some v /\
+      (prefixAcc ++ bs).take k = pk := by
+  induction bs generalizing t prefixAcc best with
+  | nil =>
+    unfold longestMatchAux at hres
+    cases ht : trieTerminal t with
+    | some vt =>
+      rw [ht] at hres
+      cases hres
+      have hterm : walkTriePrefix root prefixAcc = some v := by
+        simp [walkTriePrefix, hnode, ht]
+      refine And.intro (Nat.le_refl prefixAcc.length) ?_
+      refine Exists.intro prefixAcc (And.intro rfl (And.intro hterm ?_))
+      simp
+    | none =>
+      rw [ht] at hres
+      exact hbest k v hres
+  | cons b rest ih =>
+    unfold longestMatchAux at hres
+    dsimp at hres
+    let best' :=
+      match trieTerminal t with
+      | some vt => some (prefixAcc.length, vt)
+      | none => best
+    have hbest' : forall kb vb, best' = some (kb, vb) ->
+        kb <= (prefixAcc ++ [b]).length /\
+        exists pb, pb.length = kb /\ walkTriePrefix root pb = some vb /\
+          ((prefixAcc ++ [b]) ++ rest).take kb = pb := by
+      intro kb vb hbe
+      cases ht : trieTerminal t with
+      | some vt =>
+        dsimp [best'] at hbe
+        rw [ht] at hbe
+        cases hbe
+        have hterm : walkTriePrefix root prefixAcc = some vb := by
+          simp [walkTriePrefix, hnode, ht]
+        refine And.intro (by simp [List.length_append]) ?_
+        refine Exists.intro prefixAcc (And.intro rfl (And.intro hterm ?_))
+        rw [List.append_assoc]
+        simp
+      | none =>
+        dsimp [best'] at hbe
+        rw [ht] at hbe
+        have hb := hbest kb vb hbe
+        refine And.intro (Nat.le_trans hb.1 (by simp [List.length_append])) ?_
+        cases hb.2 with
+        | intro pb hpb =>
+          refine Exists.intro pb (And.intro hpb.1 (And.intro hpb.2.1 ?_))
+          rw [List.append_assoc, List.cons_append, List.nil_append]
+          exact hpb.2.2
+    cases hl : lookupEdge b (trieEdges t) with
+    | none =>
+      rw [hl] at hres
+      dsimp at hres
+      have hb := hbest' k v hres
+      refine And.intro (by
+        have hlen : (prefixAcc ++ [b]).length = prefixAcc.length + 1 := by
+          simp [List.length_append]
+        have h1 := hb.1
+        rw [hlen] at h1
+        have hle : prefixAcc.length + 1 <= prefixAcc.length + (b :: rest).length := by
+          simp only [List.length_cons]
+          omega
+        exact Nat.le_trans h1 hle) ?_
+      cases hb.2 with
+      | intro pb hpb =>
+        refine Exists.intro pb (And.intro hpb.1 (And.intro hpb.2.1 ?_))
+        rw [List.append_assoc, List.cons_append, List.nil_append] at hpb
+        exact hpb.2.2
+    | some child =>
+      rw [hl] at hres
+      dsimp at hres
+      have hlen_step : prefixAcc.length + 1 = (prefixAcc ++ [b]).length := by
+        simp [List.length_append]
+      rw [hlen_step] at hres
+      have hnode_child : walkTrieNode root (prefixAcc ++ [b]) = some child := by
+        rw [walkTrieNode_append, hnode]
+        simp [walkTrieNode, hl]
+      have hcall := ih child (prefixAcc ++ [b]) best' hnode_child hbest' hres
+      refine And.intro ?_ ?_
+      { have h1 := hcall.1
+        simp only [List.length_append, List.length_cons, List.length_nil] at h1
+        simp only [List.length_cons]
+        omega }
+      { cases hcall.2 with
+        | intro pk hpk =>
+          refine Exists.intro pk (And.intro hpk.1 (And.intro hpk.2.1 ?_))
+          rw [List.append_assoc, List.cons_append, List.nil_append] at hpk
+          exact hpk.2.2 }
+
+theorem entity_trie_longest_match_deterministic (t : EntityTrie) (bs : List Nat) :
+    (forall r1 r2, longestMatch t bs = r1 -> longestMatch t bs = r2 -> r1 = r2) /\
+    (forall len val, longestMatch t bs = some (len, val) ->
+      len <= bs.length /\
+      walkTriePrefix t (bs.take len) = some val /\
+      forall p vp suffix, bs = p ++ suffix -> walkTriePrefix t p = some vp ->
+        p.length <= len) := by
+  refine And.intro ?_ ?_
+  { intro r1 r2 h1 h2
+    rw [h1.symm, h2] }
+  { intro len val hlm
+    have hsound := longestMatchAux_sound t t [] none bs len val rfl
+      (fun _ _ h => by cases h) hlm
+    simp at hsound
+    refine And.intro hsound.1 (And.intro hsound.2.2 ?_)
+    intro p vp suffix hbs hp
+    subst hbs
+    have hge := longestMatchAux_prefix_ge t none 0 p suffix vp hp
+    cases hge with
+    | intro k hrest =>
+      cases hrest with
+      | intro v hv =>
+        have heq : some (k, v) = some (len, val) := by
+          rw [hv.1.symm]
+          exact hlm
+        cases heq
+        simpa using hv.2 }
+
+theorem entity_trie_non_entity_identity (t : EntityTrie) (bs : List Nat)
+    (hno : NoTrieHit t bs) :
+    decodeEntities t bs = bs := by
+  induction bs with
+  | nil => rfl
+  | cons b rest ih =>
+    simp [NoTrieHit] at hno
+    unfold decodeEntities decodeEntitiesAux
+    by_cases hb : b = 38
+    { subst hb
+      have hnone := hno.1 rfl
+      simp [hnone]
+      exact ih hno.2 }
+    { have hne : (b == 38) = false := by
+        cases h : (b == 38) with
+        | false => rfl
+        | true => exact False.elim (hb (beq_iff_eq.mp h))
+      simp [hne]
+      exact ih hno.2 }
+
+def sampleEntityTrie : EntityTrie :=
+  -- Encodes "&not" (172), "&not;" (172), "&notin;" (8713), "&amp;" (38), "&lt;" (60)
+  let semiNotin := EntityTrie.node (some 8713) []
+  let nNotin := EntityTrie.node none [(59, semiNotin)]
+  let iNotin := EntityTrie.node none [(110, nNotin)]
+  let semiNot := EntityTrie.node (some 172) []
+  let tNot := EntityTrie.node (some 172) [(59, semiNot), (105, iNotin)]
+  let oNot := EntityTrie.node none [(116, tNot)]
+  let nRoot := EntityTrie.node none [(111, oNot)]
+  let ampLeaf := EntityTrie.node (some 38) []
+  let pAmp := EntityTrie.node none [(59, ampLeaf)]
+  let mAmp := EntityTrie.node none [(112, pAmp)]
+  let aRoot := EntityTrie.node none [(109, mAmp)]
+  let ltLeaf := EntityTrie.node (some 60) []
+  let tLt := EntityTrie.node none [(59, ltLeaf)]
+  let lRoot := EntityTrie.node none [(116, tLt)]
+  EntityTrie.node none [(110, nRoot), (97, aRoot), (108, lRoot)]
+
+def notBytes : List Nat := [110, 111, 116]
+def notSemiBytes : List Nat := [110, 111, 116, 59]
+def notinSemiBytes : List Nat := [110, 111, 116, 105, 110, 59]
+
+theorem entity_trie_prefers_longer_prefix :
+    (forall (t : EntityTrie) (p suffix : List Nat) (vp : Nat),
+      walkTriePrefix t p = some vp ->
+      exists k v, longestMatch t (p ++ suffix) = some (k, v) /\ p.length <= k) /\
+    longestMatch sampleEntityTrie notBytes = some (3, 172) /\
+    longestMatch sampleEntityTrie notSemiBytes = some (4, 172) /\
+    longestMatch sampleEntityTrie notinSemiBytes = some (6, 8713) := by
+  refine And.intro ?_ (And.intro rfl (And.intro rfl rfl))
+  intro t p suffix vp hp
+  have h := longestMatchAux_prefix_ge t none 0 p suffix vp hp
+  simpa [longestMatch] using h
+
+-- (b) WebIDL receiver brand check & non-Node receiver dispatch
+
+def dagInherits (parentOf : ParentMap) : Nat -> IfaceId -> IfaceId -> Bool
+  | 0, recv, expected => recv == expected
+  | fuel + 1, recv, expected =>
+    if recv == expected then
+      true
+    else
+      match parentOf recv with
+      | some p => dagInherits parentOf fuel p expected
+      | none => false
+
+def brandOk (parentOf : ParentMap) (fuel : Nat) (recv expected : Nat) : Bool :=
+  dagInherits parentOf fuel recv expected
+
+-- Non-Node interface table:
+-- 0: EventTarget, 1: Event, 2: CustomEvent <: Event, 3: UIEvent <: Event,
+-- 4: XMLHttpRequestEventTarget <: EventTarget, 5: XMLHttpRequest <: XMLHttpRequestEventTarget,
+-- 6: Headers, 7: URLSearchParams
+def nonNodeParentOf : ParentMap
+  | 0 => none
+  | 1 => none
+  | 2 => some 1
+  | 3 => some 1
+  | 4 => some 0
+  | 5 => some 4
+  | 6 => none
+  | 7 => none
+  | _ => none
+
+def nonNodeRank : RankMap
+  | 0 => 0
+  | 1 => 0
+  | 2 => 1
+  | 3 => 1
+  | 4 => 1
+  | 5 => 2
+  | 6 => 0
+  | 7 => 0
+  | _ => 0
+
+theorem nonNodeParentOf_rank_decreases : RankDecreases nonNodeParentOf nonNodeRank := by
+  intro i p hp
+  cases i with
+  | zero => simp [nonNodeParentOf] at hp
+  | succ i1 =>
+    cases i1 with
+    | zero => simp [nonNodeParentOf] at hp
+    | succ i2 =>
+      cases i2 with
+      | zero => simp [nonNodeParentOf] at hp; subst hp; decide
+      | succ i3 =>
+        cases i3 with
+        | zero => simp [nonNodeParentOf] at hp; subst hp; decide
+        | succ i4 =>
+          cases i4 with
+          | zero => simp [nonNodeParentOf] at hp; subst hp; decide
+          | succ i5 =>
+            cases i5 with
+            | zero => simp [nonNodeParentOf] at hp; subst hp; decide
+            | succ i6 =>
+              cases i6 with
+              | zero => simp [nonNodeParentOf] at hp
+              | succ i7 =>
+                cases i7 with
+                | zero => simp [nonNodeParentOf] at hp
+                | succ _ => simp [nonNodeParentOf] at hp
+
+inductive DispatchStatus (alpha : Type) where
+  | ok (val : alpha)
+  | illegalInvocation
+  | typeError
+  | prototypePollutionBlocked
+  deriving DecidableEq, Repr
+
+structure NonNodeState where
+  brands : ObjId -> Option IfaceId
+  fields : ObjId -> Nat -> Nat
+
+def setNonNodeField (s : NonNodeState) (o : ObjId) (f v : Nat) : NonNodeState :=
+  { s with fields := fun o' f' => if o' == o && f' == f then v else s.fields o' f' }
+
+def dispatchNonNodeGet (parentOf : ParentMap) (fuel : Nat) (expected : IfaceId)
+    (field : Nat) (s : NonNodeState) (recv : ObjId) : DispatchStatus Nat :=
+  match s.brands recv with
+  | none => DispatchStatus.illegalInvocation
+  | some b =>
+    if brandOk parentOf fuel b expected then
+      DispatchStatus.ok (s.fields recv field)
+    else
+      DispatchStatus.illegalInvocation
+
+def dispatchNonNodeSet (parentOf : ParentMap) (fuel : Nat) (expected : IfaceId)
+    (field : Nat) (s : NonNodeState) (recv : ObjId) (v : Nat) :
+    DispatchStatus NonNodeState :=
+  match s.brands recv with
+  | none => DispatchStatus.illegalInvocation
+  | some b =>
+    if brandOk parentOf fuel b expected then
+      DispatchStatus.ok (setNonNodeField s recv field v)
+    else
+      DispatchStatus.illegalInvocation
+
+theorem webidl_brand_check_reflexive (parentOf : ParentMap) (fuel : Nat) (iface : IfaceId) :
+    brandOk parentOf fuel iface iface = true := by
+  cases fuel <;> simp [brandOk, dagInherits]
+
+theorem webidl_brand_check_subtype_accepts (parentOf : ParentMap) (fuel : Nat)
+    (child parent expected : IfaceId)
+    (hpar : parentOf child = some parent)
+    (hok : brandOk parentOf fuel parent expected = true) :
+    brandOk parentOf (fuel + 1) child expected = true := by
+  unfold brandOk dagInherits
+  by_cases heq : child = expected
+  { subst heq
+    simp }
+  { have hne : (child == expected) = false := by
+      cases h : (child == expected) with
+      | false => rfl
+      | true => exact False.elim (heq (beq_iff_eq.mp h))
+    simp [hne, hpar]
+    exact hok }
+
+theorem webidl_brand_check_unrelated_traps (parentOf : ParentMap) (fuel : Nat)
+    (expected b : IfaceId) (field : Nat) (s : NonNodeState) (recv : ObjId) (v : Nat)
+    (hb : s.brands recv = some b)
+    (hbad : brandOk parentOf fuel b expected = false) :
+    dispatchNonNodeGet parentOf fuel expected field s recv =
+      DispatchStatus.illegalInvocation /\
+    dispatchNonNodeSet parentOf fuel expected field s recv v =
+      DispatchStatus.illegalInvocation /\
+    brandOk nonNodeParentOf 16 6 1 = false /\
+    brandOk nonNodeParentOf 16 5 6 = false /\
+    brandOk nonNodeParentOf 16 1 5 = false := by
+  refine And.intro ?_ (And.intro ?_ (And.intro rfl (And.intro rfl rfl)))
+  { simp [dispatchNonNodeGet, hb, hbad] }
+  { simp [dispatchNonNodeSet, hb, hbad] }
+
+theorem webidl_non_node_dispatch_commutes_disjoint
+    (parentOf : ParentMap) (fuel : Nat) (e1 e2 : IfaceId)
+    (s : NonNodeState) (o1 o2 : ObjId) (b1 b2 : IfaceId)
+    (f1 f2 v1 v2 : Nat)
+    (ho : Not (o1 = o2))
+    (hb1 : s.brands o1 = some b1) (hok1 : brandOk parentOf fuel b1 e1 = true)
+    (hb2 : s.brands o2 = some b2) (hok2 : brandOk parentOf fuel b2 e2 = true) :
+    exists s1 s2 s12 s21,
+      dispatchNonNodeSet parentOf fuel e1 f1 s o1 v1 = DispatchStatus.ok s1 /\
+      dispatchNonNodeSet parentOf fuel e2 f2 s1 o2 v2 = DispatchStatus.ok s12 /\
+      dispatchNonNodeSet parentOf fuel e2 f2 s o2 v2 = DispatchStatus.ok s2 /\
+      dispatchNonNodeSet parentOf fuel e1 f1 s2 o1 v1 = DispatchStatus.ok s21 /\
+      s12.brands = s21.brands /\
+      (forall o f, s12.fields o f = s21.fields o f) /\
+      dispatchNonNodeGet parentOf fuel e2 f2 s1 o2 =
+        dispatchNonNodeGet parentOf fuel e2 f2 s o2 := by
+  let s1 := setNonNodeField s o1 f1 v1
+  let s2 := setNonNodeField s o2 f2 v2
+  let s12 := setNonNodeField s1 o2 f2 v2
+  let s21 := setNonNodeField s2 o1 f1 v1
+  have hd1 : dispatchNonNodeSet parentOf fuel e1 f1 s o1 v1 = DispatchStatus.ok s1 := by
+    simp [dispatchNonNodeSet, hb1, hok1, s1]
+  have hd12 : dispatchNonNodeSet parentOf fuel e2 f2 s1 o2 v2 = DispatchStatus.ok s12 := by
+    have hb2' : s1.brands o2 = some b2 := hb2
+    simp [dispatchNonNodeSet, hb2', hok2, s12]
+  have hd2 : dispatchNonNodeSet parentOf fuel e2 f2 s o2 v2 = DispatchStatus.ok s2 := by
+    simp [dispatchNonNodeSet, hb2, hok2, s2]
+  have hd21 : dispatchNonNodeSet parentOf fuel e1 f1 s2 o1 v1 = DispatchStatus.ok s21 := by
+    have hb1' : s2.brands o1 = some b1 := hb1
+    simp [dispatchNonNodeSet, hb1', hok1, s21]
+  refine Exists.intro s1 (Exists.intro s2 (Exists.intro s12 (Exists.intro s21
+    (And.intro hd1 (And.intro hd12 (And.intro hd2 (And.intro hd21
+      (And.intro rfl (And.intro ?_ ?_)))))))))
+  { intro o f
+    by_cases h1 : o = o1
+    { subst h1
+      simp [s12, s21, s1, s2, setNonNodeField, ho] }
+    { simp [s12, s21, s1, s2, setNonNodeField, h1] } }
+  { simp [dispatchNonNodeGet, hb2, hok2, s1, setNonNodeField, Ne.symm ho] }
+
+-- (c) Generated arity guard, WebIDL argument coercion & 8 PrimordialCore preservation
+
+inductive CoerceKind where
+  | domString
+  | usvString
+  | boolean
+  | cLong
+  | cULong
+  deriving DecidableEq, Repr
+
+inductive JsArgVal where
+  | intVal (n : Nat)
+  | strVal (n : Nat)
+  | loneSurrogate
+  | boolVal (b : Bool)
+  | undef
+  | nullVal
+  | bigIntVal (n : Nat)
+  | symbolVal (id : Nat)
+  deriving DecidableEq, Repr
+
+def coerceOne : CoerceKind -> JsArgVal -> DispatchStatus Nat
+  | CoerceKind.domString, JsArgVal.strVal n => DispatchStatus.ok n
+  | CoerceKind.domString, JsArgVal.intVal n => DispatchStatus.ok n
+  | CoerceKind.domString, JsArgVal.loneSurrogate => DispatchStatus.ok 55296
+  | CoerceKind.domString, JsArgVal.boolVal b => DispatchStatus.ok (if b then 1 else 0)
+  | CoerceKind.domString, JsArgVal.undef => DispatchStatus.ok 0
+  | CoerceKind.domString, JsArgVal.nullVal => DispatchStatus.ok 0
+  | CoerceKind.domString, JsArgVal.bigIntVal n => DispatchStatus.ok n
+  | CoerceKind.domString, JsArgVal.symbolVal _ => DispatchStatus.typeError
+  | CoerceKind.usvString, JsArgVal.loneSurrogate => DispatchStatus.ok 65533
+  | CoerceKind.usvString, JsArgVal.strVal n => DispatchStatus.ok n
+  | CoerceKind.usvString, JsArgVal.intVal n => DispatchStatus.ok n
+  | CoerceKind.usvString, JsArgVal.boolVal b => DispatchStatus.ok (if b then 1 else 0)
+  | CoerceKind.usvString, JsArgVal.undef => DispatchStatus.ok 0
+  | CoerceKind.usvString, JsArgVal.nullVal => DispatchStatus.ok 0
+  | CoerceKind.usvString, JsArgVal.bigIntVal n => DispatchStatus.ok n
+  | CoerceKind.usvString, JsArgVal.symbolVal _ => DispatchStatus.typeError
+  | CoerceKind.boolean, JsArgVal.boolVal b => DispatchStatus.ok (if b then 1 else 0)
+  | CoerceKind.boolean, JsArgVal.intVal n => DispatchStatus.ok (if n == 0 then 0 else 1)
+  | CoerceKind.boolean, JsArgVal.strVal n => DispatchStatus.ok (if n == 0 then 0 else 1)
+  | CoerceKind.boolean, JsArgVal.loneSurrogate => DispatchStatus.ok 1
+  | CoerceKind.boolean, JsArgVal.undef => DispatchStatus.ok 0
+  | CoerceKind.boolean, JsArgVal.nullVal => DispatchStatus.ok 0
+  | CoerceKind.boolean, JsArgVal.bigIntVal n => DispatchStatus.ok (if n == 0 then 0 else 1)
+  | CoerceKind.boolean, JsArgVal.symbolVal _ => DispatchStatus.ok 1
+  | CoerceKind.cLong, JsArgVal.intVal n => DispatchStatus.ok (n % 4294967296)
+  | CoerceKind.cLong, JsArgVal.boolVal b => DispatchStatus.ok (if b then 1 else 0)
+  | CoerceKind.cLong, JsArgVal.strVal n => DispatchStatus.ok (n % 4294967296)
+  | CoerceKind.cLong, JsArgVal.loneSurrogate => DispatchStatus.ok 0
+  | CoerceKind.cLong, JsArgVal.undef => DispatchStatus.ok 0
+  | CoerceKind.cLong, JsArgVal.nullVal => DispatchStatus.ok 0
+  | CoerceKind.cLong, JsArgVal.bigIntVal _ => DispatchStatus.typeError
+  | CoerceKind.cLong, JsArgVal.symbolVal _ => DispatchStatus.typeError
+  | CoerceKind.cULong, JsArgVal.intVal n => DispatchStatus.ok (n % 4294967296)
+  | CoerceKind.cULong, JsArgVal.boolVal b => DispatchStatus.ok (if b then 1 else 0)
+  | CoerceKind.cULong, JsArgVal.strVal n => DispatchStatus.ok (n % 4294967296)
+  | CoerceKind.cULong, JsArgVal.loneSurrogate => DispatchStatus.ok 0
+  | CoerceKind.cULong, JsArgVal.undef => DispatchStatus.ok 0
+  | CoerceKind.cULong, JsArgVal.nullVal => DispatchStatus.ok 0
+  | CoerceKind.cULong, JsArgVal.bigIntVal _ => DispatchStatus.typeError
+  | CoerceKind.cULong, JsArgVal.symbolVal _ => DispatchStatus.typeError
+
+def coerceArgList : List CoerceKind -> List JsArgVal -> DispatchStatus (List Nat)
+  | [], _ => DispatchStatus.ok []
+  | k :: ks, [] =>
+    match coerceOne k JsArgVal.undef with
+    | DispatchStatus.ok v =>
+      match coerceArgList ks [] with
+      | DispatchStatus.ok vs => DispatchStatus.ok (v :: vs)
+      | DispatchStatus.typeError => DispatchStatus.typeError
+      | DispatchStatus.illegalInvocation => DispatchStatus.illegalInvocation
+      | DispatchStatus.prototypePollutionBlocked => DispatchStatus.prototypePollutionBlocked
+    | DispatchStatus.typeError => DispatchStatus.typeError
+    | DispatchStatus.illegalInvocation => DispatchStatus.illegalInvocation
+    | DispatchStatus.prototypePollutionBlocked => DispatchStatus.prototypePollutionBlocked
+  | k :: ks, a :: rest =>
+    match coerceOne k a with
+    | DispatchStatus.ok v =>
+      match coerceArgList ks rest with
+      | DispatchStatus.ok vs => DispatchStatus.ok (v :: vs)
+      | DispatchStatus.typeError => DispatchStatus.typeError
+      | DispatchStatus.illegalInvocation => DispatchStatus.illegalInvocation
+      | DispatchStatus.prototypePollutionBlocked => DispatchStatus.prototypePollutionBlocked
+    | DispatchStatus.typeError => DispatchStatus.typeError
+    | DispatchStatus.illegalInvocation => DispatchStatus.illegalInvocation
+    | DispatchStatus.prototypePollutionBlocked => DispatchStatus.prototypePollutionBlocked
+
+def headOrZero : List Nat -> Nat
+  | [] => 0
+  | v :: _ => v
+
+def checkArityAndCoerce (minArity : Nat) (kinds : List CoerceKind) (args : List JsArgVal)
+    (st : HeapState) (targetObj : ObjId) (propKey : Key) :
+    Prod (DispatchStatus (List Nat)) HeapState :=
+  if args.length < minArity then
+    (DispatchStatus.typeError, st)
+  else
+    match coerceArgList kinds args with
+    | DispatchStatus.ok vals =>
+      match writeProp st targetObj propKey (headOrZero vals) with
+      | GuardResult.ok st' => (DispatchStatus.ok vals, st')
+      | GuardResult.prototypePollutionBlocked =>
+        (DispatchStatus.prototypePollutionBlocked, st)
+    | DispatchStatus.typeError => (DispatchStatus.typeError, st)
+    | DispatchStatus.illegalInvocation => (DispatchStatus.illegalInvocation, st)
+    | DispatchStatus.prototypePollutionBlocked =>
+      (DispatchStatus.prototypePollutionBlocked, st)
+
+def PrimordialCore8 (st : HeapState) : Prop :=
+  forall o : ObjId, o < 8 -> st.isPrimordial o = true
+
+theorem webidl_arity_guard_rejects_underflow (minArity : Nat) (kinds : List CoerceKind)
+    (args : List JsArgVal) (st : HeapState) (targetObj : ObjId) (propKey : Key)
+    (hlt : args.length < minArity) :
+    checkArityAndCoerce minArity kinds args st targetObj propKey =
+      (DispatchStatus.typeError, st) := by
+  simp [checkArityAndCoerce, hlt]
+
+theorem webidl_arity_guard_accepts_sufficient (minArity : Nat) (kinds : List CoerceKind)
+    (args : List JsArgVal) (st : HeapState) (targetObj : ObjId) (propKey : Key)
+    (vals : List Nat)
+    (hge : minArity <= args.length)
+    (hcoerce : coerceArgList kinds args = DispatchStatus.ok vals)
+    (hnp : st.isPrimordial targetObj = false) :
+    exists st',
+      checkArityAndCoerce minArity kinds args st targetObj propKey =
+        (DispatchStatus.ok vals, st') /\
+      PrimordialsPreserved st st' := by
+  have hnlt : Not (args.length < minArity) := Nat.not_lt_of_le hge
+  have hw := writeProp_non_primordial_succeeds st targetObj propKey (headOrZero vals) hnp
+  cases hw with
+  | intro st' hst' =>
+    refine Exists.intro st' (And.intro ?_ ?_)
+    { simp [checkArityAndCoerce, hnlt, hcoerce, hst'.1] }
+    { exact writeProp_ok_preserves_primordials st st' targetObj propKey (headOrZero vals) hst'.1 }
+
+theorem webidl_coercion_wrapper_preserves_primordials (minArity : Nat)
+    (kinds : List CoerceKind) (args : List JsArgVal)
+    (st : HeapState) (targetObj : ObjId) (propKey : Key) :
+    let st' := (checkArityAndCoerce minArity kinds args st targetObj propKey).2
+    PrimordialsPreserved st st' /\
+    (PrimordialCore8 st -> forall o k, o < 8 -> st'.props o k = st.props o k) := by
+  have hpres : PrimordialsPreserved st
+      (checkArityAndCoerce minArity kinds args st targetObj propKey).2 := by
+    unfold checkArityAndCoerce
+    by_cases hlt : args.length < minArity
+    { simp [hlt]
+      exact And.intro rfl (fun _ _ _ => rfl) }
+    { simp [hlt]
+      cases hco : coerceArgList kinds args with
+      | ok vals =>
+        dsimp
+        cases hw : writeProp st targetObj propKey (headOrZero vals) with
+        | ok st1 =>
+          exact writeProp_ok_preserves_primordials st st1 targetObj propKey _ hw
+        | prototypePollutionBlocked =>
+          exact And.intro rfl (fun _ _ _ => rfl)
+      | typeError =>
+        exact And.intro rfl (fun _ _ _ => rfl)
+      | illegalInvocation =>
+        exact And.intro rfl (fun _ _ _ => rfl)
+      | prototypePollutionBlocked =>
+        exact And.intro rfl (fun _ _ _ => rfl) }
+  refine And.intro hpres ?_
+  intro h8 o k ho
+  exact hpres.2 o k (h8 o ho)
+
+-- Paired negative knockouts for Family 13:
+-- (1) Naive first-match entity trie stops at "&not" instead of "&notin;".
+-- (2) Exact-only brand check falsely rejects "CustomEvent <: Event".
+-- (3) Unchecked brand dispatch permits cross-interface Headers -> XMLHttpRequest mutation.
+
+theorem first_match_trie_breaks_longest_match :
+    longestMatch sampleEntityTrie notinSemiBytes = some (6, 8713) /\
+    firstMatch sampleEntityTrie notinSemiBytes = some (3, 172) /\
+    Not (firstMatch sampleEntityTrie notinSemiBytes =
+         longestMatch sampleEntityTrie notinSemiBytes) := by
+  refine And.intro rfl (And.intro rfl ?_)
+  intro h
+  cases h
+
+def exactBrandOk (recv expected : IfaceId) : Bool :=
+  recv == expected
+
+def exactOnlyDispatchGet (expected : IfaceId) (field : Nat)
+    (s : NonNodeState) (recv : ObjId) : DispatchStatus Nat :=
+  match s.brands recv with
+  | none => DispatchStatus.illegalInvocation
+  | some b =>
+    if exactBrandOk b expected then
+      DispatchStatus.ok (s.fields recv field)
+    else
+      DispatchStatus.illegalInvocation
+
+theorem exact_only_brand_breaks_subtype_dispatch :
+    let s : NonNodeState := { brands := fun o => if o == 10 then some 2 else none
+                            , fields := fun _ _ => 42 }
+    brandOk nonNodeParentOf 16 2 1 = true /\
+    dispatchNonNodeGet nonNodeParentOf 16 1 0 s 10 = DispatchStatus.ok 42 /\
+    exactBrandOk 2 1 = false /\
+    exactOnlyDispatchGet 1 0 s 10 = DispatchStatus.illegalInvocation /\
+    Not (exactOnlyDispatchGet 1 0 s 10 =
+         dispatchNonNodeGet nonNodeParentOf 16 1 0 s 10) := by
+  refine And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl ?_)))
+  intro h
+  cases h
+
+def uncheckedDispatchSet (field : Nat) (s : NonNodeState) (recv : ObjId) (v : Nat) :
+    DispatchStatus NonNodeState :=
+  DispatchStatus.ok (setNonNodeField s recv field v)
+
+theorem unchecked_brand_allows_cross_interface_confusion :
+    let s : NonNodeState := { brands := fun o => if o == 20 then some 6 else none
+                            , fields := fun _ _ => 0 }
+    dispatchNonNodeSet nonNodeParentOf 16 5 3 s 20 99 =
+      DispatchStatus.illegalInvocation /\
+    uncheckedDispatchSet 3 s 20 99 =
+      DispatchStatus.ok (setNonNodeField s 20 3 99) /\
+    (setNonNodeField s 20 3 99).fields 20 3 = 99 /\
+    Not (uncheckedDispatchSet 3 s 20 99 =
+         dispatchNonNodeSet nonNodeParentOf 16 5 3 s 20 99) := by
+  refine And.intro rfl (And.intro rfl (And.intro rfl ?_))
+  intro h
+  cases h
 
 end BlindBrowserSeamConfluence

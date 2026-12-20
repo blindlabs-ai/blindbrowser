@@ -438,7 +438,7 @@ fn grid_named_lines_and_sec11_5_maximize_tracks_counterfactual_laws() {
         assert_eq!(b_mid2_1280.2, m2.min(736));
         assert_ne!(b_mid1_1280.2, b_mid2_1280.2);
         assert!(b_mid1_1280.2 >= 400 && b_mid2_1280.2 >= 400);
-        assert_eq!(b_left_1280.2, (1280 - 64 - b_mid1_1280.2) / 2);
+        assert_eq!(b_left_1280.2, ((1280 - 64 - b_mid1_1280.2) as f32 / 2.0).round() as u32);
         assert_eq!(b_right_1280.2, b_left_1280.2);
 
         let sc1_1440 = layout_document_v2(&doc, &css1, &env1440);

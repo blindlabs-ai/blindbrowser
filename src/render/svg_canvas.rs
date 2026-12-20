@@ -158,7 +158,9 @@ impl Canvas2dContext {
     fn push_path_op(&mut self, is_stroke: bool) {
         let clip = RectU32 { x: self.origin_x, y: self.origin_y, w: self.width, h: self.height };
         if is_stroke {
-            raster_stroke_poly(&mut self.cmds, &self.path, false, self.line_width, self.stroke_style, clip);
+            raster_stroke_poly(
+                &mut self.cmds, &self.path, false, self.line_width, self.stroke_style, clip,
+            );
         } else {
             raster_fill_poly(&mut self.cmds, &self.path, self.fill_style, clip);
         }

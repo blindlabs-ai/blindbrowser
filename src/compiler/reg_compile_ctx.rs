@@ -109,6 +109,7 @@ pub(crate) struct FuncBuilder {
     pub is_arrow: bool,
     pub is_strict: bool,
     pub owner_class: Option<u32>,
+    pub fn_name: Option<SymId>,
     pub wide_jumps: Vec<(usize, usize)>,
     pub pre_upvals: HashMap<String, UpvalAccess>,
 }
@@ -125,6 +126,8 @@ pub(crate) struct Compiler<'a> {
     pub defer_inner: bool,
     pub stack: Vec<FuncBuilder>,
     pub top_level_lexicals: HashSet<String>,
+    pub str_const_map: HashMap<String, u32>,
+    pub bigint_const_map: HashMap<i128, u32>,
 }
 
 impl Compiler<'_> {
@@ -158,7 +161,7 @@ impl Compiler<'_> {
             reg_floor: 0, captured_reg_floor: 0, next_reg: 0, env_reg: None, spill_seq: 0, temp_top: 0,
             loops: Vec::new(), next_loop_id: 0, try_scopes: Vec::new(), pending_labels: Vec::new(),
             param_count, is_async, is_generator: false, is_arrow: false, is_strict: false,
-            owner_class: None, wide_jumps: Vec::new(), pre_upvals: HashMap::new(),
+            owner_class: None, fn_name: None, wide_jumps: Vec::new(), pre_upvals: HashMap::new(),
         };
         if reserve_this {
             Self::push_local_in(&mut fb, LocalVar {
@@ -242,7 +245,7 @@ impl Compiler<'_> {
         let code = Arc::new(RegProtoCode {
             ops: fb.ops, consts: fb.consts, syms: fb.syms, call_sites: fb.call_sites,
             upvals: fb.upvals, param_count: fb.param_count, reg_count, is_async: fb.is_async,
-            is_generator: fb.is_generator, is_strict: fb.is_strict, owner_class: fb.owner_class,
+            is_generator: fb.is_generator, is_arrow: fb.is_arrow, is_strict: fb.is_strict, owner_class: fb.owner_class, fn_name: fb.fn_name,
         });
         self.protos.push(RegProto { code, prop_sites: fb.prop_sites });
         Ok(id)
@@ -493,6 +496,29 @@ impl Compiler<'_> {
         self.alloc_local_slot_kind(name, is_const, LocalKind::Lexical)
     }
 
+    pub fn alloc_loop_local_slot(
+        &mut self,
+        name: &str,
+        is_const: bool,
+        need_reg: bool,
+    ) -> Result<LocalSlot, JsTrap> {
+        if need_reg && self.cur()?.reg_floor < 224 {
+            let r = self.alloc_pinned_reg()?;
+            let fb = self.cur()?;
+            let scope_depth = fb.scope_depth;
+            Self::push_local_in(fb, LocalVar {
+                name: name.to_string(),
+                slot: LocalSlot::Reg(r),
+                is_const,
+                captured: false,
+                scope_depth,
+                kind: LocalKind::Lexical,
+            });
+            return Ok(LocalSlot::Reg(r));
+        }
+        self.alloc_local_slot(name, is_const)
+    }
+
     pub fn alloc_local_slot_kind(
         &mut self,
         name: &str,
@@ -650,14 +676,16 @@ impl Compiler<'_> {
     }
 
     pub fn add_str_const(&mut self, s: &str) -> Result<u16, JsTrap> {
-        let sid = self.strings.len() as u32;
-        self.strings.push(s.to_string());
+        let sid = crate::reg_compiler::intern_pool_u32(
+            self.strings, &mut self.str_const_map, s, || s.to_string(), "str pool full",
+        )?;
         self.add_const(JsWord::from_str_id(sid))
     }
 
     pub fn add_bigint_const(&mut self, v: i128) -> Result<u16, JsTrap> {
-        let bid = self.bigints.len() as u32;
-        self.bigints.push(v);
+        let bid = crate::reg_compiler::intern_pool_u32(
+            self.bigints, &mut self.bigint_const_map, &v, || v, "bigint pool full",
+        )?;
         self.add_const(JsWord::from_bigint_id(bid))
     }
 
@@ -798,6 +826,15 @@ impl Compiler<'_> {
         Some(idx as u8)
     }
 
+    pub fn set_proto_name(&mut self, pid: u32, name: &str) {
+        if let Some(i) = pid.checked_sub(self.proto_base).map(|v| v as usize) {
+            let s = self.syms.intern(name);
+            if let Some(c) = self.protos.get_mut(i).and_then(|p| Arc::get_mut(&mut p.code)) {
+                c.fn_name = Some(s);
+            }
+        }
+    }
+
     pub fn compile_func_body(
         &mut self,
         params: &[String],
@@ -841,6 +878,9 @@ impl Compiler<'_> {
         let is_strict = enclosing_strict
             || owner_class.is_some()
             || crate::reg_compiler::has_use_strict_directive(body);
+        if is_strict {
+            super::reg_syntax_laws::validate_compiled_strict_params(params)?;
+        }
         if self.defer_inner {
             return crate::reg_compiler::reg_lazy::defer_func_body(
                 self, params, body, is_async, is_generator, owner_class, is_arrow, is_strict,

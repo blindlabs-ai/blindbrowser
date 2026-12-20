@@ -1,5 +1,9 @@
 //! SVG viewBox, attribute/style parsing, 2D affine transforms, and path command parser.
 
+use crate::css_cascade::{
+    StyleV2, SvgCssPaint, SVG_EXP_FILL, SVG_EXP_FILL_OP, SVG_EXP_STROKE, SVG_EXP_STROKE_OP,
+    SVG_EXP_STROKE_W,
+};
 use crate::css_layout::{ColorRgba, RectU32};
 use crate::css_props::parse_color;
 use crate::html_dom::{Document, NodeId};
@@ -35,7 +39,11 @@ pub(crate) enum DominantBaseline {
 
 pub const AFFINE_IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-pub(crate) fn mul_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+/// Multiplies two 2D affine matrices `[a, b, c, d, e, f]` over any scalar ring.
+pub(crate) fn mul_affine_2d<T>(a: [T; 6], b: [T; 6]) -> [T; 6]
+where
+    T: Copy + core::ops::Add<Output = T> + core::ops::Mul<Output = T>,
+{
     [
         a[0] * b[0] + a[2] * b[1],
         a[1] * b[0] + a[3] * b[1],
@@ -46,9 +54,28 @@ pub(crate) fn mul_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
     ]
 }
 
+pub(crate) fn mul_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    mul_affine_2d(a, b)
+}
+
 #[inline]
 pub(crate) fn apply_affine(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+pub(crate) fn inv_affine(m: [f32; 6]) -> [f32; 6] {
+    let det = f64::from(m[0]) * f64::from(m[3]) - f64::from(m[1]) * f64::from(m[2]);
+    if det.abs() < 1e-12 || !det.is_finite() {
+        return AFFINE_IDENTITY;
+    }
+    let inv_det = 1.0 / det;
+    let a = (f64::from(m[3]) * inv_det) as f32;
+    let b = (-f64::from(m[1]) * inv_det) as f32;
+    let c = (-f64::from(m[2]) * inv_det) as f32;
+    let d = (f64::from(m[0]) * inv_det) as f32;
+    let e = (-(f64::from(a) * f64::from(m[4]) + f64::from(c) * f64::from(m[5]))) as f32;
+    let f = (-(f64::from(b) * f64::from(m[4]) + f64::from(d) * f64::from(m[5]))) as f32;
+    [a, b, c, d, e, f]
 }
 
 pub(crate) fn parse_svg_transform(raw: &str) -> [f32; 6] {
@@ -233,6 +260,7 @@ pub(crate) struct SvgCtx {
     pub(crate) fill: Option<ColorRgba>,
     pub(crate) stroke: Option<ColorRgba>,
     pub(crate) stroke_w: u32,
+    pub(crate) stroke_w_f32: f32,
     pub(crate) fill_rule: FillRule,
     pub(crate) opacity: f32,
     pub(crate) text_anchor: TextAnchor,
@@ -262,6 +290,7 @@ impl SvgCtx {
         } else {
             ((vb_sx * vb_sx + vb_sy * vb_sy) * 0.5).sqrt()
         };
+        let sw_eff = (stroke_w_raw.max(0.0) * sw_scale).max(0.0);
         Self {
             vb,
             dst,
@@ -273,7 +302,8 @@ impl SvgCtx {
             current_color,
             fill,
             stroke,
-            stroke_w: (stroke_w_raw * sw_scale).round().max(1.0) as u32,
+            stroke_w: sw_eff.round().max(1.0) as u32,
+            stroke_w_f32: sw_eff,
             fill_rule,
             opacity,
             text_anchor: TextAnchor::Start,
@@ -339,6 +369,18 @@ impl SvgCtx {
     pub(crate) fn is_uniform_axis_aligned(self) -> bool {
         self.is_axis_aligned_positive()
             && (self.scale_axis(1.0, false) - self.scale_axis(1.0, true)).abs() < 1e-4
+    }
+
+    pub(crate) fn world_affine(self) -> [f32; 6] {
+        let vb_mat = [
+            self.vb_sx,
+            0.0,
+            0.0,
+            self.vb_sy,
+            self.vb_ox - self.vb.min_x * self.vb_sx,
+            self.vb_oy - self.vb.min_y * self.vb_sy,
+        ];
+        mul_affine(vb_mat, self.transform)
     }
 }
 
@@ -457,9 +499,9 @@ fn sample_quad_bezier(
     p0: (f32, f32),
     p1: (f32, f32),
     p2: (f32, f32),
-) -> [(f32, f32); 6] {
-    const INV_STEPS: f32 = 1.0 / 6.0;
-    let mut out = [(0.0f32, 0.0f32); 6];
+) -> [(f32, f32); 12] {
+    const INV_STEPS: f32 = 1.0 / 12.0;
+    let mut out = [(0.0f32, 0.0f32); 12];
     for (idx, slot) in out.iter_mut().enumerate() {
         let t = (idx + 1) as f32 * INV_STEPS;
         let mt = 1.0 - t;
@@ -476,9 +518,9 @@ fn sample_cubic_bezier(
     p1: (f32, f32),
     p2: (f32, f32),
     p3: (f32, f32),
-) -> [(f32, f32); 8] {
-    const INV_STEPS: f32 = 1.0 / 8.0;
-    let mut out = [(0.0f32, 0.0f32); 8];
+) -> [(f32, f32); 16] {
+    const INV_STEPS: f32 = 1.0 / 16.0;
+    let mut out = [(0.0f32, 0.0f32); 16];
     for (idx, slot) in out.iter_mut().enumerate() {
         let t = (idx + 1) as f32 * INV_STEPS;
         let mt = 1.0 - t;
@@ -529,8 +571,8 @@ fn sample_elliptical_arc(
     x_rot_deg: f32,
     large_arc: bool,
     sweep: bool,
-) -> ([(f32, f32); 24], usize) {
-    let mut out = [(0.0f32, 0.0f32); 24];
+) -> ([(f32, f32); 36], usize) {
+    let mut out = [(0.0f32, 0.0f32); 36];
     let (x1, y1, x2, y2) = (f64::from(p0.0), f64::from(p0.1), f64::from(p1.0), f64::from(p1.1));
     if (x1 - x2).abs() < 1e-6 && (y1 - y2).abs() < 1e-6 {
         return (out, 0);
@@ -581,7 +623,7 @@ fn sample_elliptical_arc(
         dtheta += core::f64::consts::TAU;
     }
 
-    let segs = ((dtheta.abs() / (core::f64::consts::PI / 8.0)).ceil() as usize).min(24).max(4);
+    let segs = ((dtheta.abs() / (core::f64::consts::PI / 16.0)).ceil() as usize).min(36).max(6);
     let inv_segs = 1.0 / (segs as f64);
     for (idx, slot) in out.iter_mut().take(segs).enumerate() {
         let t = theta1 + dtheta * ((idx + 1) as f64 * inv_segs);
@@ -686,7 +728,12 @@ pub(crate) fn parse_svg_paths(d: &str, ctx: SvgCtx) -> Vec<(Vec<(f32, f32)>, boo
                     break;
                 };
                 let (p0, p1, p2, p3) = if cmd == 'c' {
-                    (cur, (cur.0 + x1, cur.1 + y1), (cur.0 + x2, cur.1 + y2), (cur.0 + x3, cur.1 + y3))
+                    (
+                        cur,
+                        (cur.0 + x1, cur.1 + y1),
+                        (cur.0 + x2, cur.1 + y2),
+                        (cur.0 + x3, cur.1 + y3),
+                    )
                 } else {
                     (cur, (x1, y1), (x2, y2), (x3, y3))
                 };
@@ -746,23 +793,24 @@ pub(crate) fn parse_svg_paths(d: &str, ctx: SvgCtx) -> Vec<(Vec<(f32, f32)>, boo
     subpaths
 }
 
-pub(crate) fn svg_prop_str<'a>(doc: &'a Document, id: NodeId, prop: &str) -> Option<&'a str> {
-    if let Some(style) = doc.get_attr(id, "style") {
-        let mut found: Option<&str> = None;
-        for decl in style.split(';') {
-            let Some((k, v)) = decl.split_once(':') else { continue };
-            if k.trim().eq_ignore_ascii_case(prop) {
-                let vt = v.trim();
-                if !vt.is_empty() {
-                    found = Some(vt);
-                }
+pub(crate) fn inline_style_prop<'a>(doc: &'a Document, id: NodeId, prop: &str) -> Option<&'a str> {
+    let style = doc.get_attr(id, "style")?;
+    let mut found: Option<&str> = None;
+    for decl in style.split(';') {
+        let Some((k, v)) = decl.split_once(':') else { continue };
+        if k.trim().eq_ignore_ascii_case(prop) {
+            let vt = v.trim();
+            if !vt.is_empty() {
+                found = Some(vt);
             }
         }
-        if found.is_some() {
-            return found;
-        }
     }
-    doc.get_attr(id, prop).map(str::trim).filter(|s| !s.is_empty())
+    found
+}
+
+pub(crate) fn svg_prop_str<'a>(doc: &'a Document, id: NodeId, prop: &str) -> Option<&'a str> {
+    inline_style_prop(doc, id, prop)
+        .or_else(|| doc.get_attr(id, prop).map(str::trim).filter(|s| !s.is_empty()))
 }
 
 pub(crate) fn is_svg_display_none(doc: &Document, id: NodeId) -> bool {
@@ -857,21 +905,112 @@ pub(crate) fn scale_color_alpha(c: ColorRgba, alpha_scale: f32) -> ColorRgba {
     ColorRgba { r: c.r, g: c.g, b: c.b, a }
 }
 
-pub(crate) fn resolve_paint_attr(
+pub(crate) fn resolve_opacity_styled(
+    doc: &Document,
+    id: NodeId,
+    is_fill: bool,
+    st: Option<&StyleV2>,
+    is_root: bool,
+    def: f32,
+) -> f32 {
+    let (prop, bit) = if is_fill {
+        ("fill-opacity", SVG_EXP_FILL_OP)
+    } else {
+        ("stroke-opacity", SVG_EXP_STROKE_OP)
+    };
+    if let Some(s) = st.filter(|s| (s.svg_explicit & bit) != 0) {
+        return if is_fill { s.svg_fill_opacity } else { s.svg_stroke_opacity };
+    }
+    if svg_prop_str(doc, id, prop).is_some() {
+        return resolve_opacity_f32(doc, id, prop, def);
+    }
+    if is_root {
+        if let Some(s) = st {
+            return if is_fill { s.svg_fill_opacity } else { s.svg_stroke_opacity };
+        }
+    }
+    def
+}
+
+pub(crate) fn resolve_stroke_width_opt(
+    doc: &Document,
+    id: NodeId,
+    st: Option<&StyleV2>,
+    is_root: bool,
+) -> Option<f32> {
+    if let Some(s) = st.filter(|s| (s.svg_explicit & SVG_EXP_STROKE_W) != 0) {
+        return Some(s.svg_stroke_width);
+    }
+    if svg_prop_str(doc, id, "stroke-width").is_some() {
+        return Some(attr_f32(doc, id, "stroke-width", 1.0));
+    }
+    if is_root {
+        return st.map(|s| s.svg_stroke_width);
+    }
+    None
+}
+
+pub(crate) fn css_paint_to_color(paint: SvgCssPaint, cur: ColorRgba) -> Option<Option<ColorRgba>> {
+    match paint {
+        SvgCssPaint::Unset => None,
+        SvgCssPaint::None => Some(None),
+        SvgCssPaint::CurrentColor => Some(Some(cur)),
+        SvgCssPaint::Color(c) => Some(Some(c)),
+    }
+}
+
+pub(crate) fn css_paint_override(
+    doc: &Document,
+    id: NodeId,
+    attr: &str,
+    cur: ColorRgba,
+    st: Option<&StyleV2>,
+    is_root: bool,
+) -> Option<Option<ColorRgba>> {
+    if inline_style_prop(doc, id, attr).is_some_and(|v| parse_url_ref(v).is_some()) {
+        return None;
+    }
+    let is_fill = attr == "fill";
+    let bit = if is_fill { SVG_EXP_FILL } else { SVG_EXP_STROKE };
+    let eff_cur = st.map_or(cur, |s| s.color);
+    if let Some(s) = st.filter(|s| (s.svg_explicit & bit) != 0) {
+        let p = if is_fill { s.svg_fill } else { s.svg_stroke };
+        return css_paint_to_color(p, eff_cur);
+    }
+    if doc.get_attr(id, attr).is_some() || inline_style_prop(doc, id, attr).is_some() {
+        return None;
+    }
+    if is_root {
+        if let Some(s) = st {
+            let p = if is_fill { s.svg_fill } else { s.svg_stroke };
+            return css_paint_to_color(p, eff_cur);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_paint_attr_styled(
     doc: &Document,
     id: NodeId,
     attr: &str,
     fb: Option<ColorRgba>,
     cur: ColorRgba,
+    st: Option<&StyleV2>,
+    is_root: bool,
 ) -> Option<ColorRgba> {
-    let raw = match svg_prop_str(doc, id, attr) {
-        Some(v) if v.eq_ignore_ascii_case("none") => return None,
-        Some(v) if v.eq_ignore_ascii_case("currentcolor") => Some(cur),
-        Some(v) => parse_color(v).or(fb),
-        None => fb,
+    let is_fill = attr == "fill";
+    let eff_cur = st.map_or(cur, |s| s.color);
+    let raw = if let Some(ov) = css_paint_override(doc, id, attr, eff_cur, st, is_root) {
+        ov
+    } else {
+        match svg_prop_str(doc, id, attr) {
+            Some(v) if v.eq_ignore_ascii_case("none") => return None,
+            Some(v) if v.eq_ignore_ascii_case("currentcolor") => Some(eff_cur),
+            Some(v) => parse_color(v).or(fb),
+            None => fb,
+        }
     };
-    let sub_prop = if attr == "fill" { "fill-opacity" } else { "stroke-opacity" };
-    let op = resolve_opacity_f32(doc, id, sub_prop, 1.0);
+    let op = resolve_opacity_styled(doc, id, is_fill, st, is_root, 1.0);
     raw.map(|c| scale_color_alpha(c, op))
 }
 
@@ -893,6 +1032,34 @@ pub(crate) fn parse_f32_list(raw: &str) -> Vec<f32> {
 
 pub(crate) fn mk_rect(x: f32, y: f32, w: f32, h: f32) -> RectU32 {
     RectU32 { x: to_u32(x), y: to_u32(y), w: to_u32(w), h: to_u32(h) }
+}
+
+pub(crate) fn parse_url_ref(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    let inner = t.strip_prefix("url(")?.strip_suffix(')')?.trim();
+    let unquoted = inner
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(inner)
+        .trim();
+    unquoted.strip_prefix('#').filter(|s| !s.is_empty())
+}
+
+pub(crate) fn resolve_rect_radii(doc: &Document, id: NodeId, w: f32, h: f32) -> (f32, f32) {
+    let rx_opt = svg_prop_str(doc, id, "rx")
+        .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let ry_opt = svg_prop_str(doc, id, "ry")
+        .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let (rx_raw, ry_raw) = match (rx_opt, ry_opt) {
+        (Some(rx), Some(ry)) => (rx, ry),
+        (Some(rx), None) => (rx, rx),
+        (None, Some(ry)) => (ry, ry),
+        (None, None) => (0.0, 0.0),
+    };
+    (rx_raw.min((w * 0.5).max(0.0)), ry_raw.min((h * 0.5).max(0.0)))
 }
 
 pub(crate) fn to_u32(v: f32) -> u32 {

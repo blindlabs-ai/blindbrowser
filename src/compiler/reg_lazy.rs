@@ -169,14 +169,18 @@ impl<'a> Prescan<'a> {
                 if !self.is_bound(name) { self.record_free(name.as_str()); }
             }
             RTarget::Prop { obj, .. } => self.work.push(Work::Expr(obj)),
-            RTarget::Index { obj, idx } => { self.work.push(Work::Expr(idx)); self.work.push(Work::Expr(obj)); }
+            RTarget::Index { obj, idx } => {
+                self.work.push(Work::Expr(idx));
+                self.work.push(Work::Expr(obj));
+            }
+            RTarget::SuperProp { .. } => {}
         }
         Ok(())
     }
 
     fn step_expr(&mut self, expr: &'a RExpr) -> Result<(), JsTrap> {
         match expr {
-            RExpr::Undefined | RExpr::Null | RExpr::Bool(_) | RExpr::Num(_)
+            RExpr::Undefined | RExpr::Hole | RExpr::Null | RExpr::Bool(_) | RExpr::Num(_)
             | RExpr::BigInt(_) | RExpr::Str(_) | RExpr::Regex { .. }
             | RExpr::TaggedStrings { .. } | RExpr::NewTarget | RExpr::ImportMeta => {}
             RExpr::This => if self.fn_is_arrow.iter().all(|&a| a) { self.record_free(crate::constants::vm_sentinels::SENTINEL_THIS); },
@@ -184,7 +188,8 @@ impl<'a> Prescan<'a> {
                 if !self.is_bound(name) { self.record_free(name.as_str()); }
             }
             RExpr::Spread(e) | RExpr::Await(e) | RExpr::Unary { expr: e, .. }
-            | RExpr::Prop { obj: e, .. } | RExpr::DynamicImport(e) => self.work.push(Work::Expr(e)),
+            | RExpr::Prop { obj: e, .. } | RExpr::PrivateIn { obj: e, .. }
+            | RExpr::DynamicImport(e) => self.work.push(Work::Expr(e)),
             RExpr::Yield { expr: Some(e), .. } => self.work.push(Work::Expr(e)),
             RExpr::Yield { expr: None, .. } => {}
             RExpr::Index { obj, idx, .. } | RExpr::Binary { left: obj, right: idx, .. } => {
@@ -242,7 +247,7 @@ impl<'a> Prescan<'a> {
                 self.work.push(Work::FnBody { params, body, is_arrow: false, self_name: None });
             }
             RStmt::ClassDecl { name, parent, fields, methods } => {
-                if let Some(p) = parent { if !self.is_bound(p) { self.record_free(p.as_str()); } }
+                if let Some(p) = parent { self.work.push(Work::Expr(p)); }
                 self.push_name(name.as_str());
                 for m in methods.iter().rev() {
                     self.work.push(Work::FnBody { params: &m.params, body: &m.body, is_arrow: false, self_name: None });
@@ -392,6 +397,7 @@ pub(crate) fn defer_func_body(
     let orig_pid = c.proto_base.saturating_add(c.protos.len() as u32);
     let mut proto_code = RegProtoCode::empty(fb.param_count, is_async, is_strict, owner_class);
     proto_code.is_generator = is_generator;
+    proto_code.is_arrow = is_arrow;
     proto_code.syms = vec![SymId(orig_pid)];
     proto_code.upvals = fb.upvals.clone();
     let code = Arc::new(proto_code);
@@ -404,10 +410,11 @@ pub(crate) fn defer_func_body(
 }
 
 pub(crate) fn ensure_proto_compiled(vm: &mut RegVm, proto_id: u32) -> Result<(), JsTrap> {
-    let orig_pid = {
+    let (orig_pid, saved_fn_name) = {
         let p = vm.protos.get(proto_id as usize).ok_or_else(|| JsTrap::RuntimeError("bad proto".to_string()))?;
         if !p.code.ops.is_empty() { return Ok(()); }
-        p.code.syms.first().map(|s| s.0).ok_or_else(|| JsTrap::RuntimeError("missing lazy proto id".to_string()))?
+        let id = p.code.syms.first().map(|s| s.0).ok_or_else(|| JsTrap::RuntimeError("missing lazy proto id".to_string()))?;
+        (id, p.code.fn_name)
     };
     let lazy = vm.lazy_fns.get(&orig_pid).cloned()
         .ok_or_else(|| JsTrap::RuntimeError(format!("missing lazy body {orig_pid}")))?;
@@ -418,6 +425,7 @@ pub(crate) fn ensure_proto_compiled(vm: &mut RegVm, proto_id: u32) -> Result<(),
         proto_base: pbase, class_base: cbase, protos: Vec::new(), classes: Vec::new(),
         lazy_fns: Vec::new(), defer_inner: true, stack: Vec::new(),
         top_level_lexicals: HashSet::new(),
+        str_const_map: HashMap::new(), bigint_const_map: HashMap::new(),
     };
     c.push_func(0, false, false);
     c.cur()?.owner_class = lazy.enclosing_class;
@@ -429,6 +437,7 @@ pub(crate) fn ensure_proto_compiled(vm: &mut RegVm, proto_id: u32) -> Result<(),
         fb.is_arrow = lazy.is_arrow;
         fb.is_strict = lazy.is_strict;
         fb.owner_class = lazy.owner_class;
+        fb.fn_name = saved_fn_name;
         fb.upvals = lazy.upvals.clone();
         fb.pre_upvals = lazy.captured_upvals.clone();
         if lazy.is_arrow { fb.reg_floor = 1; fb.next_reg = 1; }

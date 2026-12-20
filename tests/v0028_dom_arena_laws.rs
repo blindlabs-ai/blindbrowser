@@ -359,7 +359,7 @@ fn law4_webidl_mixin_ssot_and_honest_undefined_counterfactual() {
 
     let r1 = run_case(x1);
     let r2 = run_case(x2);
-    let pfx = "function|function|function|function|function|function|undefined|undefined|undefined";
+    let pfx = "function|function|function|function|function|function|function|undefined|undefined";
     assert_eq!(r1, format!("{pfx}|/{x1}"));
     assert_eq!(r2, format!("{pfx}|/{x2}"));
     assert_ne!(r1, r2);

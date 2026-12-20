@@ -44,17 +44,28 @@ pub enum PaintCmd {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HitRegion {
     pub node_id: NodeId,
     pub x: u32,
     pub y: u32,
     pub w: u32,
     pub h: u32,
+    pub raw_x: f32,
+    pub raw_y: f32,
+    pub raw_w: f32,
+    pub raw_h: f32,
     pub role: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl HitRegion {
+    #[inline]
+    pub fn signed_rect(&self) -> (f32, f32, f32, f32) {
+        (self.raw_x, self.raw_y, self.raw_w, self.raw_h)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayoutScene {
     pub viewport_w: u32,
     pub viewport_h: u32,
@@ -83,6 +94,13 @@ impl LayoutScene {
             .map(|r| (r.x, r.y, r.w, r.h))
     }
 
+    pub fn signed_bounds_of(&self, node_id: NodeId) -> Option<(f32, f32, f32, f32)> {
+        self.hit_regions
+            .iter()
+            .find(|r| r.node_id == node_id)
+            .map(HitRegion::signed_rect)
+    }
+
     pub fn clip_bounds_of(&self, node_id: NodeId) -> Option<RectU32> {
         self.clip_bounds
             .iter()
@@ -91,6 +109,33 @@ impl LayoutScene {
     }
 }
 
+#[inline]
+pub(crate) fn add_signed_u32(base: u32, delta: i32) -> u32 {
+    let sum = i64::from(base).saturating_add(i64::from(delta));
+    if sum <= 0 {
+        0
+    } else if sum >= i64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        sum as u32
+    }
+}
+
+#[inline]
+pub(crate) fn sub_signed_margins(avail: u32, m_a: i32, m_b: i32) -> u32 {
+    let sum = i64::from(avail)
+        .saturating_sub(i64::from(m_a))
+        .saturating_sub(i64::from(m_b));
+    if sum <= 0 {
+        0
+    } else if sum >= i64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        sum as u32
+    }
+}
+
+#[inline]
 pub fn rect_intersect(a: RectU32, b: RectU32) -> Option<RectU32> {
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);

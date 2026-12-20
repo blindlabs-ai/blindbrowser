@@ -1,7 +1,7 @@
 //! Multi-document arena (`DocId`, `DomRef`, `DomArena`) and strict XML 1.0 parser.
 
 use crate::html_dom::dom_shadow::{DomNodeRole, MAX_DOM_DEPTH, MAX_DOM_NODES};
-use crate::html_dom::{Attr, Document, NodeId, NodeKind};
+use crate::html_dom::{Attr, Document, HtmlNamespace, NodeId, NodeKind};
 
 pub const MAX_XML_NODES: usize = 16_384;
 pub const MAX_XML_DEPTH: usize = 256;
@@ -113,6 +113,7 @@ impl DomArena {
 pub enum ParsedItem {
     Elem {
         tag: String,
+        namespace: HtmlNamespace,
         attrs: Vec<(String, String)>,
         children: Vec<usize>,
     },
@@ -258,14 +259,40 @@ fn parse_xml_attrs(
     }
 }
 
-fn push_parsed_child(tree: &mut ParsedTree, stack: &[(usize, String)], child_id: usize) {
-    if let Some(&(parent_id, _)) = stack.last() {
-        if let Some(ParsedItem::Elem { children, .. }) = tree.nodes.get_mut(parent_id) {
+fn push_parsed_child(tree: &mut ParsedTree, parent_id: Option<usize>, child_id: usize) {
+    if let Some(pid) = parent_id {
+        if let Some(ParsedItem::Elem { children, .. }) = tree.nodes.get_mut(pid) {
             children.push(child_id);
         }
     } else {
         tree.roots.push(child_id);
     }
+}
+
+fn resolve_xml_elem_ns(
+    tag: &str,
+    attrs: &[(String, String)],
+    parent_default_ns: HtmlNamespace,
+    prefixes: &mut Vec<(String, HtmlNamespace)>,
+) -> (HtmlNamespace, HtmlNamespace) {
+    let mut default_ns = parent_default_ns;
+    for (k, v) in attrs {
+        if k == "xmlns" {
+            default_ns = HtmlNamespace::from_uri(Some(v.as_str()));
+        } else if let Some(pfx) = k.strip_prefix("xmlns:") {
+            prefixes.push((pfx.to_string(), HtmlNamespace::from_uri(Some(v.as_str()))));
+        }
+    }
+    let elem_ns = if let Some((pfx, _)) = tag.split_once(':') {
+        prefixes
+            .iter()
+            .rev()
+            .find(|(p, _)| p == pfx)
+            .map_or(HtmlNamespace::Html, |&(_, ns)| ns)
+    } else {
+        default_ns
+    };
+    (elem_ns, default_ns)
 }
 
 pub fn parse_xml_strict(raw: &str) -> Result<ParsedTree, &'static str> {
@@ -275,7 +302,8 @@ pub fn parse_xml_strict(raw: &str) -> Result<ParsedTree, &'static str> {
         nodes: Vec::new(),
         roots: Vec::new(),
     };
-    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut stack: Vec<(usize, String, HtmlNamespace, usize)> = Vec::new();
+    let mut prefixes: Vec<(String, HtmlNamespace)> = Vec::new();
     let mut root_elem_seen = false;
     let mut i: usize = 0;
 
@@ -293,7 +321,7 @@ pub fn parse_xml_strict(raw: &str) -> Result<ParsedTree, &'static str> {
             } else if tree.nodes.len() < MAX_XML_NODES {
                 let tid = tree.nodes.len();
                 tree.nodes.push(ParsedItem::Text(decode_xml_entities(chunk)));
-                push_parsed_child(&mut tree, &stack, tid);
+                push_parsed_child(&mut tree, stack.last().map(|s| s.0), tid);
             }
             continue;
         }
@@ -305,7 +333,7 @@ pub fn parse_xml_strict(raw: &str) -> Result<ParsedTree, &'static str> {
                 let cid = tree.nodes.len();
                 tree.nodes
                     .push(ParsedItem::Comment(src[i + 4..i + 4 + end].to_string()));
-                push_parsed_child(&mut tree, &stack, cid);
+                push_parsed_child(&mut tree, stack.last().map(|s| s.0), cid);
             }
             i = i + 4 + end + 3;
             continue;
@@ -321,7 +349,7 @@ pub fn parse_xml_strict(raw: &str) -> Result<ParsedTree, &'static str> {
                 let tid = tree.nodes.len();
                 tree.nodes
                     .push(ParsedItem::Text(src[i + 9..i + 9 + end].to_string()));
-                push_parsed_child(&mut tree, &stack, tid);
+                push_parsed_child(&mut tree, stack.last().map(|s| s.0), tid);
             }
             i = i + 9 + end + 3;
             continue;
@@ -348,12 +376,13 @@ pub fn parse_xml_strict(raw: &str) -> Result<ParsedTree, &'static str> {
             if bytes.get(j) != Some(&b'>') || close_name.is_empty() {
                 return Err("malformed XML closing tag");
             }
-            let Some((_, open_name)) = stack.pop() else {
+            let Some((_, open_name, _, saved_pfx)) = stack.pop() else {
                 return Err("unexpected XML closing tag");
             };
             if open_name != close_name {
                 return Err("mismatched XML closing tag");
             }
+            prefixes.truncate(saved_pfx);
             i = j + 1;
             continue;
         }
@@ -376,15 +405,21 @@ pub fn parse_xml_strict(raw: &str) -> Result<ParsedTree, &'static str> {
         if tree.nodes.len() >= MAX_XML_NODES || stack.len() >= MAX_XML_DEPTH {
             return Err("XML document limit exceeded");
         }
+        let saved_pfx = prefixes.len();
+        let parent_ns = stack.last().map_or(HtmlNamespace::Html, |s| s.2);
+        let (elem_ns, default_ns) = resolve_xml_elem_ns(&tag, &attrs, parent_ns, &mut prefixes);
         let eid = tree.nodes.len();
         tree.nodes.push(ParsedItem::Elem {
             tag: tag.clone(),
+            namespace: elem_ns,
             attrs,
             children: Vec::new(),
         });
-        push_parsed_child(&mut tree, &stack, eid);
-        if !self_close {
-            stack.push((eid, tag));
+        push_parsed_child(&mut tree, stack.last().map(|s| s.0), eid);
+        if self_close {
+            prefixes.truncate(saved_pfx);
+        } else {
+            stack.push((eid, tag, default_ns, saved_pfx));
         }
         i = next_i;
     }
@@ -399,6 +434,7 @@ pub fn build_parsererror_tree(msg: &str) -> ParsedTree {
         nodes: vec![
             ParsedItem::Elem {
                 tag: "parsererror".to_string(),
+                namespace: HtmlNamespace::Html,
                 attrs: vec![(
                     "xmlns".to_string(),
                     "http://www.mozilla.org/newlayout/xml/parsererror.xml".to_string(),
@@ -431,10 +467,11 @@ fn copy_html_node(
                 .collect();
             out.nodes.push(ParsedItem::Elem {
                 tag: el.tag.clone(),
+                namespace: el.namespace,
                 attrs,
                 children: Vec::new(),
             });
-            let src_children = if el.tag == "template" {
+            let src_children = if el.namespace == HtmlNamespace::Html && el.tag == "template" {
                 doc.template_content(nid)
                     .and_then(|frag| doc.node(frag))
                     .map_or(&node.children, |n| &n.children)
@@ -470,6 +507,7 @@ fn push_parsed_elem(out: &mut ParsedTree, tag: &str, children: Vec<usize>) -> us
     let id = out.nodes.len();
     out.nodes.push(ParsedItem::Elem {
         tag: tag.to_string(),
+        namespace: HtmlNamespace::Html,
         attrs: Vec::new(),
         children,
     });
@@ -577,6 +615,7 @@ pub fn tree_inner_markup(tree: &ParsedTree, children: &[usize], out: &mut String
                 tag,
                 attrs,
                 children,
+                ..
             }) => {
                 out.push('<');
                 out.push_str(tag);
@@ -615,13 +654,15 @@ fn populate_subdoc_node(
     match tree.nodes.get(tid) {
         Some(ParsedItem::Elem {
             tag,
+            namespace,
             attrs,
             children,
         }) => {
-            let eid = doc.create_element_raw(tag, is_xml);
+            let preserve_case = is_xml || *namespace != HtmlNamespace::Html;
+            let eid = doc.create_element_ns(tag, *namespace, preserve_case);
             if let Some(el) = doc.element_mut(eid) {
                 for (k, v) in attrs {
-                    let key = if is_xml {
+                    let key = if preserve_case {
                         k.clone()
                     } else {
                         k.to_ascii_lowercase()
@@ -640,7 +681,10 @@ fn populate_subdoc_node(
                 }
             }
             let _ = doc.append_child(parent, eid);
-            let child_parent = if !is_xml && tag.eq_ignore_ascii_case("template") {
+            let child_parent = if !is_xml
+                && *namespace == HtmlNamespace::Html
+                && tag.eq_ignore_ascii_case("template")
+            {
                 doc.ensure_template_content(eid).unwrap_or(eid)
             } else {
                 eid

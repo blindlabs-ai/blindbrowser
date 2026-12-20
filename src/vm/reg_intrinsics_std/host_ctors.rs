@@ -1,15 +1,16 @@
 use crate::constants::vm_sentinels::{
-    KEY_CANCEL_RAF, KEY_RIC, KEY_SET_INTERVAL, KEY_TA_ARR, MAX_DOM_NODES, SENTINEL_CHAR,
+    KEY_CANCEL_RAF, KEY_RIC, KEY_SET_INTERVAL, KEY_TA_ARR, MAX_DOM_NODES, MAX_PROXY_DEPTH,
+    SENTINEL_CHAR,
 };
 use crate::html_dom::{parse_html_sanitized, Document};
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_intrinsics::reg_storage::stealth_clear_vm;
 use crate::reg_intrinsics::reg_webapi::{
     collect_elements_by_name, dispatch_sys_call_pub, fill_crypto_random_values,
-    make_created_event, make_media_query_list, make_or_get_css_style, make_random_uuid,
+    make_created_event, make_media_query_list, make_random_uuid,
     make_tree_walker, webapi_construct_u8a_view,
 };
-use crate::reg_json::{json_parse, json_stringify};
+use crate::reg_json::{json_parse_with_reviver, json_stringify};
 use crate::reg_vm::{
     is_catchable, BuiltInProtoKind, NativeFn, PromCombKind, PromHandler, RegVm,
 };
@@ -18,7 +19,7 @@ use crate::zero_js_ast::JsTrap;
 
 use super::collections_ht::{coll_live_pairs, ht_upsert};
 use super::dom_events_fetch::{
-    dispatch_dom_event, doc_create_and_upgrade_element_opt, elems_to_arr, register_listener,
+    doc_create_and_upgrade_element_opt, doc_create_element_ns_opt, register_listener,
     remove_listener,
 };
 use super::math_prom::{eval_math, parse_scroll_args, run_promise_combinator};
@@ -121,22 +122,28 @@ pub(crate) fn new_std_ctor(
                 ));
             }
             let pid = vm.make_pending_promise()?;
-            let res_fn = vm.alloc_native(NativeFn::PromiseResolve(pid))?;
-            let rej_fn = vm.alloc_native(NativeFn::PromiseReject(pid))?;
-            if let Err(trap) = vm.call_word(exec, JsWord::UNDEFINED, &[res_fn, rej_fn], doc) {
-                if is_catchable(&trap) {
-                    let err_val = if vm.last_exc != JsWord::UNDEFINED {
-                        let v = vm.last_exc;
-                        vm.last_exc = JsWord::UNDEFINED;
-                        v
+            vm.pin_prom(pid);
+            let run = (|| -> Result<(), JsTrap> {
+                let res_fn = vm.alloc_native(NativeFn::PromiseResolve(pid))?;
+                let rej_fn = vm.alloc_native(NativeFn::PromiseReject(pid))?;
+                if let Err(trap) = vm.call_word(exec, JsWord::UNDEFINED, &[res_fn, rej_fn], doc) {
+                    if is_catchable(&trap) {
+                        let err_val = if vm.last_exc != JsWord::UNDEFINED {
+                            let v = vm.last_exc;
+                            vm.last_exc = JsWord::UNDEFINED;
+                            v
+                        } else {
+                            vm.alloc_str(format!("{trap:?}"))
+                        };
+                        vm.settle_promise(pid, true, err_val)?;
                     } else {
-                        vm.alloc_str(format!("{trap:?}"))
-                    };
-                    vm.settle_promise(pid, true, err_val)?;
-                } else {
-                    return Err(trap);
+                        return Err(trap);
+                    }
                 }
-            }
+                Ok(())
+            })();
+            vm.unpin_prom(pid);
+            run?;
             Ok(JsWord::from_prom_id(pid))
         }
         HostBuiltin::Array => {
@@ -153,22 +160,20 @@ pub(crate) fn new_std_ctor(
                 if n > 1_048_576 {
                     return Err(JsTrap::HeapLimitExceeded);
                 }
-                vm.alloc_arr(vec![JsWord::UNDEFINED; n])
+                let arr_w = vm.alloc_arr(vec![JsWord::UNDEFINED; n])?;
+                if n > 0 {
+                    if let Some(aid) = arr_w.as_arr_id() {
+                        vm.mark_array_hole_range(aid, 0, n);
+                    }
+                }
+                Ok(arr_w)
             } else {
                 vm.alloc_arr(args.to_vec())
             }
         }
         HostBuiltin::Object => {
-            if let Some(&arg) = args.first() {
-                if !arg.is_nullish()
-                    && (arg.as_obj_id().is_some()
-                        || arg.as_arr_id().is_some()
-                        || arg.as_func_id().is_some())
-                {
-                    return Ok(arg);
-                }
-            }
-            vm.alloc_obj(None)
+            let first = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            vm.to_object_word(first)
         }
         _ => Err(JsTrap::TypeError("unsupported constructor".to_string())),
     }
@@ -244,7 +249,16 @@ pub(crate) fn call_host_fn_method(
 pub(crate) fn is_object_proto_method(name: &str) -> bool {
     matches!(
         name,
-        "hasOwnProperty" | "toString" | "valueOf" | "isPrototypeOf" | "propertyIsEnumerable"
+        "hasOwnProperty"
+            | "toString"
+            | "toLocaleString"
+            | "valueOf"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__"
     )
 }
 
@@ -266,9 +280,14 @@ pub(crate) fn call_object_proto_method(
     let method = match name {
         "hasOwnProperty" => "hasOwnProperty",
         "toString" => "toString",
+        "toLocaleString" => "toLocaleString",
         "valueOf" => "valueOf",
         "isPrototypeOf" => "isPrototypeOf",
         "propertyIsEnumerable" => "propertyIsEnumerable",
+        "__defineGetter__" => "__defineGetter__",
+        "__defineSetter__" => "__defineSetter__",
+        "__lookupGetter__" => "__lookupGetter__",
+        "__lookupSetter__" => "__lookupSetter__",
         _ => return Err(JsTrap::TypeError(format!("unknown method {name}"))),
     };
     let tear = vm.alloc_native(NativeFn::ProtoTearOff {
@@ -309,7 +328,7 @@ pub(crate) fn call_host_method(
         HostBuiltin::Json => match name {
             "parse" => {
                 let s = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-                json_parse(vm, &s)
+                json_parse_with_reviver(vm, &s, args.get(1).copied())
             }
             "stringify" => {
                 let w = args.first().copied().unwrap_or(JsWord::UNDEFINED);
@@ -376,13 +395,33 @@ pub(crate) fn call_host_method(
             "resolve" => {
                 let arg = args.first().copied().unwrap_or(JsWord::UNDEFINED);
                 if arg.as_prom_id().is_some() {
-                    Ok(arg)
-                } else {
-                    vm.make_resolved_promise(arg)
+                    let ctor = vm.get_prop_by_name_val(arg, "constructor", doc)?;
+                    if ctor == JsWord::from_host(HostBuiltin::Promise) {
+                        return Ok(arg);
+                    }
                 }
+                vm.make_resolved_promise(arg)
             }
             "reject" => {
                 vm.make_rejected_promise(args.first().copied().unwrap_or(JsWord::UNDEFINED))
+            }
+            "try" => {
+                let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                if !vm.is_callable_word(cb) {
+                    let msg = vm.alloc_str("Promise.try callback is not a function".to_string());
+                    let err = vm.alloc_error_obj("TypeError", &[msg])?;
+                    return vm.make_rejected_promise(err);
+                }
+                let call_args = args.get(1..).unwrap_or(&[]);
+                match vm.call_word(cb, JsWord::UNDEFINED, call_args, doc) {
+                    Ok(val) => vm.make_resolved_promise(val),
+                    Err(trap) if is_catchable(&trap) => {
+                        let err_val = vm.trap_err_word(&trap);
+                        vm.last_exc = JsWord::UNDEFINED;
+                        vm.make_rejected_promise(err_val)
+                    }
+                    Err(trap) => Err(trap),
+                }
             }
             "all" => run_promise_combinator(
                 vm,
@@ -404,20 +443,29 @@ pub(crate) fn call_host_method(
             ),
             "withResolvers" => {
                 let pid = vm.make_pending_promise()?;
-                let res_fn = vm.alloc_native(NativeFn::PromiseResolve(pid))?;
-                let rej_fn = vm.alloc_native(NativeFn::PromiseReject(pid))?;
-                let obj = vm.alloc_obj(None)?;
-                vm.set_obj_prop_name(obj, "promise", JsWord::from_prom_id(pid))?;
-                vm.set_obj_prop_name(obj, "resolve", res_fn)?;
-                vm.set_obj_prop_name(obj, "reject", rej_fn)?;
-                Ok(obj)
+                vm.pin_prom(pid);
+                let out = (|| -> Result<JsWord, JsTrap> {
+                    let res_fn = vm.alloc_native(NativeFn::PromiseResolve(pid))?;
+                    let rej_fn = vm.alloc_native(NativeFn::PromiseReject(pid))?;
+                    let obj = vm.alloc_obj(None)?;
+                    vm.set_obj_prop_name(obj, "promise", JsWord::from_prom_id(pid))?;
+                    vm.set_obj_prop_name(obj, "resolve", res_fn)?;
+                    vm.set_obj_prop_name(obj, "reject", rej_fn)?;
+                    Ok(obj)
+                })();
+                vm.unpin_prom(pid);
+                out
             }
             "race" => {
-                let items = args
-                    .first()
-                    .and_then(|w| w.as_arr_id())
-                    .and_then(|aid| vm.arrays.get(aid as usize).cloned())
-                    .unwrap_or_default();
+                let iterable = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                let items = match vm.collect_iterable_words(iterable, doc) {
+                    Ok(v) => v,
+                    Err(trap) if is_catchable(&trap) => {
+                        let err_w = vm.trap_err_word(&trap);
+                        return vm.make_rejected_promise(err_w);
+                    }
+                    Err(trap) => return Err(trap),
+                };
                 let mut pending_pids = Vec::new();
                 for w in items {
                     if let Some(pid) = w.as_prom_id() {
@@ -451,9 +499,25 @@ pub(crate) fn call_host_method(
             _ => Err(JsTrap::TypeError(format!("unknown Promise.{name}"))),
         },
         HostBuiltin::Array => match name {
-            "isArray" => Ok(JsWord::from_bool(
-                args.first().and_then(|w| w.as_arr_id()).is_some(),
-            )),
+            "isArray" => {
+                let mut cur = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                for _ in 0..MAX_PROXY_DEPTH {
+                    let Some(oid) = cur.as_obj_id() else {
+                        break;
+                    };
+                    let Some(&(target, _)) = vm.proxy_targets.get(&oid) else {
+                        break;
+                    };
+                    if target == JsWord::UNDEFINED {
+                        return Err(JsTrap::TypeError(
+                            "Cannot perform 'isArray' on a proxy that has been revoked"
+                                .to_string(),
+                        ));
+                    }
+                    cur = target;
+                }
+                Ok(JsWord::from_bool(cur.as_arr_id().is_some()))
+            }
             "of" => vm.alloc_arr(args.to_vec()),
             "from" => {
                 let src = args.first().copied().unwrap_or(JsWord::UNDEFINED);
@@ -462,6 +526,18 @@ pub(crate) fn call_host_method(
                         "Cannot convert undefined or null to object".to_string(),
                     ));
                 }
+                let map_fn_opt = match args.get(1).copied() {
+                    Some(mf) if mf != JsWord::UNDEFINED => {
+                        if !vm.is_callable_word(mf) {
+                            return Err(JsTrap::TypeError(
+                                "Array.from mapFn is not a function".to_string(),
+                            ));
+                        }
+                        Some(mf)
+                    }
+                    _ => None,
+                };
+                let this_arg = args.get(2).copied().unwrap_or(JsWord::UNDEFINED);
                 let mut items = if let Some(sid) = src.as_set_id() {
                     coll_live_pairs(vm, false, sid)
                         .into_iter()
@@ -489,7 +565,29 @@ pub(crate) fn call_host_method(
                             .get_index_word(src, sym_w, false, doc.as_deref_mut())
                             .is_ok_and(|f| vm.is_callable_word(f));
                         if has_iter {
-                            vm.collect_iterable_words(src, doc.as_deref_mut())?
+                            let iter = vm.eval_iter_init(src, doc.as_deref_mut())?;
+                            let mut out = Vec::new();
+                            return vm.with_pinned_scope(|vm| {
+                                vm.pin_slice(&[iter, this_arg]);
+                                if let Some(mf) = map_fn_opt { vm.pin_gc_word(mf); }
+                                let vs = vm.pin_slot(JsWord::UNDEFINED);
+                                for idx in 0..1_048_576usize {
+                                    if !vm.eval_iter_step(iter, JsWord::from_int(idx as i32), doc.as_deref_mut())? {
+                                        return vm.alloc_arr(out);
+                                    }
+                                    let mut val = vm.iter_cur_val;
+                                    vm.set_pinned_slot(vs, val);
+                                    if let Some(mf) = map_fn_opt {
+                                        match vm.call_word(mf, this_arg, &[val, JsWord::from_int(idx as i32)], doc.as_deref_mut()) {
+                                            Ok(m) => val = m,
+                                            Err(e) => { let _ = vm.close_iterator(iter, true, doc); return Err(e); }
+                                        }
+                                    }
+                                    vm.pin_gc_word(val);
+                                    out.push(val);
+                                }
+                                Err(JsTrap::HeapLimitExceeded)
+                            });
                         } else {
                             let len_w =
                                 vm.get_prop_by_name_val(src, "length", doc.as_deref_mut())?;
@@ -516,23 +614,17 @@ pub(crate) fn call_host_method(
                 } else {
                     Vec::new()
                 };
-                if let Some(&map_fn) = args.get(1) {
-                    if map_fn != JsWord::UNDEFINED {
-                        if !vm.is_callable_word(map_fn) {
-                            return Err(JsTrap::TypeError(
-                                "Array.from mapFn is not a function".to_string(),
-                            ));
-                        }
-                        let this_arg = args.get(2).copied().unwrap_or(JsWord::UNDEFINED);
+                if let Some(mf) = map_fn_opt {
+                    vm.with_pinned_scope(|vm| {
+                        vm.pin_slice(&[mf, this_arg]);
+                        vm.pin_slice(&items);
                         for (idx, item) in items.iter_mut().enumerate() {
-                            *item = vm.call_word(
-                                map_fn,
-                                this_arg,
-                                &[*item, JsWord::from_int(idx as i32)],
-                                doc.as_deref_mut(),
-                            )?;
+                            let r = vm.call_word(mf, this_arg, &[*item, JsWord::from_int(idx as i32)], doc.as_deref_mut())?;
+                            vm.pin_gc_word(r);
+                            *item = r;
                         }
-                    }
+                        Ok::<(), JsTrap>(())
+                    })?;
                 }
                 vm.alloc_arr(items)
             }
@@ -540,7 +632,7 @@ pub(crate) fn call_host_method(
         },
         HostBuiltin::Window => {
             let arg = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
-            let root = doc.as_deref().map_or(0, |d| d.root);
+            let root = crate::webapi::webapi_events::WINDOW_EVENT_NODE_ID;
             match name {
                 "addEventListener" => {
                     let handler = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
@@ -554,7 +646,7 @@ pub(crate) fn call_host_method(
                 }
                 "dispatchEvent" => {
                     let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-                    let ok = dispatch_dom_event(
+                    let ok = crate::webapi::webapi_events::dispatch_dom_event_obj(
                         vm,
                         root,
                         JsWord::from_host(HostBuiltin::Window),
@@ -566,7 +658,7 @@ pub(crate) fn call_host_method(
                 "matchMedia" => make_media_query_list(vm, args.first().copied()),
                 "getComputedStyle" => {
                     let eid = args.first().and_then(|w| w.as_elem_id()).unwrap_or(0);
-                    make_or_get_css_style(vm, eid, doc.as_deref())
+                    crate::webapi::webapi_cssom::make_computed_css_style(vm, eid, doc.as_deref())
                 }
                 "scrollTo" | "scroll" => {
                     let (nx, ny) =
@@ -642,14 +734,21 @@ pub(crate) fn call_host_method(
                 return make_created_event(vm, &ty);
             }
             if name == "createElementNS" {
-                let qname = match args.get(1).copied() {
-                    Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,
-                    None => String::new(),
-                };
-                return doc_create_and_upgrade_element_opt(vm, doc, &qname, true, false);
+                return doc_create_element_ns_opt(vm, doc, args);
             }
             if is_object_proto_method(name) {
                 return call_object_proto_method(vm, JsWord::from_host(host), name, args, doc);
+            }
+            let doc_root = doc.as_deref().unwrap_or(&vm.detached_dom).root;
+            if let Some(res) = super::elem_methods::call_node_tree_method(
+                vm,
+                JsWord::from_host(host),
+                doc_root,
+                name,
+                args,
+                doc.as_deref_mut(),
+            )? {
+                return Ok(res);
             }
             match name {
                 "addEventListener" | "removeEventListener" => {
@@ -669,7 +768,7 @@ pub(crate) fn call_host_method(
                 "dispatchEvent" => {
                     let root = doc.as_deref().unwrap_or(&vm.detached_dom).root;
                     let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-                    let ok = dispatch_dom_event(
+                    let ok = crate::webapi::webapi_events::dispatch_dom_event_obj(
                         vm,
                         root,
                         JsWord::from_host(HostBuiltin::Document),
@@ -695,15 +794,33 @@ pub(crate) fn call_host_method(
                         "querySelector" => Ok(d
                             .query_selector(&arg)
                             .map_or(JsWord::NULL, |id| JsWord::from_elem_id(id as u32))),
-                        "querySelectorAll" => elems_to_arr(vm, d.query_selector_all(&arg)),
+                        "querySelectorAll" => {
+                            crate::webapi::webapi_dom_idl_ext::elems_to_collection(
+                                vm,
+                                false,
+                                d.query_selector_all(&arg),
+                            )
+                        }
                         "getElementsByTagName" => {
-                            elems_to_arr(vm, d.get_elements_by_tag_name(&arg))
+                            crate::webapi::webapi_dom_idl_ext::elems_to_collection(
+                                vm,
+                                true,
+                                d.get_elements_by_tag_name(&arg),
+                            )
                         }
                         "getElementsByClassName" => {
-                            elems_to_arr(vm, d.get_elements_by_class_name(&arg))
+                            crate::webapi::webapi_dom_idl_ext::elems_to_collection(
+                                vm,
+                                true,
+                                d.get_elements_by_class_name(&arg),
+                            )
                         }
                         "getElementsByName" => {
-                            elems_to_arr(vm, collect_elements_by_name(d, d.root, &arg))
+                            crate::webapi::webapi_dom_idl_ext::elems_to_collection(
+                                vm,
+                                false,
+                                collect_elements_by_name(d, d.root, &arg),
+                            )
                         }
                         _ => unreachable!(),
                     })
@@ -757,8 +874,32 @@ pub(crate) fn call_host_method(
                     vm.record_usecounter_host_stub_noop();
                     Ok(JsWord::UNDEFINED)
                 }
-                _ => Err(JsTrap::TypeError(format!("unknown document.{name}"))),
+                _ => {
+                    if let Some(res) = crate::reg_intrinsics::reg_webapi::try_call_webapi_method(
+                        vm,
+                        JsWord::from_host(HostBuiltin::Document),
+                        name,
+                        args,
+                        doc,
+                    )? {
+                        return Ok(res);
+                    }
+                    Err(JsTrap::TypeError(format!("unknown document.{name}")))
+                }
             }
+        }
+        HostBuiltin::Navigator if !is_object_proto_method(name) => {
+            crate::reg_intrinsics::reg_webapi::call_navigator_method(vm, name, args)
+        }
+        HostBuiltin::MapCtor if name == "groupBy" => super::iterator_helpers::group_by(
+            vm,
+            args.first().copied().unwrap_or(JsWord::UNDEFINED),
+            args.get(1).copied().unwrap_or(JsWord::UNDEFINED),
+            true,
+            doc,
+        ),
+        HostBuiltin::Uint8ArrayCtor if !is_object_proto_method(name) => {
+            super::typed_array_methods::typed_array_static_call(vm, name, args, doc)
         }
         _ if is_object_proto_method(name) => {
             call_object_proto_method(vm, JsWord::from_host(host), name, args, doc)

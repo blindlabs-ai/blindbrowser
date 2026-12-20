@@ -348,40 +348,18 @@ pub(crate) fn clip_paint_cmd(cmd: PaintCmd, clip: RectU32, ellipsis: bool) -> Op
 
 pub(crate) fn clip_hit_region(hit: HitRegion, clip: RectU32) -> Option<HitRegion> {
     let r = rect_intersect(RectU32 { x: hit.x, y: hit.y, w: hit.w, h: hit.h }, clip)?;
-    Some(HitRegion { node_id: hit.node_id, x: r.x, y: r.y, w: r.w, h: r.h, role: hit.role })
-}
-
-pub(crate) fn apply_aspect_ratio(
-    st: &StyleV2,
-    fw: u32,
-    fh: u32,
-    ch_plus_vp: u32,
-    aw: u32,
-    bw: u32,
-) -> (u32, u32) {
-    let Some((ar_w, ar_h)) = st.aspect_ratio else { return (fw, fh) };
-    if ar_w == 0 || ar_h == 0 {
-        return (fw, fh);
-    }
-    if st.height.is_none() && fw > 0 {
-        let ratio_h = (u64::from(fw).saturating_mul(u64::from(ar_h)) / u64::from(ar_w)) as u32;
-        let out_h = if st.overflow_hidden {
-            ratio_h.max(st.min_height.unwrap_or(0))
-        } else {
-            ratio_h.max(ch_plus_vp).max(st.min_height.unwrap_or(0))
-        };
-        return (fw, out_h);
-    }
-    if st.width.is_none() {
-        if let Some(eh) = st.height {
-            let mut ratio_w =
-                (u64::from(eh).saturating_mul(u64::from(ar_w)) / u64::from(ar_h)) as u32;
-            if let Some(mx) = st.max_width { ratio_w = ratio_w.min(mx); }
-            if let Some(mn) = st.min_width { ratio_w = ratio_w.max(mn); }
-            return (ratio_w.min(bw).min(aw), fh);
-        }
-    }
-    (fw, fh)
+    Some(HitRegion {
+        node_id: hit.node_id,
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+        raw_x: hit.raw_x,
+        raw_y: hit.raw_y,
+        raw_w: hit.raw_w,
+        raw_h: hit.raw_h,
+        role: hit.role,
+    })
 }
 
 pub(crate) fn resolve_sticky_pos(
@@ -410,17 +388,6 @@ pub(crate) fn resolve_sticky_pos(
         sx = bx.max(target_x).min(max_x);
     }
     (sx, sy)
-}
-
-pub(crate) fn split_signed_u32(base: u32, delta: i32) -> (u32, i32) {
-    let sum = i64::from(base).saturating_add(i64::from(delta));
-    if sum < 0 {
-        let neg = if sum < i64::from(i32::MIN) { i32::MIN } else { sum as i32 };
-        (0, neg)
-    } else {
-        let pos = if sum > i64::from(u32::MAX) { u32::MAX } else { sum as u32 };
-        (pos, 0)
-    }
 }
 
 pub(crate) fn compute_transform_delta(bw: u32, bh: u32, st: &StyleV2) -> (i32, i32) {

@@ -87,7 +87,9 @@ impl RegVm {
     ) -> Result<JsWord, JsTrap> {
         self.check_prop_read_guard(obj, prop_name)?;
         if prop_name == "__proto__"
-            && !obj.as_obj_id().is_some_and(|oid| self.is_null_proto_user_obj_read(oid))
+            && !obj.as_obj_id().is_some_and(|oid| {
+                self.is_null_proto_user_obj_read(oid) || self.obj_has_own_sym(oid, "__proto__")
+            })
         {
             return self.resolve_dunder_proto_read(obj, doc.as_deref());
         }
@@ -110,6 +112,9 @@ impl RegVm {
                 if let Some(slot) = self.shapes.lookup(o.shape, sym) {
                     return Ok(o.slots.get(usize::from(slot)).copied().unwrap_or(JsWord::UNDEFINED));
                 }
+            }
+            if let Some(v) = self.backing_arr_prop(oid, prop_name) {
+                return Ok(v);
             }
             return self.get_obj_class_method_prop(oid, sym, prop_name, doc);
         }
@@ -140,9 +145,9 @@ impl RegVm {
             return Ok(ProxyTrapLookup::NotProxy);
         };
         if target == JsWord::UNDEFINED {
-            return Err(JsTrap::TypeError(format!(
+            return self.throw_catchable_type_error(&format!(
                 "Cannot perform '{trap_name}' on a proxy that has been revoked"
-            )));
+            ));
         }
         if let Some((prop, is_write)) = guard_prop {
             if is_write {
@@ -154,11 +159,19 @@ impl RegVm {
         let trap = self.get_prop_by_name_depth(handler, trap_name, doc.as_deref_mut(), depth.saturating_add(1))?;
         if !trap.is_nullish() {
             if !self.is_callable_word(trap) {
-                return Err(JsTrap::TypeError(format!("Proxy '{trap_name}' trap is not callable")));
+                return self.throw_catchable_type_error(&format!("Proxy '{trap_name}' trap is not callable"));
             }
             return Ok(ProxyTrapLookup::Trap { target, handler, trap });
         }
         Ok(ProxyTrapLookup::Forward(target))
+    }
+
+    pub(crate) fn prop_name_to_key_word(&mut self, name: &str) -> JsWord {
+        if let Some(&sw) = self.sym_by_tag.get(name) {
+            sw
+        } else {
+            self.alloc_str(name.to_string())
+        }
     }
 
     pub(crate) fn proxy_get_prop_depth(
@@ -175,10 +188,41 @@ impl RegVm {
                 self.get_obj_class_method_prop(oid, sym, prop_name, doc)
             }
             ProxyTrapLookup::Trap { target, handler, trap } => {
-                let kw = self.alloc_str(prop_name.to_string());
+                let kw = self.prop_name_to_key_word(prop_name);
                 self.call_word(trap, handler, &[target, kw, receiver], doc)
             }
             ProxyTrapLookup::Forward(target) => {
+                if let Some(t_oid) = target.as_obj_id() {
+                    if !self.proxy_targets.is_empty() && self.proxy_targets.contains_key(&t_oid) {
+                        return self.proxy_get_prop_depth(
+                            t_oid,
+                            prop_name,
+                            receiver,
+                            doc,
+                            depth.saturating_add(1),
+                        );
+                    }
+                }
+                if !self.accessors.is_empty() {
+                    if let Some(t_oid) = target
+                        .as_obj_id()
+                        .or_else(|| self.get_callable_props_oid(target))
+                    {
+                        let sym = self.syms.intern(prop_name);
+                        if let Some(v) =
+                            self.try_get_accessor_prop(receiver, t_oid, sym, doc.as_deref_mut())?
+                        {
+                            return Ok(v);
+                        }
+                    }
+                }
+                if target.as_arr_id().is_some()
+                    || target.as_u8a_id().is_some()
+                    || target.as_str_id().is_some()
+                {
+                    let kw = self.alloc_str(prop_name.to_string());
+                    return self.get_index_word(target, kw, false, doc);
+                }
                 self.get_prop_by_name_depth(target, prop_name, doc, depth.saturating_add(1))
             }
         }
@@ -196,7 +240,7 @@ impl RegVm {
         match self.resolve_proxy_trap(oid, "set", Some((prop_name, true)), doc.as_deref_mut(), depth)? {
             ProxyTrapLookup::NotProxy => Ok(false),
             ProxyTrapLookup::Trap { target, handler, trap } => {
-                let kw = self.alloc_str(prop_name.to_string());
+                let kw = self.prop_name_to_key_word(prop_name);
                 let res = self.call_word(trap, handler, &[target, kw, val, receiver], doc)?;
                 Ok(self.is_truthy(res))
             }
@@ -205,6 +249,11 @@ impl RegVm {
                     if !self.proxy_targets.is_empty() && self.proxy_targets.contains_key(&t_oid) {
                         return self.proxy_set_prop_depth(t_oid, prop_name, val, receiver, doc, depth.saturating_add(1));
                     }
+                }
+                if target.as_arr_id().is_some() || target.as_u8a_id().is_some() {
+                    let kw = self.alloc_str(prop_name.to_string());
+                    self.set_index_word(target, kw, val, doc)?;
+                    return Ok(true);
                 }
                 self.set_obj_prop_name_doc(target, prop_name, val, doc)?;
                 Ok(true)
@@ -221,7 +270,7 @@ impl RegVm {
         match self.resolve_proxy_trap(oid, "deleteProperty", Some((prop_name, true)), None, depth)? {
             ProxyTrapLookup::NotProxy => Ok(true),
             ProxyTrapLookup::Trap { target, handler, trap } => {
-                let kw = self.alloc_str(prop_name.to_string());
+                let kw = self.prop_name_to_key_word(prop_name);
                 let res = self.call_word(trap, handler, &[target, kw], None)?;
                 Ok(self.is_truthy(res))
             }
@@ -238,12 +287,18 @@ impl RegVm {
         mut doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
         if optional && obj.is_nullish() { return Ok(JsWord::UNDEFINED); }
-        let (sym, ic) = self.protos.get(proto_id as usize)
+        let sym = self.protos.get(proto_id as usize)
             .and_then(|p| p.prop_sites.get(site_idx))
-            .map(|s| (s.sym, s.ic))
+            .map(|s| s.sym)
             .ok_or_else(|| JsTrap::RuntimeError("bad prop site".to_string()))?;
+        if obj.is_nullish() {
+            let prop_name = self.syms.resolve(sym).to_string();
+            return self.throw_nullish_read_type_error(obj, &prop_name);
+        }
         if let Some(eid) = obj.as_elem_id() {
-            if !self.accessor_syms.contains(&sym.0) && self.get_elem_expando(eid, sym).is_none() {
+            if (self.accessor_syms.is_empty() || !self.accessor_syms.contains(&sym.0))
+                && (self.elem_expandos.is_empty() || self.get_elem_expando(eid, sym).is_none())
+            {
                 match self.syms.resolve(sym) {
                     "style" => return crate::webapi::webapi_cssom::make_or_get_css_style(self, eid, doc.as_deref()),
                     "textContent" | "innerText" => {
@@ -269,7 +324,10 @@ impl RegVm {
             let is_special = matches!(prop_ref, "__proto__" | "constructor" | "prototype" | "cssText");
             if !is_special && !self.proxy_targets.contains_key(&oid) && !self.accessor_oids.contains(&oid) {
                 if let Some(o) = self.objects.get(oid as usize) {
-                    if let Some(ic_slot) = ic.lookup(o.shape.0) {
+                    if let Some(ic_slot) = self.protos.get(proto_id as usize)
+                        .and_then(|p| p.prop_sites.get(site_idx))
+                        .and_then(|s| s.ic.lookup(o.shape.0))
+                    {
                         if let Some(&v) = o.slots.get(usize::from(ic_slot)) {
                             self.record_prop_ic_hit(proto_id, site_idx);
                             return Ok(v);
@@ -287,7 +345,9 @@ impl RegVm {
         let prop_name = self.syms.resolve(sym).to_string();
         self.check_prop_read_guard(obj, &prop_name)?;
         if prop_name == "__proto__"
-            && !obj.as_obj_id().is_some_and(|oid| self.is_null_proto_user_obj_read(oid))
+            && !obj.as_obj_id().is_some_and(|oid| {
+                self.is_null_proto_user_obj_read(oid) || self.obj_has_own_sym(oid, "__proto__")
+            })
         {
             return self.resolve_dunder_proto_read(obj, doc.as_deref());
         }
@@ -309,7 +369,10 @@ impl RegVm {
                 || matches!(prop_name.as_str(), "__proto__" | "constructor" | "prototype" | "cssText");
             if let Some(o) = self.objects.get(oid as usize) {
                 if !bypass_ic {
-                    if let Some(ic_slot) = ic.lookup(o.shape.0) {
+                    if let Some(ic_slot) = self.protos.get(proto_id as usize)
+                        .and_then(|p| p.prop_sites.get(site_idx))
+                        .and_then(|s| s.ic.lookup(o.shape.0))
+                    {
                         if let Some(&v) = o.slots.get(usize::from(ic_slot)) {
                             self.record_prop_ic_hit(proto_id, site_idx);
                             return Ok(v);

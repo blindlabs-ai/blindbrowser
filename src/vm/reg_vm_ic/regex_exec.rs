@@ -1,10 +1,85 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::regex_compile::{ch_eq, is_word_ch, match_class_item, ReCompiler};
-use super::types::{ReDetailedMatch, ReFlags, ReOp};
+use super::types::{ReFlags, ReGroupSpan, ReOp, ReSpanMatch};
 use crate::constants::vm_sentinels::REGEX_MAX_STEPS;
+
+const RE_PROG_CACHE_SLOTS: usize = 64;
+const RE_PROG_CACHE_MASK: usize = RE_PROG_CACHE_SLOTS - 1;
+const RE_FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const RE_FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+struct CompiledRegex {
+    pattern: String,
+    flags: String,
+    ops: Vec<ReOp>,
+    num_groups: usize,
+    num_marks: usize,
+    max_marks: usize,
+    group_names: Vec<(String, usize)>,
+}
+
+const NONE_CACHED_REGEX: Option<Rc<CompiledRegex>> = None;
+
+thread_local! {
+    static RE_PROG_CACHE: RefCell<[Option<Rc<CompiledRegex>>; RE_PROG_CACHE_SLOTS]> =
+        RefCell::new([NONE_CACHED_REGEX; RE_PROG_CACHE_SLOTS]);
+}
+
+fn re_cache_slot(pattern: &str, flags_str: &str) -> usize {
+    let mut h = RE_FNV_OFFSET_BASIS;
+    for &b in pattern.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(RE_FNV_PRIME);
+    }
+    h ^= 0xFF;
+    h = h.wrapping_mul(RE_FNV_PRIME);
+    for &b in flags_str.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(RE_FNV_PRIME);
+    }
+    (h as usize) & RE_PROG_CACHE_MASK
+}
+
+fn get_or_compile_regex(pattern: &str, flags_str: &str) -> Option<Rc<CompiledRegex>> {
+    let slot = re_cache_slot(pattern, flags_str);
+    if let Some(hit) = RE_PROG_CACHE.with(|cache| {
+        let tbl = cache.borrow();
+        let entry = tbl.get(slot)?.as_ref()?;
+        if entry.pattern == pattern && entry.flags == flags_str {
+            Some(Rc::clone(entry))
+        } else {
+            None
+        }
+    }) {
+        return Some(hit);
+    }
+    let mut comp = ReCompiler::new(pattern, flags_str.contains('v'));
+    let (ops, num_groups, num_marks) = comp.compile()?;
+    let max_marks = max_re_marks(&ops, num_marks);
+    let compiled = Rc::new(CompiledRegex {
+        pattern: pattern.to_owned(),
+        flags: flags_str.to_owned(),
+        ops,
+        num_groups,
+        num_marks,
+        max_marks,
+        group_names: comp.group_names,
+    });
+    RE_PROG_CACHE.with(|cache| {
+        if let Some(cell) = cache.borrow_mut().get_mut(slot) {
+            *cell = Some(Rc::clone(&compiled));
+        }
+    });
+    Some(compiled)
+}
 
 struct ReFrame<'a> {
     ops: &'a [ReOp],
     positive: bool,
+    exact_end: Option<usize>,
+    lookbehind_next_cand: Option<usize>,
     stack_base: usize,
     pc: usize,
     pos: usize,
@@ -101,6 +176,19 @@ impl<'a> ReScratch<'a> {
                 .saturating_sub(extra.saturating_mul(active_m)),
         );
     }
+
+    fn restore_parent_captures(&mut self, stack_base: usize) {
+        let g = self.cur_starts.len();
+        let Some(slot) = stack_base.checked_sub(1) else {
+            return;
+        };
+        let off = slot.saturating_mul(g);
+        let end = off.saturating_add(g);
+        if let (Some(ss), Some(ee)) = (self.starts_pool.get(off..end), self.ends_pool.get(off..end)) {
+            self.cur_starts.copy_from_slice(ss);
+            self.cur_ends.copy_from_slice(ee);
+        }
+    }
 }
 
 fn max_re_marks(root_ops: &[ReOp], root_marks: usize) -> usize {
@@ -108,9 +196,13 @@ fn max_re_marks(root_ops: &[ReOp], root_marks: usize) -> usize {
     let mut work: Vec<&[ReOp]> = vec![root_ops];
     while let Some(ops) = work.pop() {
         for op in ops {
-            if let ReOp::Lookahead { ops: sub_ops, num_marks, .. } = op {
-                best = best.max(*num_marks);
-                work.push(sub_ops);
+            match op {
+                ReOp::Lookahead { ops: sub_ops, num_marks, .. }
+                | ReOp::Lookbehind { ops: sub_ops, num_marks, .. } => {
+                    best = best.max(*num_marks);
+                    work.push(sub_ops);
+                }
+                _ => {}
             }
         }
     }
@@ -132,6 +224,8 @@ fn run_re_at<'a>(
     scratch.frames.push(ReFrame {
         ops,
         positive: true,
+        exact_end: None,
+        lookbehind_next_cand: None,
         stack_base: 0,
         pc: 0,
         pos: start_pos,
@@ -156,7 +250,11 @@ fn run_re_at<'a>(
         };
         match op {
             ReOp::Match => {
-                frame_matched = true;
+                if top.exact_end.is_some_and(|req_end| top.pos != req_end) {
+                    branch_failed = true;
+                } else {
+                    frame_matched = true;
+                }
             }
             ReOp::Char(target) => {
                 if chars
@@ -164,6 +262,20 @@ fn run_re_at<'a>(
                     .is_some_and(|&c| ch_eq(c, *target, flags.ignore_case))
                 {
                     top.pos = top.pos.saturating_add(1);
+                    top.pc = top.pc.saturating_add(1);
+                } else {
+                    branch_failed = true;
+                }
+            }
+            ReOp::Lit(lit) => {
+                let end = top.pos.saturating_add(lit.len());
+                if end <= chars.len()
+                    && chars[top.pos..end]
+                        .iter()
+                        .zip(lit.iter())
+                        .all(|(&c, &t)| ch_eq(c, t, flags.ignore_case))
+                {
+                    top.pos = end;
                     top.pc = top.pc.saturating_add(1);
                 } else {
                     branch_failed = true;
@@ -239,12 +351,47 @@ fn run_re_at<'a>(
                 if let Some(slot) = scratch.cur_starts.get_mut(*g) {
                     *slot = Some(cur_pos);
                 }
+                if let Some(end_slot) = scratch.cur_ends.get_mut(*g) {
+                    *end_slot = None;
+                }
             }
             ReOp::SaveEnd(g) => {
                 let cur_pos = top.pos;
                 top.pc = top.pc.saturating_add(1);
                 if let Some(slot) = scratch.cur_ends.get_mut(*g) {
                     *slot = Some(cur_pos);
+                }
+            }
+            ReOp::BackRef(g) => {
+                let span = scratch
+                    .cur_starts
+                    .get(*g)
+                    .copied()
+                    .flatten()
+                    .zip(scratch.cur_ends.get(*g).copied().flatten());
+                match span {
+                    Some((s, e)) if s <= e => {
+                        let len = e.saturating_sub(s);
+                        if let Some(end) = top.pos.checked_add(len).filter(|&end| end <= chars.len())
+                        {
+                            if e <= chars.len()
+                                && chars[s..e]
+                                    .iter()
+                                    .zip(chars[top.pos..end].iter())
+                                    .all(|(&a, &b)| ch_eq(a, b, flags.ignore_case))
+                            {
+                                top.pos = end;
+                                top.pc = top.pc.saturating_add(1);
+                            } else {
+                                branch_failed = true;
+                            }
+                        } else {
+                            branch_failed = true;
+                        }
+                    }
+                    _ => {
+                        top.pc = top.pc.saturating_add(1);
+                    }
                 }
             }
             ReOp::Mark(m) => {
@@ -271,13 +418,35 @@ fn run_re_at<'a>(
                 let parent_marks = top.num_marks;
                 scratch.push_state(parent_pc, parent_pos, parent_marks);
                 let stack_base = scratch.stack.len();
-                scratch.cur_starts.fill(None);
-                scratch.cur_ends.fill(None);
                 let active_sub = (*sub_marks).min(scratch.cur_marks.len());
                 scratch.cur_marks[..active_sub].fill(usize::MAX);
                 scratch.frames.push(ReFrame {
                     ops: sub_ops,
                     positive: *positive,
+                    exact_end: None,
+                    lookbehind_next_cand: None,
+                    stack_base,
+                    pc: 0,
+                    pos: parent_pos,
+                    num_marks: *sub_marks,
+                });
+            }
+            ReOp::Lookbehind { positive, ops: sub_ops, num_marks: sub_marks } => {
+                if frame_depth >= 16 {
+                    return None;
+                }
+                let parent_pc = top.pc;
+                let parent_pos = top.pos;
+                let parent_marks = top.num_marks;
+                scratch.push_state(parent_pc, parent_pos, parent_marks);
+                let stack_base = scratch.stack.len();
+                let active_sub = (*sub_marks).min(scratch.cur_marks.len());
+                scratch.cur_marks[..active_sub].fill(usize::MAX);
+                scratch.frames.push(ReFrame {
+                    ops: sub_ops,
+                    positive: *positive,
+                    exact_end: Some(parent_pos),
+                    lookbehind_next_cand: parent_pos.checked_sub(1),
                     stack_base,
                     pc: 0,
                     pos: parent_pos,
@@ -290,10 +459,25 @@ fn run_re_at<'a>(
                 return scratch.frames.last().map(|f| f.pos);
             }
             let child = scratch.frames.pop()?;
+            let child_starts = child.positive.then(|| scratch.cur_starts.clone());
+            let child_ends = child.positive.then(|| scratch.cur_ends.clone());
             scratch.discard_to(child.stack_base, child.num_marks);
             let parent_marks = scratch.frames.last().map_or(0, |f| f.num_marks);
             let _ = scratch.pop_state(parent_marks);
             if child.positive {
+                if let (Some(cs), Some(ce)) = (child_starts, child_ends) {
+                    for ((dst_s, dst_e), (src_s, src_e)) in scratch
+                        .cur_starts
+                        .iter_mut()
+                        .zip(scratch.cur_ends.iter_mut())
+                        .zip(cs.into_iter().zip(ce.into_iter()))
+                    {
+                        if src_s.is_some() {
+                            *dst_s = src_s;
+                            *dst_e = src_e;
+                        }
+                    }
+                }
                 if let Some(parent) = scratch.frames.last_mut() {
                     parent.pc = parent.pc.saturating_add(1);
                 }
@@ -318,6 +502,7 @@ fn handle_re_fail(
         };
         let stack_base = top.stack_base;
         let top_marks = top.num_marks;
+        let next_cand = top.lookbehind_next_cand;
         if scratch.stack.len() > stack_base {
             if let Some(saved) = scratch.pop_state(top_marks) {
                 if let Some(top_mut) = scratch.frames.last_mut() {
@@ -326,6 +511,17 @@ fn handle_re_fail(
                 }
                 return true;
             }
+        }
+        if let Some(next_c) = next_cand {
+            if let Some(top_mut) = scratch.frames.last_mut() {
+                top_mut.pc = 0;
+                top_mut.pos = next_c;
+                top_mut.lookbehind_next_cand = next_c.checked_sub(1);
+            }
+            scratch.restore_parent_captures(stack_base);
+            let active_m = top_marks.min(scratch.cur_marks.len());
+            scratch.cur_marks[..active_m].fill(usize::MAX);
+            return true;
         }
         if scratch.frames.len() == 1 {
             return false;
@@ -346,15 +542,16 @@ fn handle_re_fail(
 }
 
 
-pub(crate) fn regex_find_detailed(
+pub(crate) fn regex_find_with_spans(
     pattern: &str,
     flags_str: &str,
     text: &str,
     start_char: usize,
-) -> Option<ReDetailedMatch> {
-    let mut comp = ReCompiler::new(pattern);
-    let (ops, num_groups, num_marks) = comp.compile()?;
-    let group_names = comp.group_names;
+) -> Option<ReSpanMatch> {
+    let compiled = get_or_compile_regex(pattern, flags_str)?;
+    let ops = &compiled.ops;
+    let num_groups = compiled.num_groups;
+    let num_marks = compiled.num_marks;
     let flags = ReFlags {
         ignore_case: flags_str.contains('i'),
         multiline: flags_str.contains('m'),
@@ -364,8 +561,7 @@ pub(crate) fn regex_find_detailed(
     if start_char > chars.len() {
         return None;
     }
-    let max_marks = max_re_marks(&ops, num_marks);
-    let mut scratch = ReScratch::new(num_groups, max_marks);
+    let mut scratch = ReScratch::new(num_groups, compiled.max_marks);
     let mut steps: usize = 0;
     let mut found_span: Option<(usize, usize)> = None;
     let max_start = if flags_str.contains('y') { start_char } else { chars.len() };
@@ -373,26 +569,30 @@ pub(crate) fn regex_find_detailed(
         if steps >= REGEX_MAX_STEPS {
             return None;
         }
-        if let Some(end_pos) = run_re_at(&ops, &chars, pos, num_marks, flags, &mut steps, &mut scratch) {
+        if let Some(end_pos) = run_re_at(ops, &chars, pos, num_marks, flags, &mut steps, &mut scratch) {
             found_span = Some((pos, end_pos));
             break;
         }
     }
     let (pos, end_pos) = found_span?;
     let mut groups = Vec::with_capacity(num_groups);
+    let mut spans: Vec<ReGroupSpan> = Vec::with_capacity(num_groups);
     for g in 0..num_groups {
-        let cap = match (
+        match (
             scratch.cur_starts.get(g).copied().flatten(),
             scratch.cur_ends.get(g).copied().flatten(),
         ) {
             (Some(s), Some(e)) if s <= e && e <= chars.len() => {
-                chars.get(s..e).map(|sl| sl.iter().collect())
+                groups.push(chars.get(s..e).map(|sl| sl.iter().collect()));
+                spans.push(Some((s, e)));
             }
-            _ => None,
-        };
-        groups.push(cap);
+            _ => {
+                groups.push(None);
+                spans.push(None);
+            }
+        }
     }
-    Some((pos, end_pos, groups, group_names))
+    Some((pos, end_pos, groups, spans, compiled.group_names.clone()))
 }
 
 pub(crate) fn regex_find(
@@ -401,6 +601,6 @@ pub(crate) fn regex_find(
     text: &str,
     start_char: usize,
 ) -> Option<ReFindMatch> {
-    let (pos, end_pos, groups, _) = regex_find_detailed(pattern, flags_str, text, start_char)?;
+    let (pos, end_pos, groups, _, _) = regex_find_with_spans(pattern, flags_str, text, start_char)?;
     Some((pos, end_pos, groups))
 }

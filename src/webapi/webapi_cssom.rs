@@ -1,8 +1,17 @@
 //! `FontFaceSet`, `MediaQueryList`, `DOMStringMap`, `CSSStyleDeclaration`, and `CSSStyleSheet`.
 
 use crate::constants::webapi::{
-    CLS_CSS_STYLE_DECL, KEY_CSS_RULES, KEY_CSS_SHEET_TEXT, KEY_DOC_FONTS, KEY_ST_ELEM,
+    CLS_CSS_STYLE_DECL, CLS_DOM_STRING_MAP, KEY_CSS_RULES, KEY_CSS_SHEET_TEXT, KEY_DOC_FONTS,
     KEY_ST_LAST_CSS, KEY_ST_SNAP,
+};
+use super::webapi_cssom_defaults::{
+    apply_css_text_props, clear_css_style_props, collect_css_style_snap, computed_initial_value,
+    css_prop_from_js_name, default_display_for_tag, empty_str_word,
+    ensure_css_style_proto_defaults, fmt_cs_key, fmt_st_key,
+    is_computed_css_style_obj, js_word_eq_fast, js_word_to_css_str, kebab_to_camel,
+    mark_css_style_dirty, populate_computed_style_obj, read_css_style_text_inner,
+    sync_css_style_obj_from_doc, sync_dirty_css_styles_inner,
+    KEY_ST_DIRTY_ARR, KEY_ST_DIRTY_FLAG,
 };
 use super::webapi_events::{alloc_web_obj, class_id_by_name, get_obj_str_prop};
 use super::webapi_fetch::ensure_global_arr_id;
@@ -12,9 +21,7 @@ use crate::nanbox::{JsWord, SymId};
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 
-const KEY_ST_DIRTY_ARR: &str = "\x01st_dirty";
-const KEY_ST_DIRTY_FLAG: &str = "\x01st_d";
-const KEY_EMPTY_STR_WORD: &str = "\x01st_empty";
+const KEY_DS_ELEM: &str = "\x01ds_elem";
 pub(crate) const KEY_DOC_ADOPTED_SHEETS: &str = "\x01doc_adopted_sheets";
 pub(crate) const KEY_MEDIA_VIEWPORT_READY: &str = "\x01media_vp_ready";
 pub(crate) const KEY_PREFERS_DARK: &str = "\x01prefers_dark";
@@ -104,7 +111,7 @@ pub(crate) fn make_or_get_font_face_set(vm: &mut RegVm) -> Result<JsWord, JsTrap
         ("onloadingdone", JsWord::NULL),
         ("onloadingerror", JsWord::NULL),
     ] {
-        vm.set_obj_prop_name(obj, k, v)?;
+        vm.set_own_slot_name(obj, k, v)?;
     }
     vm.globals.insert(sym, obj);
     Ok(obj)
@@ -280,7 +287,7 @@ pub(crate) fn make_media_query_list(vm: &mut RegVm, q_arg: Option<JsWord>) -> Re
         ("onchange", JsWord::NULL),
         (KEY_MQL_LISTENERS, listeners),
     ] {
-        vm.set_obj_prop_name(obj, k, v)?;
+        vm.set_own_slot_name(obj, k, v)?;
     }
     let mql_aid = ensure_global_arr_id(vm, KEY_MQL_INSTANCES)?;
     if let Some(arr) = vm.arrays.get_mut(mql_aid as usize) {
@@ -311,7 +318,7 @@ pub(crate) fn update_media_query_lists(
         if next_matches == prev_matches {
             continue;
         }
-        vm.set_obj_prop_name(mql, "matches", JsWord::from_bool(next_matches))?;
+        vm.set_own_slot_name(mql, "matches", JsWord::from_bool(next_matches))?;
         let mut cbs = Vec::new();
         if let Some(onch) = vm
             .get_obj_prop_by_name(oid, "onchange")
@@ -341,7 +348,7 @@ pub(crate) fn update_media_query_lists(
             ("target", mql),
             ("currentTarget", mql),
         ] {
-            vm.set_obj_prop_name(ev, k, v)?;
+            vm.set_own_slot_name(ev, k, v)?;
         }
         for cb in cbs {
             fired = fired.saturating_add(1);
@@ -424,219 +431,162 @@ pub(super) fn call_inert_event_target_method(
     }
 }
 
+fn is_obj_of_cached_class(vm: &RegVm, oid: u32, cached_cid: Option<u32>, cls_name: &str) -> bool {
+    match cached_cid {
+        Some(cid) => vm.objects.get(oid as usize).and_then(|o| o.class_id) == Some(cid),
+        None => vm
+            .objects
+            .get(oid as usize)
+            .and_then(|o| o.class_id)
+            .and_then(|cid| vm.classes.get(cid as usize))
+            .is_some_and(|c| vm.syms.resolve(c.name) == cls_name),
+    }
+}
+
+pub(crate) fn is_dom_string_map_obj(vm: &RegVm, oid: u32) -> bool {
+    is_obj_of_cached_class(vm, oid, vm.dom_string_map_class_id, CLS_DOM_STRING_MAP)
+}
+
+fn dom_string_map_elem(vm: &RegVm, oid: u32) -> Option<u32> {
+    vm.syms
+        .get(KEY_DS_ELEM)
+        .and_then(|s| vm.get_obj_slot_sym(oid, s))
+        .and_then(|w| w.as_elem_id())
+}
+
 pub(crate) fn make_or_get_dom_string_map(
     vm: &mut RegVm,
     eid: u32,
-    doc: Option<&Document>,
+    _doc: Option<&Document>,
 ) -> Result<JsWord, JsTrap> {
     let key = format!("\x01ds:{eid}");
     let sym = vm.syms.intern(&key);
-    let (obj, freshly_created) = if let Some(&cached) = vm.globals.get(&sym) {
-        (cached, false)
-    } else {
-        let cid = class_id_by_name(vm, "DOMStringMap");
-        let poid = cid
-            .and_then(|c| vm.resolve_proto_prop_mut(JsWord::from_class_id(c)).ok().flatten())
-            .and_then(|w| w.as_obj_id());
-        let o = vm.alloc_obj_with_proto(cid, poid, false, false)?;
-        vm.globals.insert(sym, o);
-        (o, true)
-    };
-    if freshly_created {
-        if let Some(d) = doc {
-            for (k, v) in d.dataset_entries(eid as usize) {
-                let vw = vm.alloc_str(v);
-                vm.set_obj_prop_name(obj, &k, vw)?;
-            }
-        }
+    if let Some(&cached) = vm.globals.get(&sym) {
+        return Ok(cached);
     }
+    let cid = vm.dom_string_map_class_id.or_else(|| class_id_by_name(vm, "DOMStringMap"));
+    let poid = cid
+        .and_then(|c| vm.resolve_proto_prop_mut(JsWord::from_class_id(c)).ok().flatten())
+        .and_then(|w| w.as_obj_id());
+    let obj = vm.alloc_obj_with_proto(cid, poid, false, false)?;
+    if let Some(oid) = obj.as_obj_id() {
+        let elem_sym = vm.syms.intern(KEY_DS_ELEM);
+        vm.write_obj_slot_sym_raw(oid, elem_sym, JsWord::from_elem_id(eid))?;
+    }
+    vm.globals.insert(sym, obj);
     Ok(obj)
 }
 
-fn kebab_to_camel(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut upper = false;
-    for ch in s.trim().chars() {
-        if ch == '-' {
-            upper = !out.is_empty();
-        } else if upper {
-            out.push(ch.to_ascii_uppercase());
-            upper = false;
-        } else {
-            out.push(ch);
-        }
+pub(crate) fn try_get_dom_string_map_prop(
+    vm: &mut RegVm,
+    oid: u32,
+    name: &str,
+    doc: Option<&Document>,
+) -> Option<JsWord> {
+    if name.starts_with('\x01') || !is_dom_string_map_obj(vm, oid) {
+        return None;
     }
-    out
+    let eid = dom_string_map_elem(vm, oid)?;
+    let val = doc.and_then(|d| d.dataset_get(eid as usize, name)).map(str::to_string)?;
+    Some(vm.alloc_str(val))
 }
 
-fn camel_to_kebab(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().saturating_add(4));
-    for ch in s.trim().chars() {
-        if ch.is_ascii_uppercase() {
-            out.push('-');
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
+pub(crate) fn try_set_dom_string_map_prop(
+    vm: &mut RegVm,
+    oid: u32,
+    sym: SymId,
+    val: JsWord,
+    doc: Option<&mut Document>,
+) -> Result<bool, JsTrap> {
+    if !is_dom_string_map_obj(vm, oid) {
+        return Ok(false);
     }
-    out
-}
-
-fn collect_css_style_snap(vm: &RegVm, oid: u32) -> String {
-    let Some(o) = vm.objects.get(oid as usize) else {
-        return String::new();
+    let name = vm.syms.resolve(sym);
+    if name.starts_with('\x01') {
+        return Ok(false);
+    }
+    let Some(eid) = dom_string_map_elem(vm, oid) else {
+        return Ok(false);
     };
-    let syms = vm.shapes.prop_syms(o.shape);
-    let mut parts = Vec::new();
-    for (idx, &sym) in syms.iter().enumerate() {
-        let key = vm.syms.resolve(sym);
-        if key.starts_with('\x01') || key == "cssText" || key == "length" {
-            continue;
-        }
-        let Some(&val_w) = o.slots.get(idx) else { continue };
-        if val_w == JsWord::UNDEFINED || val_w == JsWord::NULL {
-            continue;
-        }
-        let val = vm.format_word(val_w);
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            parts.push(format!("{}: {};", camel_to_kebab(key), trimmed));
-        }
+    if vm.objects.get(oid as usize).is_some_and(|o| o.frozen) {
+        return Ok(true);
     }
-    parts.join(" ")
+    if let Some(d) = doc {
+        let val_s = vm.format_word(val);
+        let key_s = vm.syms.resolve(sym).to_string();
+        let _ = d.dataset_set(eid as usize, &key_s, &val_s);
+    }
+    Ok(true)
 }
 
-fn apply_css_text_props(vm: &mut RegVm, obj: JsWord, raw: &str) -> Result<(), JsTrap> {
-    let Some(oid) = obj.as_obj_id() else {
-        return Ok(());
-    };
-    for decl in raw.split(';') {
-        if let Some((k, v)) = decl.split_once(':') {
-            let camel = kebab_to_camel(k);
-            if !camel.is_empty() && !camel.starts_with('\x01') {
-                let vw = vm.alloc_str(v.trim().to_string());
-                let sym = vm.syms.intern(&camel);
-                vm.write_obj_slot_sym_raw(oid, sym, vw)?;
-            }
-        }
+pub(crate) fn try_delete_dom_string_map_prop(
+    vm: &RegVm,
+    oid: u32,
+    name: &str,
+    doc: Option<&mut Document>,
+) -> Option<bool> {
+    if !is_dom_string_map_obj(vm, oid) {
+        return None;
     }
-    Ok(())
+    if name.starts_with('\x01') {
+        return Some(false);
+    }
+    let eid = dom_string_map_elem(vm, oid)?;
+    if vm.objects.get(oid as usize).is_some_and(|o| o.frozen || o.sealed) {
+        return Some(false);
+    }
+    if let Some(d) = doc {
+        let _ = d.dataset_delete(eid as usize, name);
+    }
+    Some(true)
 }
 
-fn fmt_st_key(eid: u32, buf: &mut [u8; 24]) -> &str {
-    let mut n = eid;
-    let mut start = 24usize;
-    for _ in 0..10 {
-        start = start.saturating_sub(1);
-        if let Some(slot) = buf.get_mut(start) {
-            *slot = b'0' + (n % 10) as u8;
-        }
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+pub(crate) fn try_has_dom_string_map_prop(
+    vm: &RegVm,
+    oid: u32,
+    name: &str,
+    doc: Option<&Document>,
+) -> Option<bool> {
+    if name.starts_with('\x01') || !is_dom_string_map_obj(vm, oid) {
+        return None;
     }
-    if start >= 4 {
-        start -= 4;
-        buf[start] = 0x01;
-        buf[start + 1] = b's';
-        buf[start + 2] = b't';
-        buf[start + 3] = b':';
+    let eid = dom_string_map_elem(vm, oid)?;
+    if doc.and_then(|d| d.dataset_get(eid as usize, name)).is_some() {
+        Some(true)
+    } else {
+        None
     }
-    std::str::from_utf8(buf.get(start..).unwrap_or(&[])).unwrap_or("")
 }
 
-fn empty_str_word(vm: &mut RegVm) -> JsWord {
-    let sym = vm.syms.intern(KEY_EMPTY_STR_WORD);
-    if let Some(&w) = vm.globals.get(&sym) {
-        return w;
+pub(crate) fn dom_string_map_entries(
+    vm: &RegVm,
+    oid: u32,
+    doc: Option<&Document>,
+) -> Option<Vec<(String, String)>> {
+    if !is_dom_string_map_obj(vm, oid) {
+        return None;
     }
-    let w = vm.alloc_str(String::new());
-    vm.globals.insert(sym, w);
-    w
+    let eid = dom_string_map_elem(vm, oid)?;
+    Some(doc.map(|d| d.dataset_entries(eid as usize)).unwrap_or_default())
 }
 
 pub(crate) fn is_css_style_obj(vm: &RegVm, oid: u32) -> bool {
-    vm.objects
-        .get(oid as usize)
-        .and_then(|o| o.class_id)
-        .and_then(|cid| vm.classes.get(cid as usize))
-        .is_some_and(|c| vm.syms.resolve(c.name) == CLS_CSS_STYLE_DECL)
-}
-
-fn css_prop_from_js_name(prop: &str) -> Option<&'static str> {
-    match prop {
-        "color" => Some("color"),
-        "backgroundColor" | "background-color" => Some("background-color"),
-        _ => None,
-    }
-}
-
-fn js_word_eq_fast(vm: &RegVm, a: JsWord, b: JsWord) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
-        return vm.strings.get(sa as usize) == vm.strings.get(sb as usize);
-    }
-    false
-}
-
-fn clear_css_style_props(vm: &mut RegVm, oid: u32) {
-    let syms = vm
-        .objects
-        .get(oid as usize)
-        .map(|o| vm.shapes.prop_syms(o.shape).to_vec())
-        .unwrap_or_default();
-    for sym in syms {
-        let key = vm.syms.resolve(sym);
-        if key.starts_with('\x01') || key == "cssText" || key == "length" {
-            continue;
-        }
-        let _ = vm.write_obj_slot_sym_raw(oid, sym, JsWord::UNDEFINED);
-    }
-}
-
-fn mark_css_style_dirty(vm: &mut RegVm, oid: u32) -> Result<(), JsTrap> {
-    let flag_sym = vm.syms.intern(KEY_ST_DIRTY_FLAG);
-    if vm.get_obj_slot_sym(oid, flag_sym) == Some(JsWord::TRUE) {
-        return Ok(());
-    }
-    vm.write_obj_slot_sym_raw(oid, flag_sym, JsWord::TRUE)?;
-    let arr_id = ensure_global_arr_id(vm, KEY_ST_DIRTY_ARR)?;
-    if let Some(arr) = vm.arrays.get_mut(arr_id as usize) {
-        arr.push(JsWord::from_obj_id(oid));
-    }
-    Ok(())
+    is_obj_of_cached_class(vm, oid, vm.css_style_class_id, CLS_CSS_STYLE_DECL)
 }
 
 pub(crate) fn read_css_style_text(vm: &mut RegVm, oid: u32) -> JsWord {
-    let dirty_sym = vm.syms.get(KEY_ST_DIRTY_FLAG);
-    let is_dirty = dirty_sym.and_then(|s| vm.get_obj_slot_sym(oid, s)) == Some(JsWord::TRUE);
-    if is_dirty {
-        let last_css = get_obj_str_prop(vm, oid, KEY_ST_LAST_CSS).unwrap_or_default();
-        if let Some(cur_w) = vm.get_obj_prop_by_name(oid, "cssText") {
-            let cur_s = cur_w
-                .as_str_id()
-                .and_then(|sid| vm.strings.get(sid as usize))
-                .map(String::as_str)
-                .unwrap_or("");
-            if cur_s != last_css {
-                return cur_w;
-            }
-        }
-    }
-    vm.alloc_str(collect_css_style_snap(vm, oid))
+    read_css_style_text_inner(vm, oid)
 }
 
-fn js_word_to_css_str<'a>(vm: &'a RegVm, val: JsWord, tmp: &'a mut String) -> &'a str {
-    if let Some(sid) = val.as_str_id() {
-        vm.strings.get(sid as usize).map_or("", String::as_str)
-    } else if val == JsWord::NULL || val == JsWord::UNDEFINED {
-        ""
-    } else {
-        *tmp = vm.format_word(val);
-        tmp.as_str()
+fn cache_elem_style_oid(vm: &mut RegVm, eid: u32, oid: u32) {
+    let idx = eid as usize;
+    if idx < 65_536 {
+        if vm.elem_style_cache.len() <= idx {
+            vm.elem_style_cache.resize(idx + 1, u32::MAX);
+        }
+        if let Some(slot) = vm.elem_style_cache.get_mut(idx) {
+            *slot = oid;
+        }
     }
 }
 
@@ -646,40 +596,68 @@ pub(crate) fn try_set_css_style_prop(
     sym: SymId,
     val: JsWord,
     mut doc: Option<&mut Document>,
+    skip_nw_check: bool,
 ) -> Result<bool, JsTrap> {
-    if !is_css_style_obj(vm, oid) {
+    if !skip_nw_check && !is_css_style_obj(vm, oid) {
         return Ok(false);
     }
-    let is_sentinel = vm.syms.resolve(sym).starts_with('\x01');
-    if is_sentinel {
-        return Ok(false);
-    }
-    if let Some(o) = vm.objects.get(oid as usize) {
-        if o.frozen {
-            return Ok(true);
-        }
-        if (o.sealed || o.non_extensible) && vm.shapes.lookup(o.shape, sym).is_none() {
-            return Ok(true);
-        }
-    }
-    if !vm.prop_flags.is_empty() && !vm.is_prop_writable(oid, sym) {
+    if is_computed_css_style_obj(vm, oid) {
         return Ok(true);
     }
-    let is_pending_dirty = vm
-        .syms
-        .get(KEY_ST_DIRTY_FLAG)
-        .and_then(|s| vm.get_obj_slot_sym(oid, s))
-        == Some(JsWord::TRUE);
-    let old_w = vm.get_obj_slot_sym(oid, sym);
+    let sym_name = vm.syms.resolve(sym);
+    if sym_name.starts_with('\x01') {
+        return Ok(false);
+    }
+    let Some(shape_id) = vm.objects.get(oid as usize).map(|o| {
+        if o.frozen { (u32::MAX, true, false) } else { (o.shape.0, false, o.sealed || o.non_extensible) }
+    }) else {
+        return Ok(true);
+    };
+    if shape_id.1 {
+        return Ok(true);
+    }
+    let (dirty_slot, val_slot, elem_slot) = if vm.css_slot_cache.0 == shape_id.0 && vm.css_slot_cache.1 == sym.0 {
+        (vm.css_slot_cache.2, vm.css_slot_cache.3, vm.css_slot_cache.4)
+    } else {
+        let sh = crate::nanbox::ShapeId(shape_id.0);
+        let ds = vm.shapes.lookup(sh, vm.sym_st_dirty).unwrap_or(u16::MAX);
+        let vs = vm.shapes.lookup(sh, sym).unwrap_or(u16::MAX);
+        let es = vm.shapes.lookup(sh, vm.sym_st_elem).unwrap_or(u16::MAX);
+        vm.css_slot_cache = (shape_id.0, sym.0, ds, vs, es);
+        (ds, vs, es)
+    };
+    if shape_id.2 && val_slot == u16::MAX {
+        return Ok(true);
+    }
+    if !skip_nw_check
+        && !vm.non_writable_oids.is_empty()
+        && vm.non_writable_oids.contains(&oid)
+        && !vm.is_prop_writable(oid, sym)
+    {
+        return Ok(true);
+    }
+    let (is_pending_dirty, old_w, eid) = match vm.objects.get(oid as usize) {
+        Some(o) => {
+            let dirty = dirty_slot != u16::MAX
+                && o.slots.get(usize::from(dirty_slot)).copied() == Some(JsWord::TRUE);
+            let ow = if val_slot != u16::MAX {
+                o.slots.get(usize::from(val_slot)).copied()
+            } else {
+                None
+            };
+            let el = if elem_slot != u16::MAX {
+                o.slots.get(usize::from(elem_slot)).copied().and_then(|w| w.as_elem_id())
+            } else {
+                None
+            };
+            (dirty, ow, el)
+        }
+        None => (false, None, None),
+    };
     if !is_pending_dirty && old_w.is_some_and(|ow| js_word_eq_fast(vm, ow, val)) {
         return Ok(true);
     }
-    let eid = vm
-        .syms
-        .get(KEY_ST_ELEM)
-        .and_then(|s| vm.get_obj_slot_sym(oid, s))
-        .and_then(|w| w.as_elem_id());
-    if vm.syms.resolve(sym) == "cssText" {
+    if sym == vm.sym_css_text {
         let mut tmp = String::new();
         let raw_css = js_word_to_css_str(vm, val, &mut tmp).to_string();
         let raw_w = if raw_css.is_empty() {
@@ -712,7 +690,13 @@ pub(crate) fn try_set_css_style_prop(
         }
         return Ok(true);
     }
-    vm.write_obj_slot_sym_raw(oid, sym, val)?;
+    if val_slot != u16::MAX {
+        if let Some(s) = vm.objects.get_mut(oid as usize).and_then(|o| o.slots.get_mut(usize::from(val_slot))) {
+            *s = val;
+        }
+    } else {
+        vm.write_obj_slot_sym_raw(oid, sym, val)?;
+    }
     let css_color = css_prop_from_js_name(vm.syms.resolve(sym));
     if let Some(css_prop) = css_color {
         if let (Some(eid), Some(d)) = (eid, doc.as_deref_mut()) {
@@ -725,48 +709,10 @@ pub(crate) fn try_set_css_style_prop(
             return Ok(true);
         }
     }
-    if eid.is_some() && vm.syms.resolve(sym) != "length" {
+    if eid.is_some() && sym != vm.sym_length {
         mark_css_style_dirty(vm, oid)?;
     }
     Ok(true)
-}
-
-fn sync_css_style_obj_from_doc(
-    vm: &mut RegVm,
-    obj: JsWord,
-    oid: u32,
-    eid: u32,
-    doc: Option<&Document>,
-    clear_dirty: bool,
-) -> Result<(), JsTrap> {
-    let raw_css = doc
-        .and_then(|d| d.get_attr(eid as usize, "style"))
-        .unwrap_or("")
-        .to_string();
-    let raw_w = if raw_css.is_empty() {
-        empty_str_word(vm)
-    } else {
-        vm.alloc_str(raw_css.clone())
-    };
-    let css_sym = vm.syms.intern("cssText");
-    vm.write_obj_slot_sym_raw(oid, css_sym, raw_w)?;
-    if !raw_css.is_empty() {
-        apply_css_text_props(vm, obj, &raw_css)?;
-    }
-    let snap_w = if raw_css.is_empty() {
-        raw_w
-    } else {
-        vm.alloc_str(collect_css_style_snap(vm, oid))
-    };
-    let last_sym = vm.syms.intern(KEY_ST_LAST_CSS);
-    let snap_sym = vm.syms.intern(KEY_ST_SNAP);
-    vm.write_obj_slot_sym_raw(oid, last_sym, raw_w)?;
-    vm.write_obj_slot_sym_raw(oid, snap_sym, snap_w)?;
-    if clear_dirty {
-        let dirty_sym = vm.syms.intern(KEY_ST_DIRTY_FLAG);
-        vm.write_obj_slot_sym_raw(oid, dirty_sym, JsWord::FALSE)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn invalidate_css_style_cache(vm: &mut RegVm, eid: u32, doc: Option<&Document>) -> Result<(), JsTrap> {
@@ -787,18 +733,48 @@ pub(crate) fn make_or_get_css_style(
     eid: u32,
     doc: Option<&Document>,
 ) -> Result<JsWord, JsTrap> {
+    if let Some(&oid) = vm.elem_style_cache.get(eid as usize) {
+        if oid != u32::MAX {
+            return Ok(JsWord::from_obj_id(oid));
+        }
+    }
     let mut buf = [0u8; 24];
     let key = fmt_st_key(eid, &mut buf);
     if let Some(&cached) = vm.syms.get(key).and_then(|sym| vm.globals.get(&sym)) {
+        if let Some(oid) = cached.as_obj_id() {
+            cache_elem_style_oid(vm, eid, oid);
+        }
         return Ok(cached);
     }
     let sym = vm.syms.intern(key);
     let obj = alloc_web_obj(vm, "CSSStyleDeclaration", "CSSStyleDeclaration")?;
     let oid = obj.as_obj_id().unwrap_or(0);
-    let elem_sym = vm.syms.intern(KEY_ST_ELEM);
+    let elem_sym = vm.sym_st_elem;
     vm.write_obj_slot_sym_raw(oid, elem_sym, JsWord::from_elem_id(eid))?;
+    ensure_css_style_proto_defaults(vm, oid)?;
     sync_css_style_obj_from_doc(vm, obj, oid, eid, doc, false)?;
     vm.globals.insert(sym, obj);
+    cache_elem_style_oid(vm, eid, oid);
+    Ok(obj)
+}
+
+pub(crate) fn make_computed_css_style(
+    vm: &mut RegVm,
+    eid: u32,
+    doc: Option<&Document>,
+) -> Result<JsWord, JsTrap> {
+    let mut buf = [0u8; 24];
+    let key = fmt_cs_key(eid, &mut buf);
+    let obj = if let Some(&cached) = vm.syms.get(key).and_then(|sym| vm.globals.get(&sym)) {
+        cached
+    } else {
+        let sym = vm.syms.intern(key);
+        let fresh = alloc_web_obj(vm, "CSSStyleDeclaration", "CSSStyleDeclaration")?;
+        vm.globals.insert(sym, fresh);
+        fresh
+    };
+    let oid = obj.as_obj_id().unwrap_or(0);
+    populate_computed_style_obj(vm, obj, oid, eid, doc)?;
     Ok(obj)
 }
 
@@ -812,51 +788,7 @@ pub(crate) fn has_dirty_css_styles(vm: &RegVm) -> bool {
 }
 
 pub(crate) fn sync_dirty_css_styles(vm: &mut RegVm, doc: &mut Document) -> Result<(), JsTrap> {
-    let Some(aid) = vm
-        .syms
-        .get(KEY_ST_DIRTY_ARR)
-        .and_then(|s| vm.globals.get(&s))
-        .and_then(|w| w.as_arr_id())
-    else {
-        return Ok(());
-    };
-    let items = match vm.arrays.get_mut(aid as usize) {
-        Some(arr) if !arr.is_empty() => std::mem::take(arr),
-        _ => return Ok(()),
-    };
-    let flag_sym = vm.syms.intern(KEY_ST_DIRTY_FLAG);
-    let last_sym = vm.syms.intern(KEY_ST_LAST_CSS);
-    let snap_sym = vm.syms.intern(KEY_ST_SNAP);
-    let css_sym = vm.syms.intern("cssText");
-    for st_w in items {
-        let Some(oid) = st_w.as_obj_id() else { continue };
-        let _ = vm.write_obj_slot_sym_raw(oid, flag_sym, JsWord::FALSE);
-        let Some(eid) = vm.get_obj_prop_by_name(oid, KEY_ST_ELEM).and_then(|w| w.as_elem_id()) else {
-            continue;
-        };
-        let last_css = get_obj_str_prop(vm, oid, KEY_ST_LAST_CSS).unwrap_or_default();
-        let last_snap = get_obj_str_prop(vm, oid, KEY_ST_SNAP).unwrap_or_default();
-        let cur_css = get_obj_str_prop(vm, oid, "cssText").unwrap_or_default();
-        if cur_css != last_css {
-            let _ = doc.set_attr(eid as usize, "style", &cur_css);
-            apply_css_text_props(vm, st_w, &cur_css)?;
-            let next_snap = collect_css_style_snap(vm, oid);
-            let css_w = vm.alloc_str(cur_css);
-            let snap_w = vm.alloc_str(next_snap);
-            vm.write_obj_slot_sym_raw(oid, last_sym, css_w)?;
-            vm.write_obj_slot_sym_raw(oid, snap_sym, snap_w)?;
-        } else {
-            let cur_snap = collect_css_style_snap(vm, oid);
-            if cur_snap != last_snap {
-                let _ = doc.set_attr(eid as usize, "style", &cur_snap);
-                let css_w = vm.alloc_str(cur_snap);
-                vm.write_obj_slot_sym_raw(oid, css_sym, css_w)?;
-                vm.write_obj_slot_sym_raw(oid, last_sym, css_w)?;
-                vm.write_obj_slot_sym_raw(oid, snap_sym, css_w)?;
-            }
-        }
-    }
-    Ok(())
+    sync_dirty_css_styles_inner(vm, doc)
 }
 
 pub(super) fn call_css_style_method(
@@ -869,8 +801,12 @@ pub(super) fn call_css_style_method(
 ) -> Result<JsWord, JsTrap> {
     let raw_prop = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
     let trimmed_prop = raw_prop.trim();
+    let is_computed = is_computed_css_style_obj(vm, oid);
     match name {
         "setProperty" => {
+            if is_computed {
+                return Ok(JsWord::UNDEFINED);
+            }
             let val_w = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
             let vw = if val_w.as_str_id().is_some() {
                 val_w
@@ -880,7 +816,7 @@ pub(super) fn call_css_style_method(
             if let Some(css_prop) = css_prop_from_js_name(trimmed_prop) {
                 let js_key = if css_prop == "color" { "color" } else { "backgroundColor" };
                 let sym = vm.syms.intern(js_key);
-                let _ = try_set_css_style_prop(vm, oid, sym, vw, doc)?;
+                let _ = try_set_css_style_prop(vm, oid, sym, vw, doc, false)?;
                 return Ok(JsWord::UNDEFINED);
             }
             let camel = if trimmed_prop.contains('-') {
@@ -910,9 +846,25 @@ pub(super) fn call_css_style_method(
                 .filter(|&w| w != JsWord::UNDEFINED && w != JsWord::NULL)
                 .map(|w| vm.format_word(w))
                 .unwrap_or_default();
+            if found.is_empty() && is_computed {
+                if let Some(init) = computed_initial_value(trimmed_prop) {
+                    let resolved = if trimmed_prop == "display" {
+                        vm.get_obj_slot_sym(oid, vm.sym_st_elem)
+                            .and_then(|w| w.as_elem_id())
+                            .and_then(|eid| doc.as_deref().and_then(|d| d.element(eid as usize)))
+                            .map_or(init, |e| default_display_for_tag(&e.tag))
+                    } else {
+                        init
+                    };
+                    return Ok(vm.alloc_str(resolved.to_string()));
+                }
+            }
             Ok(vm.alloc_str(found))
         }
         "removeProperty" => {
+            if is_computed {
+                return Ok(empty_str_word(vm));
+            }
             let camel = if trimmed_prop.contains('-') {
                 kebab_to_camel(trimmed_prop)
             } else {
@@ -928,7 +880,7 @@ pub(super) fn call_css_style_method(
             if let Some(css_prop) = css_prop_from_js_name(trimmed_prop) {
                 let js_key = if css_prop == "color" { "color" } else { "backgroundColor" };
                 let sym = vm.syms.intern(js_key);
-                let _ = try_set_css_style_prop(vm, oid, sym, empty, doc)?;
+                let _ = try_set_css_style_prop(vm, oid, sym, empty, doc, false)?;
                 return Ok(vm.alloc_str(prev));
             }
             if !trimmed_prop.is_empty() && !trimmed_prop.starts_with('\x01') {
@@ -973,7 +925,7 @@ pub(super) fn call_css_style_sheet_method(
         "replaceSync" => {
             let text = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
             let tw = vm.alloc_str(text);
-            vm.set_obj_prop_name(recv, KEY_CSS_SHEET_TEXT, tw)?;
+            vm.set_own_slot_name(recv, KEY_CSS_SHEET_TEXT, tw)?;
             if let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_CSS_RULES).and_then(|w| w.as_arr_id()) {
                 if let Some(arr) = vm.arrays.get_mut(aid as usize) {
                     arr.clear();
@@ -985,7 +937,7 @@ pub(super) fn call_css_style_sheet_method(
         "replace" => {
             let text = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
             let tw = vm.alloc_str(text);
-            vm.set_obj_prop_name(recv, KEY_CSS_SHEET_TEXT, tw)?;
+            vm.set_own_slot_name(recv, KEY_CSS_SHEET_TEXT, tw)?;
             if let Some(aid) = vm.get_obj_prop_by_name(oid, KEY_CSS_RULES).and_then(|w| w.as_arr_id()) {
                 if let Some(arr) = vm.arrays.get_mut(aid as usize) {
                     arr.clear();
@@ -998,7 +950,7 @@ pub(super) fn call_css_style_sheet_method(
             let rule_str = args.first().map(|&w| vm.format_word(w)).unwrap_or_default();
             let rw = vm.alloc_str(rule_str);
             let rule_obj = vm.alloc_obj(None)?;
-            vm.set_obj_prop_name(rule_obj, "cssText", rw)?;
+            vm.set_own_slot_name(rule_obj, "cssText", rw)?;
             let aid = vm.get_obj_prop_by_name(oid, KEY_CSS_RULES).and_then(|w| w.as_arr_id());
             let idx = args.get(1).map_or(0usize, |&w| vm.to_num(w).max(0.0) as usize);
             let inserted = if let Some(aid) = aid {

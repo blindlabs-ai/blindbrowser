@@ -1,11 +1,9 @@
 use crate::constants::vm_sentinels::{KEY_ITER_DONE, KEY_KIND};
 use crate::html_dom::Document;
-use crate::nanbox::JsWord;
-use crate::reg_intrinsics::reg_webapi::{
-    attach_promise_finally, try_call_webapi_method, webapi_u8a_subarray,
-};
+use crate::nanbox::{HostBuiltin, JsWord};
+use crate::reg_intrinsics::reg_webapi::{attach_promise_finally, try_call_webapi_method};
 use crate::reg_intrinsics::{alloc_builtin_iter, normalize_builtin_method_name};
-use crate::reg_vm::{Microtask, PromHandler, RegVm};
+use crate::reg_vm::{Microtask, NativeFn, PromHandler, RegVm};
 use crate::zero_js_ast::JsTrap;
 
 use super::collections_ht::{coll_live_pairs, ht_delete, ht_lookup, ht_upsert};
@@ -108,10 +106,18 @@ fn call_std_obj_method_inner(
                 alloc_builtin_iter(vm, out)
             }
             (_, "forEach") => {
-                for (k, v) in coll_live_pairs(vm, is_map, id) {
-                    let _ = vm.call_word(a0, a1, &[v, k, recv], doc.as_deref_mut())?;
-                }
-                Ok(JsWord::UNDEFINED)
+                let pairs = coll_live_pairs(vm, is_map, id);
+                vm.with_pinned_scope(|vm| {
+                    vm.pin_slice(&[a0, a1, recv]);
+                    for &(k, v) in &pairs {
+                        vm.pin_gc_word(k);
+                        vm.pin_gc_word(v);
+                    }
+                    for (k, v) in pairs {
+                        let _ = vm.call_word(a0, a1, &[v, k, recv], doc.as_deref_mut())?;
+                    }
+                    Ok(JsWord::UNDEFINED)
+                })
             }
             _ if is_object_proto_method(name) => {
                 call_object_proto_method(vm, recv, name, args, doc)
@@ -122,197 +128,21 @@ fn call_std_obj_method_inner(
             ))),
         };
     }
-    if let Some(uid) = recv.as_u8a_id() {
-        let len = vm.u8arrays.get(uid as usize).map_or(0, Vec::len);
-        let norm_u8_idx = |raw: JsWord, def: usize| -> usize {
-            if raw == JsWord::UNDEFINED {
-                return def;
-            }
-            let n = vm.to_num(raw);
-            let i = if n.is_nan() { 0 } else { n.trunc() as isize };
-            let r = if i < 0 {
-                (len as isize).saturating_add(i)
-            } else {
-                i
-            };
-            if r < 0 {
-                0
-            } else if r as usize > len {
-                len
-            } else {
-                r as usize
-            }
-        };
-        return match name {
-            "slice" => {
-                let s = norm_u8_idx(args.first().copied().unwrap_or(JsWord::UNDEFINED), 0);
-                let e = norm_u8_idx(args.get(1).copied().unwrap_or(JsWord::UNDEFINED), len);
-                let out = if s < e {
-                    vm.u8arrays
-                        .get(uid as usize)
-                        .and_then(|u| u.get(s..e))
-                        .unwrap_or(&[])
-                        .to_vec()
-                } else {
-                    Vec::new()
-                };
-                vm.alloc_u8a(out)
-            }
-            "subarray" => {
-                let s = norm_u8_idx(args.first().copied().unwrap_or(JsWord::UNDEFINED), 0);
-                let e = norm_u8_idx(args.get(1).copied().unwrap_or(JsWord::UNDEFINED), len);
-                webapi_u8a_subarray(vm, uid, s, e)
-            }
-            "fill" => {
-                let val = (args.first().map_or(0.0, |&w| vm.to_num(w)) as i32 & 0xFF) as u8;
-                let s = norm_u8_idx(args.get(1).copied().unwrap_or(JsWord::UNDEFINED), 0);
-                let e = norm_u8_idx(args.get(2).copied().unwrap_or(JsWord::UNDEFINED), len);
-                if s < e {
-                    if let Some(slice) = vm
-                        .u8arrays
-                        .get_mut(uid as usize)
-                        .and_then(|u| u.get_mut(s..e))
-                    {
-                        slice.fill(val);
-                    }
-                }
-                Ok(recv)
-            }
-            "map" | "filter" | "forEach" => {
-                let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-                let this_arg = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                let bytes = vm.u8arrays.get(uid as usize).cloned().unwrap_or_default();
-                let mut out = Vec::new();
-                for (i, &b) in bytes.iter().enumerate() {
-                    let bw = JsWord::from_int(i32::from(b));
-                    let res = vm.call_word(
-                        cb,
-                        this_arg,
-                        &[bw, JsWord::from_int(i as i32), recv],
-                        doc.as_deref_mut(),
-                    )?;
-                    if name == "map" {
-                        out.push((vm.to_num(res) as i32 & 0xFF) as u8);
-                    } else if name == "filter" && vm.is_truthy(res) {
-                        out.push(b);
-                    }
-                }
-                if name == "forEach" {
-                    Ok(JsWord::UNDEFINED)
-                } else {
-                    vm.alloc_u8a(out)
-                }
-            }
-            "reduce" => {
-                let cb = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-                let bytes = vm.u8arrays.get(uid as usize).cloned().unwrap_or_default();
-                let (mut acc, start) = if args.len() >= 2 {
-                    (args[1], 0)
-                } else if let Some(&first) = bytes.first() {
-                    (JsWord::from_int(i32::from(first)), 1)
-                } else {
-                    return Err(JsTrap::TypeError(
-                        "Reduce of empty Uint8Array with no initial value".to_string(),
-                    ));
-                };
-                for (i, &b) in bytes.iter().enumerate().skip(start) {
-                    acc = vm.call_word(
-                        cb,
-                        JsWord::UNDEFINED,
-                        &[
-                            acc,
-                            JsWord::from_int(i32::from(b)),
-                            JsWord::from_int(i as i32),
-                            recv,
-                        ],
-                        doc.as_deref_mut(),
-                    )?;
-                }
-                Ok(acc)
-            }
-            "set" => {
-                let off = args
-                    .get(1)
-                    .map_or(0usize, |&w| vm.to_num(w).max(0.0) as usize);
-                let src: Vec<u8> = if let Some(suid) = args.first().and_then(|w| w.as_u8a_id()) {
-                    vm.u8arrays.get(suid as usize).cloned().unwrap_or_default()
-                } else if let Some(aid) = args.first().and_then(|w| w.as_arr_id()) {
-                    vm.arrays
-                        .get(aid as usize)
-                        .map(|a| {
-                            a.iter()
-                                .map(|&w| (vm.to_num(w) as i32 & 0xFF) as u8)
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                if let Some(dst) = vm.u8arrays.get_mut(uid as usize) {
-                    let end = off.saturating_add(src.len()).min(dst.len());
-                    if off < end {
-                        if let (Some(d), Some(s)) = (dst.get_mut(off..end), src.get(..end - off))
-                        {
-                            d.copy_from_slice(s);
-                        }
-                    }
-                }
-                Ok(JsWord::UNDEFINED)
-            }
-            "indexOf" | "includes" => {
-                let needle = args
-                    .first()
-                    .map_or(0, |&w| (vm.to_num(w) as i32 & 0xFF) as u8);
-                let from = norm_u8_idx(args.get(1).copied().unwrap_or(JsWord::UNDEFINED), 0);
-                let pos = vm
-                    .u8arrays
-                    .get(uid as usize)
-                    .and_then(|u| u.get(from..))
-                    .and_then(|s| s.iter().position(|&b| b == needle))
-                    .map(|p| from + p);
-                Ok(if name == "includes" {
-                    JsWord::from_bool(pos.is_some())
-                } else {
-                    JsWord::from_int(pos.map_or(-1, |p| p as i32))
-                })
-            }
-            "join" => {
-                let sep = args
-                    .first()
-                    .filter(|&&w| w != JsWord::UNDEFINED)
-                    .map_or_else(|| ",".to_string(), |&w| vm.format_word(w));
-                let joined = vm
-                    .u8arrays
-                    .get(uid as usize)
-                    .map(|u| {
-                        u.iter()
-                            .map(|b| b.to_string())
-                            .collect::<Vec<_>>()
-                            .join(&sep)
-                    })
-                    .unwrap_or_default();
-                Ok(vm.alloc_str(joined))
-            }
-            "Symbol(Symbol.iterator)" => {
-                let items: Vec<JsWord> = vm
-                    .u8arrays
-                    .get(uid as usize)
-                    .map(|u| u.iter().map(|&b| JsWord::from_int(i32::from(b))).collect())
-                    .unwrap_or_default();
-                alloc_builtin_iter(vm, items)
-            }
-            _ if is_object_proto_method(name) => {
-                call_object_proto_method(vm, recv, name, args, doc)
-            }
-            _ => Err(JsTrap::TypeError(format!("unknown Uint8Array.{name}"))),
-        };
+    if let Some(res) = super::typed_array_methods::try_call_typed_array_method(
+        vm,
+        recv,
+        name,
+        args,
+        doc.as_deref_mut(),
+    )? {
+        return Ok(res);
     }
     if let Some(pid) = recv.as_prom_id() {
         if name == "finally" {
             return attach_promise_finally(vm, pid, args.first().copied());
         }
         if name == "then" || name == "catch" {
-            let is_callable = |w: &JsWord| w.as_func_id().is_some() || w.as_nat_id().is_some();
+            let is_callable = |w: &JsWord| vm.is_callable_word(*w);
             let (on_fulfilled, on_rejected) = if name == "then" {
                 (
                     args.first().copied().filter(is_callable),
@@ -321,11 +151,56 @@ fn call_std_obj_method_inner(
             } else {
                 (None, args.first().copied().filter(is_callable))
             };
-            let next_id = vm.make_pending_promise()?;
             let settled = vm
                 .promises
                 .get(pid as usize)
                 .and_then(|p| p.settled.then_some((p.rejected, p.value)));
+            if let Some(species) = resolve_promise_species(vm, recv, doc.as_deref_mut())? {
+                let cap_w = vm.alloc_obj(None)?;
+                let cap_oid = cap_w.as_obj_id().ok_or(JsTrap::HeapLimitExceeded)?;
+                let exec_fn = vm.alloc_native(NativeFn::PromCapExecutor(cap_oid))?;
+                let res_prom = vm.new_call(species, &[exec_fn], doc.as_deref_mut())?;
+                let res_fn = vm
+                    .get_obj_prop_by_name(cap_oid, "r")
+                    .unwrap_or(JsWord::UNDEFINED);
+                let rej_fn = vm
+                    .get_obj_prop_by_name(cap_oid, "j")
+                    .unwrap_or(JsWord::UNDEFINED);
+                if !vm.is_callable_word(res_fn) || !vm.is_callable_word(rej_fn) {
+                    return Err(JsTrap::TypeError(
+                        "Promise resolve or reject function is not callable".to_string(),
+                    ));
+                }
+                let ful_react = vm.alloc_native(NativeFn::PromCapReaction {
+                    user_cb: on_fulfilled,
+                    is_reject: false,
+                    resolve: res_fn,
+                    reject: rej_fn,
+                })?;
+                let rej_react = vm.alloc_native(NativeFn::PromCapReaction {
+                    user_cb: on_rejected,
+                    is_reject: true,
+                    resolve: res_fn,
+                    reject: rej_fn,
+                })?;
+                if let Some((rejected, value)) = settled {
+                    let cb = if rejected { rej_react } else { ful_react };
+                    vm.microtasks.push_back(Microtask {
+                        cb: Some(cb),
+                        arg: value,
+                        is_reject: rejected,
+                        target_prom: None,
+                    });
+                } else if let Some(p) = vm.promises.get_mut(pid as usize) {
+                    p.handlers.push(PromHandler {
+                        on_fulfilled: Some(ful_react),
+                        on_rejected: Some(rej_react),
+                        target_prom: u32::MAX,
+                    });
+                }
+                return Ok(res_prom);
+            }
+            let next_id = vm.make_pending_promise()?;
             if let Some((rejected, value)) = settled {
                 let cb = if rejected { on_rejected } else { on_fulfilled };
                 vm.microtasks.push_back(Microtask {
@@ -559,4 +434,48 @@ fn call_std_obj_method_inner(
     Err(JsTrap::TypeError(format!(
         "unknown method {name} on {short}"
     )))
+}
+
+pub(crate) fn resolve_promise_species_ctor(
+    vm: &mut RegVm,
+    recv: JsWord,
+    mut doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let prom_host = JsWord::from_host(HostBuiltin::Promise);
+    let ctor = vm.get_prop_by_name_val(recv, "constructor", doc.as_deref_mut())?;
+    if ctor == JsWord::UNDEFINED || ctor == prom_host {
+        return Ok(prom_host);
+    }
+    if !RegVm::is_non_prim(ctor) {
+        return Err(JsTrap::TypeError(
+            "Promise constructor is not an object".to_string(),
+        ));
+    }
+    let sp_w = vm
+        .get_symbol_static_prop("species")?
+        .unwrap_or(JsWord::UNDEFINED);
+    let sp_key = vm.format_word(sp_w);
+    let species = vm.get_prop_by_name_val(ctor, &sp_key, doc)?;
+    if species.is_nullish() {
+        return Ok(prom_host);
+    }
+    if !vm.is_callable_word(species) {
+        return Err(JsTrap::TypeError(
+            "Promise species is not a constructor".to_string(),
+        ));
+    }
+    Ok(species)
+}
+
+fn resolve_promise_species(
+    vm: &mut RegVm,
+    recv: JsWord,
+    doc: Option<&mut Document>,
+) -> Result<Option<JsWord>, JsTrap> {
+    if vm.get_callable_props_oid(recv).is_none() {
+        return Ok(None);
+    }
+    let species = resolve_promise_species_ctor(vm, recv, doc)?;
+    let prom_host = JsWord::from_host(HostBuiltin::Promise);
+    Ok((species != prom_host).then_some(species))
 }

@@ -4,14 +4,45 @@ use super::reg_webapi::{
     alloc_u8a_word, alloc_web_obj, get_obj_str_prop, KEY_KIND, KEY_TA_ARR, KEY_TA_LEN,
     KEY_TA_OFFSET,
 };
+use crate::constants::webapi::{CLS_ARRAY_BUFFER, CLS_DATA_VIEW};
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 
+/// Installs ES2022 `Symbol.toStringTag` (`{ writable: false, enumerable: false, configurable: true }`)
+/// on `ArrayBuffer.prototype` and `DataView.prototype` once at prototype creation time.
+pub(crate) fn ensure_es_buffer_to_string_tag(
+    vm: &mut RegVm,
+    cid: u32,
+    poid: u32,
+) -> Result<(), JsTrap> {
+    let tag = match vm.classes.get(cid as usize).map(|c| vm.syms.resolve(c.name)) {
+        Some(CLS_ARRAY_BUFFER) => "ArrayBuffer",
+        Some(CLS_DATA_VIEW) => "DataView",
+        _ => return Ok(()),
+    };
+    let Some(kw) = vm.get_symbol_static_prop("toStringTag")? else {
+        return Ok(());
+    };
+    let key = vm.format_word(kw);
+    let tag_sym = vm.syms.intern(&key);
+    let has_tag = vm
+        .objects
+        .get(poid as usize)
+        .is_some_and(|o| vm.shapes.lookup(o.shape, tag_sym).is_some());
+    if !has_tag {
+        let tag_val = vm.alloc_str(tag.to_string());
+        vm.set_sealed_proto_slot(poid, tag_sym, tag_val)?;
+        // Flags bit 0 = non-writable, bit 1 = non-enumerable; configurable remains true.
+        vm.set_prop_flags(poid, tag_sym, 1 | 2);
+    }
+    Ok(())
+}
+
 pub(super) fn cache_ab_for_u8a(vm: &mut RegVm, u8w: JsWord, ab: JsWord) -> Result<(), JsTrap> {
     if let Some(poid) = vm.ensure_callable_props_oid(u8w)? {
-        vm.set_obj_prop_name(JsWord::from_obj_id(poid), "buffer", ab)?;
+        vm.set_own_slot_name(JsWord::from_obj_id(poid), "buffer", ab)?;
     }
     Ok(())
 }
@@ -27,8 +58,8 @@ pub(super) fn ensure_ab_for_u8a(vm: &mut RegVm, uid: u32) -> Result<JsWord, JsTr
     }
     let byte_len = vm.u8arrays.get(uid as usize).map_or(0, Vec::len);
     let ab = alloc_web_obj(vm, "ArrayBuffer", "ArrayBuffer")?;
-    vm.set_obj_prop_name(ab, "byteLength", JsWord::from_int(byte_len as i32))?;
-    vm.set_obj_prop_name(ab, KEY_TA_ARR, u8w)?;
+    vm.set_own_slot_name(ab, "byteLength", JsWord::from_int(byte_len as i32))?;
+    vm.set_own_slot_name(ab, KEY_TA_ARR, u8w)?;
     cache_ab_for_u8a(vm, u8w, ab)?;
     Ok(ab)
 }
@@ -50,9 +81,9 @@ pub(super) fn init_array_buffer(
     }
     let u8w = alloc_u8a_word(vm, vec![0u8; byte_len])?;
     let kw = vm.alloc_str("ArrayBuffer".to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
-    vm.set_obj_prop_name(inst, "byteLength", JsWord::from_int(byte_len as i32))?;
-    vm.set_obj_prop_name(inst, KEY_TA_ARR, u8w)?;
+    vm.set_own_slot_name(inst, KEY_KIND, kw)?;
+    vm.set_own_slot_name(inst, "byteLength", JsWord::from_int(byte_len as i32))?;
+    vm.set_own_slot_name(inst, KEY_TA_ARR, u8w)?;
     cache_ab_for_u8a(vm, u8w, inst)?;
     Ok(inst)
 }
@@ -90,8 +121,8 @@ pub(super) fn call_array_buffer_method(
             let new_len = sliced.len() as i32;
             let u8w = alloc_u8a_word(vm, sliced)?;
             let out = alloc_web_obj(vm, "ArrayBuffer", "ArrayBuffer")?;
-            vm.set_obj_prop_name(out, "byteLength", JsWord::from_int(new_len))?;
-            vm.set_obj_prop_name(out, KEY_TA_ARR, u8w)?;
+            vm.set_own_slot_name(out, "byteLength", JsWord::from_int(new_len))?;
+            vm.set_own_slot_name(out, KEY_TA_ARR, u8w)?;
             Ok(out)
         }
         "isView" => Ok(JsWord::from_bool(is_array_buffer_view(vm, args.first().copied()))),
@@ -135,8 +166,8 @@ pub(super) fn throw_range_error(vm: &mut RegVm, msg: String) -> JsTrap {
     if let Ok(err) = vm.alloc_obj(None) {
         let nw = vm.alloc_str("RangeError".to_string());
         let mw = vm.alloc_str(msg.clone());
-        let _ = vm.set_obj_prop_name(err, "name", nw);
-        let _ = vm.set_obj_prop_name(err, "message", mw);
+        let _ = vm.set_own_slot_name(err, "name", nw);
+        let _ = vm.set_own_slot_name(err, "message", mw);
         vm.last_exc = err;
     }
     JsTrap::RuntimeError(msg)
@@ -236,7 +267,7 @@ pub(super) fn init_data_view(
         ("byteOffset", JsWord::from_int(off as i32)),
         ("byteLength", JsWord::from_int(byte_len as i32)),
     ] {
-        vm.set_obj_prop_name(inst, k, v)?;
+        vm.set_own_slot_name(inst, k, v)?;
     }
     Ok(inst)
 }

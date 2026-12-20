@@ -55,7 +55,7 @@ fn parse_io_thresholds(vm: &RegVm, init_oid: Option<u32>) -> Result<Vec<f64>, Js
         }
         vals.push(v);
     }
-    vals.sort_by(f64::total_cmp);
+    crate::util_sort::sort_stable_f64(&mut vals);
     vals.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
     Ok(vals)
 }
@@ -128,12 +128,12 @@ pub(super) fn init_observer_kind(
         (KEY_OBS_TARGETS, targets),
         (KEY_OBS_UID, JsWord::from_f64(obs_uid as f64)),
     ] {
-        vm.set_obj_prop_name(inst, k, v)?;
+        vm.set_own_slot_name(inst, k, v)?;
     }
     let list_key = match obs_kind {
         "MutationObserver" => {
             let obs_id = vm.with_doc_mut(doc, |_vm, d| Ok(d.create_mutation_observer()))?;
-            vm.set_obj_prop_name(inst, KEY_OBS_DOC_ID, JsWord::from_int(obs_id as i32))?;
+            vm.set_own_slot_name(inst, KEY_OBS_DOC_ID, JsWord::from_int(obs_id as i32))?;
             KEY_MO_INSTANCES
         }
         "IntersectionObserver" => {
@@ -149,9 +149,9 @@ pub(super) fn init_observer_kind(
             let th_words: Vec<JsWord> = thresholds.into_iter().map(JsWord::from_f64).collect();
             let th_arr = vm.alloc_arr(th_words)?;
             let rm = vm.alloc_str(rm_s);
-            vm.set_obj_prop_name(inst, "root", root)?;
-            vm.set_obj_prop_name(inst, "rootMargin", rm)?;
-            vm.set_obj_prop_name(inst, KEY_OBS_THRESHOLDS, th_arr)?;
+            vm.set_own_slot_name(inst, "root", root)?;
+            vm.set_own_slot_name(inst, "rootMargin", rm)?;
+            vm.set_own_slot_name(inst, KEY_OBS_THRESHOLDS, th_arr)?;
             KEY_IO_INSTANCES
         }
         "PerformanceObserver" => KEY_PO_INSTANCES,
@@ -221,7 +221,7 @@ fn mutation_record_to_js(vm: &mut RegVm, rec: &crate::html_dom::dom_shadow::Muta
         ("attributeNamespace", JsWord::NULL),
         ("oldValue", old_w),
     ] {
-        vm.set_obj_prop_name(obj, k, v)?;
+        vm.set_own_slot_name(obj, k, v)?;
     }
     Ok(obj)
 }
@@ -258,7 +258,7 @@ pub(super) fn call_observer_method(
                     Ok(if cur_id.is_none() { Some(obs_id) } else { None })
                 })?;
                 if let Some(id) = new_id {
-                    vm.set_obj_prop_name(recv, KEY_OBS_DOC_ID, JsWord::from_int(id as i32))?;
+                    vm.set_own_slot_name(recv, KEY_OBS_DOC_ID, JsWord::from_int(id as i32))?;
                 }
             } else if target_w.as_elem_id().is_some() {
                 if let Some(t_aid) = vm.get_obj_prop_by_name(oid, KEY_OBS_TARGETS).and_then(|w| w.as_arr_id()) {
@@ -273,14 +273,14 @@ pub(super) fn call_observer_method(
                         let entry = vm.alloc_obj(None)?;
                         let obs_uid = vm.get_obj_prop_by_name(oid, KEY_OBS_UID).unwrap_or(JsWord::from_int(0));
                         let target_nid = target_w.as_elem_id().map_or(0i32, |id| id as i32);
-                        vm.set_obj_prop_name(entry, "elem", target_w)?;
-                        vm.set_obj_prop_name(entry, "obs_id", obs_uid)?;
-                        vm.set_obj_prop_name(entry, "target_nid", JsWord::from_int(target_nid))?;
-                        vm.set_obj_prop_name(entry, "last_isect", JsWord::NULL)?;
-                        vm.set_obj_prop_name(entry, "last_ratio", JsWord::from_f64(-1.0))?;
-                        vm.set_obj_prop_name(entry, "last_bucket", JsWord::from_int(-2))?;
-                        vm.set_obj_prop_name(entry, "last_w", JsWord::from_f64(-1.0))?;
-                        vm.set_obj_prop_name(entry, "last_h", JsWord::from_f64(-1.0))?;
+                        vm.set_own_slot_name(entry, "elem", target_w)?;
+                        vm.set_own_slot_name(entry, "obs_id", obs_uid)?;
+                        vm.set_own_slot_name(entry, "target_nid", JsWord::from_int(target_nid))?;
+                        vm.set_own_slot_name(entry, "last_isect", JsWord::NULL)?;
+                        vm.set_own_slot_name(entry, "last_ratio", JsWord::from_f64(-1.0))?;
+                        vm.set_own_slot_name(entry, "last_bucket", JsWord::from_int(-2))?;
+                        vm.set_own_slot_name(entry, "last_w", JsWord::from_f64(-1.0))?;
+                        vm.set_own_slot_name(entry, "last_h", JsWord::from_f64(-1.0))?;
                         if let Some(arr) = vm.arrays.get_mut(t_aid as usize) {
                             arr.push(entry);
                         }
@@ -462,8 +462,11 @@ pub fn deliver_intersection_observers(
     vm.viewport_w = vw;
     vm.viewport_h = vh;
     vm.layout_bounds.clear();
+    vm.layout_signed_bounds.clear();
     for (&nid, &r) in bounds {
         vm.layout_bounds.insert(nid as u32, (r.x, r.y, r.w, r.h));
+        vm.layout_signed_bounds
+            .insert(nid as u32, (r.x as f32, r.y as f32, r.w as f32, r.h as f32));
     }
     match eval_intersection_observers(vm, doc, vw as f32, vh as f32, |nid| {
         bounds.get(&nid).map(|r| (r.x, r.y, r.w, r.h))
@@ -476,6 +479,20 @@ pub fn deliver_intersection_observers(
     }
 }
 
+pub(crate) fn sync_vm_layout_bounds(
+    vm: &mut RegVm,
+    layout: &crate::css_layout::LayoutScene,
+) {
+    vm.layout_bounds.clear();
+    vm.layout_signed_bounds.clear();
+    for r in &layout.hit_regions {
+        vm.layout_bounds.entry(r.node_id as u32).or_insert((r.x, r.y, r.w, r.h));
+        vm.layout_signed_bounds
+            .entry(r.node_id as u32)
+            .or_insert_with(|| r.signed_rect());
+    }
+}
+
 pub(crate) fn evaluate_viewport_observers(
     vm: &mut RegVm,
     doc: &mut Document,
@@ -485,10 +502,7 @@ pub(crate) fn evaluate_viewport_observers(
 ) -> Result<(usize, usize), JsTrap> {
     vm.viewport_w = (viewport_w as u32).max(1);
     vm.viewport_h = (viewport_h as u32).max(1);
-    vm.layout_bounds.clear();
-    for r in &layout.hit_regions {
-        vm.layout_bounds.entry(r.node_id as u32).or_insert((r.x, r.y, r.w, r.h));
-    }
+    sync_vm_layout_bounds(vm, layout);
     let int_total = eval_intersection_observers(vm, doc, viewport_w, viewport_h, |nid| {
         layout.bounds_of(nid)
     })?;
@@ -591,10 +605,10 @@ where
                 || bucket != prev_bucket
                 || (ir_nonempty && !prev_ir_nonempty)
             {
-                vm.set_obj_prop_name(t_word, "last_isect", next_isect)?;
-                vm.set_obj_prop_name(t_word, "last_ratio", JsWord::from_f64(ratio))?;
-                vm.set_obj_prop_name(t_word, "last_bucket", JsWord::from_int(bucket))?;
-                vm.set_obj_prop_name(t_word, "last_ir_nonempty", JsWord::from_bool(ir_nonempty))?;
+                vm.set_own_slot_name(t_word, "last_isect", next_isect)?;
+                vm.set_own_slot_name(t_word, "last_ratio", JsWord::from_f64(ratio))?;
+                vm.set_own_slot_name(t_word, "last_bucket", JsWord::from_int(bucket))?;
+                vm.set_own_slot_name(t_word, "last_ir_nonempty", JsWord::from_bool(ir_nonempty))?;
                 let entry = vm.alloc_obj(None)?;
                 let bcr = make_dom_rect_obj(vm, tx0, ty0, tw_f, th_f)?;
                 let ir = make_dom_rect_obj(vm, ix0, iy0, iw, ih)?;
@@ -608,7 +622,7 @@ where
                     ("rootBounds", rb),
                     ("time", JsWord::from_f64(now_ms)),
                 ] {
-                    vm.set_obj_prop_name(entry, k, v)?;
+                    vm.set_own_slot_name(entry, k, v)?;
                 }
                 entries.push(entry);
             }
@@ -655,13 +669,13 @@ fn eval_resize_observers(
             let prev_w = vm.get_obj_prop_by_name(toid, "last_w").and_then(|v| v.as_f64()).unwrap_or(-1.0);
             let prev_h = vm.get_obj_prop_by_name(toid, "last_h").and_then(|v| v.as_f64()).unwrap_or(-1.0);
             if (wf - prev_w).abs() > 1e-6 || (hf - prev_h).abs() > 1e-6 {
-                vm.set_obj_prop_name(t_word, "last_w", JsWord::from_f64(wf))?;
-                vm.set_obj_prop_name(t_word, "last_h", JsWord::from_f64(hf))?;
+                vm.set_own_slot_name(t_word, "last_w", JsWord::from_f64(wf))?;
+                vm.set_own_slot_name(t_word, "last_h", JsWord::from_f64(hf))?;
                 let entry = vm.alloc_obj(None)?;
                 let crect = make_dom_rect_obj(vm, 0.0, 0.0, wf, hf)?;
                 let sz_obj = vm.alloc_obj(None)?;
-                vm.set_obj_prop_name(sz_obj, "inlineSize", JsWord::from_f64(wf))?;
-                vm.set_obj_prop_name(sz_obj, "blockSize", JsWord::from_f64(hf))?;
+                vm.set_own_slot_name(sz_obj, "inlineSize", JsWord::from_f64(wf))?;
+                vm.set_own_slot_name(sz_obj, "blockSize", JsWord::from_f64(hf))?;
                 let sz_arr = vm.alloc_arr(vec![sz_obj])?;
                 for (k, v) in [
                     ("target", elem),
@@ -669,7 +683,7 @@ fn eval_resize_observers(
                     ("borderBoxSize", sz_arr),
                     ("contentBoxSize", sz_arr),
                 ] {
-                    vm.set_obj_prop_name(entry, k, v)?;
+                    vm.set_own_slot_name(entry, k, v)?;
                 }
                 entries.push(entry);
             }

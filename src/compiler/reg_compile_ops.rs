@@ -166,6 +166,45 @@ fn apply_compound(
     Ok(())
 }
 
+fn emit_super_prop_get(c: &mut Compiler<'_>, dst: u8, prop: &str) -> Result<(), JsTrap> {
+    let getter_name = format!("{}{prop}", crate::constants::vm_sentinels::PREFIX_PROP);
+    let site = c.add_call_site(&getter_name, 0, false)?;
+    c.emit_super_method(dst, dst, site);
+    Ok(())
+}
+
+fn emit_super_prop_set(c: &mut Compiler<'_>, prop: &str, val_r: u8) -> Result<(), JsTrap> {
+    let mark = c.cur()?.next_reg;
+    let setter_r = c.alloc_reg()?;
+    let probe_name = format!(
+        "{}{}{prop}",
+        crate::constants::vm_sentinels::PREFIX_PROP,
+        crate::constants::vm_sentinels::PREFIX_SET,
+    );
+    let probe_site = c.add_call_site(&probe_name, 0, false)?;
+    c.emit_super_method(setter_r, setter_r, probe_site);
+
+    let undef_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::LoadSpec, undef_r, 0, 0));
+    let has_setter_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::StrictNeq, has_setter_r, setter_r, undef_r));
+    let j_no_setter = c.emit_jump(RegOp::JumpIfFalse, has_setter_r)?;
+
+    let arg_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::Move, arg_r, val_r, 0));
+    let ret_r = c.alloc_reg()?;
+    let set_name = format!("{}{prop}", crate::constants::vm_sentinels::PREFIX_SET);
+    let set_site = c.add_call_site(&set_name, 1, false)?;
+    c.emit_super_method(ret_r, arg_r, set_site);
+    let j_done = c.emit_jump(RegOp::Jump, 0)?;
+
+    c.patch_jump(j_no_setter)?;
+    super::reg_syntax_laws::emit_super_own_desc_set(c, prop, val_r)?;
+    c.patch_jump(j_done)?;
+    c.cur()?.next_reg = mark;
+    Ok(())
+}
+
 pub(crate) fn compile_assign(
     c: &mut Compiler<'_>,
     target: &RTarget,
@@ -281,6 +320,24 @@ pub(crate) fn compile_assign(
             c.cur()?.next_reg = saved;
             Ok(dst)
         }
+        RTarget::SuperProp { prop } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let saved = c.cur()?.next_reg;
+            let vr = c.alloc_reg()?;
+            if let Some(op) = compound {
+                let cur = c.alloc_reg()?;
+                emit_super_prop_get(c, cur, prop)?;
+                apply_compound(c, op, vr, cur, value)?;
+            } else {
+                compile_expr_into(c, value, vr)?;
+            }
+            emit_super_prop_set(c, prop, vr)?;
+            if dst != vr {
+                c.emit(Inst::abc(RegOp::Move, dst, vr, 0));
+            }
+            c.cur()?.next_reg = saved;
+            Ok(dst)
+        }
     }
 }
 
@@ -389,6 +446,20 @@ pub(crate) fn compile_update(
             c.emit(Inst::abc(RegOp::GetIndex, cur_r, or, ir));
             let (old_r, new_r) = emit_inc_dec_pair(c, cur_r, is_inc)?;
             c.emit(Inst::abc(RegOp::SetIndex, or, ir, new_r));
+            let src_res = if is_prefix { new_r } else { old_r };
+            if dst != src_res {
+                c.emit(Inst::abc(RegOp::Move, dst, src_res, 0));
+            }
+            c.cur()?.next_reg = saved;
+            Ok(dst)
+        }
+        RTarget::SuperProp { prop } => {
+            let dst = dst_or_alloc(c, hint)?;
+            let saved = c.cur()?.next_reg;
+            let cur_r = c.alloc_reg()?;
+            emit_super_prop_get(c, cur_r, prop)?;
+            let (old_r, new_r) = emit_inc_dec_pair(c, cur_r, is_inc)?;
+            emit_super_prop_set(c, prop, new_r)?;
             let src_res = if is_prefix { new_r } else { old_r };
             if dst != src_res {
                 c.emit(Inst::abc(RegOp::Move, dst, src_res, 0));

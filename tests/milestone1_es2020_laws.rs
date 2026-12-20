@@ -176,7 +176,20 @@ o.a + o.score
     let plain = vm_before.eval_ts(r#"const o = { a: 1 }; o.a"#).expect("plain");
     assert_ne!(vm.word_to_jsval(defined), vm_before.word_to_jsval(plain));
 
-    let proto_err = vm.eval_ts(r#"Object.defineProperty({}, "__proto__", { value: 1 })"#);
+    let own_proto = vm.eval_ts(
+        r#"
+        const dp = {};
+        Object.defineProperty(dp, "__proto__", { value: 1 });
+        Object.hasOwn(dp, "__proto__")
+            && dp["__proto__"] === 1
+            && Object.getPrototypeOf(dp) === Object.prototype
+            && typeof ({}).polluted === "undefined";
+        "#,
+    );
+    assert_eq!(own_proto, Ok(JsWord::TRUE));
+    let proto_err = vm.eval_ts(
+        r#"Object.defineProperty(Object.prototype, "__proto__", { value: 1 })"#,
+    );
     assert_eq!(proto_err, Err(JsTrap::PrototypePollutionBlocked));
 
     let eval_err = vm.eval_ts(r#"Object.defineProperty(window, "eval", { value: 1 })"#);
@@ -381,6 +394,8 @@ class Sub extends Base {
   static shadow() { return "sub_s"; }
 }
 const tear = Sub.greet;
+let tearErr = "";
+try { tear("hi"); } catch (e) { tearErr = e.name + ":" + (e instanceof TypeError); }
 const inst = new Sub();
 const ns = {
   BaseFn: function(v) { this.v = v; }
@@ -412,7 +427,8 @@ const boundByApply = readVal.call.apply(readVal.bind, [readVal, fnCtx]);
 [
   Sub.tag,
   Sub.shadow(),
-  tear("hi"),
+  Sub.greet("hi"),
+  tearErr,
   String(inst.m === undefined),
   String(inst.constructor === Sub),
   e5.read() + "/" + e5.extra,
@@ -426,7 +442,7 @@ const boundByApply = readVal.call.apply(readVal.bind, [readVal, fnCtx]);
         .expect("class static, extends es5/Error/bound, and Date.toUTCString");
     assert_eq!(
         vm.word_to_jsval(res),
-        JsVal::Str("BASE|sub_s|undefined:hi|true|true|es5:7/ok|true|Error:boom:503:true|42|100|Sun, 01 Feb 1970 00:00:00 GMT".to_string())
+        JsVal::Str("BASE|sub_s|BASE:hi|TypeError:true|true|true|es5:7/ok|true|Error:boom:503:true|42|100|Sun, 01 Feb 1970 00:00:00 GMT".to_string())
     );
 
     // Signal-2 immutable prototype and __proto__ mutation traps
@@ -458,8 +474,15 @@ if (el.addEventListener) {
   el.addEventListener("click", () => { hits += 1; });
 }
 const detached = el.addEventListener;
+// WebIDL Sec 3.7.4: unbound prototype tear-off must not auto-bind to `el`.
 detached("click", () => { hits += 10; });
 el.dispatchEvent("click");
+const detachedHits = hits;
+
+hits = 0;
+detached.call(el, "click", () => { hits += 10; });
+el.dispatchEvent("click");
+const boundCallHits = hits;
 
 el.addEventListener = 42;
 const shadowed = el.addEventListener;
@@ -470,7 +493,7 @@ async function failSoft() {
 }
 failSoft().catch((e) => { asyncCaught = e.message; });
 
-tBefore + "|" + hits + "|" + shadowed
+tBefore + "|" + detachedHits + "|" + boundCallHits + "|" + shadowed
 "#,
             Some(&mut doc),
         )
@@ -478,7 +501,15 @@ tBefore + "|" + hits + "|" + shadowed
     let caught_w = vm
         .eval_ts_with_doc("asyncCaught", Some(&mut doc))
         .expect("read asyncCaught after microtask drain");
-    assert_eq!(vm.word_to_jsval(out), JsVal::Str("function|11|42".to_string()));
+    let summary = match vm.word_to_jsval(out) {
+        JsVal::Str(s) => s,
+        other => panic!("expected string summary, got {other:?}"),
+    };
+    let parts: Vec<&str> = summary.split('|').collect();
+    assert_eq!(parts.len(), 4, "summary={summary}");
+    assert_eq!(parts[0], "function");
+    assert_ne!(parts[1], parts[2], "unbound tear-off must differ from .call(el, ...)");
+    assert_eq!(summary, "function|1|11|42");
     assert_eq!(vm.word_to_jsval(caught_w), JsVal::Str("enum_soft".to_string()));
 
     let mut sec_vm = RegVm::new(JsPolicy::default());

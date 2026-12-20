@@ -2,7 +2,10 @@ use crate::constants::vm_sentinels::{
     CLS_ELEMENT, CLS_WEBSOCKET,
     SENTINEL_PROTO, SLOT_HIGH_BIT, SLOT_LEN_MASK, SLOT_TAG_MASK,
 };
-use crate::constants::webapi::FN_METHODS;
+use crate::constants::webapi::{
+    CLS_BI64_ARR, CLS_BU64_ARR, CLS_F32_ARR, CLS_F64_ARR, CLS_I16_ARR, CLS_I32_ARR,
+    CLS_I8_ARR, CLS_U16_ARR, CLS_U32_ARR, CLS_U8C_ARR, FN_METHODS,
+};
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, ProtoTier, SymId};
 use crate::reg_vm::{BuiltInProtoKind, NativeFn, RegVm};
@@ -43,13 +46,19 @@ impl RegVm {
 
     pub(crate) fn is_allowed_user_proto_target(&self, val: JsWord) -> bool {
         let mut cur = val.as_obj_id();
-        for _ in 0..8 {
+        for step in 0..8 {
             let Some(oid) = cur else {
                 return false;
             };
+            if self.proxy_targets.contains_key(&oid) {
+                return false;
+            }
             let Some(o) = self.objects.get(oid as usize) else {
                 return false;
             };
+            if step == 0 && o.proto_tier != ProtoTier::UserCtor {
+                return false;
+            }
             if o.is_user_proto || o.proto_tier == ProtoTier::WebIdlIface {
                 return true;
             }
@@ -70,12 +79,35 @@ impl RegVm {
         })
     }
 
+    pub(crate) fn is_plain_user_obj_proto(&self, val: JsWord) -> bool {
+        val.as_obj_id().is_some_and(|p| {
+            !self.proxy_targets.contains_key(&p)
+                && !self.is_intrinsic_proto(p as usize)
+                && self
+                    .objects
+                    .get(p as usize)
+                    .is_some_and(|o| o.proto_tier == ProtoTier::UserCtor)
+        })
+    }
+
     pub(crate) fn can_write_user_proto(&self, obj: JsWord, val: JsWord) -> bool {
         if obj.as_host() == Some(HostBuiltin::Window) {
             return false;
         }
-        if self.user_ctor_key(obj).is_some() && self.is_allowed_super_ctor_proto(val) {
-            return true;
+        if self.user_ctor_key(obj).is_some() {
+            return !self.is_callable_props_locked(obj)
+                && (val == JsWord::NULL
+                    || self.is_allowed_super_ctor_proto(val)
+                    || (self.is_user_closure(obj).is_some()
+                        && self.is_plain_user_obj_proto(val)));
+        }
+        if obj.as_u8a_id().is_some() {
+            return self.is_allowed_user_proto_obj(val) || self.is_allowed_user_proto_target(val);
+        }
+        if obj.as_arr_id().is_some() {
+            return !self.is_callable_props_locked(obj)
+                && self.is_extensible_word(obj)
+                && (self.is_allowed_user_proto_obj(val) || self.is_allowed_user_proto_target(val));
         }
         if obj.as_elem_id().is_some() && self.is_allowed_user_proto_target(val) {
             return true;
@@ -164,6 +196,7 @@ impl RegVm {
                 NativeFn::NumberCtor => BuiltInProtoKind::Number,
                 NativeFn::BooleanCtor => BuiltInProtoKind::Boolean,
                 NativeFn::BigIntCtor => BuiltInProtoKind::BigInt,
+                NativeFn::IteratorCtor => BuiltInProtoKind::Iterator,
                 NativeFn::SymbolCtor => BuiltInProtoKind::Symbol,
                 _ => return None,
             };
@@ -194,7 +227,14 @@ impl RegVm {
         }
     }
 
+    fn user_ctor_has_own_prototype(&self, obj: JsWord) -> bool {
+        self.user_fn_has_own_prototype(obj) || self.is_user_class(obj).is_some()
+    }
+
     pub(crate) fn get_user_fn_proto_oid_ro(&self, obj: JsWord) -> Option<u32> {
+        if !self.user_ctor_has_own_prototype(obj) {
+            return None;
+        }
         let key = self.user_ctor_key(obj)?;
         self.user_protos.get(&key).and_then(|w| w.as_obj_id())
     }
@@ -204,6 +244,9 @@ impl RegVm {
     }
 
     fn get_or_create_user_proto_depth(&mut self, obj: JsWord, depth: usize) -> Result<Option<JsWord>, JsTrap> {
+        if !self.user_ctor_has_own_prototype(obj) {
+            return Ok(None);
+        }
         let Some(key) = self.user_ctor_key(obj) else {
             return Ok(None);
         };
@@ -255,8 +298,16 @@ impl RegVm {
         }
         let parent_proto = if kind == BuiltInProtoKind::Object || depth >= 64 {
             None
+        } else if kind == BuiltInProtoKind::Uint8Array {
+            self.resolve_typed_array_proto_oid(depth.saturating_add(1))?
         } else if let BuiltInProtoKind::WebClass(cid) = kind {
-            if let Some(pw) = self.resolve_parent_word(cid) {
+            if self
+                .classes
+                .get(cid as usize)
+                .is_some_and(|c| Self::is_typed_array_class_name(self.syms.resolve(c.name)))
+            {
+                self.resolve_typed_array_proto_oid(depth.saturating_add(1))?
+            } else if let Some(pw) = self.resolve_parent_word(cid) {
                 let target_pw = self.unwrap_bound_target_ro(pw);
                 match self.resolve_proto_prop_mut_depth(target_pw, depth.saturating_add(1))?.and_then(|w| w.as_obj_id()) {
                     Some(oid) => Some(oid),
@@ -310,10 +361,16 @@ impl RegVm {
         if proto_tier == ProtoTier::PrimordialCore {
             self.intrinsic_proto_oids.insert(oid);
         }
+        if let BuiltInProtoKind::WebClass(cid) = kind {
+            crate::webapi::webapi_dataview::ensure_es_buffer_to_string_tag(self, cid, oid)?;
+        }
         Ok(Some(proto_w))
     }
 
     pub(crate) fn write_user_ctor_prototype(&mut self, obj: JsWord, val: JsWord) -> Result<bool, JsTrap> {
+        if !self.user_ctor_has_own_prototype(obj) {
+            return Ok(false);
+        }
         let Some(key) = self.user_ctor_key(obj) else {
             return Ok(false);
         };
@@ -336,10 +393,22 @@ impl RegVm {
         Ok(true)
     }
 
-    fn builtin_proto_method_name(kind: BuiltInProtoKind, name: &str) -> Option<(BuiltInProtoKind, &'static str)> {
+    pub(crate) fn builtin_proto_method_name(
+        kind: BuiltInProtoKind,
+        name: &str,
+    ) -> Option<(BuiltInProtoKind, &'static str)> {
         let name = crate::reg_intrinsics::normalize_builtin_method_name(name);
         const OBJECT_METHODS: &[&str] = &[
-            "hasOwnProperty", "toString", "valueOf", "isPrototypeOf", "propertyIsEnumerable",
+            "hasOwnProperty",
+            "toString",
+            "toLocaleString",
+            "valueOf",
+            "isPrototypeOf",
+            "propertyIsEnumerable",
+            "__defineGetter__",
+            "__defineSetter__",
+            "__lookupGetter__",
+            "__lookupSetter__",
         ];
         const ARRAY_METHODS: &[&str] = &[
             "slice", "splice", "join", "filter", "map", "reduce", "reduceRight", "forEach",
@@ -355,10 +424,20 @@ impl RegVm {
             "toLocaleLowerCase", "toLocaleUpperCase", "indexOf", "lastIndexOf",
             "includes", "replace", "replaceAll", "match", "matchAll", "search", "charAt",
             "charCodeAt", "codePointAt", "startsWith", "endsWith", "padStart", "padEnd",
-            "repeat", "concat", "localeCompare", "normalize", "at", "Symbol(Symbol.iterator)",
+            "repeat", "concat", "localeCompare", "normalize", "at", "isWellFormed", "toWellFormed",
+            "toString", "valueOf", "Symbol(Symbol.iterator)",
         ];
         const FUNCTION_METHODS: &[&str] = FN_METHODS;
-        const REGEXP_METHODS: &[&str] = &["test", "exec", "toString"];
+        const REGEXP_METHODS: &[&str] = &[
+            "test",
+            "exec",
+            "toString",
+            "Symbol(Symbol.match)",
+            "Symbol(Symbol.matchAll)",
+            "Symbol(Symbol.replace)",
+            "Symbol(Symbol.search)",
+            "Symbol(Symbol.split)",
+        ];
         const PROMISE_METHODS: &[&str] = &["then", "catch", "finally"];
         const MAP_METHODS: &[&str] = &[
             "get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries",
@@ -370,11 +449,20 @@ impl RegVm {
             "isSubsetOf", "isSupersetOf", "isDisjointFrom",
             "Symbol(Symbol.iterator)",
         ];
-        const SYMBOL_METHODS: &[&str] = &["toString", "valueOf", "description"];
-        const U8A_METHODS: &[&str] = &[
-            "slice", "subarray", "set", "fill", "forEach", "map", "filter", "reduce",
-            "indexOf", "includes", "join", "Symbol(Symbol.iterator)",
+        const SYMBOL_METHODS: &[&str] = &[
+            "toString",
+            "valueOf",
+            "description",
+            "Symbol(Symbol.toPrimitive)",
         ];
+        const TYPED_ARRAY_METHODS: &[&str] = &[
+            "at", "subarray", "slice", "toSorted", "toReversed", "with", "fill",
+            "find", "findIndex", "findLast", "findLastIndex", "indexOf", "includes",
+            "join", "toString", "reverse", "sort", "map", "filter", "reduce",
+            "reduceRight", "every", "some", "set", "forEach", "entries", "keys",
+            "values", "Symbol(Symbol.iterator)",
+        ];
+        const U8A_METHODS: &[&str] = &[];
         const DATE_METHODS: &[&str] = &[
             "getTime", "setTime", "getTimezoneOffset", "toISOString", "toUTCString",
             "toGMTString", "toDateString", "toTimeString", "toJSON", "toString", "valueOf",
@@ -385,10 +473,14 @@ impl RegVm {
             "setFullYear", "setYear", "setUTCMilliseconds", "setUTCSeconds", "setUTCMinutes",
             "setUTCHours", "setUTCDate", "setUTCMonth", "setUTCFullYear",
         ];
-        const NUMBER_METHODS: &[&str] = &["toFixed", "toPrecision", "toExponential", "toString", "valueOf"];
+        const NUMBER_METHODS: &[&str] = &["toFixed", "toPrecision", "toExponential", "toString", "valueOf", "toLocaleString"];
         const BOOLEAN_METHODS: &[&str] = &["toString", "valueOf"];
         const BIGINT_METHODS: &[&str] = &["toString", "valueOf", "toLocaleString"];
         const ERROR_METHODS: &[&str] = &["toString"];
+        const ITERATOR_METHODS: &[&str] = &[
+            "map", "filter", "take", "drop", "flatMap", "reduce", "toArray",
+            "forEach", "some", "every", "find", "Symbol(Symbol.iterator)",
+        ];
         const DOC_METHODS: &[&str] = &[
             "querySelector", "querySelectorAll", "getElementById",
             "getElementsByTagName", "getElementsByClassName",
@@ -404,18 +496,32 @@ impl RegVm {
             BuiltInProtoKind::Map => MAP_METHODS,
             BuiltInProtoKind::Set => SET_METHODS,
             BuiltInProtoKind::Symbol => SYMBOL_METHODS,
+            BuiltInProtoKind::TypedArray => TYPED_ARRAY_METHODS,
             BuiltInProtoKind::Uint8Array => U8A_METHODS,
             BuiltInProtoKind::Date => DATE_METHODS,
             BuiltInProtoKind::Number => NUMBER_METHODS,
             BuiltInProtoKind::Boolean => BOOLEAN_METHODS,
             BuiltInProtoKind::BigInt => BIGINT_METHODS,
             BuiltInProtoKind::Error => ERROR_METHODS,
+            BuiltInProtoKind::Iterator => ITERATOR_METHODS,
             BuiltInProtoKind::Document => DOC_METHODS,
         };
+        if kind == BuiltInProtoKind::Array && name == "Symbol(Symbol.iterator)" {
+            return Some((BuiltInProtoKind::Array, "values"));
+        }
+        if kind == BuiltInProtoKind::Set && name == "Symbol(Symbol.iterator)" {
+            return Some((BuiltInProtoKind::Set, "values"));
+        }
+        if kind == BuiltInProtoKind::Map && name == "Symbol(Symbol.iterator)" {
+            return Some((BuiltInProtoKind::Map, "entries"));
+        }
+        if kind == BuiltInProtoKind::TypedArray && name == "Symbol(Symbol.iterator)" {
+            return Some((BuiltInProtoKind::TypedArray, "values"));
+        }
         if let Some(&m) = table.iter().find(|&&m| m == name) {
             return Some((kind, m));
         }
-        if kind != BuiltInProtoKind::Object {
+        if kind != BuiltInProtoKind::Object && kind != BuiltInProtoKind::Uint8Array {
             if let Some(&m) = OBJECT_METHODS.iter().find(|&&m| m == name) {
                 return Some((BuiltInProtoKind::Object, m));
             }
@@ -446,6 +552,30 @@ impl RegVm {
                 }
             }
         }
+        if crate::reg_intrinsics::normalize_builtin_method_name(name)
+            == "Symbol(Symbol.toStringTag)"
+        {
+            let tag = match kind {
+                BuiltInProtoKind::Map => Some("Map"),
+                BuiltInProtoKind::Set => Some("Set"),
+                BuiltInProtoKind::Promise => Some("Promise"),
+                BuiltInProtoKind::Symbol => Some("Symbol"),
+                BuiltInProtoKind::BigInt => Some("BigInt"),
+                BuiltInProtoKind::Iterator => Some("Iterator"),
+                BuiltInProtoKind::WebClass(cid) => {
+                    match self.classes.get(cid as usize).map(|c| self.syms.resolve(c.name)) {
+                        Some("\x01WeakMap") => Some("WeakMap"),
+                        Some("\x01WeakSet") => Some("WeakSet"),
+                        Some("\x01WeakRef") => Some("WeakRef"),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(t) = tag {
+                return Ok(Some(self.alloc_str(t.to_string())));
+            }
+        }
         if let BuiltInProtoKind::WebClass(cid) = kind {
             let sym = self.syms.intern(name);
             if let Some(pid) = self.lookup_class_method(cid, sym) {
@@ -474,6 +604,21 @@ impl RegVm {
                 return Ok(Some(fn_w));
             }
         }
+        if kind == BuiltInProtoKind::Array
+            && crate::reg_intrinsics::normalize_builtin_method_name(name)
+                == "Symbol(Symbol.unscopables)"
+        {
+            return self.ensure_array_unscopables(oid, name);
+        }
+        if let BuiltInProtoKind::WebClass(cid) = kind {
+            if self
+                .classes
+                .get(cid as usize)
+                .is_some_and(|c| Self::is_typed_array_class_name(self.syms.resolve(c.name)))
+            {
+                return Ok(None);
+            }
+        }
         let Some((eff_kind, static_name)) = Self::builtin_proto_method_name(kind, name) else {
             return Ok(None);
         };
@@ -495,5 +640,130 @@ impl RegVm {
             self.set_sealed_proto_slot(oid, sym, fn_w)?;
         }
         Ok(Some(fn_w))
+    }
+
+    fn resolve_typed_array_proto_oid(&mut self, depth: usize) -> Result<Option<u32>, JsTrap> {
+        const KEY_TYPED_ARRAY_PROTO: u32 = 0x4000_00FF;
+        if let Some(&oid) = self.builtin_protos.get(&KEY_TYPED_ARRAY_PROTO) {
+            return Ok(Some(oid));
+        }
+        if depth >= 64 {
+            return Ok(None);
+        }
+        let obj_proto = self
+            .resolve_proto_prop_mut_depth(
+                JsWord::from_host(HostBuiltin::Object),
+                depth.saturating_add(1),
+            )?
+            .and_then(|w| w.as_obj_id());
+        let proto_w = self.alloc_obj_with_proto(None, obj_proto, true, false)?;
+        let Some(oid) = proto_w.as_obj_id() else {
+            return Ok(None);
+        };
+        if let Some(o) = self.objects.get_mut(oid as usize) {
+            o.proto_tier = ProtoTier::PrimordialCore;
+            o.frozen = true;
+        }
+        self.builtin_protos.insert(KEY_TYPED_ARRAY_PROTO, oid);
+        self.builtin_proto_kinds
+            .insert(oid, BuiltInProtoKind::TypedArray);
+        self.intrinsic_proto_oids.insert(oid);
+        Ok(Some(oid))
+    }
+
+    pub(crate) fn resolve_iterator_proto_oid(&mut self, depth: usize) -> Result<Option<u32>, JsTrap> {
+        let Some(ctor) =
+            self.find_nat_ctor_word("Iterator", |f| matches!(f, NativeFn::IteratorCtor))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .resolve_proto_prop_mut_depth(ctor, depth)?
+            .and_then(|w| w.as_obj_id()))
+    }
+
+    pub(crate) fn resolve_iter_helper_proto_oid(
+        &mut self,
+        depth: usize,
+    ) -> Result<Option<u32>, JsTrap> {
+        const KEY_ITER_HELPER_PROTO: u32 = 0x4000_00FD;
+        if let Some(&oid) = self.builtin_protos.get(&KEY_ITER_HELPER_PROTO) {
+            return Ok(Some(oid));
+        }
+        if depth >= 64 {
+            return Ok(None);
+        }
+        let parent = self.resolve_iterator_proto_oid(depth.saturating_add(1))?;
+        let proto_w = self.alloc_obj_with_proto(None, parent, true, false)?;
+        let Some(oid) = proto_w.as_obj_id() else {
+            return Ok(None);
+        };
+        let next_fn = self.alloc_native(NativeFn::IterHelperNext)?;
+        let next_sym = self.syms.intern("next");
+        self.set_sealed_proto_slot(oid, next_sym, next_fn)?;
+        let tag_w = self.alloc_str("Iterator Helper".to_string());
+        let tag_sym = self.syms.intern("Symbol(Symbol.toStringTag)");
+        self.set_sealed_proto_slot(oid, tag_sym, tag_w)?;
+        if let Some(o) = self.objects.get_mut(oid as usize) {
+            o.proto_tier = ProtoTier::PrimordialCore;
+            o.frozen = true;
+        }
+        self.builtin_protos.insert(KEY_ITER_HELPER_PROTO, oid);
+        self.intrinsic_proto_oids.insert(oid);
+        Ok(Some(oid))
+    }
+
+    pub(crate) fn is_typed_array_class_name(name: &str) -> bool {
+        matches!(
+            name,
+            CLS_F32_ARR
+                | CLS_F64_ARR
+                | CLS_I32_ARR
+                | CLS_U32_ARR
+                | CLS_I16_ARR
+                | CLS_U16_ARR
+                | CLS_I8_ARR
+                | CLS_U8C_ARR
+                | CLS_BI64_ARR
+                | CLS_BU64_ARR
+        )
+    }
+
+    fn ensure_array_unscopables(
+        &mut self,
+        oid: u32,
+        raw_name: &str,
+    ) -> Result<Option<JsWord>, JsTrap> {
+        const UNSCOPABLE_KEYS: &[&str] = &[
+            "at", "copyWithin", "entries", "fill", "find", "findIndex",
+            "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys",
+            "toReversed", "toSorted", "toSpliced", "values",
+        ];
+        let canon = "Symbol(Symbol.unscopables)";
+        if let Some(canon_sym) = self.syms.get(canon) {
+            if let Some(existing) = self.objects.get(oid as usize).and_then(|o| {
+                self.shapes
+                    .lookup(o.shape, canon_sym)
+                    .and_then(|s| o.slots.get(usize::from(s)))
+                    .copied()
+            }) {
+                if raw_name != canon {
+                    let raw_sym = self.syms.intern(raw_name);
+                    self.set_sealed_proto_slot(oid, raw_sym, existing)?;
+                }
+                return Ok(Some(existing));
+            }
+        }
+        let tbl = self.alloc_null_proto_obj()?;
+        for &k in UNSCOPABLE_KEYS {
+            self.set_obj_prop_name(tbl, k, JsWord::TRUE)?;
+        }
+        let canon_sym = self.syms.intern(canon);
+        self.set_sealed_proto_slot(oid, canon_sym, tbl)?;
+        if raw_name != canon {
+            let raw_sym = self.syms.intern(raw_name);
+            self.set_sealed_proto_slot(oid, raw_sym, tbl)?;
+        }
+        Ok(Some(tbl))
     }
 }

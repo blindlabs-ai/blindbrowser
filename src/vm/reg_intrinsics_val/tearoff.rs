@@ -1,122 +1,39 @@
 //! Prototype tearoff allocation and bound host method lookup for non-objects.
 
 use crate::constants::webapi::FN_METHODS;
-use crate::html_dom::{Document, NodeKind};
+use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_intrinsics::reg_webapi::is_singleton_class;
 use crate::reg_vm::{BuiltInProtoKind, NativeFn, RegVm};
 use crate::zero_js_ast::JsTrap;
 
-const NODE_COMMON_METHODS: &[&str] = &[
-    "setText",
-    "getText",
-    "cloneNode",
-    "contains",
-    "isSameNode",
-    "isEqualNode",
-    "hasChildNodes",
-    "getRootNode",
-    "appendChild",
-    "removeChild",
-    "insertBefore",
-    "replaceChild",
-    "addEventListener",
-    "removeEventListener",
-    "dispatchEvent",
+const LEGACY_ELEM_METHODS: &[&str] =
+    &["setText", "getText", "setValue", "getValue", "setStyle"];
+
+const DOC_OR_SHADOW_LEGACY_METHODS: &[&str] = &["getSelection"];
+
+const SVG_GEOM_METHODS: &[&str] = &[
+    "getBBox",
+    "getComputedTextLength",
+    "getTotalLength",
+    "getPointAtLength",
+];
+
+const OBJ_PROTO_METHODS: &[&str] = &[
     "hasOwnProperty",
     "toString",
+    "toLocaleString",
     "valueOf",
     "isPrototypeOf",
     "propertyIsEnumerable",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
 ];
-
-const PARENT_NODE_METHODS: &[&str] = &[
-    "append",
-    "prepend",
-    "replaceChildren",
-    "querySelector",
-    "querySelectorAll",
-];
-
-const DOC_OR_SHADOW_METHODS: &[&str] = &[
-    "elementFromPoint",
-    "elementsFromPoint",
-    "getSelection",
-    "getAnimations",
-];
-
-const SUBDOC_ONLY_METHODS: &[&str] = &[
-    "getElementsByName",
-    "createElement",
-    "createElementNS",
-    "createTextNode",
-    "createComment",
-    "createDocumentFragment",
-    "importNode",
-    "adoptNode",
-    "createTreeWalker",
-    "createRange",
-    "createEvent",
-    "createExpression",
-    "evaluate",
-    "hasFocus",
-    "write",
-    "writeln",
-];
-
-const DOC_OR_ELEM_METHODS: &[&str] = &["getElementsByTagName", "getElementsByClassName"];
-
-const CHILD_NODE_METHODS: &[&str] = &["remove", "before", "after", "replaceWith"];
-
-const CHAR_DATA_METHODS: &[&str] = &[
-    "appendData",
-    "deleteData",
-    "insertData",
-    "replaceData",
-    "substringData",
-];
-
-const ELEM_ONLY_METHODS: &[&str] = &[
-    "setValue",
-    "getValue",
-    "setStyle",
-    "setAttribute",
-    "getAttribute",
-    "hasAttribute",
-    "removeAttribute",
-    "setAttributeNS",
-    "getAttributeNS",
-    "hasAttributeNS",
-    "removeAttributeNS",
-    "toggleAttribute",
-    "getAttributeNames",
-    "hasAttributes",
-    "insertAdjacentHTML",
-    "insertAdjacentElement",
-    "insertAdjacentText",
-    "matches",
-    "closest",
-    "attachShadow",
-    "load",
-    "pause",
-    "focus",
-    "blur",
-    "click",
-    "scrollIntoView",
-    "scrollTo",
-    "scroll",
-    "play",
-    "getBoundingClientRect",
-    "getClientRects",
-    "canPlayType",
-];
-
-fn find_method(table: &[&'static str], name: &str) -> Option<&'static str> {
-    table.iter().find(|&&m| m == name).copied()
-}
 
 impl RegVm {
-    pub(super) fn alloc_bound_tearoff(
+    pub(crate) fn alloc_bound_tearoff(
         &mut self,
         kind: BuiltInProtoKind,
         method: &'static str,
@@ -130,104 +47,93 @@ impl RegVm {
         })
     }
 
-    pub(super) fn static_host_method_name(host: HostBuiltin, name: &str) -> Option<&'static str> {
-        let table: &[&str] = match host {
-            HostBuiltin::Object => &[
-                "keys",
-                "values",
-                "entries",
-                "assign",
-                "freeze",
-                "isFrozen",
-                "seal",
-                "isSealed",
-                "preventExtensions",
-                "isExtensible",
-                "getOwnPropertyNames",
-                "getOwnPropertySymbols",
-                "getOwnPropertyDescriptor",
-                "getOwnPropertyDescriptors",
-                "defineProperty",
-                "defineProperties",
-                "getPrototypeOf",
-                "setPrototypeOf",
-                "hasOwn",
-                "create",
-                "fromEntries",
-                "is",
-            ],
-            HostBuiltin::Array => &["isArray", "from", "of"],
-            HostBuiltin::Promise => &[
-                "resolve",
-                "reject",
-                "all",
-                "allSettled",
-                "any",
-                "race",
-                "withResolvers",
-            ],
-            HostBuiltin::Json => &["parse", "stringify"],
-            HostBuiltin::Console => &[
-                "log", "warn", "error", "info", "debug", "trace", "dir", "table", "time", "timeEnd",
-                "group", "groupEnd", "assert", "clear",
-            ],
-            HostBuiltin::Crypto => &["sha256", "getRandomValues", "randomUUID"],
-            HostBuiltin::Zero => &["parseHtml", "stealthClear"],
-            HostBuiltin::Math => &[
-                "abs", "floor", "ceil", "round", "sqrt", "min", "max", "sin", "cos", "tan", "asin",
-                "acos", "atan", "atan2", "exp", "log", "log2", "log10", "trunc", "sign", "pow",
-                "hypot", "imul", "clz32", "fround", "random",
-            ],
-            HostBuiltin::Location => &["toString", "assign", "replace", "reload"],
-            HostBuiltin::Document => &[
-                "getElementById",
-                "querySelector",
-                "querySelectorAll",
-                "getElementsByTagName",
-                "getElementsByClassName",
-                "getElementsByName",
-                "createElement",
-                "createElementNS",
-                "createTreeWalker",
-                "createEvent",
-                "createRange",
-                "createExpression",
-                "evaluate",
-                "elementFromPoint",
-                "elementsFromPoint",
-                "getAnimations",
-                "createTextNode",
-                "createDocumentFragment",
-                "createComment",
-                "importNode",
-                "adoptNode",
-                "addEventListener",
-                "removeEventListener",
-                "dispatchEvent",
-                "hasFocus",
-                "getSelection",
-                "write",
-                "writeln",
-            ],
-            HostBuiltin::Window => &[
-                "addEventListener",
-                "removeEventListener",
-                "dispatchEvent",
-                "matchMedia",
-                "getComputedStyle",
-                "scrollTo",
-                "scroll",
-                "scrollBy",
-                "focus",
-                "blur",
-                "requestIdleCallback",
-                "cancelIdleCallback",
-                "setInterval",
-                "getSelection",
-                "postMessage",
-            ],
-            _ => return None,
+    pub(crate) fn find_object_proto_method(name: &str) -> Option<&'static str> {
+        OBJ_PROTO_METHODS.iter().find(|&&m| m == name).copied()
+    }
+
+    fn is_svg_geom_elem(d: &Document, id: usize, method: &str) -> bool {
+        let Some(el) = d.element(id) else {
+            return false;
         };
+        let t = el.tag.as_str();
+        match method {
+            "getComputedTextLength" => {
+                t.eq_ignore_ascii_case("text")
+                    || t.eq_ignore_ascii_case("tspan")
+                    || t.eq_ignore_ascii_case("textPath")
+            }
+            "getTotalLength" | "getPointAtLength" => {
+                t.eq_ignore_ascii_case("path")
+                    || t.eq_ignore_ascii_case("rect")
+                    || t.eq_ignore_ascii_case("circle")
+                    || t.eq_ignore_ascii_case("ellipse")
+                    || t.eq_ignore_ascii_case("line")
+                    || t.eq_ignore_ascii_case("polyline")
+                    || t.eq_ignore_ascii_case("polygon")
+            }
+            "getBBox" => {
+                if t.eq_ignore_ascii_case("a") {
+                    return std::iter::successors(d.node(id).and_then(|n| n.parent), |&p| {
+                        d.node(p).and_then(|n| n.parent)
+                    })
+                    .take(64)
+                    .any(|p| d.element(p).is_some_and(|pe| pe.tag.eq_ignore_ascii_case("svg")));
+                }
+                t.eq_ignore_ascii_case("svg")
+                    || t.eq_ignore_ascii_case("g")
+                    || t.eq_ignore_ascii_case("path")
+                    || t.eq_ignore_ascii_case("rect")
+                    || t.eq_ignore_ascii_case("circle")
+                    || t.eq_ignore_ascii_case("ellipse")
+                    || t.eq_ignore_ascii_case("line")
+                    || t.eq_ignore_ascii_case("polyline")
+                    || t.eq_ignore_ascii_case("polygon")
+                    || t.eq_ignore_ascii_case("text")
+                    || t.eq_ignore_ascii_case("tspan")
+                    || t.eq_ignore_ascii_case("textPath")
+                    || t.eq_ignore_ascii_case("foreignObject")
+                    || t.eq_ignore_ascii_case("use")
+                    || t.eq_ignore_ascii_case("image")
+                    || t.eq_ignore_ascii_case("switch")
+                    || t.eq_ignore_ascii_case("symbol")
+            }
+            _ => false,
+        }
+    }
+
+    fn find_or_alloc_proto_tearoff(
+        &mut self,
+        kind: BuiltInProtoKind,
+        method: &'static str,
+    ) -> Result<JsWord, JsTrap> {
+        if let Some(idx) = self.native_fns.iter().position(|f| {
+            matches!(
+                f,
+                NativeFn::ProtoTearOff { kind: k, method: m } if *k == kind && *m == method
+            )
+        }) {
+            return Ok(JsWord::from_nat_id(idx as u32));
+        }
+        self.alloc_native(NativeFn::ProtoTearOff { kind, method })
+    }
+
+    pub(crate) fn resolve_object_proto_tearoff(
+        &mut self,
+        method: &'static str,
+    ) -> Result<JsWord, JsTrap> {
+        if let Some(obj_proto_oid) = self
+            .resolve_proto_prop_mut(JsWord::from_host(HostBuiltin::Object))?
+            .and_then(|w| w.as_obj_id())
+        {
+            if let Some(mw) = self.get_builtin_proto_method_mut(obj_proto_oid, method)? {
+                return Ok(mw);
+            }
+        }
+        self.find_or_alloc_proto_tearoff(BuiltInProtoKind::Object, method)
+    }
+
+    pub(crate) fn static_host_method_name(host: HostBuiltin, name: &str) -> Option<&'static str> {
+        let table = crate::reg_intrinsics::builtin_mop::static_host_method_table(host);
         table.iter().find(|&&m| m == name).copied()
     }
 
@@ -248,7 +154,8 @@ impl RegVm {
         if !callable {
             return None;
         }
-        FN_METHODS.iter().find(|&&m| m == name).copied()
+        let norm_name = crate::reg_intrinsics::normalize_builtin_method_name(name);
+        FN_METHODS.iter().find(|&&m| m == norm_name).copied()
     }
 
     pub(crate) fn find_nat_ctor_word<F>(&self, global_name: &str, pred: F) -> Option<JsWord>
@@ -270,55 +177,51 @@ impl RegVm {
             .map(|i| JsWord::from_nat_id(i as u32))
     }
 
-    fn lookup_elem_tearoff_name(
-        &self,
-        eid: u32,
-        name: &str,
-        doc: Option<&Document>,
-    ) -> Option<&'static str> {
-        if let Some(m) = find_method(NODE_COMMON_METHODS, name) {
-            return Some(m);
-        }
-        let d = doc.unwrap_or(&self.detached_dom);
-        let id = eid as usize;
-        let is_subdoc = d.is_document_node(id);
-        let is_shadow = d.is_shadow_root(id);
-        let is_frag = d.is_document_fragment(id);
-        let is_elem = d.element(id).is_some();
-        let is_char_data = d.comment_data(id).is_some()
-            || matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_)));
+    fn lookup_webidl_dag_method(iface: &str, name: &str) -> Option<(&'static str, &'static str)> {
+        crate::webapi::webidl_table::dag_walk_find(iface, |idx, owner_iface| {
+            let start = crate::webapi::webidl_table::WEBIDL_METHODS
+                .partition_point(|&(i, _)| usize::from(i) < idx);
+            for &(i, span) in &crate::webapi::webidl_table::WEBIDL_METHODS[start..] {
+                if usize::from(i) != idx {
+                    break;
+                }
+                let m = crate::webapi::webidl_table::pool_str(span);
+                if m == name {
+                    return Some((owner_iface, m));
+                }
+            }
+            None
+        })
+    }
 
-        if (is_subdoc || is_shadow || is_frag || is_elem)
-            && find_method(PARENT_NODE_METHODS, name).is_some()
-        {
-            return find_method(PARENT_NODE_METHODS, name);
-        }
-        if name == "getElementById" && (is_subdoc || is_shadow || is_frag) {
-            return Some("getElementById");
-        }
-        if (is_subdoc || is_shadow) && find_method(DOC_OR_SHADOW_METHODS, name).is_some() {
-            return find_method(DOC_OR_SHADOW_METHODS, name);
-        }
-        if is_subdoc {
-            if let Some(m) = find_method(SUBDOC_ONLY_METHODS, name) {
-                return Some(m);
+    fn resolve_dom_proto_method(
+        &mut self,
+        owner_iface: &'static str,
+        method: &'static str,
+    ) -> Result<JsWord, JsTrap> {
+        let ctor_w = self
+            .syms
+            .get(owner_iface)
+            .and_then(|s| self.globals.get(&s))
+            .copied();
+        if let Some(cw) = ctor_w.filter(|w| w.as_class_id().is_some()) {
+            if let Some(poid) = self.resolve_proto_prop_mut(cw)?.and_then(|w| w.as_obj_id()) {
+                if let Some(mw) = self.get_builtin_proto_method_mut(poid, method)? {
+                    return Ok(mw);
+                }
             }
         }
-        if (is_subdoc || is_elem) && find_method(DOC_OR_ELEM_METHODS, name).is_some() {
-            return find_method(DOC_OR_ELEM_METHODS, name);
-        }
-        if (is_elem || is_char_data) && find_method(CHILD_NODE_METHODS, name).is_some() {
-            return find_method(CHILD_NODE_METHODS, name);
-        }
-        if is_char_data {
-            if let Some(m) = find_method(CHAR_DATA_METHODS, name) {
-                return Some(m);
-            }
-        }
-        if is_elem {
-            return find_method(ELEM_ONLY_METHODS, name);
-        }
-        None
+        let kind = ctor_w
+            .and_then(|w| w.as_class_id())
+            .map(BuiltInProtoKind::WebClass)
+            .unwrap_or_else(|| {
+                if method == "toString" {
+                    BuiltInProtoKind::Document
+                } else {
+                    BuiltInProtoKind::Object
+                }
+            });
+        self.find_or_alloc_proto_tearoff(kind, method)
     }
 
     pub(crate) fn get_proto_tearoff_for_non_obj(
@@ -328,7 +231,22 @@ impl RegVm {
         doc: Option<&Document>,
     ) -> Result<Option<JsWord>, JsTrap> {
         if let Some(host) = obj.as_host() {
-            if let Some(m) = Self::static_host_method_name(host, name) {
+            if host == HostBuiltin::Document {
+                if let Some((owner_iface, m)) = Self::lookup_webidl_dag_method("HTMLDocument", name) {
+                    return Ok(Some(self.resolve_dom_proto_method(owner_iface, m)?));
+                }
+                if let Some(&m) = DOC_OR_SHADOW_LEGACY_METHODS.iter().find(|&&m| m == name) {
+                    return Ok(Some(self.alloc_bound_tearoff(
+                        BuiltInProtoKind::Object,
+                        m,
+                        obj,
+                    )?));
+                }
+            } else if host == HostBuiltin::Navigator {
+                if let Some(m) = Self::static_host_method_name(host, name) {
+                    return Ok(Some(self.resolve_dom_proto_method("Navigator", m)?));
+                }
+            } else if let Some(m) = Self::static_host_method_name(host, name) {
                 return Ok(Some(self.alloc_bound_tearoff(
                     BuiltInProtoKind::Object,
                     m,
@@ -348,20 +266,8 @@ impl RegVm {
                     method: m,
                 })?));
             }
-            if let Some(&m) = [
-                "hasOwnProperty",
-                "valueOf",
-                "isPrototypeOf",
-                "propertyIsEnumerable",
-                "toString",
-            ]
-            .iter()
-            .find(|&&m| m == name)
-            {
-                return Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
-                    kind: BuiltInProtoKind::Object,
-                    method: m,
-                })?));
+            if let Some(m) = Self::find_object_proto_method(name) {
+                return Ok(Some(self.resolve_object_proto_tearoff(m)?));
             }
             return Ok(None);
         }
@@ -399,6 +305,12 @@ impl RegVm {
                         )?));
                     }
                 }
+                Some(NativeFn::IteratorCtor) if name == "from" => {
+                    return Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
+                        kind: BuiltInProtoKind::Iterator,
+                        method: "__static_from",
+                    })?));
+                }
                 _ => {}
             }
         }
@@ -412,6 +324,8 @@ impl RegVm {
             Some(JsWord::from_host(HostBuiltin::MapCtor))
         } else if obj.as_set_id().is_some() {
             Some(JsWord::from_host(HostBuiltin::SetCtor))
+        } else if obj.as_str_id().is_some_and(|sid| self.sym_descs.contains_key(&sid)) {
+            self.find_nat_ctor_word("Symbol", |f| matches!(f, NativeFn::SymbolCtor))
         } else if obj.as_str_id().is_some() {
             self.find_nat_ctor_word("String", |f| matches!(f, NativeFn::StringCtor))
         } else if obj.is_number() {
@@ -424,12 +338,50 @@ impl RegVm {
             None
         };
         if let Some(c) = ctor {
-            if let Some(poid) = self.resolve_proto_prop_mut(c)?.and_then(|w| w.as_obj_id()) {
-                return self.get_builtin_proto_method_mut(poid, name);
+            let mut cur = self.resolve_proto_prop_mut(c)?.and_then(|w| w.as_obj_id());
+            for _ in 0..4 {
+                let Some(poid) = cur else { break };
+                if let Some(mw) = self.get_builtin_proto_method_mut(poid, name)? {
+                    return Ok(Some(mw));
+                }
+                cur = self.objects.get(poid as usize).and_then(|o| o.proto);
             }
+            return Ok(None);
         }
         if let Some(eid) = obj.as_elem_id() {
-            if let Some(m) = self.lookup_elem_tearoff_name(eid, name, doc) {
+            let iface = self.elem_webidl_iface_name(eid, doc);
+            if let Some((owner_iface, m)) = Self::lookup_webidl_dag_method(iface, name) {
+                return Ok(Some(self.resolve_dom_proto_method(owner_iface, m)?));
+            }
+            if let Some(&m) = SVG_GEOM_METHODS.iter().find(|&&m| m == name) {
+                let d = doc.unwrap_or(&self.detached_dom);
+                if Self::is_svg_geom_elem(d, eid as usize, m) {
+                    let kind = self
+                        .syms
+                        .get("Element")
+                        .and_then(|s| self.globals.get(&s))
+                        .and_then(|w| w.as_class_id())
+                        .map_or(BuiltInProtoKind::Object, BuiltInProtoKind::WebClass);
+                    return Ok(Some(self.find_or_alloc_proto_tearoff(kind, m)?));
+                }
+            }
+            if let Some(&m) = LEGACY_ELEM_METHODS.iter().find(|&&m| m == name) {
+                return Ok(Some(self.alloc_bound_tearoff(
+                    BuiltInProtoKind::Object,
+                    m,
+                    obj,
+                )?));
+            }
+            if matches!(iface, "HTMLDocument" | "XMLDocument" | "Document" | "ShadowRoot") {
+                if let Some(&m) = DOC_OR_SHADOW_LEGACY_METHODS.iter().find(|&&m| m == name) {
+                    return Ok(Some(self.alloc_bound_tearoff(
+                        BuiltInProtoKind::Object,
+                        m,
+                        obj,
+                    )?));
+                }
+            }
+            if let Some(&m) = OBJ_PROTO_METHODS.iter().find(|&&m| m == name) {
                 let kind = if m == "toString" {
                     BuiltInProtoKind::Document
                 } else {
@@ -482,7 +434,8 @@ impl RegVm {
                     return Ok(Some(fw));
                 }
             }
-            if let Some(&m) = FN_METHODS.iter().find(|&&m| m == name) {
+            let norm_name = crate::reg_intrinsics::normalize_builtin_method_name(name);
+            if let Some(&m) = FN_METHODS.iter().find(|&&m| m == norm_name) {
                 return Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
                     kind: BuiltInProtoKind::Function,
                     method: m,

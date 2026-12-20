@@ -140,7 +140,7 @@ pub fn compute_style(el: &ElementData, parent: &ComputedStyle, rules: &[CssRule]
             matched.push((rule.specificity, order, rule));
         }
     }
-    matched.sort_by_key(|(spec, order, _)| (*spec, *order));
+    crate::util_sort::sort_stable_by_key(&mut matched, |(spec, order, _)| (*spec, *order));
     for (_, _, rule) in matched {
         for (k, v) in &rule.decls {
             apply_decl(&mut st, k, v);

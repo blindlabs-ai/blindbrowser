@@ -214,8 +214,8 @@ pub(super) fn call_custom_elements_method(
                         get_obj_str_prop(vm, oid, "tag").as_deref() == Some(tag.as_str())
                     });
                     if hit {
-                        if let Some(pid) = w.as_obj_id().and_then(|oid| vm.get_obj_prop_by_name(oid, "pid")).and_then(|v| v.as_int()) {
-                            vm.settle_promise(pid as u32, false, ctor)?;
+                        if let Some(pid) = w.as_obj_id().and_then(|oid| vm.get_obj_prop_by_name(oid, "pid")).and_then(|v| v.as_prom_id()) {
+                            vm.settle_promise(pid, false, ctor)?;
                         }
                     } else {
                         remaining.push(w);
@@ -254,14 +254,20 @@ pub(super) fn call_custom_elements_method(
                 Ok(())
             })?;
             let pid = vm.make_pending_promise()?;
-            let w_aid = ensure_global_arr_id(vm, KEY_CE_WAITERS)?;
-            let entry = vm.alloc_obj(None)?;
-            let tw = vm.alloc_str(tag);
-            vm.set_obj_prop_name(entry, "tag", tw)?;
-            vm.set_obj_prop_name(entry, "pid", JsWord::from_int(pid as i32))?;
-            if let Some(arr) = vm.arrays.get_mut(w_aid as usize) {
-                arr.push(entry);
-            }
+            vm.pin_prom(pid);
+            let reg_res = (|| -> Result<(), JsTrap> {
+                let w_aid = ensure_global_arr_id(vm, KEY_CE_WAITERS)?;
+                let entry = vm.alloc_obj(None)?;
+                let tw = vm.alloc_str(tag);
+                vm.set_own_slot_name(entry, "tag", tw)?;
+                vm.set_own_slot_name(entry, "pid", JsWord::from_prom_id(pid))?;
+                if let Some(arr) = vm.arrays.get_mut(w_aid as usize) {
+                    arr.push(entry);
+                }
+                Ok(())
+            })();
+            vm.unpin_prom(pid);
+            reg_res?;
             Ok(JsWord::from_prom_id(pid))
         }
         "upgrade" => {

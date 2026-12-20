@@ -1,12 +1,12 @@
-//! Generic WHATWG HTML `[Reflect*]` content-attribute reflection engine driven by
-//! `$OUT_DIR/webidl_gen.rs` (`WEBIDL_REFLECT_ATTRS` + `WEBIDL_DAG`).
+//! Generic WHATWG HTML `[Reflect*]` and DOM/HTML prose-reflected attribute engine driven by
+//! `$OUT_DIR/webidl_gen.rs` (`WEBIDL_REFLECT_ROWS` + `WEBIDL_DAG_ROWS`).
 
 use super::webapi_url::parse_url_components;
 use super::webidl_coerce::{
     to_dom_string, to_usv_string, to_webidl_boolean, to_webidl_long, to_webidl_ulong,
 };
 pub use super::webidl_table::ReflectKind;
-use super::webidl_table::{dag_parent, WEBIDL_REFLECT_ATTRS};
+use super::webidl_table::{dag_walk_find, pool_str, WEBIDL_REFLECT_ROWS};
 use crate::html_dom::{Document, NodeId};
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
@@ -21,21 +21,33 @@ pub enum ReflectVal {
     ULong(u32),
 }
 
-/// Looks up `(html_attr_name, ReflectKind)` by walking the `WEBIDL_DAG` inheritance chain.
+/// WHATWG DOM/HTML prose-reflected attributes lacking `[Reflect]` in upstream `.idl`.
+const PROSE_REFLECT_FALLBACK: &[(&str, &str, &str, ReflectKind)] = &[
+    ("Element", "id", "id", ReflectKind::String),
+    ("Element", "className", "class", ReflectKind::String),
+    ("Element", "slot", "slot", ReflectKind::String),
+    ("HTMLElement", "hidden", "hidden", ReflectKind::Boolean),
+    ("HTMLElement", "nonce", "nonce", ReflectKind::String),
+    ("SVGElement", "nonce", "nonce", ReflectKind::String),
+    ("HTMLLinkElement", "as", "as", ReflectKind::String),
+    ("HTMLIFrameElement", "srcdoc", "srcdoc", ReflectKind::String),
+    ("HTMLIFrameElement", "sandbox", "sandbox", ReflectKind::String),
+];
+
+/// Looks up `(html_attr_name, ReflectKind)` by walking the `WEBIDL_DAG_ROWS` chain.
 pub fn lookup_reflect_spec(iface: &str, js_prop: &str) -> Option<(&'static str, ReflectKind)> {
-    let mut cur = Some(iface);
-    for _ in 0..16 {
-        let Some(name) = cur else {
-            break;
-        };
-        for &(spec_iface, prop, attr, kind) in WEBIDL_REFLECT_ATTRS {
-            if spec_iface == name && prop == js_prop {
-                return Some((attr, kind));
-            }
+    dag_walk_find(iface, |idx, iface_name| {
+        if let Some(&(_, _, attr_span, kind)) = WEBIDL_REFLECT_ROWS
+            .iter()
+            .find(|&&(i, p, _, _)| usize::from(i) == idx && pool_str(p) == js_prop)
+        {
+            return Some((pool_str(attr_span), kind));
         }
-        cur = dag_parent(name);
-    }
-    None
+        PROSE_REFLECT_FALLBACK
+            .iter()
+            .find(|&&(fb_iface, fb_prop, _, _)| fb_iface == iface_name && fb_prop == js_prop)
+            .map(|&(_, _, attr, kind)| (attr, kind))
+    })
 }
 
 /// Parses a WHATWG signed integer attribute (`default` on empty/invalid/overflow).

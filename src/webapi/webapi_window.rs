@@ -1,15 +1,15 @@
 //! `History` session state and `TrustedTypes` policy/value WebAPIs.
 
 use crate::constants::webapi::{KEY_HISTORY_ENTRIES, KEY_HISTORY_INDEX, KEY_HISTORY_SINGLETON, KEY_KIND, KEY_TRUSTED_TYPES_SINGLETON, KEY_TT_POLICY_RULES, KEY_TT_VAL};
-use crate::reg_intrinsics_std::{check_url_hygiene, resolve_page_url, url_origin};
+use crate::reg_intrinsics_std::url_origin;
 use super::webapi_custom_elements::is_callable_word;
 use super::webapi_events::{alloc_web_obj, get_obj_str_prop};
 use super::webapi_url::call_str_prop_method;
+use super::webapi_xhr::resolve_webapi_url;
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
-use crate::zero_js_dom::url_has_path_smuggling;
 
 pub(crate) fn make_or_get_history(vm: &mut RegVm) -> Result<JsWord, JsTrap> {
     let sym = vm.syms.intern(KEY_HISTORY_SINGLETON);
@@ -19,15 +19,15 @@ pub(crate) fn make_or_get_history(vm: &mut RegVm) -> Result<JsWord, JsTrap> {
     let h = alloc_web_obj(vm, "History", "History")?;
     let init_url = vm.alloc_str(vm.page_url.clone());
     let entry = vm.alloc_obj(None)?;
-    vm.set_obj_prop_name(entry, "url", init_url)?;
-    vm.set_obj_prop_name(entry, "state", JsWord::NULL)?;
+    vm.set_own_slot_name(entry, "url", init_url)?;
+    vm.set_own_slot_name(entry, "state", JsWord::NULL)?;
     let entries = vm.alloc_arr(vec![entry])?;
     let scroll_rest = vm.alloc_str("auto".to_string());
-    vm.set_obj_prop_name(h, KEY_HISTORY_ENTRIES, entries)?;
-    vm.set_obj_prop_name(h, KEY_HISTORY_INDEX, JsWord::from_int(0))?;
-    vm.set_obj_prop_name(h, "length", JsWord::from_int(1))?;
-    vm.set_obj_prop_name(h, "state", JsWord::NULL)?;
-    vm.set_obj_prop_name(h, "scrollRestoration", scroll_rest)?;
+    vm.set_own_slot_name(h, KEY_HISTORY_ENTRIES, entries)?;
+    vm.set_own_slot_name(h, KEY_HISTORY_INDEX, JsWord::from_int(0))?;
+    vm.set_own_slot_name(h, "length", JsWord::from_int(1))?;
+    vm.set_own_slot_name(h, "state", JsWord::NULL)?;
+    vm.set_own_slot_name(h, "scrollRestoration", scroll_rest)?;
     vm.globals.insert(sym, h);
     Ok(h)
 }
@@ -47,13 +47,14 @@ pub(super) fn call_history_method(
     match name {
         "pushState" | "replaceState" => {
             let state = args.first().copied().unwrap_or(JsWord::NULL);
-            let raw_url = args.get(2).copied().filter(|&w| !w.is_nullish()).map(|w| vm.format_word(w));
+            let raw_url = args
+                .get(2)
+                .copied()
+                .filter(|&w| !w.is_nullish())
+                .map(|w| vm.format_word(w))
+                .filter(|s| !s.is_empty());
             let next_url = if let Some(raw) = raw_url {
-                if url_has_path_smuggling(&raw) {
-                    return Err(JsTrap::EgressBlocked(format!("path_smuggling:{raw}")));
-                }
-                let resolved = resolve_page_url(&vm.page_url, &raw);
-                let clean = check_url_hygiene(&resolved)?;
+                let clean = resolve_webapi_url(&vm.page_url, &raw)?;
                 if let (Some(o1), Some(o2)) = (url_origin(&vm.page_url), url_origin(&clean)) {
                     if o1 != o2 {
                         return Err(JsTrap::TypeError(format!("history.{name} cross-origin URL blocked")));
@@ -66,8 +67,8 @@ pub(super) fn call_history_method(
             };
             let url_w = vm.alloc_str(next_url);
             let entry = vm.alloc_obj(None)?;
-            vm.set_obj_prop_name(entry, "url", url_w)?;
-            vm.set_obj_prop_name(entry, "state", state)?;
+            vm.set_own_slot_name(entry, "url", url_w)?;
+            vm.set_own_slot_name(entry, "state", state)?;
             let new_idx = if name == "pushState" {
                 if let Some(arr) = vm.arrays.get_mut(aid as usize) {
                     arr.truncate(cur_idx.saturating_add(1));
@@ -87,9 +88,9 @@ pub(super) fn call_history_method(
                 cur_idx
             };
             let len = vm.arrays.get(aid as usize).map_or(1, Vec::len);
-            vm.set_obj_prop_name(recv, KEY_HISTORY_INDEX, JsWord::from_int(new_idx as i32))?;
-            vm.set_obj_prop_name(recv, "length", JsWord::from_int(len as i32))?;
-            vm.set_obj_prop_name(recv, "state", state)?;
+            vm.set_own_slot_name(recv, KEY_HISTORY_INDEX, JsWord::from_int(new_idx as i32))?;
+            vm.set_own_slot_name(recv, "length", JsWord::from_int(len as i32))?;
+            vm.set_own_slot_name(recv, "state", state)?;
             Ok(JsWord::UNDEFINED)
         }
         "back" | "forward" | "go" => {
@@ -108,9 +109,9 @@ pub(super) fn call_history_method(
                         vm.page_url = u;
                     }
                     let st = vm.get_obj_prop_by_name(eoid, "state").unwrap_or(JsWord::NULL);
-                    vm.set_obj_prop_name(recv, "state", st)?;
+                    vm.set_own_slot_name(recv, "state", st)?;
                 }
-                vm.set_obj_prop_name(recv, KEY_HISTORY_INDEX, JsWord::from_int(tidx as i32))?;
+                vm.set_own_slot_name(recv, KEY_HISTORY_INDEX, JsWord::from_int(tidx as i32))?;
             }
             Ok(JsWord::UNDEFINED)
         }
@@ -126,8 +127,8 @@ pub(crate) fn make_or_get_trusted_types(vm: &mut RegVm) -> Result<JsWord, JsTrap
     let tt = alloc_web_obj(vm, "TrustedTypePolicyFactory", "TrustedTypePolicyFactory")?;
     let empty_html = make_trusted_value(vm, "TrustedHTML", String::new())?;
     let empty_script = make_trusted_value(vm, "TrustedScript", String::new())?;
-    vm.set_obj_prop_name(tt, "emptyHTML", empty_html)?;
-    vm.set_obj_prop_name(tt, "emptyScript", empty_script)?;
+    vm.set_own_slot_name(tt, "emptyHTML", empty_html)?;
+    vm.set_own_slot_name(tt, "emptyScript", empty_script)?;
     vm.globals.insert(sym, tt);
     Ok(tt)
 }
@@ -135,7 +136,7 @@ pub(crate) fn make_or_get_trusted_types(vm: &mut RegVm) -> Result<JsWord, JsTrap
 fn make_trusted_value(vm: &mut RegVm, kind: &str, val: String) -> Result<JsWord, JsTrap> {
     let obj = alloc_web_obj(vm, kind, kind)?;
     let vw = vm.alloc_str(val);
-    vm.set_obj_prop_name(obj, KEY_TT_VAL, vw)?;
+    vm.set_own_slot_name(obj, KEY_TT_VAL, vw)?;
     Ok(obj)
 }
 
@@ -153,8 +154,8 @@ pub(super) fn call_trusted_types_method(
             let rules = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
             let pol = alloc_web_obj(vm, "TrustedTypePolicy", "TrustedTypePolicy")?;
             let pw = vm.alloc_str(pname);
-            vm.set_obj_prop_name(pol, "name", pw)?;
-            vm.set_obj_prop_name(pol, KEY_TT_POLICY_RULES, rules)?;
+            vm.set_own_slot_name(pol, "name", pw)?;
+            vm.set_own_slot_name(pol, KEY_TT_POLICY_RULES, rules)?;
             Ok(pol)
         }
         "isHTML" | "isScript" | "isScriptURL" => {

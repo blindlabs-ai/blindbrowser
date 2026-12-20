@@ -1,67 +1,28 @@
 //! WHATWG DOM prototype WebIDL accessor descriptors (`Node`, `Element`, `HTMLElement`,
 //! `CharacterData`, `HTMLTemplateElement`, `Document`, `DocumentFragment`).
 
-use super::reg_webapi::ensure_sys_dispatch_class;
+use super::dom_idl_proj::{
+    proj_detached_node_prop, proj_elem_proto_get, proj_host_doc_prop,
+};
 use super::webapi_dispatch::unwrap_webapi_obj_proto;
 use super::webapi_dom_nodes::{init_char_data_common, init_web_kind};
 use super::webapi_events::{alloc_web_obj, class_id_by_name, get_obj_str_prop};
 use super::webapi_headers_usp::{read_kv_entries, write_kv_entries};
 use super::webapi_platform::set_own_prop_slot;
 use super::webapi_url::{
-    compute_anchor_updated_href, get_detached_anchor_url_prop, get_url_prop,
-    set_detached_anchor_url_prop, set_url_prop,
+    compute_anchor_updated_href, get_url_prop, set_detached_anchor_url_prop, set_url_prop,
 };
+use super::webidl_nonnode_proto::alloc_proto_accessor_fn;
 use super::webidl_table::DOM_IFACE_ACCESSORS;
 use crate::constants::vm_sentinels::{SLOT_HIGH_BIT, SLOT_LEN_MASK};
 use crate::constants::webapi::{KEY_KIND, KEY_WEB_ATTRS};
-use crate::html_dom::{dom_shadow, Document, DomNodeRole};
+use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord};
-use crate::reg_bytecode::{CallSite, Inst, RegOp, RegProto, RegProtoCode};
-use crate::reg_vm::{RegClosure, RegVm};
+use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
-use std::sync::Arc;
 
 pub(crate) const DOM_GET_PREFIX: &str = "\x01dom_get:";
 pub(crate) const DOM_SET_PREFIX: &str = "\x01dom_set:";
-
-fn alloc_dom_accessor_fn(
-    vm: &mut RegVm,
-    prefix: &str,
-    prop: &str,
-    is_setter: bool,
-) -> Result<JsWord, JsTrap> {
-    let hook_name = format!("{prefix}{prop}");
-    let hook_sym = vm.syms.intern(&hook_name);
-    let sys_cid = ensure_sys_dispatch_class(vm);
-    let sys_w = JsWord::from_class_id(sys_cid);
-    let param_count = u8::from(is_setter);
-    let mut code = RegProtoCode::empty(param_count, false, false, None);
-    code.reg_count = 8;
-    if is_setter {
-        code.ops = vec![
-            Inst::abc(RegOp::Move, 3, 0, 0),
-            Inst::abc(RegOp::Move, 4, 1, 0),
-            Inst::abx(RegOp::LoadConst, 2, 0),
-            Inst::abc(RegOp::CallMethod, 5, 2, 0),
-            Inst::abc(RegOp::Return, 5, 0, 0),
-        ];
-        code.call_sites = vec![CallSite { sym: hook_sym, argc: 2, optional: false }];
-    } else {
-        code.ops = vec![
-            Inst::abc(RegOp::Move, 2, 0, 0),
-            Inst::abx(RegOp::LoadConst, 1, 0),
-            Inst::abc(RegOp::CallMethod, 3, 1, 0),
-            Inst::abc(RegOp::Return, 3, 0, 0),
-        ];
-        code.call_sites = vec![CallSite { sym: hook_sym, argc: 1, optional: false }];
-    }
-    code.consts = vec![sys_w];
-    let pid = vm.protos.len() as u32;
-    vm.protos.push(RegProto { code: Arc::new(code), prop_sites: Vec::new() });
-    let fid = vm.closures.len() as u32;
-    vm.closures.push(RegClosure { proto_id: pid, upvals: Vec::new(), props_obj: None });
-    Ok(JsWord::from_func_id(fid))
-}
 
 fn install_iface_accessors(
     vm: &mut RegVm,
@@ -78,9 +39,9 @@ fn install_iface_accessors(
     for &(prop, has_setter) in specs {
         let sym = vm.syms.intern(prop);
         vm.set_sealed_proto_slot(poid, sym, JsWord::UNDEFINED)?;
-        let getter = alloc_dom_accessor_fn(vm, DOM_GET_PREFIX, prop, false)?;
+        let getter = alloc_proto_accessor_fn(vm, format!("{DOM_GET_PREFIX}{prop}"), false)?;
         let setter = if has_setter {
-            alloc_dom_accessor_fn(vm, DOM_SET_PREFIX, prop, true)?
+            alloc_proto_accessor_fn(vm, format!("{DOM_SET_PREFIX}{prop}"), true)?
         } else {
             JsWord::UNDEFINED
         };
@@ -100,13 +61,14 @@ pub(crate) fn ensure_dom_proto_accessors(vm: &mut RegVm) -> Result<(), JsTrap> {
             continue;
         };
         if vm.objects.get(poid as usize).is_some() {
+            super::webidl_nonnode_proto::ensure_webidl_iface_proto(vm, cid, poid)?;
             install_iface_accessors(vm, poid, specs)?;
         }
     }
     Ok(())
 }
 
-fn is_detached_dom_kind(kind: &str) -> bool {
+pub(crate) fn is_detached_dom_kind(kind: &str) -> bool {
     (kind.starts_with("HTML") && kind != "HTMLCollection")
         || matches!(
             kind,
@@ -128,327 +90,8 @@ fn is_detached_dom_kind(kind: &str) -> bool {
         )
 }
 
-fn doc_root_children(d: &Document, elems_only: bool) -> Vec<JsWord> {
-    d.node(d.root).map_or_else(Vec::new, |n| {
-        n.children
-            .iter()
-            .copied()
-            .filter(|&c| !elems_only || d.element(c).is_some())
-            .map(|c| JsWord::from_elem_id(c as u32))
-            .collect()
-    })
-}
-
-fn get_host_doc_prop(
-    vm: &mut RegVm,
-    recv: JsWord,
-    prop: &str,
-    doc: Option<&Document>,
-) -> Result<JsWord, JsTrap> {
-    match prop {
-        "firstChild" => vm.with_doc_ref(doc, |_vm, d| {
-            Ok(doc_root_children(d, false).into_iter().next().unwrap_or(JsWord::NULL))
-        }),
-        "lastChild" => vm.with_doc_ref(doc, |_vm, d| {
-            Ok(doc_root_children(d, false).into_iter().last().unwrap_or(JsWord::NULL))
-        }),
-        "childNodes" => {
-            let kids = vm.with_doc_ref(doc, |_vm, d| Ok(doc_root_children(d, false)))?;
-            vm.alloc_arr(kids)
-        }
-        "children" => {
-            let kids = vm.with_doc_ref(doc, |_vm, d| Ok(doc_root_children(d, true)))?;
-            vm.alloc_arr(kids)
-        }
-        "firstElementChild" => vm.with_doc_ref(doc, |_vm, d| {
-            Ok(doc_root_children(d, true).into_iter().next().unwrap_or(JsWord::NULL))
-        }),
-        "lastElementChild" => vm.with_doc_ref(doc, |_vm, d| {
-            Ok(doc_root_children(d, true).into_iter().last().unwrap_or(JsWord::NULL))
-        }),
-        "childElementCount" => {
-            let n = vm.with_doc_ref(doc, |_vm, d| Ok(doc_root_children(d, true).len()))?;
-            Ok(JsWord::from_int(n as i32))
-        }
-        "pointerLockElement" => Ok(JsWord::NULL),
-        _ => {
-            let sym = vm.syms.intern(prop);
-            vm.get_prop_non_obj(recv, sym, doc)
-        }
-    }
-}
-
-pub(crate) fn live_elem_sibling(d: &Document, id: usize, prev: bool) -> JsWord {
-    let Some(pid) = d.node(id).and_then(|n| n.parent) else {
-        return JsWord::NULL;
-    };
-    let Some(pnode) = d.node(pid) else {
-        return JsWord::NULL;
-    };
-    let Some(pos) = pnode.children.iter().position(|&c| c == id) else {
-        return JsWord::NULL;
-    };
-    let found = if prev {
-        pnode.children[..pos].iter().rev().copied().find(|&c| d.element(c).is_some())
-    } else {
-        pnode.children[pos + 1..].iter().copied().find(|&c| d.element(c).is_some())
-    };
-    found.map_or(JsWord::NULL, |c| JsWord::from_elem_id(c as u32))
-}
-
 pub(crate) fn is_url_utils_prop(prop: &str) -> bool {
-    matches!(
-        prop,
-        "href"
-            | "origin"
-            | "protocol"
-            | "username"
-            | "password"
-            | "host"
-            | "hostname"
-            | "port"
-            | "pathname"
-            | "search"
-            | "hash"
-    )
-}
-
-pub(crate) fn get_elem_extra_prop(
-    vm: &mut RegVm,
-    recv: JsWord,
-    eid: u32,
-    prop: &str,
-    doc: Option<&Document>,
-) -> Result<JsWord, JsTrap> {
-    let id = eid as usize;
-    let is_shadow = vm.with_doc_ref(doc, |_vm, d| Ok(d.is_shadow_root(id)))?;
-    if is_shadow {
-        match prop {
-            "host" => {
-                return vm.with_doc_ref(doc, |_vm, d| {
-                    Ok(dom_shadow::shadow_host_of_node(d, id)
-                        .map_or(JsWord::NULL, |hid| JsWord::from_elem_id(hid as u32)))
-                });
-            }
-            "mode" => {
-                let mode_s = vm.with_doc_ref(doc, |_vm, d| {
-                    Ok(d.node(id)
-                        .and_then(|n| match n.node_role {
-                            DomNodeRole::ShadowRoot { mode, .. } => Some(
-                                if matches!(mode, dom_shadow::ShadowMode::Open) {
-                                    "open"
-                                } else {
-                                    "closed"
-                                },
-                            ),
-                            _ => None,
-                        })
-                        .unwrap_or("open"))
-                })?;
-                return Ok(vm.alloc_str(mode_s.to_string()));
-            }
-            "delegatesFocus" => return Ok(JsWord::FALSE),
-            "slotAssignment" => return Ok(vm.alloc_str("named".to_string())),
-            "activeElement" | "fullscreenElement" | "pointerLockElement" => {
-                return Ok(JsWord::NULL);
-            }
-            "styleSheets" => return vm.alloc_arr(Vec::new()),
-            "adoptedStyleSheets" => {
-                if let Some(sym) = vm.syms.get("adoptedStyleSheets") {
-                    if let Some(v) = vm.get_elem_expando(eid, sym) {
-                        return Ok(v);
-                    }
-                }
-                return vm.alloc_arr(Vec::new());
-            }
-            _ => {}
-        }
-    }
-    match prop {
-        "previousElementSibling" => {
-            vm.with_doc_ref(doc, |_vm, d| Ok(live_elem_sibling(d, id, true)))
-        }
-        "nextElementSibling" => {
-            vm.with_doc_ref(doc, |_vm, d| Ok(live_elem_sibling(d, id, false)))
-        }
-        "childElementCount" => {
-            let count = vm.with_doc_ref(doc, |_vm, d| {
-                Ok(d.node(id).map_or(0, |n| {
-                    n.children.iter().filter(|&&c| d.element(c).is_some()).count()
-                }))
-            })?;
-            Ok(JsWord::from_int(count as i32))
-        }
-        "slot" => {
-            let val = vm.with_doc_ref(doc, |_vm, d| {
-                Ok(d.get_attr(id, "slot").unwrap_or("").to_string())
-            })?;
-            Ok(vm.alloc_str(val))
-        }
-        "innerText" => {
-            let txt = vm.with_doc_ref(doc, |_vm, d| Ok(d.text_content(id)))?;
-            Ok(vm.alloc_str(txt))
-        }
-        "namespaceURI" => {
-            let is_el = vm.with_doc_ref(doc, |_vm, d| Ok(d.element(id).is_some()))?;
-            if is_el {
-                Ok(vm.alloc_str("http://www.w3.org/1999/xhtml".to_string()))
-            } else {
-                Ok(JsWord::NULL)
-            }
-        }
-        _ => {
-            let sym = vm.syms.intern(prop);
-            vm.get_prop_non_obj(recv, sym, doc)
-        }
-    }
-}
-
-fn serialize_detached_outer_html(vm: &mut RegVm, oid: u32) -> JsWord {
-    let tag = get_obj_str_prop(vm, oid, "localName")
-        .or_else(|| get_obj_str_prop(vm, oid, "tagName").map(|t| t.to_ascii_lowercase()));
-    let Some(local) = tag else {
-        return JsWord::UNDEFINED;
-    };
-    let inner = get_obj_str_prop(vm, oid, "innerHTML").unwrap_or_default();
-    let attrs = read_kv_entries(vm, oid, KEY_WEB_ATTRS);
-    let mut out = String::with_capacity(local.len() * 2 + inner.len() + 8);
-    out.push('<');
-    out.push_str(&local);
-    for (k, v) in attrs {
-        out.push(' ');
-        out.push_str(&k);
-        out.push_str("=\"");
-        out.push_str(&v);
-        out.push('"');
-    }
-    out.push('>');
-    out.push_str(&inner);
-    out.push_str("</");
-    out.push_str(&local);
-    out.push('>');
-    vm.alloc_str(out)
-}
-
-fn detached_attr_or_empty(vm: &mut RegVm, oid: u32, attr: &str) -> JsWord {
-    let val = read_kv_entries(vm, oid, KEY_WEB_ATTRS)
-        .into_iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(attr))
-        .map(|(_, v)| v)
-        .unwrap_or_default();
-    vm.alloc_str(val)
-}
-
-fn get_detached_node_prop(
-    vm: &mut RegVm,
-    oid: u32,
-    kind: &str,
-    prop: &str,
-) -> Result<JsWord, JsTrap> {
-    if matches!(kind, "HTMLAnchorElement" | "HTMLAreaElement") && is_url_utils_prop(prop) {
-        return Ok(get_detached_anchor_url_prop(vm, oid, prop));
-    }
-    if let Some(v) = vm.get_obj_prop_by_name(oid, prop) {
-        return Ok(v);
-    }
-    let is_elem = (kind.starts_with("HTML")
-        && !matches!(kind, "HTMLCollection" | "HTMLDocument"))
-        || kind.starts_with("SVG")
-        || matches!(kind, "Element" | "MathMLElement");
-    let is_doc_or_sr = matches!(kind, "Document" | "HTMLDocument" | "XMLDocument" | "ShadowRoot");
-    let v = match prop {
-        "childElementCount" => {
-            let n = vm
-                .get_obj_prop_by_name(oid, "children")
-                .and_then(|w| w.as_arr_id())
-                .and_then(|aid| vm.arrays.get(aid as usize))
-                .map_or(0, Vec::len);
-            JsWord::from_int(n as i32)
-        }
-        "firstElementChild" => vm
-            .get_obj_prop_by_name(oid, "children")
-            .and_then(|w| w.as_arr_id())
-            .and_then(|aid| vm.arrays.get(aid as usize))
-            .and_then(|a| a.first().copied())
-            .unwrap_or(JsWord::NULL),
-        "lastElementChild" => vm
-            .get_obj_prop_by_name(oid, "children")
-            .and_then(|w| w.as_arr_id())
-            .and_then(|aid| vm.arrays.get(aid as usize))
-            .and_then(|a| a.last().copied())
-            .unwrap_or(JsWord::NULL),
-        "localName" => match get_obj_str_prop(vm, oid, "tagName") {
-            Some(t) => vm.alloc_str(t.to_ascii_lowercase()),
-            None => JsWord::UNDEFINED,
-        },
-        "namespaceURI" if is_elem => {
-            vm.alloc_str("http://www.w3.org/1999/xhtml".to_string())
-        }
-        "innerText" => vm
-            .get_obj_prop_by_name(oid, "textContent")
-            .unwrap_or_else(|| vm.alloc_str(String::new())),
-        "textContent" => vm
-            .get_obj_prop_by_name(oid, "data")
-            .unwrap_or_else(|| {
-                if matches!(kind, "Document" | "HTMLDocument" | "XMLDocument") {
-                    JsWord::NULL
-                } else {
-                    vm.alloc_str(String::new())
-                }
-            }),
-        "nodeValue" => vm.get_obj_prop_by_name(oid, "data").unwrap_or(JsWord::NULL),
-        "innerHTML" if is_elem => vm.alloc_str(String::new()),
-        "outerHTML" if is_elem => serialize_detached_outer_html(vm, oid),
-        "id" | "slot" | "title" if is_elem => detached_attr_or_empty(vm, oid, prop),
-        "className" if is_elem => detached_attr_or_empty(vm, oid, "class"),
-        "hidden" if is_elem => {
-            let has = read_kv_entries(vm, oid, KEY_WEB_ATTRS)
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("hidden"));
-            JsWord::from_bool(has)
-        }
-        "tabIndex" if is_elem => JsWord::from_int(0),
-        "activeElement" | "fullscreenElement" | "pointerLockElement" if is_doc_or_sr => {
-            JsWord::NULL
-        }
-        "styleSheets" | "adoptedStyleSheets" if is_doc_or_sr => vm.alloc_arr(Vec::new())?,
-        "host" if kind == "ShadowRoot" => JsWord::NULL,
-        "mode" if kind == "ShadowRoot" => vm.alloc_str("open".to_string()),
-        "delegatesFocus" if kind == "ShadowRoot" => JsWord::FALSE,
-        "slotAssignment" if kind == "ShadowRoot" => vm.alloc_str("named".to_string()),
-        "isConnected" => JsWord::FALSE,
-        "ownerDocument" => {
-            if matches!(kind, "Document" | "HTMLDocument" | "XMLDocument") {
-                JsWord::NULL
-            } else {
-                JsWord::from_host(HostBuiltin::Document)
-            }
-        }
-        "parentNode" | "parentElement" | "firstChild" | "lastChild" | "previousSibling"
-        | "nextSibling" | "previousElementSibling" | "nextElementSibling"
-        | "shadowRoot" => JsWord::NULL,
-        "childNodes" | "children" => vm.alloc_arr(Vec::new())?,
-        _ => {
-            if is_elem {
-                let attrs = read_kv_entries(vm, oid, KEY_WEB_ATTRS);
-                let base = vm.page_url.clone();
-                if let Some(rv) =
-                    super::webidl_reflect::reflect_get_attrs(&attrs, kind, prop, Some(&base))
-                {
-                    return Ok(match rv {
-                        super::webidl_reflect::ReflectVal::Str(s) => vm.alloc_str(s),
-                        super::webidl_reflect::ReflectVal::Bool(b) => JsWord::from_bool(b),
-                        super::webidl_reflect::ReflectVal::Long(n) => JsWord::from_int(n),
-                        super::webidl_reflect::ReflectVal::ULong(n) => {
-                            JsWord::from_num(f64::from(n))
-                        }
-                    });
-                }
-            }
-            JsWord::UNDEFINED
-        }
-    };
-    Ok(v)
+    super::dom_idl_proj::is_url_utils_prop(prop)
 }
 
 /// Dispatches a WebIDL DOM prototype getter invocation (`args = [this]`).
@@ -460,10 +103,10 @@ pub(crate) fn dispatch_dom_proto_get(
 ) -> Result<JsWord, JsTrap> {
     let recv = args.first().copied().unwrap_or(JsWord::UNDEFINED);
     if let Some(eid) = recv.as_elem_id() {
-        return get_elem_extra_prop(vm, recv, eid, prop, doc);
+        return proj_elem_proto_get(vm, recv, eid, prop, doc);
     }
     if recv.as_host() == Some(HostBuiltin::Document) {
-        return get_host_doc_prop(vm, recv, prop, doc);
+        return proj_host_doc_prop(vm, recv, prop, doc);
     }
     if let Some(oid) = recv.as_obj_id() {
         if let Some(kind) = get_obj_str_prop(vm, oid, KEY_KIND) {
@@ -471,11 +114,11 @@ pub(crate) fn dispatch_dom_proto_get(
                 return get_url_prop(vm, oid, prop);
             }
             if is_detached_dom_kind(&kind) {
-                return get_detached_node_prop(vm, oid, &kind, prop);
+                return proj_detached_node_prop(vm, oid, &kind, prop);
             }
         }
     }
-    Err(JsTrap::TypeError("Illegal invocation".to_string()))
+    super::webidl_nonnode_proto::throw_webidl_type_error(vm, "Illegal invocation".to_string())
 }
 
 fn set_detached_node_prop(
@@ -617,8 +260,8 @@ pub(crate) fn set_live_elem_proto_prop(
                 Ok(())
             })?;
         }
-        "innerText" | "textContent" => {
-            let s = if prop == "innerText" && val.is_nullish() {
+        "innerText" => {
+            let s = if val.is_nullish() {
                 String::new()
             } else {
                 vm.to_string_word(val, doc.as_deref_mut())?
@@ -628,24 +271,10 @@ pub(crate) fn set_live_elem_proto_prop(
                 Ok(())
             })?;
         }
-        "innerHTML" => {
-            let s = vm.to_string_word(val, doc.as_deref_mut())?;
-            vm.with_doc_mut(doc, |_vm, d| {
-                let _ = d.set_inner_html(id, &s)?;
-                Ok(())
-            })?;
-        }
-        "id" | "title" => {
+        "title" => {
             let s = vm.to_string_word(val, doc.as_deref_mut())?;
             vm.with_doc_mut(doc, |_vm, d| {
                 let _ = d.set_attr(id, prop, &s);
-                Ok(())
-            })?;
-        }
-        "className" => {
-            let s = vm.to_string_word(val, doc.as_deref_mut())?;
-            vm.with_doc_mut(doc, |_vm, d| {
-                let _ = d.set_attr(id, "class", &s);
                 Ok(())
             })?;
         }
@@ -657,17 +286,6 @@ pub(crate) fn set_live_elem_proto_prop(
                 } else {
                     let _ = d.remove_attr(id, "hidden");
                 }
-                Ok(())
-            })?;
-        }
-        "tabIndex" => {
-            let n = vm.to_num(val);
-            let iv = if n.is_finite() { n.trunc() } else { 0.0 };
-            let oid = vm.ensure_elem_expando_oid(eid)?;
-            let sym = vm.syms.intern("tabIndex");
-            vm.set_obj_slot_sym(oid, sym, JsWord::from_num(iv))?;
-            vm.with_doc_mut(doc, |_vm, d| {
-                let _ = d.set_attr(id, "tabindex", &format!("{}", iv as i64));
                 Ok(())
             })?;
         }
@@ -688,19 +306,7 @@ pub(crate) fn set_live_elem_proto_prop(
                 })?;
             }
         }
-        _ => {
-            if prop.eq_ignore_ascii_case("src") {
-                let s = vm.to_string_word(val, doc.as_deref_mut())?;
-                vm.with_doc_mut(doc.as_deref_mut(), |_vm, d| {
-                    let _ = d.set_attr(id, "src", &s);
-                    Ok(())
-                })?;
-                super::webapi_media::on_media_src_assigned(vm, id, &s, doc)?;
-            } else {
-                let iface = super::reg_webapi::webapi_elem_iface_name(vm, eid, doc.as_deref());
-                let _ = super::webidl_reflect::reflect_set_word(vm, eid, iface, prop, val, doc)?;
-            }
-        }
+        _ => return vm.set_elem_prop_direct(id, prop, val, doc),
     }
     Ok(())
 }
@@ -738,7 +344,7 @@ pub(crate) fn dispatch_dom_proto_set(
             }
         }
     }
-    Err(JsTrap::TypeError("Illegal invocation".to_string()))
+    super::webidl_nonnode_proto::throw_webidl_type_error(vm, "Illegal invocation".to_string())
 }
 
 /// Deep-clones a detached `ObjId` DOM node (used by `cloneNode` and `importNode`).
@@ -771,7 +377,7 @@ pub(crate) fn clone_detached_dom_node(
         .map(|opt| opt.unwrap_or(obj));
     }
     let _ = init_web_kind(vm, obj, &kind)?;
-    for k in ["tagName", "nodeName", "localName", "id", "className"] {
+    for k in ["tagName", "nodeName", "localName", "namespaceURI", "prefix", "id", "className"] {
         if let Some(v) = vm.get_obj_prop_by_name(oid, k) {
             set_own_prop_slot(vm, obj, k, v)?;
         }

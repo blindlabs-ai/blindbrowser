@@ -1,4 +1,4 @@
-//! Build-time zero-dependency WHATWG WebIDL compiler driver.
+//! Build-time zero-dependency WHATWG/W3C WebIDL compiler driver.
 
 mod ast;
 mod emit;
@@ -12,16 +12,16 @@ use std::fs;
 use std::path::PathBuf;
 
 pub fn run() {
-    println!("cargo:rerun-if-changed=specs/webidl");
+    println!("cargo:rerun-if-changed=specs/webidl_upstream");
     println!("cargo:rerun-if-changed=build_webidl");
-    let spec_dir = PathBuf::from("specs/webidl");
+    let spec_dir = PathBuf::from("specs/webidl_upstream");
     let mut idl_files: Vec<PathBuf> = fs::read_dir(&spec_dir)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", spec_dir.display()))
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("idl"))
         .collect();
     idl_files.sort();
-    assert!(!idl_files.is_empty(), "no .idl files found in specs/webidl");
+    assert!(!idl_files.is_empty(), "no .idl files found in specs/webidl_upstream");
 
     let mut parsed = ParsedIdl::empty();
     for path in &idl_files {

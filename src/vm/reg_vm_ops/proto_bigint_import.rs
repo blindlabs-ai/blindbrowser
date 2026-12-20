@@ -1,6 +1,6 @@
 use crate::constants::vm_sentinels::SENTINEL_PROTO;
 use crate::html_dom::Document;
-use crate::nanbox::{JsWord, ProtoTier};
+use crate::nanbox::JsWord;
 use crate::reg_bytecode::RegOp;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
@@ -48,16 +48,13 @@ impl RegVm {
     }
 
     pub(super) fn exec_set_obj_lit_proto(&mut self, target: JsWord, proto: JsWord) -> Result<(), JsTrap> {
+        self.guard_capability(
+            target,
+            crate::reg_mop::CapEffect::SetProto { proto, is_obj_lit: true },
+        )?;
         let Some(oid) = target.as_obj_id() else {
-            return Err(JsTrap::PrototypePollutionBlocked);
+            return Ok(());
         };
-        let target_ok = !self.proxy_targets.contains_key(&oid)
-            && self.objects.get(oid as usize).is_some_and(|o| {
-                o.proto_tier == ProtoTier::UserCtor && !o.sealed_proto && !o.frozen
-            });
-        if !target_ok {
-            return Err(JsTrap::PrototypePollutionBlocked);
-        }
         if proto == JsWord::NULL {
             if let Some(o) = self.objects.get_mut(oid as usize) {
                 o.proto = None;
@@ -74,14 +71,6 @@ impl RegVm {
             return Ok(());
         }
         if let Some(poid) = proto.as_obj_id() {
-            let proto_ok = !self.proxy_targets.contains_key(&poid)
-                && self
-                    .objects
-                    .get(poid as usize)
-                    .is_some_and(|po| po.proto_tier == ProtoTier::UserCtor);
-            if !proto_ok {
-                return Err(JsTrap::PrototypePollutionBlocked);
-            }
             let mut cur = Some(poid);
             for _ in 0..64 {
                 let Some(coid) = cur else { break; };
@@ -109,35 +98,30 @@ impl RegVm {
             }
             return self.set_obj_prop_name(target, SENTINEL_PROTO, proto);
         }
-        Err(JsTrap::PrototypePollutionBlocked)
+        Ok(())
     }
 
     pub(super) fn resolve_module_specifier(&self, raw: &str) -> Result<String, JsTrap> {
-        let trimmed = raw.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("tok_") {
-            return Err(JsTrap::EgressBlocked(format!("secret_prefix:{trimmed}")));
-        }
-        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
-            || lower.contains("%00")
-            || lower.contains("%2e")
-            || lower.contains("%2f")
-            || lower.contains("%5c")
-        {
-            return Err(JsTrap::EgressBlocked(format!("path_smuggling:{trimmed}")));
-        }
-        if lower.starts_with("javascript:")
-            || lower.starts_with("vbscript:")
-            || lower.starts_with("data:")
-            || lower.starts_with("file:")
-        {
-            return Err(JsTrap::EgressBlocked(format!("scheme_denied:{trimmed}")));
-        }
-        if trimmed.is_empty() {
+        let alias_buf: String;
+        let raw_trimmed = raw.trim();
+        check_specifier_security(raw_trimmed)?;
+        if raw_trimmed.is_empty() {
             return Ok(String::new());
         }
+        let trimmed = if let Some(alias) = self.lookup_module_alias(raw_trimmed) {
+            alias_buf = alias;
+            let a_trim = alias_buf.trim();
+            check_specifier_security(a_trim)?;
+            if a_trim.is_empty() {
+                return Ok(String::new());
+            }
+            a_trim
+        } else {
+            raw_trimmed
+        };
+        let lower = trimmed.to_ascii_lowercase();
         let base = self
-            .current_module_specifier_str()
+            .active_module_specifier_str()
             .unwrap_or(&self.page_url);
         let is_rel = trimmed.starts_with("./")
             || trimmed.starts_with("../")
@@ -244,13 +228,16 @@ impl RegVm {
         if !self.requested_modules.contains(&resolved) {
             self.requested_modules.push(resolved.clone());
         }
-        let async_active = self.fetch_hook.is_some()
-            || self
-                .syms
-                .get(crate::constants::vm_sentinels::KEY_ASYNC_FETCH_FLAG)
+        let flag_on = |name: &str| {
+            self.syms
+                .get(name)
                 .and_then(|s| self.globals.get(&s))
                 .copied()
-                == Some(JsWord::TRUE);
+                == Some(JsWord::TRUE)
+        };
+        let async_active = self.fetch_hook.is_some()
+            || flag_on(crate::constants::vm_sentinels::KEY_ASYNC_FETCH_FLAG)
+            || flag_on("\x01script_loader");
         if async_active {
             let pid = self.make_pending_promise()?;
             self.pending_dynamic_imports.push((resolved, pid));
@@ -323,6 +310,47 @@ fn normalize_rel_segments(prefix: &str, base_dir: &str, rel: &str) -> Result<Str
     out.push_str(&segs.join("/"));
     out.push_str(suffix);
     Ok(out)
+}
+
+impl RegVm {
+    fn lookup_module_alias(&self, spec: &str) -> Option<String> {
+        if let Some(exact) = self.module_aliases.get(spec) {
+            return Some(exact.clone());
+        }
+        let mut best: Option<(&str, &str)> = None;
+        for (prefix, target) in &self.module_aliases {
+            if prefix.ends_with('/') && spec.starts_with(prefix.as_str()) {
+                let is_longer = best.is_none_or(|(b, _)| prefix.len() > b.len());
+                if is_longer {
+                    best = Some((prefix.as_str(), target.as_str()));
+                }
+            }
+        }
+        best.map(|(prefix, target)| format!("{target}{}", &spec[prefix.len()..]))
+    }
+}
+
+fn check_specifier_security(trimmed: &str) -> Result<(), JsTrap> {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("tok_") {
+        return Err(JsTrap::EgressBlocked(format!("secret_prefix:{trimmed}")));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+        || lower.contains("%00")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return Err(JsTrap::EgressBlocked(format!("path_smuggling:{trimmed}")));
+    }
+    if lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+    {
+        return Err(JsTrap::EgressBlocked(format!("scheme_denied:{trimmed}")));
+    }
+    Ok(())
 }
 
 fn bigint_shift(a: i128, b: i128, is_right: bool) -> i128 {

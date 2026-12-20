@@ -26,6 +26,7 @@ enum GcRef { Word(JsWord), Obj(u32), Prom(u32), Upval(u32), Str(u32), Comb(u32) 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GcHeapState {
     free: [Vec<u32>; 9],
+    free_strings: Vec<u32>,
     marks: [Vec<u8>; 12],
     weak_maps: Vec<u8>,
     weak_sets: Vec<u8>,
@@ -40,6 +41,8 @@ pub(crate) struct GcHeapState {
     last_low_yield_heap: usize,
     last_gc_after: usize,
     weak_syms: [Option<SymId>; 3],
+    shape_weak_cache: Vec<Option<[Option<u16>; 3]>>,
+    pub(crate) callee_by_depth: Vec<JsWord>,
 }
 
 impl GcHeapState {
@@ -53,6 +56,9 @@ impl GcHeapState {
 
     #[inline]
     pub(crate) fn pop_free_bigint(&mut self) -> Option<u32> { self.pop_free(M_BIG) }
+
+    #[inline]
+    pub(crate) fn pop_free_str(&mut self) -> Option<u32> { self.free_strings.pop() }
 
     pub(crate) fn effective_threshold(&self, max_heap: usize) -> usize {
         if max_heap == 0 { return 0; }
@@ -89,14 +95,11 @@ impl GcHeapState {
         let reclaimed = before.saturating_sub(after);
         let low_yield_floor = (max_heap / 64).min((zone / 8).max(64)).max(64);
         let good_yield_floor = (max_heap / 32).min((zone / 2).max(128)).max(128);
-        if after < max_heap / 2 {
-            self.next_threshold = base;
-            self.gc_cooldown = 0;
-            self.low_yield_streak = 0;
-            self.last_low_yield_heap = 0;
-        } else if after < cap {
+        if after < cap {
+            let headroom = max_heap.saturating_sub(after);
             self.next_threshold = after
-                .saturating_add((max_heap.saturating_sub(after) / 2).max(1))
+                .saturating_add(headroom.saturating_mul(3) / 4)
+                .max(base)
                 .min(cap);
             self.gc_cooldown = 0;
             self.low_yield_streak = 0;
@@ -146,11 +149,18 @@ impl GcHeapState {
         self.track_newly_marked = false;
         self.newly_marked.clear();
         self.newly_marked_wms.clear();
-        self.weak_syms = [
+        let new_weak_syms = [
             vm.syms.get(KEY_WEAK_MAP_ID),
             vm.syms.get(KEY_WEAK_SET_ID),
             vm.syms.get(KEY_WEAK_REF_TARGET),
         ];
+        if new_weak_syms != self.weak_syms {
+            self.shape_weak_cache.clear();
+            self.weak_syms = new_weak_syms;
+        }
+        if self.weak_syms != [None, None, None] {
+            self.shape_weak_cache.resize(vm.shapes.len(), None);
+        }
         let lens = [
             vm.objects.len(), vm.arrays.len(), vm.closures.len(), vm.maps.len(), vm.sets.len(), vm.u8arrays.len(),
             vm.promises.len(), vm.bigints.len(), vm.native_fns.len(), vm.strings.len(), vm.upvals.len(), vm.prom_combinators.len(),
@@ -274,7 +284,10 @@ impl RegVm {
             .chain(self.module_namespaces.values()).chain(self.current_module_ns.as_ref())
             .chain(self.listeners.iter().map(|b| &b.handler)).chain(self.timers.iter().map(|t| &t.cb))
             .chain([&self.last_exc, &self.current_new_target, &self.iter_cur_val, &self.last_eval_result])
-            .chain(self.last_super_override.as_ref()) {
+            .chain(self.last_super_override.as_ref())
+            .chain(self.cached_args_tag_str.as_ref())
+            .chain(self.cached_throw_type_error.as_ref())
+            .chain(self.cached_arr_values_fn.as_ref()) {
             GcHeapState::push_word_to(&mut gc.worklist, w);
         }
         GcHeapState::push_words_to(&mut gc.worklist, &self.ce_construct_stack);
@@ -289,6 +302,7 @@ impl RegVm {
         for &(_, pid) in &self.pending_dynamic_imports {
             gc.worklist.push(GcRef::Prom(pid));
         }
+        GcHeapState::push_words_to(&mut gc.worklist, &self.pinned_words);
         if let Some((_, _, w)) = self.pending_resume_frame {
             GcHeapState::push_word_to(&mut gc.worklist, w);
         }
@@ -300,6 +314,9 @@ impl RegVm {
         }
         if let Some(sf) = &self.pending_yielded_frame {
             Self::trace_suspended_frame(sf, gc, false);
+        }
+        if let Some(w) = self.pending_gen_return_val {
+            GcHeapState::push_word_to(&mut gc.worklist, w);
         }
         if let Some(mode) = &self.pending_resume_gen {
             match mode {
@@ -319,6 +336,7 @@ impl RegVm {
         for sf in self.suspended_frames.iter().flatten() {
             Self::trace_suspended_frame(sf, gc, true);
         }
+        GcHeapState::push_words_to(&mut gc.worklist, &gc.callee_by_depth);
         for frame in &self.call_frames {
             if let Some(pid) = frame.ret_prom_id {
                 gc.worklist.push(GcRef::Prom(pid));
@@ -581,25 +599,46 @@ impl RegVm {
     fn trace_obj(&self, oid: u32, gc: &mut GcHeapState) {
         if !gc.mark_bit(M_OBJ, oid) { return; }
         let Some(obj) = self.objects.get(oid as usize) else { return; };
-        let [wm, ws, wr] = gc.weak_syms.map(|sym| sym.and_then(|s| self.shapes.lookup(obj.shape, s)).map(usize::from));
-        if wr.is_some() { gc.weak_refs.push(oid); }
-        for (idx, &slot) in obj.slots.iter().enumerate() {
-            if wm == Some(idx) {
-                if let Some(mid) = slot.as_map_id() {
-                    if let Some(f) = gc.weak_maps.get_mut(mid as usize) {
-                        if *f == 0 {
-                            *f = 1;
-                            if gc.track_newly_marked { gc.newly_marked_wms.push(mid); }
-                        }
+        if !obj.slots.is_empty() {
+            let [wm, ws, wr] = if gc.weak_syms == [None, None, None] {
+                [None, None, None]
+            } else {
+                let sid = obj.shape.0 as usize;
+                if let Some(Some(cached)) = gc.shape_weak_cache.get(sid).copied() {
+                    cached.map(|o| o.map(usize::from))
+                } else {
+                    let found = gc
+                        .weak_syms
+                        .map(|sym| sym.and_then(|s| self.shapes.lookup(obj.shape, s)));
+                    if let Some(entry) = gc.shape_weak_cache.get_mut(sid) {
+                        *entry = Some(found);
                     }
-                    let _ = gc.mark_bit(M_MAP, mid);
+                    found.map(|o| o.map(usize::from))
                 }
-            } else if ws == Some(idx) {
-                if let Some(sid) = slot.as_set_id() {
-                    if let Some(f) = gc.weak_sets.get_mut(sid as usize) { *f = 1; }
-                    let _ = gc.mark_bit(M_SET, sid);
+            };
+            if wm.is_none() && ws.is_none() && wr.is_none() {
+                GcHeapState::push_words_to(&mut gc.worklist, &obj.slots);
+            } else {
+                if wr.is_some() { gc.weak_refs.push(oid); }
+                for (idx, &slot) in obj.slots.iter().enumerate() {
+                    if wm == Some(idx) {
+                        if let Some(mid) = slot.as_map_id() {
+                            if let Some(f) = gc.weak_maps.get_mut(mid as usize) {
+                                if *f == 0 {
+                                    *f = 1;
+                                    if gc.track_newly_marked { gc.newly_marked_wms.push(mid); }
+                                }
+                            }
+                            let _ = gc.mark_bit(M_MAP, mid);
+                        }
+                    } else if ws == Some(idx) {
+                        if let Some(sid) = slot.as_set_id() {
+                            if let Some(f) = gc.weak_sets.get_mut(sid as usize) { *f = 1; }
+                            let _ = gc.mark_bit(M_SET, sid);
+                        }
+                    } else if wr != Some(idx) { GcHeapState::push_word_to(&mut gc.worklist, slot); }
                 }
-            } else if wr != Some(idx) { GcHeapState::push_word_to(&mut gc.worklist, slot); }
+            }
         }
         if let Some(proto) = obj.proto { gc.worklist.push(GcRef::Obj(proto)); }
     }
@@ -615,10 +654,33 @@ impl RegVm {
         let Some(nf) = self.native_fns.get(nid as usize) else { return; };
         match nf {
             NativeFn::PromiseResolve(p) | NativeFn::PromiseReject(p) => gc.worklist.push(GcRef::Prom(*p)),
+            NativeFn::PromResolveThenable { pid, thenable, then_fn } => {
+                gc.worklist.push(GcRef::Prom(*pid));
+                GcHeapState::push_words_to(&mut gc.worklist, &[*thenable, *then_fn]);
+            }
             NativeFn::RespText(s) | NativeFn::RespJson(s) => gc.worklist.push(GcRef::Str(*s)),
-            NativeFn::ProxyRevoke(o) | NativeFn::RegExpTest(o) | NativeFn::RegExpExec(o) => gc.worklist.push(GcRef::Obj(*o)),
+            NativeFn::ProxyRevoke(o)
+            | NativeFn::RegExpTest(o)
+            | NativeFn::RegExpExec(o)
+            | NativeFn::PromCapExecutor(o) => gc.worklist.push(GcRef::Obj(*o)),
+            NativeFn::PromCapReaction {
+                user_cb,
+                resolve,
+                reject,
+                ..
+            } => {
+                if let Some(cb) = user_cb {
+                    GcHeapState::push_word_to(&mut gc.worklist, *cb);
+                }
+                GcHeapState::push_words_to(&mut gc.worklist, &[*resolve, *reject]);
+            }
             NativeFn::PromCombStep { comb_id, .. } => gc.worklist.push(GcRef::Comb(*comb_id)),
-            NativeFn::ConstReturn(w) => GcHeapState::push_word_to(&mut gc.worklist, *w),
+            NativeFn::PromFinallyThunk {
+                ctor, on_finally, ..
+            } => GcHeapState::push_words_to(&mut gc.worklist, &[*ctor, *on_finally]),
+            NativeFn::ConstReturn(w) | NativeFn::PromThrow(w) => {
+                GcHeapState::push_word_to(&mut gc.worklist, *w);
+            }
             NativeFn::BoundFn { func, this_val, bound_args } => {
                 GcHeapState::push_words_to(&mut gc.worklist, &[*func, *this_val]);
                 GcHeapState::push_words_to(&mut gc.worklist, bound_args);
@@ -691,7 +753,8 @@ impl RegVm {
         Self::sweep_arena(&mut self.promises, &gc.marks[M_PROM], Some(&mut gc.free[M_PROM]), 0, |p| { p.value = JsWord::UNDEFINED; Self::clear_vec(&mut p.handlers); });
         Self::sweep_arena(&mut self.bigints, &gc.marks[M_BIG], Some(&mut gc.free[M_BIG]), 0, |b| { *b = 0; });
         Self::sweep_arena(&mut self.native_fns, &gc.marks[M_NAT], Some(&mut gc.free[M_NAT]), self.builtin_nat_count, |n| { *n = NativeFn::Noop; });
-        Self::sweep_arena(&mut self.strings, &gc.marks[M_STR], None, 0, |s| { if !s.is_empty() { *s = String::new(); } });
+        Self::sweep_arena(&mut self.strings, &gc.marks[M_STR], Some(&mut gc.free_strings), 0, |s| { if !s.is_empty() { *s = String::new(); } });
+        self.str_meta_cache.truncate(self.strings.len());
         Self::sweep_arena(&mut self.upvals, &gc.marks[M_UPV], None, 0, |u| { *u = JsWord::UNDEFINED; });
     }
 
@@ -711,6 +774,8 @@ impl RegVm {
         self.proxy_targets.retain(|&oid, _| gc.is_marked(M_OBJ, oid));
         self.user_proto_owner.retain(|&oid, _| gc.is_marked(M_OBJ, oid));
         self.arr_class_id.retain(|&aid, _| gc.is_marked(M_ARR, aid));
+        self.container_class_id.retain(|&k, _| Self::is_fn_prop_key_live(k, gc));
+        self.array_holes.retain(|&aid, h| !h.is_empty() && gc.is_marked(M_ARR, aid));
         self.map_ht.retain(|&mid, _| gc.is_marked(M_MAP, mid));
         self.set_ht.retain(|&sid, _| gc.is_marked(M_SET, sid));
         self.sym_descs.retain(|&sid, _| gc.is_marked(M_STR, sid));

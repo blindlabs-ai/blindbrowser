@@ -4,6 +4,7 @@
 pub use crate::webapi::{reg_storage, reg_webapi};
 
 mod array_methods;
+pub(crate) mod builtin_mop;
 mod object_statics;
 mod string_regex;
 mod unicode_norm;
@@ -12,6 +13,7 @@ use array_methods::call_array_method;
 pub(crate) use object_statics::copy_own_enumerable;
 use object_statics::call_object_static;
 use string_regex::call_string_method;
+pub(crate) use string_regex::call_regexp_symbol_method;
 
 use crate::constants::vm_sentinels::{
     KEY_ITER_DONE, KEY_ITER_IDX, KEY_ITER_ITEMS, PREFIX_SYM, SENTINEL_CHAR, SLOT_LEN_MASK,
@@ -127,9 +129,22 @@ pub(crate) fn new_builtin_ctor(
 pub(crate) fn normalize_builtin_method_name(name: &str) -> &str {
     if let Some(rest) = name.strip_prefix(PREFIX_SYM) {
         if let Some((_, desc)) = rest.split_once(':') {
-            if desc == "Symbol.iterator" {
-                return "Symbol(Symbol.iterator)";
-            }
+            return match desc {
+                "Symbol.iterator" => "Symbol(Symbol.iterator)",
+                "Symbol.asyncIterator" => "Symbol(Symbol.asyncIterator)",
+                "Symbol.toStringTag" => "Symbol(Symbol.toStringTag)",
+                "Symbol.species" => "Symbol(Symbol.species)",
+                "Symbol.unscopables" => "Symbol(Symbol.unscopables)",
+                "Symbol.match" => "Symbol(Symbol.match)",
+                "Symbol.matchAll" => "Symbol(Symbol.matchAll)",
+                "Symbol.replace" => "Symbol(Symbol.replace)",
+                "Symbol.search" => "Symbol(Symbol.search)",
+                "Symbol.split" => "Symbol(Symbol.split)",
+                "Symbol.toPrimitive" => "Symbol(Symbol.toPrimitive)",
+                "Symbol.hasInstance" => "Symbol(Symbol.hasInstance)",
+                "Symbol.isConcatSpreadable" => "Symbol(Symbol.isConcatSpreadable)",
+                _ => name,
+            };
         }
     }
     name
@@ -137,7 +152,8 @@ pub(crate) fn normalize_builtin_method_name(name: &str) -> &str {
 
 pub(crate) fn alloc_builtin_iter(vm: &mut RegVm, items: Vec<JsWord>) -> Result<JsWord, JsTrap> {
     let arr = vm.alloc_arr(items)?;
-    let iter = vm.alloc_obj(None)?;
+    let proto_oid = vm.resolve_iterator_proto_oid(0)?;
+    let iter = vm.alloc_obj_with_proto(None, proto_oid, false, false)?;
     vm.set_obj_prop_name(iter, KEY_ITER_ITEMS, arr)?;
     vm.set_obj_prop_name(iter, KEY_ITER_IDX, JsWord::from_int(0))?;
     vm.set_obj_prop_name(iter, KEY_ITER_DONE, JsWord::FALSE)?;
@@ -188,10 +204,19 @@ fn call_method_builtin_inner(
             return Ok(res);
         }
         if host == HostBuiltin::Object {
+            if name == "groupBy" {
+                return crate::reg_intrinsics_std::group_by(
+                    vm,
+                    args.first().copied().unwrap_or(JsWord::UNDEFINED),
+                    args.get(1).copied().unwrap_or(JsWord::UNDEFINED),
+                    false,
+                    doc,
+                );
+            }
             if is_object_proto_method(name) {
                 return call_object_proto_method(vm, recv, name, args, doc);
             }
-            return call_object_static(vm, name, args, doc.as_deref());
+            return call_object_static(vm, name, args, doc);
         }
         return call_host_method(vm, host, name, args, doc);
     }
@@ -207,9 +232,14 @@ fn call_method_builtin_inner(
                 let mut out = String::with_capacity(args.len());
                 for &w in args {
                     let code = (vm.to_num(w) as u32) & 0xFFFF;
-                    if let Some(ch) = char::from_u32(code) {
-                        out.push(ch);
-                    }
+                    let ch = if (0xD800..=0xDFFF).contains(&code) {
+                        crate::compiler::reg_lex::encode_lone_surrogate(code)
+                    } else if let Some(c) = char::from_u32(code) {
+                        c
+                    } else {
+                        continue;
+                    };
+                    out.push(ch);
                 }
                 return Ok(vm.alloc_str(out));
             }
@@ -219,6 +249,13 @@ fn call_method_builtin_inner(
                     "__static_raw",
                     recv,
                     args,
+                    doc,
+                );
+            }
+            Some(NativeFn::IteratorCtor) if name == "from" => {
+                return crate::reg_intrinsics_std::iterator_from(
+                    vm,
+                    args.first().copied().unwrap_or(JsWord::UNDEFINED),
                     doc,
                 );
             }

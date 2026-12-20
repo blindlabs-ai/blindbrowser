@@ -20,7 +20,7 @@ fn set_dom_rect_fields(vm: &mut RegVm, obj: JsWord, x: f64, y: f64, w: f64, h: f
         ("right", x + w),
         ("bottom", y + h),
     ] {
-        vm.set_obj_prop_name(obj, k, JsWord::from_f64(v))?;
+        vm.set_own_slot_name(obj, k, JsWord::from_f64(v))?;
     }
     Ok(())
 }
@@ -111,7 +111,7 @@ pub(super) fn init_dom_matrix_obj(
         ("m33", 1.0),
         ("m44", 1.0),
     ] {
-        vm.set_obj_prop_name(inst, k, JsWord::from_f64(v))?;
+        vm.set_own_slot_name(inst, k, JsWord::from_f64(v))?;
     }
     let is_id = (vals[0] - 1.0).abs() < 1e-12
         && vals[1].abs() < 1e-12
@@ -119,8 +119,8 @@ pub(super) fn init_dom_matrix_obj(
         && (vals[3] - 1.0).abs() < 1e-12
         && vals[4].abs() < 1e-12
         && vals[5].abs() < 1e-12;
-    vm.set_obj_prop_name(inst, "is2D", JsWord::TRUE)?;
-    vm.set_obj_prop_name(inst, "isIdentity", JsWord::from_bool(is_id))?;
+    vm.set_own_slot_name(inst, "is2D", JsWord::TRUE)?;
+    vm.set_own_slot_name(inst, "isIdentity", JsWord::from_bool(is_id))?;
     Ok(inst)
 }
 
@@ -130,6 +130,30 @@ pub(super) fn make_dom_matrix_from_arg(vm: &mut RegVm, arg: Option<JsWord>) -> R
     init_dom_matrix_obj(vm, inst, &args, None)
 }
 
+const RANGE_SLOT_KEYS: &[(&str, &str)] = &[
+    ("startContainer", "\x01rng_startContainer"),
+    ("endContainer", "\x01rng_endContainer"),
+    ("commonAncestorContainer", "\x01rng_commonAncestorContainer"),
+    ("startOffset", "\x01rng_startOffset"),
+    ("endOffset", "\x01rng_endOffset"),
+    ("collapsed", "\x01rng_collapsed"),
+];
+
+pub(super) fn range_slot_key(prop: &str) -> Option<&'static str> {
+    RANGE_SLOT_KEYS.iter().find(|&&(k, _)| k == prop).map(|&(_, v)| v)
+}
+
+fn set_range_slot(vm: &mut RegVm, obj: JsWord, prop: &str, val: JsWord) -> Result<(), JsTrap> {
+    let key = range_slot_key(prop).unwrap_or(prop);
+    vm.set_own_slot_name(obj, key, val)
+}
+
+pub(super) fn get_range_slot(vm: &RegVm, oid: u32, prop: &str) -> Option<JsWord> {
+    range_slot_key(prop)
+        .and_then(|k| vm.get_obj_prop_by_name(oid, k))
+        .or_else(|| vm.get_obj_prop_by_name(oid, prop))
+}
+
 pub(super) fn init_range_obj(
     vm: &mut RegVm,
     inst: JsWord,
@@ -137,9 +161,17 @@ pub(super) fn init_range_obj(
     _doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     let doc_w = JsWord::from_host(HostBuiltin::Document);
-    set_uniform_prop(vm, inst, &RANGE_KEYS[..3], doc_w)?;
-    set_uniform_prop(vm, inst, &RANGE_KEYS[3..5], JsWord::from_int(0))?;
-    init_tagged_props(vm, inst, "Range", &[(RANGE_KEYS[5], JsWord::TRUE)])
+    let slot_keys: [&str; 6] = [
+        "\x01rng_startContainer",
+        "\x01rng_endContainer",
+        "\x01rng_commonAncestorContainer",
+        "\x01rng_startOffset",
+        "\x01rng_endOffset",
+        "\x01rng_collapsed",
+    ];
+    set_uniform_prop(vm, inst, &slot_keys[..3], doc_w)?;
+    set_uniform_prop(vm, inst, &slot_keys[3..5], JsWord::from_int(0))?;
+    init_tagged_props(vm, inst, "Range", &[(slot_keys[5], JsWord::TRUE)])
 }
 
 pub(crate) fn make_document_range(
@@ -159,12 +191,12 @@ pub(super) fn call_range_method(
     mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     let update_collapsed = |vm: &mut RegVm| -> Result<(), JsTrap> {
-        let sc = vm.get_obj_prop_by_name(oid, "startContainer");
-        let ec = vm.get_obj_prop_by_name(oid, "endContainer");
-        let so = vm.get_obj_prop_by_name(oid, "startOffset").and_then(|w| w.as_int());
-        let eo = vm.get_obj_prop_by_name(oid, "endOffset").and_then(|w| w.as_int());
+        let sc = get_range_slot(vm, oid, "startContainer");
+        let ec = get_range_slot(vm, oid, "endContainer");
+        let so = get_range_slot(vm, oid, "startOffset").and_then(|w| w.as_int());
+        let eo = get_range_slot(vm, oid, "endOffset").and_then(|w| w.as_int());
         let collapsed = sc == ec && so == eo;
-        vm.set_obj_prop_name(recv, "collapsed", JsWord::from_bool(collapsed))
+        set_range_slot(vm, recv, "collapsed", JsWord::from_bool(collapsed))
     };
     match name {
         "setStart" | "setEnd" => {
@@ -175,49 +207,50 @@ pub(super) fn call_range_method(
             } else {
                 ("endContainer", "endOffset")
             };
-            vm.set_obj_prop_name(recv, ck, node)?;
-            vm.set_obj_prop_name(recv, ok, JsWord::from_int(off))?;
-            vm.set_obj_prop_name(recv, "commonAncestorContainer", node)?;
+            set_range_slot(vm, recv, ck, node)?;
+            set_range_slot(vm, recv, ok, JsWord::from_int(off))?;
+            set_range_slot(vm, recv, "commonAncestorContainer", node)?;
             update_collapsed(vm)?;
             Ok(JsWord::UNDEFINED)
         }
-        "setStartBefore" | "setStartAfter" | "setEndBefore" | "setEndAfter" | "selectNode" | "selectNodeContents" => {
+        "setStartBefore" | "setStartAfter" | "setEndBefore" | "setEndAfter" | "selectNode"
+        | "selectNodeContents" => {
             let node = args.first().copied().unwrap_or(JsWord::NULL);
             if matches!(name, "selectNode" | "selectNodeContents") {
-                vm.set_obj_prop_name(recv, "startContainer", node)?;
-                vm.set_obj_prop_name(recv, "endContainer", node)?;
-                vm.set_obj_prop_name(recv, "startOffset", JsWord::from_int(0))?;
-                vm.set_obj_prop_name(recv, "endOffset", JsWord::from_int(0))?;
+                set_range_slot(vm, recv, "startContainer", node)?;
+                set_range_slot(vm, recv, "endContainer", node)?;
+                set_range_slot(vm, recv, "startOffset", JsWord::from_int(0))?;
+                set_range_slot(vm, recv, "endOffset", JsWord::from_int(0))?;
             } else if name.starts_with("setStart") {
-                vm.set_obj_prop_name(recv, "startContainer", node)?;
+                set_range_slot(vm, recv, "startContainer", node)?;
             } else {
-                vm.set_obj_prop_name(recv, "endContainer", node)?;
+                set_range_slot(vm, recv, "endContainer", node)?;
             }
-            vm.set_obj_prop_name(recv, "commonAncestorContainer", node)?;
+            set_range_slot(vm, recv, "commonAncestorContainer", node)?;
             update_collapsed(vm)?;
             Ok(JsWord::UNDEFINED)
         }
         "collapse" => {
             let to_start = args.first().is_some_and(|&w| vm.is_truthy(w));
             if to_start {
-                let sc = vm.get_obj_prop_by_name(oid, "startContainer").unwrap_or(JsWord::NULL);
-                let so = vm.get_obj_prop_by_name(oid, "startOffset").unwrap_or(JsWord::from_int(0));
-                vm.set_obj_prop_name(recv, "endContainer", sc)?;
-                vm.set_obj_prop_name(recv, "endOffset", so)?;
+                let sc = get_range_slot(vm, oid, "startContainer").unwrap_or(JsWord::NULL);
+                let so = get_range_slot(vm, oid, "startOffset").unwrap_or(JsWord::from_int(0));
+                set_range_slot(vm, recv, "endContainer", sc)?;
+                set_range_slot(vm, recv, "endOffset", so)?;
             } else {
-                let ec = vm.get_obj_prop_by_name(oid, "endContainer").unwrap_or(JsWord::NULL);
-                let eo = vm.get_obj_prop_by_name(oid, "endOffset").unwrap_or(JsWord::from_int(0));
-                vm.set_obj_prop_name(recv, "startContainer", ec)?;
-                vm.set_obj_prop_name(recv, "startOffset", eo)?;
+                let ec = get_range_slot(vm, oid, "endContainer").unwrap_or(JsWord::NULL);
+                let eo = get_range_slot(vm, oid, "endOffset").unwrap_or(JsWord::from_int(0));
+                set_range_slot(vm, recv, "startContainer", ec)?;
+                set_range_slot(vm, recv, "startOffset", eo)?;
             }
-            vm.set_obj_prop_name(recv, "collapsed", JsWord::TRUE)?;
+            set_range_slot(vm, recv, "collapsed", JsWord::TRUE)?;
             Ok(JsWord::UNDEFINED)
         }
         "cloneRange" => {
             let out = alloc_web_obj(vm, "Range", "Range")?;
             for &k in RANGE_KEYS {
-                if let Some(v) = vm.get_obj_prop_by_name(oid, k) {
-                    vm.set_obj_prop_name(out, k, v)?;
+                if let Some(v) = get_range_slot(vm, oid, k) {
+                    set_range_slot(vm, out, k, v)?;
                 }
             }
             Ok(out)

@@ -23,7 +23,7 @@ fn parse_stmt_inner(p: &mut RParser) -> Result<RStmt, JsTrap> {
         RegTok::Ident(s) if s == "export" && is_export_decl_start(p.peek_n(1)) => {
             parse_export_decl(p)
         }
-        RegTok::Ident(_) if matches!(p.peek_n(1), RegTok::Colon) => {
+        RegTok::Ident(_) | RegTok::Undefined if matches!(p.peek_n(1), RegTok::Colon) => {
             let label = p.expect_ident()?;
             let _ = p.bump();
             let stmt = parse_stmt_inner(p)?;
@@ -76,7 +76,7 @@ fn parse_stmt_inner(p: &mut RParser) -> Result<RStmt, JsTrap> {
         }
         RegTok::Break | RegTok::Continue => {
             let is_break = matches!(p.bump(), RegTok::Break);
-            let label = if !p.nl_before() && matches!(p.peek(), RegTok::Ident(_)) {
+            let label = if !p.nl_before() && RParser::is_ident_tok(p.peek()) {
                 Some(p.expect_ident()?)
             } else {
                 None
@@ -98,7 +98,7 @@ fn parse_stmt_inner(p: &mut RParser) -> Result<RStmt, JsTrap> {
 }
 
 fn is_import_decl_start(tok: &RegTok) -> bool {
-    matches!(tok, RegTok::LBrace | RegTok::Star | RegTok::Str(_) | RegTok::Ident(_))
+    matches!(tok, RegTok::LBrace | RegTok::Star | RegTok::Str(_) | RegTok::Ident(_) | RegTok::Undefined)
 }
 
 fn is_export_decl_start(tok: &RegTok) -> bool {
@@ -213,21 +213,21 @@ fn stmt_decl_name(stmt: &RStmt) -> String {
 fn parse_export_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
     let _ = p.bump();
     if p.eat(&RegTok::Default) {
-        if matches!(p.peek(), RegTok::Function) && matches!(p.peek_n(1), RegTok::Ident(_)) {
+        if matches!(p.peek(), RegTok::Function) && RParser::is_ident_tok(p.peek_n(1)) {
             let stmt = parse_func_decl(p, false)?;
             let name = stmt_decl_name(&stmt);
             return Ok(export_stmt_with_name(stmt, name, "default".to_string()));
         }
         if matches!(p.peek(), RegTok::Async)
             && matches!(p.peek_n(1), RegTok::Function)
-            && matches!(p.peek_n(2), RegTok::Ident(_))
+            && RParser::is_ident_tok(p.peek_n(2))
         {
             let _ = p.bump();
             let stmt = parse_func_decl(p, true)?;
             let name = stmt_decl_name(&stmt);
             return Ok(export_stmt_with_name(stmt, name, "default".to_string()));
         }
-        if matches!(p.peek(), RegTok::Class) && matches!(p.peek_n(1), RegTok::Ident(_)) {
+        if matches!(p.peek(), RegTok::Class) && RParser::is_ident_tok(p.peek_n(1)) {
             let (stmt, name) = parse_class_decl_named(p)?;
             return Ok(export_stmt_with_name(stmt, name, "default".to_string()));
         }
@@ -383,7 +383,7 @@ fn parse_pattern_rich_mode(p: &mut RParser, allow_targets: bool) -> Result<RichP
                     RegTok::Str(s) => { let _ = p.bump(); (PatKey::Static(s), None) }
                     RegTok::Num(n) => { let _ = p.bump(); (PatKey::Static(format!("{n}")), None) }
                     RegTok::BigInt(s) => { let _ = p.bump(); (PatKey::Static(s), None) }
-                    RegTok::Ident(_) | RegTok::Default | RegTok::Of | RegTok::In | RegTok::Async => {
+                    RegTok::Ident(_) | RegTok::Undefined | RegTok::Default | RegTok::Of | RegTok::In | RegTok::Async => {
                         let k = p.expect_ident()?;
                         (PatKey::Static(k.clone()), Some(k))
                     }
@@ -469,6 +469,102 @@ fn encode_var_name(name: &str, has_init: bool) -> String {
     format!("{tag}{name}")
 }
 
+fn lower_array_pat(
+    p: &mut RParser,
+    elems: Vec<(RichPat, Option<RExpr>)>,
+    rest: Option<Box<RichPat>>,
+    is_decl: bool,
+    is_const: bool,
+    is_var: bool,
+    init: RExpr,
+    out: &mut Vec<RStmt>,
+) {
+    if elems.is_empty() && rest.is_none() {
+        let vtmp = p.next_tmp("__av");
+        out.push(RStmt::ForOf { var: vtmp, iter: init, body: vec![RStmt::Break(None)] });
+        return;
+    }
+    let itmp = p.next_tmp("__ai");
+    out.push(RStmt::VarDecl {
+        pat: Pattern::Ident(itmp.clone()),
+        is_const: false,
+        init: RExpr::Num(0.0),
+    });
+    let rtmp = rest.as_ref().map(|_| {
+        let r = p.next_tmp("__ar");
+        out.push(RStmt::VarDecl {
+            pat: Pattern::Ident(r.clone()),
+            is_const: false,
+            init: RExpr::Array(Vec::new()),
+        });
+        r
+    });
+    let total = elems.len();
+    let mut slots: Vec<Option<(String, RichPat, Option<RExpr>)>> = Vec::with_capacity(total);
+    for (sub, def) in elems {
+        if matches!(sub, RichPat::Hole) && def.is_none() {
+            slots.push(None);
+        } else {
+            let e = p.next_tmp("__ae");
+            out.push(RStmt::VarDecl {
+                pat: Pattern::Ident(e.clone()),
+                is_const: false,
+                init: RExpr::Undefined,
+            });
+            slots.push(Some((e, sub, def)));
+        }
+    }
+    let vtmp = p.next_tmp("__av");
+    let mut chain: Option<Vec<RStmt>> = rtmp.as_ref().map(|r| {
+        vec![RStmt::Expr(RExpr::Call {
+            callee: Box::new(RExpr::Prop {
+                obj: Box::new(RExpr::Ident(r.clone())),
+                prop: "push".to_string(),
+                optional: false,
+            }),
+            args: vec![RExpr::Ident(vtmp.clone())],
+            optional: false,
+        })]
+    });
+    for (idx, slot) in slots.iter().enumerate().rev() {
+        let mut branch = Vec::new();
+        if let Some((e, _, _)) = slot {
+            branch.push(RStmt::Expr(RExpr::Assign {
+                target: RTarget::Var(e.clone()),
+                value: Box::new(RExpr::Ident(vtmp.clone())),
+            }));
+        }
+        if rtmp.is_none() && idx + 1 == total {
+            branch.push(RStmt::Break(None));
+        }
+        let cond = RExpr::Binary {
+            op: RBinOp::StrictEq,
+            left: Box::new(RExpr::Ident(itmp.clone())),
+            right: Box::new(RExpr::Num(idx as f64)),
+        };
+        let else_b = chain.take().unwrap_or_default();
+        chain = Some(vec![RStmt::If { cond, then_b: branch, else_b }]);
+    }
+    let mut body = chain.unwrap_or_default();
+    body.push(RStmt::Expr(RExpr::Assign {
+        target: RTarget::Var(itmp.clone()),
+        value: Box::new(RExpr::Binary {
+            op: RBinOp::Add,
+            left: Box::new(RExpr::Ident(itmp)),
+            right: Box::new(RExpr::Num(1.0)),
+        }),
+    }));
+    out.push(RStmt::ForOf { var: vtmp, iter: init, body });
+    for item in slots.into_iter().flatten() {
+        let (e, sub, def) = item;
+        let eff = apply_pat_default(p, RExpr::Ident(e), def, out);
+        lower_pat_scoped(p, sub, is_decl, is_const, is_var, true, eff, out);
+    }
+    if let (Some(rpat), Some(r)) = (rest, rtmp) {
+        lower_pat_scoped(p, *rpat, is_decl, is_const, is_var, true, RExpr::Ident(r), out);
+    }
+}
+
 fn lower_pat_scoped(
     p: &mut RParser,
     pat: RichPat,
@@ -503,32 +599,7 @@ fn lower_pat_scoped(
             }
         }
         RichPat::Array { elems, rest } => {
-            let src = bind_pat_src(p, init, out);
-            let rest_idx = elems.len();
-            for (idx, (sub, def)) in elems.into_iter().enumerate() {
-                if matches!(sub, RichPat::Hole) && def.is_none() {
-                    continue;
-                }
-                let raw = RExpr::Index {
-                    obj: Box::new(RExpr::Ident(src.clone())),
-                    idx: Box::new(RExpr::Num(idx as f64)),
-                    optional: false,
-                };
-                let eff = apply_pat_default(p, raw, def, out);
-                lower_pat_scoped(p, sub, is_decl, is_const, is_var, true, eff, out);
-            }
-            if let Some(rpat) = rest {
-                let rinit = RExpr::Call {
-                    callee: Box::new(RExpr::Prop {
-                        obj: Box::new(RExpr::Ident(src)),
-                        prop: "slice".to_string(),
-                        optional: false,
-                    }),
-                    args: vec![RExpr::Num(rest_idx as f64)],
-                    optional: false,
-                };
-                lower_pat_scoped(p, *rpat, is_decl, is_const, is_var, true, rinit, out);
-            }
+            lower_array_pat(p, elems, rest, is_decl, is_const, is_var, init, out);
         }
         RichPat::Object { props, rest } => {
             let src = bind_pat_src(p, init, out);
@@ -614,29 +685,6 @@ fn lower_pat_scoped(
     }
 }
 
-fn collect_rich_pat_names(pat: &RichPat, out: &mut Vec<String>) {
-    match pat {
-        RichPat::Ident(name) => out.push(name.clone()),
-        RichPat::Target(_) | RichPat::Hole => {}
-        RichPat::Array { elems, rest } => {
-            for (sub, _) in elems {
-                collect_rich_pat_names(sub, out);
-            }
-            if let Some(r) = rest {
-                collect_rich_pat_names(r, out);
-            }
-        }
-        RichPat::Object { props, rest } => {
-            for (_, sub, _) in props {
-                collect_rich_pat_names(sub, out);
-            }
-            if let Some(r) = rest {
-                collect_rich_pat_names(r, out);
-            }
-        }
-    }
-}
-
 fn parse_var_decl(p: &mut RParser) -> Result<RStmt, JsTrap> {
     Ok(parse_var_decl_with_names(p)?.0)
 }
@@ -649,7 +697,7 @@ fn parse_var_decl_with_names(p: &mut RParser) -> Result<(RStmt, Vec<String>), Js
     let mut names = Vec::new();
     loop {
         let pat = parse_pattern_rich(p)?;
-        collect_rich_pat_names(&pat, &mut names);
+        crate::compiler::reg_syntax_laws::collect_pat_names(&pat, Some(&mut names), None);
         let (init, has_init) = if p.eat(&RegTok::Eq) {
             (parse_assign_expr(p)?, true)
         } else {
@@ -674,14 +722,16 @@ fn parse_func_decl(p: &mut RParser, is_async: bool) -> Result<RStmt, JsTrap> {
     let is_generator = p.eat(&RegTok::Star);
     let name = p.expect_ident()?;
     let (params, body) = p.with_generator(is_generator, |p| {
-        let (params, prologue) = p.parse_params()?;
-        let body = prepend_stmts(prologue, p.parse_block()?);
-        Ok::<_, JsTrap>((params, body))
+        super::reg_syntax_laws::parse_checked_func(p, false)
     })?;
     Ok(RStmt::FuncDecl { name, params, body, is_async, is_generator })
 }
 
 pub(crate) fn parse_class_body(p: &mut RParser) -> Result<(Vec<ClassField>, Vec<ClassMethod>), JsTrap> {
+    p.with_strict(true, |p| p.with_in(parse_class_body_inner))
+}
+
+fn parse_class_body_inner(p: &mut RParser) -> Result<(Vec<ClassField>, Vec<ClassMethod>), JsTrap> {
     p.req_tok(&RegTok::LBrace)?;
     let mut fields = Vec::new();
     let mut methods = Vec::new();
@@ -717,9 +767,7 @@ pub(crate) fn parse_class_body(p: &mut RParser) -> Result<(Vec<ClassField>, Vec<
         let (mname, computed_key) = p.parse_class_prop_key()?;
         if matches!(p.peek(), RegTok::LParen) {
             let (params, body) = p.with_generator(is_generator, |p| {
-                let (params, prologue) = p.parse_params()?;
-                let body = prepend_stmts(prologue, p.parse_block()?);
-                Ok::<_, JsTrap>((params, body))
+                super::reg_syntax_laws::parse_checked_func(p, true)
             })?;
             methods.push(ClassMethod {
                 name: mname,
@@ -750,17 +798,7 @@ fn parse_class_decl_named(p: &mut RParser) -> Result<(RStmt, String), JsTrap> {
     let name = p.expect_ident()?;
     let ext_expr = if p.eat(&RegTok::Extends) { Some(parse_assign_expr(p)?) } else { None };
     let (fields, methods) = parse_class_body(p)?;
-    if let Some(ext) = ext_expr {
-        let base_global = RParser::next_cls_base();
-        let bind_base = RStmt::Expr(RExpr::Assign {
-            target: RTarget::Var(base_global.clone()),
-            value: Box::new(ext),
-        });
-        let cls = RStmt::ClassDecl { name: name.clone(), parent: Some(base_global), fields, methods };
-        Ok((RStmt::Seq(vec![bind_base, cls]), name))
-    } else {
-        Ok((RStmt::ClassDecl { name: name.clone(), parent: None, fields, methods }, name))
-    }
+    Ok((RStmt::ClassDecl { name: name.clone(), parent: ext_expr, fields, methods }, name))
 }
 
 fn parse_if(p: &mut RParser) -> Result<RStmt, JsTrap> {
@@ -960,17 +998,33 @@ fn parse_for(p: &mut RParser) -> Result<RStmt, JsTrap> {
         };
         Some(Box::new(stmt))
     } else {
-        if matches!(p.peek(), RegTok::LBracket | RegTok::LBrace) {
+        if matches!(p.peek(), RegTok::LBracket | RegTok::LBrace)
+            && crate::reg_parse_expr::scan_balanced_delim_end(&p.toks, p.pos)
+                .and_then(|end| p.toks.get(end.saturating_add(1)))
+                .is_some_and(|t| matches!(t, RegTok::Of | RegTok::In))
+        {
             let saved = p.pos;
             if let Ok(pat) = parse_assign_pattern_rich(p) {
-                if p.eat(&RegTok::Of) {
-                    let iter = parse_reg_expr(p)?;
+                let is_of = p.eat(&RegTok::Of);
+                if is_of || p.eat(&RegTok::In) {
+                    let rhs = parse_reg_expr(p)?;
                     p.req_tok(&RegTok::RParen)?;
                     let body = parse_stmt_or_block(p)?;
                     let tmp = p.next_tmp("__for_lhs");
                     let mut pre = Vec::new();
                     lower_pat(p, pat, false, false, RExpr::Ident(tmp.clone()), &mut pre);
-                    return Ok(RStmt::ForOf { var: tmp, iter, body: prepend_stmts(pre, body) });
+                    let full = prepend_stmts(pre, body);
+                    return Ok(if is_of {
+                        RStmt::ForOf { var: tmp, iter: rhs, body: full }
+                    } else {
+                        RStmt::ForIn {
+                            var: tmp,
+                            is_decl: true,
+                            is_const: false,
+                            obj: rhs,
+                            body: full,
+                        }
+                    });
                 }
             }
             p.pos = saved;

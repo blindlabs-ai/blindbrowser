@@ -85,6 +85,10 @@ fn layout_node(
                 y: by,
                 w: box_w,
                 h: box_h,
+                raw_x: bx as f32,
+                raw_y: by as f32,
+                raw_w: box_w as f32,
+                raw_h: box_h as f32,
                 role: role_for_tag(&el.tag),
             });
             let inner = RectU32 {

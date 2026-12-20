@@ -13,10 +13,15 @@ use blindbrowser::webapi::webidl_reflect::{
     ReflectVal,
 };
 use blindbrowser::webapi::webidl_table::{
-    dag_inherits, dag_is_acyclic, dag_parent, lookup_constant, DOM_IFACE_ACCESSORS,
-    WEBIDL_ALL_IFACE_ACCESSORS, WEBIDL_CONSTANTS, WEBIDL_DAG, WEBIDL_METHODS,
+    dag_inherits, dag_is_acyclic, dag_parent, iface_accessors_count, iface_has_any_accessor,
+    iface_has_member, lookup_constant, lookup_constant_u32, webidl_call_arity_and_coerce,
+    webidl_call_reflect_get, webidl_call_reflect_set, webidl_call_validate_args,
+    webidl_check_brand, webidl_ctor_sig, webidl_op_sig, WebIdlArgKind, WebIdlCoercedVal,
+    DOM_IFACE_ACCESSORS, WEBIDL_ALL_IFACE_ACCESSORS, WEBIDL_CONSTANTS, WEBIDL_DAG,
+    WEBIDL_METHODS, WEBIDL_OP_SIGS, WEBIDL_REFLECT_ROWS,
 };
 use blindbrowser::{JsPolicy, JsTrap, JsWord, RegVm};
+use std::fs;
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -38,18 +43,21 @@ fn find_accessors_in(
 }
 
 fn has_accessor(iface: &str, prop: &str, writable: bool) -> bool {
-    find_accessors_in(WEBIDL_ALL_IFACE_ACCESSORS, iface)
-        .iter()
-        .any(|&(p, w)| p == prop && w == writable)
+    iface_has_member(iface, prop, Some(writable))
 }
 
 #[test]
 fn law1_webidl_dag_acyclic_and_complete_whatwg_chains() {
     assert!(dag_is_acyclic(), "generated WEBIDL_DAG must be acyclic");
     assert!(
-        WEBIDL_DAG.len() >= 190,
-        "expected >= 190 WebIDL interfaces, got {}",
+        WEBIDL_DAG.len() >= 300,
+        "expected >= 300 upstream WebIDL interfaces, got {}",
         WEBIDL_DAG.len()
+    );
+    assert!(
+        WEBIDL_REFLECT_ROWS.len() >= 290,
+        "expected >= 290 upstream [Reflect] entries, got {}",
+        WEBIDL_REFLECT_ROWS.len()
     );
 
     let html_elements = [
@@ -103,8 +111,8 @@ fn law1_webidl_dag_acyclic_and_complete_whatwg_chains() {
     assert!(dag_inherits("SVGTextElement", "SVGTextPositioningElement"));
     assert!(dag_inherits("SVGTextElement", "Element"));
     assert!(dag_inherits("SVGGElement", "SVGGraphicsElement"));
-    assert!(dag_inherits("CSSMediaRule", "CSSConditionRule"));
-    assert!(dag_inherits("CSSLayerBlockRule", "CSSGroupingRule"));
+    assert!(dag_inherits("CSSStyleRule", "CSSGroupingRule"));
+    assert!(dag_inherits("CSSPageRule", "CSSGroupingRule"));
     assert!(dag_inherits("CSSGroupingRule", "CSSRule"));
     assert!(dag_inherits("CSSStyleSheet", "StyleSheet"));
     assert!(dag_inherits("StaticRange", "AbstractRange"));
@@ -113,6 +121,8 @@ fn law1_webidl_dag_acyclic_and_complete_whatwg_chains() {
     assert!(dag_inherits("FormDataEvent", "Event"));
     assert!(dag_inherits("PageTransitionEvent", "Event"));
     assert!(dag_inherits("PointerEvent", "MouseEvent"));
+    assert!(dag_inherits("WheelEvent", "MouseEvent"));
+    assert!(dag_inherits("DragEvent", "MouseEvent"));
     assert!(dag_inherits("MouseEvent", "UIEvent"));
     assert!(dag_inherits("UIEvent", "Event"));
     assert!(dag_inherits("XMLHttpRequest", "XMLHttpRequestEventTarget"));
@@ -140,10 +150,11 @@ fn law2_dom_iface_accessors_and_methods_coverage() {
         "expected >= 40 DOM-compatible interfaces with generated accessors, got {}",
         DOM_IFACE_ACCESSORS.len()
     );
+    let all_iface_cnt = iface_accessors_count();
+    assert!(!WEBIDL_ALL_IFACE_ACCESSORS.is_empty());
     assert!(
-        WEBIDL_ALL_IFACE_ACCESSORS.len() >= 160,
-        "expected >= 160 total interfaces with generated accessors, got {}",
-        WEBIDL_ALL_IFACE_ACCESSORS.len()
+        all_iface_cnt >= 160,
+        "expected >= 160 total interfaces with generated accessors, got {all_iface_cnt}"
     );
 
     let dom_compat_ifaces = [
@@ -203,8 +214,9 @@ fn law2_dom_iface_accessors_and_methods_coverage() {
         "XMLHttpRequest",
         "Performance",
         "CSSStyleSheet",
-        "CSSMediaRule",
-        "CSSLayerBlockRule",
+        "CSSStyleRule",
+        "CSSGroupingRule",
+        "CSSRule",
         "DOMTokenList",
         "NamedNodeMap",
         "HTMLCollection",
@@ -213,10 +225,7 @@ fn law2_dom_iface_accessors_and_methods_coverage() {
         "SVGSVGElement",
     ];
     for iface in required_ifaces {
-        assert!(
-            !find_accessors_in(WEBIDL_ALL_IFACE_ACCESSORS, iface).is_empty(),
-            "empty accessors for {iface}"
-        );
+        assert!(iface_has_any_accessor(iface), "empty accessors for {iface}");
     }
 
     assert!(has_accessor("HTMLInputElement", "disabled", true));
@@ -240,10 +249,11 @@ fn law2_dom_iface_accessors_and_methods_coverage() {
     assert!(has_accessor("Event", "type", false));
     assert!(has_accessor("Event", "cancelBubble", true));
 
-    assert!(WEBIDL_METHODS.iter().any(|&(k, m)| k == "Document" && m.contains(&"createElement")));
-    assert!(WEBIDL_METHODS.iter().any(|&(k, m)| k == "Element" && m.contains(&"setAttribute")));
-    assert!(WEBIDL_METHODS.iter().any(|&(k, m)| k == "Headers" && m.contains(&"getSetCookie")));
-    assert!(WEBIDL_METHODS.iter().any(|&(k, m)| k == "XMLHttpRequest" && m.contains(&"open")));
+    assert!(!WEBIDL_METHODS.is_empty());
+    assert!(iface_has_member("Document", "createElement", None));
+    assert!(iface_has_member("Element", "setAttribute", None));
+    assert!(iface_has_member("Headers", "getSetCookie", None));
+    assert!(iface_has_member("XMLHttpRequest", "open", None));
 }
 
 #[test]
@@ -296,8 +306,8 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
         Some(("for", ReflectKind::String))
     );
     assert_eq!(
-        lookup_reflect_spec("HTMLInputElement", "className"),
-        Some(("class", ReflectKind::String))
+        lookup_reflect_spec("HTMLInputElement", "placeholder"),
+        Some(("placeholder", ReflectKind::String))
     );
     assert_eq!(
         lookup_reflect_spec("HTMLMetaElement", "httpEquiv"),
@@ -315,7 +325,33 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
         lookup_reflect_spec("HTMLTextAreaElement", "rows"),
         Some(("rows", ReflectKind::ULong(2)))
     );
-    assert_eq!(lookup_reflect_spec("HTMLImageElement", "src"), Some(("src", ReflectKind::Url)));
+    assert_eq!(
+        lookup_reflect_spec("HTMLImageElement", "src"),
+        Some(("src", ReflectKind::Url))
+    );
+    assert_eq!(
+        lookup_reflect_spec("HTMLInputElement", "formAction"),
+        Some(("formaction", ReflectKind::Url))
+    );
+    assert_eq!(lookup_reflect_spec("Element", "id"), Some(("id", ReflectKind::String)));
+    assert_eq!(
+        lookup_reflect_spec("HTMLDivElement", "className"),
+        Some(("class", ReflectKind::String))
+    );
+    assert_eq!(
+        lookup_reflect_spec("SVGSVGElement", "className"),
+        Some(("class", ReflectKind::String))
+    );
+    assert_eq!(lookup_reflect_spec("HTMLSpanElement", "slot"), Some(("slot", ReflectKind::String)));
+    assert_eq!(
+        lookup_reflect_spec("HTMLElement", "hidden"),
+        Some(("hidden", ReflectKind::Boolean))
+    );
+    assert_eq!(
+        lookup_reflect_spec("HTMLDivElement", "hidden"),
+        Some(("hidden", ReflectKind::Boolean))
+    );
+    assert_eq!(lookup_reflect_spec("SVGSVGElement", "hidden"), None);
 
     let mut rng = 0x5630_3032_3130_0001_u64;
     let s1 = splitmix64(&mut rng);
@@ -325,7 +361,8 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
     let run_reflect_cycle = |seed: u64| -> (String, String, bool, i32, u32, String) {
         let mut doc = parse_html5(
             "<!doctype html><html><body>\
-             <input id='i0'><label id='l0'></label><textarea id='t0'></textarea><img id='m0'>\
+             <form><input id='i0'><label id='l0'></label>\
+             <textarea id='t0'></textarea><img id='m0'></form>\
              </body></html>",
         );
         let inp = doc.query_selector("#i0").expect("input");
@@ -333,7 +370,7 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
         let txt = doc.query_selector("#t0").expect("textarea");
         let img = doc.query_selector("#m0").expect("img");
 
-        let cls = format!("cls_{seed:x}");
+        let ph = format!("ph_{seed:x}");
         let for_id = format!("inp_{seed:x}");
         let long_val = ((seed % 5000) as i32) - 2500;
         let ulong_val = ((seed >> 16) % 4000) as u32 + 1;
@@ -341,7 +378,7 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
         let rel_src = format!("/assets/img_{seed:x}.png");
 
         assert!(reflect_set_doc(
-            &mut doc, inp, "HTMLInputElement", "className", ReflectVal::Str(cls.clone())
+            &mut doc, inp, "HTMLInputElement", "placeholder", ReflectVal::Str(ph.clone())
         ));
         assert!(reflect_set_doc(
             &mut doc, lbl, "HTMLLabelElement", "htmlFor", ReflectVal::Str(for_id.clone())
@@ -365,10 +402,10 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
             &mut doc, img, "HTMLImageElement", "src", ReflectVal::Str(rel_src)
         ));
 
-        let got_cls = match reflect_get_doc(&doc, inp, "HTMLInputElement", "className", Some(base))
+        let got_ph = match reflect_get_doc(&doc, inp, "HTMLInputElement", "placeholder", Some(base))
         {
             Some(ReflectVal::Str(s)) => s,
-            other => panic!("unexpected className: {other:?}"),
+            other => panic!("unexpected placeholder: {other:?}"),
         };
         let got_for = match reflect_get_doc(&doc, lbl, "HTMLLabelElement", "htmlFor", Some(base)) {
             Some(ReflectVal::Str(s)) => s,
@@ -392,8 +429,8 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
             other => panic!("unexpected src: {other:?}"),
         };
 
-        assert_eq!(got_cls, cls);
-        assert_eq!(doc.get_attr(inp, "class"), Some(cls.as_str()));
+        assert_eq!(got_ph, ph);
+        assert_eq!(doc.get_attr(inp, "placeholder"), Some(ph.as_str()));
         assert_eq!(got_for, for_id);
         assert_eq!(doc.get_attr(lbl, "for"), Some(for_id.as_str()));
         assert!(!got_dis);
@@ -401,7 +438,6 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
         assert_eq!(got_rows, ulong_val);
         assert_eq!(got_src, format!("https://example.org/assets/img_{seed:x}.png"));
 
-        // GetPut idempotence check
         assert!(reflect_set_doc(
             &mut doc, inp, "HTMLInputElement", "maxLength", ReflectVal::Long(got_max)
         ));
@@ -410,14 +446,13 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
             Some(ReflectVal::Long(got_max))
         );
 
-        (got_cls, got_for, got_dis, got_max, got_rows, got_src)
+        (got_ph, got_for, got_dis, got_max, got_rows, got_src)
     };
 
     let out1 = run_reflect_cycle(s1);
     let out2 = run_reflect_cycle(s2);
     assert_ne!(out1, out2);
 
-    // Integer fallback & WHATWG parsing semantics + disjoint attr commutation
     assert_eq!(parse_html_long("  -42px", -1), -42);
     assert_eq!(parse_html_long("abc", -1), -1);
     assert_eq!(parse_html_long("99999999999999", -1), -1);
@@ -427,22 +462,21 @@ fn law4_webidl_reflect_lens_laws_and_disjoint_commutation_counterfactual() {
 
     let mut attrs_ab = Vec::new();
     let mut attrs_ba = Vec::new();
-    let id_v = ReflectVal::Str(format!("id_{s1:x}"));
-    let cls_v = ReflectVal::Str(format!("c_{s2:x}"));
-    assert!(reflect_set_attrs(&mut attrs_ab, "HTMLInputElement", "id", id_v.clone()));
-    assert!(reflect_set_attrs(&mut attrs_ab, "HTMLInputElement", "className", cls_v.clone()));
-    assert!(reflect_set_attrs(&mut attrs_ba, "HTMLInputElement", "className", cls_v));
-    assert!(reflect_set_attrs(&mut attrs_ba, "HTMLInputElement", "id", id_v));
+    let ph_v = ReflectVal::Str(format!("ph_{s1:x}"));
+    let name_v = ReflectVal::Str(format!("nm_{s2:x}"));
+    assert!(reflect_set_attrs(&mut attrs_ab, "HTMLInputElement", "placeholder", ph_v.clone()));
+    assert!(reflect_set_attrs(&mut attrs_ab, "HTMLInputElement", "name", name_v.clone()));
+    assert!(reflect_set_attrs(&mut attrs_ba, "HTMLInputElement", "name", name_v));
+    assert!(reflect_set_attrs(&mut attrs_ba, "HTMLInputElement", "placeholder", ph_v));
     assert_eq!(
-        reflect_get_attrs(&attrs_ab, "HTMLInputElement", "id", None),
-        reflect_get_attrs(&attrs_ba, "HTMLInputElement", "id", None)
+        reflect_get_attrs(&attrs_ab, "HTMLInputElement", "placeholder", None),
+        reflect_get_attrs(&attrs_ba, "HTMLInputElement", "placeholder", None)
     );
     assert_eq!(
-        reflect_get_attrs(&attrs_ab, "HTMLInputElement", "className", None),
-        reflect_get_attrs(&attrs_ba, "HTMLInputElement", "className", None)
+        reflect_get_attrs(&attrs_ab, "HTMLInputElement", "name", None),
+        reflect_get_attrs(&attrs_ba, "HTMLInputElement", "name", None)
     );
 
-    // RegVm word-level bridge roundtrip
     let mut vm = RegVm::new(JsPolicy::default());
     vm.install_web_apis();
     let mut doc = parse_html5("<!doctype html><html><body><input id='x'></body></html>");
@@ -502,4 +536,171 @@ fn law5_webidl_coerce_counterfactual() {
     let sym = vm.eval_ts("Symbol('x')").expect("sym");
     assert!(matches!(to_dom_string(&mut vm, sym, None), Err(JsTrap::TypeError(_))));
     assert!(matches!(to_webidl_long(&vm, sym), Err(JsTrap::TypeError(_))));
+}
+
+fn sha256_bytes(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for blk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([blk[j], blk[j + 1], blk[j + 2], blk[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+#[test]
+fn law6_generated_call_wrappers_arity_brand_and_upstream_lock_sha256() {
+    assert!(!WEBIDL_OP_SIGS.is_empty());
+    let ce_sig = webidl_op_sig("Document", "createElement").expect("createElement sig");
+    assert_eq!(ce_sig.min_arity, 1);
+    assert_eq!(ce_sig.arg_kinds()[0], WebIdlArgKind::DomString);
+    let ev_ctor = webidl_ctor_sig("Event").expect("Event ctor sig");
+    assert_eq!(ev_ctor.min_arity, 1);
+    assert_eq!(lookup_constant_u32("NodeFilter", "SHOW_ALL"), Some(4_294_967_295));
+
+    assert!(webidl_check_brand("CustomEvent", "Event").is_ok());
+    assert!(webidl_check_brand("HTMLInputElement", "Element").is_ok());
+    assert!(matches!(webidl_check_brand("Event", "Node"), Err(JsTrap::TypeError(_))));
+
+    let mut rng = 0x5630_3032_3131_0006_u64;
+    let s1 = splitmix64(&mut rng) & 0xFFFF;
+    let s2 = splitmix64(&mut rng) & 0xFFFF;
+    assert_ne!(s1, s2);
+
+    let mut vm = RegVm::new(JsPolicy::default());
+    vm.install_web_apis();
+
+    // Under-arity calls trap with TypeError.
+    assert!(matches!(
+        webidl_call_validate_args("Element", "setAttribute", &[], &mut vm),
+        Err(JsTrap::TypeError(_))
+    ));
+    let k1 = vm.eval_ts(&format!("'data-k-{s1}'")).expect("k1");
+    assert!(matches!(
+        webidl_call_validate_args("Element", "setAttribute", &[k1], &mut vm),
+        Err(JsTrap::TypeError(_))
+    ));
+
+    // Coercion counterfactual S1 != S2 through generated wrapper.
+    let k2 = vm.eval_ts(&format!("'data-k-{s2}'")).expect("k2");
+    let v1 = vm.eval_ts(&format!("'val_{s1}'")).expect("v1");
+    let v2 = vm.eval_ts(&format!("'val_{s2}'")).expect("v2");
+    let c1 = webidl_call_validate_args("HTMLInputElement", "setAttribute", &[k1, v1], &mut vm)
+        .expect("coerce 1");
+    let c2 = webidl_call_validate_args("HTMLInputElement", "setAttribute", &[k2, v2], &mut vm)
+        .expect("coerce 2");
+    assert_ne!(c1, c2);
+    assert_eq!(c1[0], WebIdlCoercedVal::Str(format!("data-k-{s1}")));
+    assert_eq!(c2[0], WebIdlCoercedVal::Str(format!("data-k-{s2}")));
+    assert_eq!(c1[1], WebIdlCoercedVal::Word(v1));
+    assert_eq!(c2[1], WebIdlCoercedVal::Word(v2));
+    let rep1 = webidl_call_validate_args("DOMTokenList", "replace", &[k1, v1], &mut vm)
+        .expect("replace 1");
+    assert_eq!(rep1[0], WebIdlCoercedVal::Str(format!("data-k-{s1}")));
+    assert_eq!(rep1[1], WebIdlCoercedVal::Str(format!("val_{s1}")));
+
+    // Numeric coercion counterfactual & under-arity TypeError via webidl_call_arity_and_coerce.
+    let n1 = JsWord::from_num(f64::from((s1 % 200) as i32 + 5));
+    let n2 = JsWord::from_num(f64::from((s2 % 200) as i32 + 250));
+    assert!(matches!(
+        webidl_call_arity_and_coerce("Text", "substringData", &[n1], &mut vm, None),
+        Err(JsTrap::TypeError(_))
+    ));
+    let sub1 = webidl_call_arity_and_coerce("Text", "substringData", &[n1, n2], &mut vm, None)
+        .expect("substringData 1");
+    let sub2 = webidl_call_arity_and_coerce("Text", "substringData", &[n2, n1], &mut vm, None)
+        .expect("substringData 2");
+    assert_ne!(sub1, sub2);
+    assert_eq!(sub1[0], WebIdlCoercedVal::ULong(((s1 % 200) as u32) + 5));
+    assert_eq!(sub1[1], WebIdlCoercedVal::ULong(((s2 % 200) as u32) + 250));
+
+    // Generated reflect get/set wrapper roundtrip on live Document.
+    let mut doc = parse_html5("<!doctype html><html><body><input id='w'></body></html>");
+    let eid = doc.query_selector("#w").expect("w") as u32;
+    assert!(webidl_call_reflect_set(
+        &mut vm,
+        eid,
+        "HTMLInputElement",
+        "placeholder",
+        v1,
+        Some(&mut doc)
+    )
+    .expect("reflect set"));
+    let got1 = webidl_call_reflect_get(&mut vm, eid, "HTMLInputElement", "placeholder", Some(&doc))
+        .expect("reflect get")
+        .expect("word");
+    assert_eq!(vm.format_word(got1), format!("val_{s1}"));
+
+    // Verify all locked upstream .idl files match specs/upstream_lock.json SHA-256 digests.
+    let lock = fs::read_to_string("specs/upstream_lock.json").expect("read upstream_lock.json");
+    let mut verified_idl = 0usize;
+    let mut cur_path: Option<String> = None;
+    for line in lock.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("\"local_path\": \"specs/webidl_upstream/") {
+            cur_path = rest.strip_suffix("\",").map(|s| format!("specs/webidl_upstream/{s}"));
+        } else if let Some(rest) = t.strip_prefix("\"sha256\": \"") {
+            if let Some(path) = cur_path.take() {
+                let expected = rest.trim_end_matches(|c| c == '"' || c == ',');
+                let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+                assert_eq!(sha256_bytes(&bytes), expected, "sha256 mismatch for {path}");
+                verified_idl += 1;
+            }
+        }
+    }
+    assert!(verified_idl >= 20, "expected >= 20 locked .idl files, verified {verified_idl}");
 }

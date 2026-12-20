@@ -1,6 +1,7 @@
 use crate::constants::vm_sentinels::{PREFIX_SYM, PREFIX_SYM_FOR, SLOT_HIGH_BIT, U31_MAX};
 use crate::html_dom::{Document, NodeId};
 use crate::nanbox::{AllocSiteFeedback, HostBuiltin, JsWord, ShapeTable, SymId, SymbolTable};
+use crate::nanbox_shape::{OBJ_IC_HAS_ACCESSOR, OBJ_IC_HAS_NON_WRITABLE};
 use crate::reg_ast::parse_reg_program;
 use crate::ts_strip::strip_typescript;
 use crate::zero_js_ast::JsTrap;
@@ -26,16 +27,22 @@ impl RegVm {
         let sym_constructor = syms.intern("constructor");
         let sym_prototype = syms.intern("prototype");
         let sym_css_text = syms.intern("cssText");
+        let sym_st_dirty = syms.intern("\x01st_d");
+        let sym_st_elem = syms.intern(crate::constants::webapi::KEY_ST_ELEM);
         let sym_next = syms.intern("next");
+        let sym_args_kind = syms.intern(crate::constants::vm_sentinels::KEY_KIND);
+        let sym_callee = syms.intern("callee");
         let init_fuel_limit = policy.max_fuel;
         let mut vm = Self {
             policy,
             syms,
             shapes: ShapeTable::default(),
             strings: Vec::new(),
+            str_meta_cache: Vec::new(),
             bigints: Vec::new(),
             objects: Vec::new(),
             arrays: Vec::new(),
+            array_holes: HashMap::new(),
             closures: Vec::new(),
             native_fns: Vec::new(),
             classes: Vec::new(),
@@ -51,6 +58,7 @@ impl RegVm {
             timers: Vec::new(),
             next_timer_seq: 0,
             listeners: Vec::new(),
+            listener_keys: HashSet::new(),
             page_url: "about:blank".to_string(),
             doc_ready_state: "complete",
             fetch_hook: None,
@@ -96,15 +104,30 @@ impl RegVm {
             non_writable_oids: HashSet::new(),
             non_writable_syms: HashSet::new(),
             css_style_class_id: None,
+            dom_string_map_class_id: None,
             sym_length,
             sym_dunder_proto,
             sym_constructor,
             sym_prototype,
             sym_css_text,
+            sym_st_dirty,
+            sym_st_elem,
+            has_computed_css: false,
+            sym_st_comp: None,
+            elem_style_cache: Vec::new(),
+            css_slot_cache: (u32::MAX, u32::MAX, u16::MAX, u16::MAX, u16::MAX),
             sym_next,
+            sym_args_kind,
+            sym_callee,
+            sym_iterator_key: None,
+            cached_args_tag_str: None,
+            cached_throw_type_error: None,
+            cached_arr_values_fn: None,
+            cached_arr_proto_oid: None,
             sym_by_tag: HashMap::new(),
             user_proto_owner: HashMap::new(),
             arr_class_id: HashMap::new(),
+            container_class_id: HashMap::new(),
             current_new_target: JsWord::UNDEFINED,
             ce_construct_stack: Vec::new(),
             iter_cur_val: JsWord::UNDEFINED,
@@ -123,13 +146,16 @@ impl RegVm {
             probe_enabled: false,
             probe: VmProbe::default(),
             layout_bounds: HashMap::new(),
+            layout_signed_bounds: HashMap::new(),
             viewport_w: 1280,
             viewport_h: 720,
             host_env: crate::host_env::HostEnv::detect(),
             module_namespaces: HashMap::new(),
             module_sources: HashMap::new(),
+            module_aliases: HashMap::new(),
             requested_modules: Vec::new(),
             pending_dynamic_imports: Vec::new(),
+            pinned_words: Vec::new(),
             suspended_frames: Vec::new(),
             free_suspended_frames: Vec::new(),
             pending_resume_frame: None,
@@ -144,15 +170,18 @@ impl RegVm {
             pending_yield: None,
             pending_yielded_frame: None,
             pending_resume_gen: None,
+            pending_gen_return_val: None,
             call_frames: Vec::new(),
             detached_dom: Document::empty(),
+            current_script_node: None,
+            cur_strict_mode: false,
             use_counter: if crate::vm::use_counter::thread_use_counter_default() {
                 Some(Box::new(crate::vm::use_counter::UseCounter::new()))
             } else {
                 None
             },
         };
-        let natives: [(&str, NativeFn); 30] = [
+        let natives: [(&str, NativeFn); 33] = [
             ("Date", NativeFn::DateCtor),
             ("Function", NativeFn::FunctionCtor),
             ("Error", NativeFn::ErrorCtor("Error")),
@@ -162,12 +191,14 @@ impl RegVm {
             ("SyntaxError", NativeFn::ErrorCtor("SyntaxError")),
             ("ReferenceError", NativeFn::ErrorCtor("ReferenceError")),
             ("URIError", NativeFn::ErrorCtor("URIError")),
+            ("AggregateError", NativeFn::ErrorCtor("AggregateError")),
             ("Image", NativeFn::ImageCtor),
             ("RegExp", NativeFn::RegExpCtor),
             ("String", NativeFn::StringCtor),
             ("Number", NativeFn::NumberCtor),
             ("Boolean", NativeFn::BooleanCtor),
             ("BigInt", NativeFn::BigIntCtor),
+            ("Iterator", NativeFn::IteratorCtor),
             ("Symbol", NativeFn::SymbolCtor),
             ("isNaN", NativeFn::IsNaN),
             ("isFinite", NativeFn::IsFinite),
@@ -179,6 +210,7 @@ impl RegVm {
             ("decodeURI", NativeFn::DecodeUri),
             ("escape", NativeFn::Escape),
             ("unescape", NativeFn::Unescape),
+            ("structuredClone", NativeFn::StructuredClone),
             ("Proxy", NativeFn::ProxyCtor),
             ("Reflect", NativeFn::ReflectObj),
             ("clearTimeout", NativeFn::Noop),
@@ -200,10 +232,25 @@ impl RegVm {
                     .position(|c| c.name == s)
                     .map(|i| i as u32)
             });
+        vm.dom_string_map_class_id = vm
+            .syms
+            .get(crate::constants::webapi::CLS_DOM_STRING_MAP)
+            .and_then(|s| {
+                vm.classes
+                    .iter()
+                    .position(|c| c.name == s)
+                    .map(|i| i as u32)
+            });
         vm.builtin_nat_count = vm.native_fns.len();
         vm.builtin_closure_count = vm.closures.len();
         vm.builtin_class_count = vm.classes.len();
         vm
+    }
+
+    /// Sets the currently executing `<script>` DOM node id for `document.currentScript`.
+    #[inline]
+    pub fn set_current_script_node(&mut self, node: Option<usize>) {
+        self.current_script_node = node;
     }
 
     /// Returns `true` if object `id` is an immutable intrinsic built-in prototype.
@@ -349,9 +396,21 @@ impl RegVm {
         let val = match name {
             "for" => self.alloc_native(NativeFn::SymbolFor)?,
             "keyFor" => self.alloc_native(NativeFn::SymbolKeyFor)?,
-            "iterator" | "asyncIterator" | "toStringTag" | "dispose" | "asyncDispose"
-            | "hasInstance" | "toPrimitive" | "species" | "match" | "replace" | "search"
-            | "split" => self.alloc_symbol(Some(format!("Symbol.{name}")))?,
+            "iterator"
+            | "asyncIterator"
+            | "toStringTag"
+            | "dispose"
+            | "asyncDispose"
+            | "hasInstance"
+            | "toPrimitive"
+            | "species"
+            | "match"
+            | "matchAll"
+            | "replace"
+            | "search"
+            | "split"
+            | "unscopables"
+            | "isConcatSpreadable" => self.alloc_symbol(Some(format!("Symbol.{name}")))?,
             _ => return Ok(None),
         };
         self.well_known_syms.insert(name.to_string(), val);
@@ -388,6 +447,9 @@ impl RegVm {
         self.accessors.insert((oid, sym.0), (get, set));
         self.accessor_oids.insert(oid);
         self.accessor_syms.insert(sym.0);
+        if let Some(o) = self.objects.get_mut(oid as usize) {
+            o.ic_flags |= OBJ_IC_HAS_ACCESSOR;
+        }
     }
 
     pub(crate) fn clear_accessor(&mut self, oid: u32, sym: SymId) {
@@ -397,11 +459,19 @@ impl RegVm {
     }
 
     pub(crate) fn rebuild_accessor_fast_sets(&mut self) {
-        self.accessor_oids.clear();
+        let prev = std::mem::take(&mut self.accessor_oids);
+        for oid in prev {
+            if let Some(o) = self.objects.get_mut(oid as usize) {
+                o.ic_flags &= !OBJ_IC_HAS_ACCESSOR;
+            }
+        }
         self.accessor_syms.clear();
         for &(oid, sym_id) in self.accessors.keys() {
             self.accessor_oids.insert(oid);
             self.accessor_syms.insert(sym_id);
+            if let Some(o) = self.objects.get_mut(oid as usize) {
+                o.ic_flags |= OBJ_IC_HAS_ACCESSOR;
+            }
         }
         self.accessor_syms.extend(&self.class_accessor_syms);
     }
@@ -440,18 +510,39 @@ impl RegVm {
         if (flags & 1) != 0 {
             self.non_writable_oids.insert(oid);
             self.non_writable_syms.insert(sym.0);
+            if let Some(o) = self.objects.get_mut(oid as usize) {
+                o.ic_flags |= OBJ_IC_HAS_NON_WRITABLE;
+            }
         } else if (prev & 1) != 0 {
             self.rebuild_non_writable_fast_sets();
         }
     }
 
+    pub(crate) fn clear_prop_flags(&mut self, oid: u32, sym: SymId) {
+        if !self.prop_flags.is_empty() {
+            self.set_prop_flags(oid, sym, 0);
+        }
+    }
+
+    pub(crate) fn is_prop_configurable(&self, oid: u32, sym: SymId) -> bool {
+        (self.get_prop_flags(oid, sym) & 4) == 0
+    }
+
     pub(crate) fn rebuild_non_writable_fast_sets(&mut self) {
-        self.non_writable_oids.clear();
+        let prev = std::mem::take(&mut self.non_writable_oids);
+        for oid in prev {
+            if let Some(o) = self.objects.get_mut(oid as usize) {
+                o.ic_flags &= !OBJ_IC_HAS_NON_WRITABLE;
+            }
+        }
         self.non_writable_syms.clear();
         for (&(oid, sym_id), &flags) in &self.prop_flags {
             if (flags & 1) != 0 {
                 self.non_writable_oids.insert(oid);
                 self.non_writable_syms.insert(sym_id);
+                if let Some(o) = self.objects.get_mut(oid as usize) {
+                    o.ic_flags |= OBJ_IC_HAS_NON_WRITABLE;
+                }
             }
         }
     }
@@ -585,14 +676,7 @@ impl RegVm {
             };
             for (h, cap, once) in handlers {
                 if once {
-                    if let Some(pos) = self.listeners.iter().position(|b| {
-                        b.node_id == hop_id
-                            && b.event == low_ev
-                            && b.handler == h
-                            && b.capture == cap
-                    }) {
-                        self.listeners.remove(pos);
-                    }
+                    let _ = self.remove_listener_exact(hop_id, &low_ev, h, cap);
                 }
                 let target = if let Some(sid) = h.as_str_id() {
                     let sym = self
@@ -668,15 +752,22 @@ impl RegVm {
         None
     }
 
-    pub(crate) fn current_module_specifier_str(&self) -> Option<&str> {
+    pub(crate) fn active_module_spec_id(&self) -> Option<u32> {
+        if let Some(top) = self.call_frames.last() {
+            return self.module_spec_id_for_proto(top.proto_id);
+        }
         self.current_module_spec_id
+    }
+
+    pub(crate) fn active_module_specifier_str(&self) -> Option<&str> {
+        self.active_module_spec_id()
             .and_then(|id| self.module_spec_pool.get(id as usize))
             .map(String::as_str)
     }
 
     pub fn current_import_meta_url(&self) -> String {
         if let Some(spec) = self
-            .current_module_specifier_str()
+            .active_module_specifier_str()
             .filter(|s| !s.trim().is_empty())
         {
             return spec.to_string();
@@ -765,6 +856,11 @@ impl RegVm {
     /// Registers raw JS/TS source text for lazy ES module evaluation by `import` / `import()`.
     pub fn register_module_source(&mut self, specifier: String, source: String) {
         self.module_sources.insert(specifier, source);
+    }
+
+    /// Registers an importmap bare/prefix specifier alias to its canonical module URL.
+    pub fn register_module_alias(&mut self, bare: String, canonical: String) {
+        self.module_aliases.insert(bare, canonical);
     }
 
     /// Drains dynamic/static module specifiers requested during execution that were not yet loaded.

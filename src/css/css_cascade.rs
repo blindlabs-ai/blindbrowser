@@ -31,8 +31,15 @@ pub enum DisplayV2 {
     Flex,
     Grid,
     Table,
+    InlineTable,
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
     TableRow,
     TableCell,
+    TableCaption,
+    TableColumnGroup,
+    TableColumn,
     Contents,
     None,
 }
@@ -41,16 +48,55 @@ pub enum DisplayV2 {
 pub enum PositionV2 { Static, Relative, Absolute, Fixed, Sticky }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgSizeV2 { Auto, Cover, Contain }
+
+pub(crate) const DATA_SVG_PREFIX: &str = "data:image/svg+xml";
+pub(crate) const BORDER_ALL_EXPLICIT: u8 = 0x0F;
+pub(crate) const SVG_EXP_FILL: u8 = 0x01;
+pub(crate) const SVG_EXP_STROKE: u8 = 0x02;
+pub(crate) const SVG_EXP_STROKE_W: u8 = 0x04;
+pub(crate) const SVG_EXP_FILL_OP: u8 = 0x08;
+pub(crate) const SVG_EXP_STROKE_OP: u8 = 0x10;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SvgCssPaint {
+    #[default]
+    Unset,
+    None,
+    CurrentColor,
+    Color(ColorRgba),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BgImageV2 {
+    None,
+    SvgData(Arc<str>),
+    GradientColor(ColorRgba),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAlign { Left, Center, Right }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlexDirV2 { Row, Column }
+pub enum FlexDirV2 { Row, RowReverse, Column, ColumnReverse }
+
+impl FlexDirV2 {
+    #[inline]
+    pub fn is_row(self) -> bool {
+        matches!(self, Self::Row | Self::RowReverse)
+    }
+
+    #[inline]
+    pub fn is_reverse(self) -> bool {
+        matches!(self, Self::RowReverse | Self::ColumnReverse)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JustifyV2 { Start, Center, End, SpaceBetween, SpaceAround }
+pub enum JustifyV2 { Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AlignV2 { Start, Center, End, Stretch }
+pub enum AlignV2 { Start, Center, End, Stretch, Baseline }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BoxSizingV2 {
@@ -88,15 +134,24 @@ pub enum GridTrack {
     MinMaxFr(u32, u32),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GridTrackSpec {
+    Track(GridTrack),
+    AutoRepeat { is_fit: bool, pattern: Vec<GridTrack> },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GridLine {
     #[default]
     Auto,
     Line(i32),
     Span(u32),
+    Named(String),
+    NamedNth(String, i32),
+    SpanNamed(u32, String),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GridAxisPlace {
     pub start: GridLine,
     pub end: GridLine,
@@ -120,40 +175,64 @@ pub struct StyleV2 {
     pub left: Option<i32>,
     pub right: Option<i32>,
     pub bottom: Option<i32>,
+    pub inset_pct: [Option<f32>; 4],
     pub z_index: i32,
     pub z_index_auto: bool,
     pub flex_dir: FlexDirV2,
     pub flex_wrap: bool,
+    pub flex_wrap_reverse: bool,
     pub flex_grow: u32,
+    pub flex_grow_f32: f32,
     pub flex_shrink: f32,
     pub flex_basis: Option<u32>,
     pub flex_basis_pct: Option<f32>,
+    pub flex_basis_calc: Option<(f32, f32)>,
+    pub order: i32,
     pub justify: JustifyV2,
     pub align: AlignV2,
+    pub align_self: Option<AlignV2>,
     pub row_gap: u32,
     pub col_gap: u32,
     pub grid_cols: Vec<GridTrack>,
     pub grid_rows: Vec<GridTrack>,
+    pub grid_cols_spec: Vec<GridTrackSpec>,
+    pub grid_rows_spec: Vec<GridTrackSpec>,
+    pub grid_col_line_names: Vec<(u16, String)>,
+    pub grid_row_line_names: Vec<(u16, String)>,
+    pub grid_auto_rows: Vec<GridTrack>,
+    pub grid_auto_cols: Vec<GridTrack>,
     pub grid_auto_flow_col: bool,
+    pub grid_auto_flow_dense: bool,
+    pub grid_auto_fit: bool,
     pub grid_areas: Option<Arc<[GridAreaDef]>>,
     pub grid_area: Option<Arc<str>>,
     pub grid_col: GridAxisPlace,
     pub grid_row: GridAxisPlace,
     pub grid_col_span: u32,
-    pub margin: [u32; 4],
+    pub margin: [i32; 4],
     pub margin_auto_x: bool,
     pub margin_left_auto: bool,
     pub margin_right_auto: bool,
+    pub margin_top_auto: bool,
+    pub margin_bottom_auto: bool,
     pub padding: [u32; 4],
+    pub padding_pct: [Option<f32>; 4],
+    pub margin_pct: [Option<f32>; 4],
     pub width: Option<u32>,
     pub width_pct: Option<f32>,
+    pub width_calc: Option<(f32, f32)>,
     pub fit_content: bool,
     pub height: Option<u32>,
+    pub height_pct: Option<f32>,
+    pub height_calc: Option<(f32, f32)>,
     pub max_width: Option<u32>,
     pub max_width_pct: Option<f32>,
     pub min_width: Option<u32>,
     pub min_width_pct: Option<f32>,
     pub min_height: Option<u32>,
+    pub min_height_pct: Option<f32>,
+    pub max_height: Option<u32>,
+    pub max_height_pct: Option<f32>,
     pub aspect_ratio: Option<(u32, u32)>,
     pub overflow_hidden: bool,
     pub text_ellipsis: bool,
@@ -163,11 +242,22 @@ pub struct StyleV2 {
     pub transform_ty_pct: i32,
     pub has_transform: bool,
     pub background: ColorRgba,
+    pub bg_image: BgImageV2,
+    pub bg_size: BgSizeV2,
+    pub bg_pos: Option<(u8, u8)>,
     pub bg_clip_text: bool,
     pub color: ColorRgba,
     pub border_color: Option<ColorRgba>,
     pub border_width: u32,
+    pub border_widths: [u32; 4],
+    pub border_widths_explicit: u8,
     pub border_radius: u32,
+    pub svg_fill: SvgCssPaint,
+    pub svg_stroke: SvgCssPaint,
+    pub svg_stroke_width: f32,
+    pub svg_fill_opacity: f32,
+    pub svg_stroke_opacity: f32,
+    pub svg_explicit: u8,
     pub font_size: u32,
     pub line_height: u32,
     pub line_height_mult: Option<u16>,
@@ -187,6 +277,7 @@ pub struct StyleV2 {
     pub clear_before: ClearV2,
     pub clear_after: ClearV2,
     pub color_scheme: Option<bool>,
+    pub anim_name: Option<String>, pub anim_fill_forwards: bool, pub anim_reverse: bool, pub anim_infinite: bool,
     pub custom_vars: Arc<BTreeMap<String, String>>,
 }
 
@@ -194,21 +285,51 @@ impl Default for StyleV2 {
     fn default() -> Self {
         Self {
             display: DisplayV2::Block, inline_flex: false, position: PositionV2::Static,
-            top: None, left: None, right: None, bottom: None, z_index: 0, z_index_auto: true,
-            flex_dir: FlexDirV2::Row, flex_wrap: false, flex_grow: 0, flex_shrink: 1.0,
-            flex_basis: None, flex_basis_pct: None, justify: JustifyV2::Start,
-            align: AlignV2::Stretch, row_gap: 0, col_gap: 0, grid_cols: Vec::new(),
-            grid_rows: Vec::new(), grid_auto_flow_col: false, grid_areas: None,
+            top: None, left: None, right: None, bottom: None, inset_pct: [None; 4],
+            z_index: 0, z_index_auto: true,
+            flex_dir: FlexDirV2::Row, flex_wrap: false, flex_wrap_reverse: false,
+            flex_grow: 0, flex_grow_f32: 0.0, flex_shrink: 1.0,
+            flex_basis: None, flex_basis_pct: None, flex_basis_calc: None, order: 0,
+            justify: JustifyV2::Start,
+            align: AlignV2::Stretch, align_self: None, row_gap: 0, col_gap: 0,
+            grid_cols: Vec::new(), grid_rows: Vec::new(),
+            grid_cols_spec: Vec::new(), grid_rows_spec: Vec::new(),
+            grid_col_line_names: Vec::new(), grid_row_line_names: Vec::new(),
+            grid_auto_rows: Vec::new(), grid_auto_cols: Vec::new(),
+            grid_auto_flow_col: false,
+            grid_auto_flow_dense: false, grid_auto_fit: false, grid_areas: None,
             grid_area: None, grid_col: GridAxisPlace::default(),
             grid_row: GridAxisPlace::default(),
             grid_col_span: 1, margin: [0; 4], margin_auto_x: false, margin_left_auto: false,
-            margin_right_auto: false, padding: [0; 4], width: None, width_pct: None,
-            fit_content: false, height: None, max_width: None, max_width_pct: None,
-            min_width: None, min_width_pct: None, min_height: None, aspect_ratio: None,
+            margin_right_auto: false, margin_top_auto: false, margin_bottom_auto: false,
+            padding: [0; 4], padding_pct: [None; 4], margin_pct: [None; 4],
+            width: None, width_pct: None, width_calc: None,
+            fit_content: false, height: None, height_pct: None, height_calc: None,
+            max_width: None, max_width_pct: None,
+            min_width: None, min_width_pct: None, min_height: None, min_height_pct: None,
+            max_height: None, max_height_pct: None,
+            aspect_ratio: None,
             overflow_hidden: false, text_ellipsis: false, transform_tx: 0, transform_ty: 0,
             transform_tx_pct: 0, transform_ty_pct: 0, has_transform: false,
-            background: ColorRgba::TRANSPARENT, bg_clip_text: false, color: ColorRgba::BLACK,
-            border_color: None, border_width: 0, border_radius: 0, font_size: 16, line_height: 22,
+            background: ColorRgba::TRANSPARENT,
+            bg_image: BgImageV2::None,
+            bg_size: BgSizeV2::Auto,
+            bg_pos: None,
+            bg_clip_text: false,
+            color: ColorRgba::BLACK,
+            border_color: None,
+            border_width: 0,
+            border_widths: [0; 4],
+            border_widths_explicit: 0,
+            border_radius: 0,
+            svg_fill: SvgCssPaint::Unset,
+            svg_stroke: SvgCssPaint::Unset,
+            svg_stroke_width: 1.0,
+            svg_fill_opacity: 1.0,
+            svg_stroke_opacity: 1.0,
+            svg_explicit: 0,
+            font_size: 16,
+            line_height: 22,
             line_height_mult: None, font_bold: false, font_mono: false,
             has_important_color: false, has_important_bg: false,
             text_align: TextAlign::Left, preserve_newlines: false, nowrap: false,
@@ -219,6 +340,7 @@ impl Default for StyleV2 {
             clear_before: ClearV2::None,
             clear_after: ClearV2::None,
             color_scheme: None,
+            anim_name: None, anim_fill_forwards: false, anim_reverse: false, anim_infinite: false,
             custom_vars: empty_custom_vars(),
         }
     }
@@ -309,13 +431,15 @@ impl RuleIndex {
         };
         for (ord, r) in rules.iter().enumerate() {
             let cs = CompiledSelector::parse(&r.selector);
-            match cs.rightmost_bucket() {
-                BucketKey::Id(id) => idx.by_id.entry(id.into_owned()).or_default().push(ord),
-                BucketKey::Class(cls) => {
-                    idx.by_class.entry(cls.into_owned()).or_default().push(ord);
+            for bucket in cs.rightmost_buckets() {
+                match bucket {
+                    BucketKey::Id(id) => idx.by_id.entry(id.to_owned()).or_default().push(ord),
+                    BucketKey::Class(cls) => {
+                        idx.by_class.entry(cls.to_owned()).or_default().push(ord);
+                    }
+                    BucketKey::Tag(tag) => idx.by_tag.entry(tag.to_owned()).or_default().push(ord),
+                    BucketKey::Universal => idx.universal.push(ord),
                 }
-                BucketKey::Tag(tag) => idx.by_tag.entry(tag).or_default().push(ord),
-                BucketKey::Universal => idx.universal.push(ord),
             }
             if let Some((base, kind, clear)) = parse_pseudo_clear_rule(r) {
                 idx.pseudo_clears.push(PseudoClearRule {
@@ -360,7 +484,7 @@ impl RuleIndex {
             }
         }
         out.extend_from_slice(&self.universal);
-        out.sort_unstable();
+        crate::util_sort::sort_stable(out);
         out.dedup();
     }
 
@@ -491,6 +615,7 @@ pub(crate) fn compute_style_v2_full_indexed(
     let (pw, ph_opt) = parent_sz;
     let tag = doc.element(id).map(|e| e.tag.as_str()).unwrap_or("");
     let mut st = default_style_v2(doc, id, tag, parent);
+    let ua_display = st.display;
     apply_html_presentational_attrs(doc, id, tag, pw, ph_opt, &mut st);
     let (mut norm, mut imp) = (Vec::new(), Vec::new());
     for (ord, r) in host_rules.iter().enumerate() {
@@ -523,8 +648,8 @@ pub(crate) fn compute_style_v2_full_indexed(
             }
         }
     }
-    norm.sort_by_key(|(orig, lay, s, o, _)| (*orig, *lay, *s, *o));
-    imp.sort_by_key(|(orig, lay, s, o, _)| (*orig, *lay, *s, *o));
+    crate::util_sort::sort_stable_by_key(&mut norm, |(orig, lay, s, o, _)| (*orig, *lay, *s, *o));
+    crate::util_sort::sort_stable_by_key(&mut imp, |(orig, lay, s, o, _)| (*orig, *lay, *s, *o));
     let inline = doc
         .element(id)
         .filter(|e| !e.inline_style.is_empty())
@@ -586,14 +711,13 @@ pub(crate) fn compute_style_v2_full_indexed(
             }
         }
     }
+    fn rv<'a>(s: &'a str, m: &BTreeMap<String, String>) -> Cow<'a, str> {
+        if s.contains("var(") { Cow::Owned(resolve_var_expr(s, m, 0)) } else { Cow::Borrowed(s) }
+    }
     for d in &ordered {
         if matches!(d.prop.as_str(), "font-size" | "position" | "color-scheme") {
-            let val: Cow<'_, str> = if d.val.contains("var(") {
-                Cow::Owned(resolve_var_expr(&d.val, &st.custom_vars, 0))
-            } else {
-                Cow::Borrowed(d.val.as_str())
-            };
-            apply_decl_v2(&mut st, &d.prop, &val, pw, ph_opt, parent, env);
+            let val = rv(&d.val, &st.custom_vars);
+            apply_decl_v2(&mut st, tag, ua_display, &d.prop, &val, pw, ph_opt, parent, env);
         }
     }
     let mut eff_env_buf = None;
@@ -614,22 +738,51 @@ pub(crate) fn compute_style_v2_full_indexed(
         _ => ph_opt,
     };
     for d in &ordered {
-        if !d.prop.starts_with("--")
-            && !matches!(d.prop.as_str(), "font-size" | "position" | "color-scheme")
-        {
+        if matches!(d.prop.as_str(), "color" | "-webkit-text-fill-color") {
             if d.important {
-                if matches!(d.prop.as_str(), "color" | "-webkit-text-fill-color") {
-                    st.has_important_color = true;
-                } else if matches!(d.prop.as_str(), "background" | "background-color") {
-                    st.has_important_bg = true;
+                st.has_important_color = true;
+            }
+            let val = rv(&d.val, &st.custom_vars);
+            apply_decl_v2(&mut st, tag, ua_display, &d.prop, &val, eff_pw, eff_ph, parent, eff_env);
+            if val.trim().eq_ignore_ascii_case("inherit") {
+                match d.prop.as_str() {
+                    "grid-auto-rows" => st.grid_auto_rows.clone_from(&parent.grid_auto_rows),
+                    "grid-auto-columns" => st.grid_auto_cols.clone_from(&parent.grid_auto_cols),
+                    _ => {}
                 }
             }
-            let val: Cow<'_, str> = if d.val.contains("var(") {
-                Cow::Owned(resolve_var_expr(&d.val, &st.custom_vars, 0))
-            } else {
-                Cow::Borrowed(d.val.as_str())
-            };
-            apply_decl_v2(&mut st, &d.prop, &val, eff_pw, eff_ph, parent, eff_env);
+        }
+    }
+    for d in &ordered {
+        if !d.prop.starts_with("--")
+            && !matches!(
+                d.prop.as_str(),
+                "font-size" | "position" | "color-scheme" | "color" | "-webkit-text-fill-color"
+            )
+        {
+            if d.important && matches!(d.prop.as_str(), "background" | "background-color") {
+                st.has_important_bg = true;
+            }
+            let val = rv(&d.val, &st.custom_vars);
+            apply_decl_v2(&mut st, tag, ua_display, &d.prop, &val, eff_pw, eff_ph, parent, eff_env);
+            if val.trim().eq_ignore_ascii_case("inherit") {
+                match d.prop.as_str() {
+                    "grid-auto-rows" => st.grid_auto_rows.clone_from(&parent.grid_auto_rows),
+                    "grid-auto-columns" => st.grid_auto_cols.clone_from(&parent.grid_auto_cols),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if st.anim_fill_forwards && !st.anim_infinite {
+        if let Some(n) = st.anim_name.as_deref() {
+            let k = format!("{}{n}!", if st.anim_reverse { "@kf/f/" } else { "@kf/t/" });
+            if let Some(r) = rules.iter().rev().find(|r| r.selector == k) {
+                for d in &r.decls {
+                    let v = rv(&d.val, &st.custom_vars);
+                    apply_decl_v2(&mut st, tag, ua_display, &d.prop, &v, eff_pw, eff_ph, parent, eff_env);
+                }
+            }
         }
     }
     if let Some(idx) = index.filter(|ix| ix.len() == rules.len()) {
@@ -653,8 +806,12 @@ pub(crate) fn compute_style_v2_full_indexed(
             }
         }
     }
-    if st.float_mode != FloatV2::None && st.display == DisplayV2::Inline {
-        st.display = DisplayV2::Block;
+    if st.float_mode != FloatV2::None {
+        if st.display == DisplayV2::Inline {
+            st.display = DisplayV2::Block;
+        } else if st.display == DisplayV2::InlineTable {
+            st.display = DisplayV2::Table;
+        }
     }
     let sr_tiny = st.width.is_some_and(|w| w <= 1)
         && st.height.is_some_and(|h| h <= 1)
@@ -684,6 +841,11 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
         text_align: p.text_align, preserve_newlines: p.preserve_newlines, nowrap: p.nowrap,
         visibility_hidden: p.visibility_hidden,
         color_scheme: p.color_scheme,
+        svg_fill: p.svg_fill,
+        svg_stroke: p.svg_stroke,
+        svg_stroke_width: p.svg_stroke_width,
+        svg_fill_opacity: p.svg_fill_opacity,
+        svg_stroke_opacity: p.svg_stroke_opacity,
         custom_vars: Arc::clone(&p.custom_vars),
         ..StyleV2::default()
     };
@@ -720,6 +882,9 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
                 | "bdo"
                 | "del"
                 | "ins"
+                | "img"
+                | "br"
+                | "wbr"
         );
     if is_inline_tag {
         st.display = if ua_hidden { DisplayV2::None } else { DisplayV2::Inline };
@@ -746,12 +911,18 @@ fn default_style_v2(doc: &Document, id: NodeId, tag: &str, p: &StyleV2) -> Style
             st.display = DisplayV2::Table;
             st.box_sizing = BoxSizingV2::BorderBox;
         }
+        "thead" => st.display = DisplayV2::TableHeaderGroup,
+        "tbody" => st.display = DisplayV2::TableRowGroup,
+        "tfoot" => st.display = DisplayV2::TableFooterGroup,
         "tr" => st.display = DisplayV2::TableRow,
         "td" | "th" => {
             st.display = DisplayV2::TableCell;
             st.padding = [4, 8, 4, 8];
             if tag == "th" { st.font_bold = true; }
         }
+        "caption" => st.display = DisplayV2::TableCaption,
+        "colgroup" => st.display = DisplayV2::TableColumnGroup,
+        "col" => st.display = DisplayV2::TableColumn,
         "h1" => {
             let fs = p.font_size.saturating_mul(2).max(1);
             st.font_size = fs;
@@ -932,6 +1103,18 @@ fn apply_html_presentational_attrs(
                 let cp_attr = doc.get_attr(tbl_id, "cellpadding");
                 if let Some(cp) = cp_attr.and_then(parse_html_nonneg_u32) {
                     st.padding = [cp, cp, cp, cp];
+                }
+                if let Some(b_raw) = doc.get_attr(tbl_id, "border") {
+                    let bw = if b_raw.trim().is_empty() {
+                        1
+                    } else {
+                        parse_html_nonneg_u32(b_raw).unwrap_or(0)
+                    };
+                    if bw > 0 {
+                        st.border_width = 1;
+                        st.border_widths = [1; 4];
+                        st.border_color = Some(ColorRgba { r: 148, g: 163, b: 184, a: 255 });
+                    }
                 }
             }
             if let Some(raw) = doc.get_attr(id, "width") {

@@ -46,7 +46,9 @@ pub enum BuiltInProtoKind {
     Map,
     Set,
     Symbol,
+    TypedArray,
     Uint8Array,
+    Iterator,
     Document,
     WebClass(u32),
 }
@@ -55,6 +57,25 @@ pub enum BuiltInProtoKind {
 pub enum NativeFn {
     PromiseResolve(u32),
     PromiseReject(u32),
+    PromResolveThenable {
+        pid: u32,
+        thenable: JsWord,
+        then_fn: JsWord,
+    },
+    PromCapExecutor(u32),
+    PromCapReaction {
+        user_cb: Option<JsWord>,
+        is_reject: bool,
+        resolve: JsWord,
+        reject: JsWord,
+    },
+    PromFinallyThunk {
+        ctor: JsWord,
+        on_finally: JsWord,
+        is_reject: bool,
+    },
+    PromThrow(JsWord),
+    ThrowTypeError(&'static str),
     RespText(u32),
     RespJson(u32),
     DateCtor,
@@ -66,7 +87,9 @@ pub enum NativeFn {
     NumberCtor,
     BooleanCtor,
     BigIntCtor,
+    IteratorCtor,
     IterNext,
+    IterHelperNext,
     ReturnThis,
     SymbolCtor,
     SymbolFor,
@@ -81,6 +104,7 @@ pub enum NativeFn {
     DecodeUri,
     Escape,
     Unescape,
+    StructuredClone,
     ProxyCtor,
     ProxyRevoke(u32),
     ReflectObj,
@@ -139,7 +163,7 @@ pub enum GenExecMode {
     },
     Resume {
         frame: SuspendedAsyncFrame,
-        is_throw: bool,
+        kind: u8,
         val: JsWord,
     },
 }
@@ -223,6 +247,14 @@ pub struct TimerEntry {
     pub cb: JsWord,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RegEventKey {
+    pub(crate) node_id: NodeId,
+    pub(crate) event: String,
+    pub(crate) handler: JsWord,
+    pub(crate) capture: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct RegEventBinding {
     pub node_id: NodeId,
@@ -259,9 +291,11 @@ pub struct RegVm {
     pub syms: SymbolTable,
     pub shapes: ShapeTable,
     pub strings: Vec<String>,
+    pub(crate) str_meta_cache: Vec<(u32, u32)>,
     pub bigints: Vec<i128>,
     pub objects: Vec<ShapeObj>,
     pub arrays: Vec<Vec<JsWord>>,
+    pub(crate) array_holes: HashMap<u32, crate::reg_vm_ops::SparseHoles>,
     pub closures: Vec<RegClosure>,
     pub native_fns: Vec<NativeFn>,
     pub classes: Vec<ClassSpec>,
@@ -277,6 +311,7 @@ pub struct RegVm {
     pub timers: Vec<TimerEntry>,
     pub next_timer_seq: u64,
     pub listeners: Vec<RegEventBinding>,
+    pub(crate) listener_keys: HashSet<RegEventKey>,
     pub page_url: String,
     pub(crate) doc_ready_state: &'static str,
     pub fetch_hook: Option<FetchHook>,
@@ -322,15 +357,30 @@ pub struct RegVm {
     pub(crate) non_writable_oids: HashSet<u32>,
     pub(crate) non_writable_syms: HashSet<u32>,
     pub(crate) css_style_class_id: Option<u32>,
+    pub(crate) dom_string_map_class_id: Option<u32>,
     pub(crate) sym_length: SymId,
     pub(crate) sym_dunder_proto: SymId,
     pub(crate) sym_constructor: SymId,
     pub(crate) sym_prototype: SymId,
     pub(crate) sym_css_text: SymId,
+    pub(crate) sym_st_dirty: SymId,
+    pub(crate) sym_st_elem: SymId,
+    pub(crate) has_computed_css: bool,
+    pub(crate) sym_st_comp: Option<SymId>,
+    pub(crate) elem_style_cache: Vec<u32>,
+    pub(crate) css_slot_cache: (u32, u32, u16, u16, u16),
     pub(crate) sym_next: SymId,
+    pub(crate) sym_args_kind: SymId,
+    pub(crate) sym_callee: SymId,
+    pub(crate) sym_iterator_key: Option<SymId>,
+    pub(crate) cached_args_tag_str: Option<JsWord>,
+    pub(crate) cached_throw_type_error: Option<JsWord>,
+    pub(crate) cached_arr_values_fn: Option<JsWord>,
+    pub(crate) cached_arr_proto_oid: Option<u32>,
     pub(crate) sym_by_tag: HashMap<String, JsWord>,
     pub(crate) user_proto_owner: HashMap<u32, u32>,
     pub(crate) arr_class_id: HashMap<u32, u32>,
+    pub(crate) container_class_id: HashMap<u32, u32>,
     pub(crate) current_new_target: JsWord,
     pub(crate) ce_construct_stack: Vec<JsWord>,
     pub(crate) iter_cur_val: JsWord,
@@ -349,13 +399,16 @@ pub struct RegVm {
     pub probe_enabled: bool,
     pub probe: VmProbe,
     pub(crate) layout_bounds: HashMap<u32, (u32, u32, u32, u32)>,
+    pub(crate) layout_signed_bounds: HashMap<u32, (f32, f32, f32, f32)>,
     pub(crate) viewport_w: u32,
     pub(crate) viewport_h: u32,
     pub host_env: crate::host_env::HostEnv,
     pub(crate) module_namespaces: HashMap<String, JsWord>,
     pub(crate) module_sources: HashMap<String, String>,
+    pub(crate) module_aliases: HashMap<String, String>,
     pub(crate) requested_modules: Vec<String>,
     pub(crate) pending_dynamic_imports: Vec<(String, u32)>,
+    pub(crate) pinned_words: Vec<JsWord>,
     pub(crate) suspended_frames: Vec<Option<SuspendedAsyncFrame>>,
     pub(crate) free_suspended_frames: Vec<u32>,
     pub(crate) pending_resume_frame: Option<(u32, bool, JsWord)>,
@@ -370,8 +423,11 @@ pub struct RegVm {
     pub(crate) pending_yield: Option<(u8, JsWord)>,
     pub(crate) pending_yielded_frame: Option<SuspendedAsyncFrame>,
     pub(crate) pending_resume_gen: Option<GenExecMode>,
+    pub(crate) pending_gen_return_val: Option<JsWord>,
     pub(crate) call_frames: Vec<JsCallFrame>,
     pub(crate) detached_dom: crate::html_dom::Document,
+    pub(crate) current_script_node: Option<usize>,
+    pub(crate) cur_strict_mode: bool,
     pub(crate) use_counter: Option<Box<crate::vm::use_counter::UseCounter>>,
 }
 
@@ -480,4 +536,73 @@ pub(crate) fn is_catchable(trap: &JsTrap) -> bool {
             | JsTrap::PrototypePollutionBlocked
             | JsTrap::EgressBlocked(_)
     )
+}
+
+impl RegVm {
+    pub(crate) fn add_listener_dedup(
+        &mut self,
+        node_id: NodeId,
+        event: String,
+        handler: JsWord,
+        capture: bool,
+        once: bool,
+    ) -> bool {
+        let key = RegEventKey {
+            node_id,
+            event: event.clone(),
+            handler,
+            capture,
+        };
+        if !self.listener_keys.insert(key) {
+            return false;
+        }
+        self.listeners.push(RegEventBinding {
+            node_id,
+            event,
+            handler,
+            capture,
+            once,
+        });
+        true
+    }
+
+    pub(crate) fn remove_listener_exact(
+        &mut self,
+        node_id: NodeId,
+        event: &str,
+        handler: JsWord,
+        capture: bool,
+    ) -> bool {
+        let key = RegEventKey {
+            node_id,
+            event: event.to_string(),
+            handler,
+            capture,
+        };
+        if !self.listener_keys.remove(&key) {
+            return false;
+        }
+        if let Some(pos) = self.listeners.iter().position(|b| {
+            b.node_id == node_id && b.event == event && b.handler == handler && b.capture == capture
+        }) {
+            self.listeners.remove(pos);
+        }
+        true
+    }
+
+    pub(crate) fn retain_listeners<F: FnMut(&RegEventBinding) -> bool>(&mut self, mut keep: F) {
+        let keys = &mut self.listener_keys;
+        self.listeners.retain(|b| {
+            let ok = keep(b);
+            if !ok {
+                keys.remove(&RegEventKey {
+                    node_id: b.node_id,
+                    event: b.event.clone(),
+                    handler: b.handler,
+                    capture: b.capture,
+                });
+            }
+            ok
+        });
+    }
 }

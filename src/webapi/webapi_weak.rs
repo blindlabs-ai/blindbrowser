@@ -62,8 +62,8 @@ pub(super) fn init_weak_collection(
         (sid, "WeakSet", KEY_WEAK_SET_ID, JsWord::from_set_id(sid))
     };
     let kw = vm.alloc_str(kind_name.to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
-    vm.set_obj_prop_name(inst, id_key, id_word)?;
+    vm.set_own_slot_name(inst, KEY_KIND, kw)?;
+    vm.set_own_slot_name(inst, id_key, id_word)?;
     if let Some(&init) = args.first() {
         if let Some(aid) = init.as_arr_id() {
             for item in vm.arrays.get(aid as usize).cloned().unwrap_or_default() {
@@ -145,8 +145,8 @@ pub(super) fn init_weak_ref(
         ));
     }
     let kw = vm.alloc_str("WeakRef".to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
-    vm.set_obj_prop_name(inst, KEY_WEAK_REF_TARGET, target)?;
+    vm.set_own_slot_name(inst, KEY_KIND, kw)?;
+    vm.set_own_slot_name(inst, KEY_WEAK_REF_TARGET, target)?;
     Ok(inst)
 }
 

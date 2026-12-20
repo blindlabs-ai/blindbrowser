@@ -1,14 +1,341 @@
 //! Inline SVG element compiler and unified nonzero/evenodd scanline & RGBA rasterizers.
 
+use crate::css_cascade::{DisplayV2, StyleV2};
 use crate::css_layout::{ColorRgba, PaintCmd, RectU32};
+use crate::css_props::parse_color;
 use crate::html5_tree::parse_html5;
 use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::svg_parse::{
-    attr_f32, is_svg_display_none, is_svg_visibility_hidden, mk_rect, mul_affine, parse_f32_list,
-    parse_preserve_aspect_ratio, parse_svg_paths, parse_svg_transform, parse_viewbox,
-    resolve_fill_rule, resolve_opacity_f32, resolve_paint_attr, scale_color_alpha, to_u32,
-    DominantBaseline, FillRule, PreserveAspectRatio, SvgCtx, TextAnchor, ViewBox, AFFINE_IDENTITY,
+    attr_f32, inline_style_prop, is_svg_display_none, is_svg_visibility_hidden, mk_rect,
+    mul_affine, parse_f32_list, parse_preserve_aspect_ratio, parse_svg_paths, parse_svg_transform,
+    parse_viewbox, resolve_fill_rule, resolve_opacity_f32, resolve_paint_attr_styled,
+    resolve_stroke_width_opt, resolve_svg_font_bold, resolve_svg_font_size, scale_color_alpha,
+    svg_prop_str, to_u32, DominantBaseline, FillRule, PreserveAspectRatio, SvgCtx, TextAnchor,
+    ViewBox, AFFINE_IDENTITY,
 };
+
+const FO_DEFAULT_TEXT_COLOR: ColorRgba = ColorRgba { r: 0x1e, g: 0x29, b: 0x3b, a: 255 };
+const FO_MAX_DEPTH: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FoTextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+struct FoLine {
+    text: String,
+    color: ColorRgba,
+    font_size: f32,
+    bold: bool,
+    bg: Option<ColorRgba>,
+    align: FoTextAlign,
+}
+
+struct FoStyle {
+    color: ColorRgba,
+    font_size: f32,
+    bold: bool,
+    align: FoTextAlign,
+    span_bg: Option<ColorRgba>,
+}
+
+struct FoCollect {
+    lines: Vec<FoLine>,
+    cur_text: String,
+    cur_color: ColorRgba,
+    cur_fs: f32,
+    cur_bold: bool,
+    cur_align: FoTextAlign,
+    cur_bg: Option<ColorRgba>,
+    pending_space: bool,
+}
+
+impl FoCollect {
+    fn new(color: ColorRgba, font_size: f32, bold: bool, align: FoTextAlign) -> Self {
+        Self {
+            lines: Vec::new(),
+            cur_text: String::new(),
+            cur_color: color,
+            cur_fs: font_size,
+            cur_bold: bold,
+            cur_align: align,
+            cur_bg: None,
+            pending_space: false,
+        }
+    }
+
+    fn push_text(&mut self, raw: &str, st: &FoStyle) {
+        for ch in raw.chars() {
+            if ch.is_ascii_whitespace() {
+                if !self.cur_text.is_empty() {
+                    self.pending_space = true;
+                }
+                continue;
+            }
+            if self.cur_text.is_empty() {
+                self.cur_color = st.color;
+                self.cur_fs = st.font_size;
+                self.cur_bold = st.bold;
+                self.cur_align = st.align;
+                self.cur_bg = st.span_bg;
+            } else if self.pending_space {
+                self.cur_text.push(' ');
+            }
+            self.pending_space = false;
+            self.cur_text.push(ch);
+        }
+    }
+
+    fn flush_line(&mut self) {
+        if !self.cur_text.is_empty() {
+            self.lines.push(FoLine {
+                text: core::mem::take(&mut self.cur_text),
+                color: self.cur_color,
+                font_size: self.cur_fs,
+                bold: self.cur_bold,
+                bg: self.cur_bg,
+                align: self.cur_align,
+            });
+            self.cur_bg = None;
+        }
+        self.pending_space = false;
+    }
+}
+
+fn is_fo_skip_tag(tag: &str) -> bool {
+    ["style", "script", "template", "noscript", "title", "desc", "defs", "head"]
+        .iter()
+        .any(|t| tag.eq_ignore_ascii_case(t))
+}
+
+fn is_fo_block_tag(tag: &str) -> bool {
+    [
+        "div", "p", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote",
+        "section", "article", "header", "footer",
+    ]
+    .iter()
+    .any(|t| tag.eq_ignore_ascii_case(t))
+}
+
+fn is_fo_hidden(doc: &Document, id: NodeId, styles: Option<&[StyleV2]>) -> bool {
+    is_svg_display_none(doc, id)
+        || is_svg_visibility_hidden(doc, id)
+        || styles.and_then(|s| s.get(id)).is_some_and(|st| st.display == DisplayV2::None)
+        || resolve_opacity_f32(doc, id, "opacity", 1.0) <= 0.0
+}
+
+fn resolve_fo_color(
+    doc: &Document,
+    id: NodeId,
+    styles: Option<&[StyleV2]>,
+    fallback: ColorRgba,
+) -> ColorRgba {
+    if let Some(c) = inline_style_prop(doc, id, "color").and_then(parse_color).filter(|c| c.a > 0) {
+        return c;
+    }
+    if let Some(c) = styles.and_then(|s| s.get(id)).map(|s| s.color).filter(|c| c.a > 0) {
+        return c;
+    }
+    fallback
+}
+
+fn resolve_fo_bg(doc: &Document, id: NodeId, styles: Option<&[StyleV2]>) -> Option<ColorRgba> {
+    let inline = inline_style_prop(doc, id, "background-color")
+        .or_else(|| inline_style_prop(doc, id, "background"))
+        .and_then(parse_color)
+        .filter(|c| c.a > 0);
+    inline.or_else(|| styles.and_then(|s| s.get(id)).map(|s| s.background).filter(|c| c.a > 0))
+}
+
+fn resolve_fo_align(doc: &Document, id: NodeId, parent: FoTextAlign) -> FoTextAlign {
+    match inline_style_prop(doc, id, "text-align") {
+        Some(v) if v.eq_ignore_ascii_case("left") || v.eq_ignore_ascii_case("start") => {
+            FoTextAlign::Left
+        }
+        Some(v) if v.eq_ignore_ascii_case("right") || v.eq_ignore_ascii_case("end") => {
+            FoTextAlign::Right
+        }
+        Some(v) if v.eq_ignore_ascii_case("center") => FoTextAlign::Center,
+        _ => parent,
+    }
+}
+
+fn push_clipped_text_run(
+    out: &mut Vec<PaintCmd>,
+    tx: f32,
+    ty: f32,
+    w: f32,
+    fh: f32,
+    text: String,
+    color: ColorRgba,
+    font_size: u32,
+    bold: bool,
+    dst: RectU32,
+) {
+    let dx0 = dst.x as f32;
+    let dy0 = dst.y as f32;
+    let dx1 = dst.x.saturating_add(dst.w) as f32;
+    let dy1 = dst.y.saturating_add(dst.h) as f32;
+    if tx + w > dx0 && tx < dx1 && ty + fh > dy0 && ty <= dy1 {
+        out.push(PaintCmd::TextRun { x: to_u32(tx), y: to_u32(ty), text, color, font_size, bold });
+    }
+}
+
+fn collect_fo_children(
+    doc: &Document,
+    id: NodeId,
+    styles: Option<&[StyleV2]>,
+    st: &FoStyle,
+    col: &mut FoCollect,
+    box_bg: &mut Option<ColorRgba>,
+    depth: usize,
+) {
+    if depth > FO_MAX_DEPTH {
+        return;
+    }
+    let Some(node) = doc.node(id) else { return };
+    for &cid in &node.children {
+        let Some(cn) = doc.node(cid) else { continue };
+        match &cn.kind {
+            NodeKind::Text(t) => col.push_text(t, st),
+            NodeKind::Element(el) => {
+                if is_fo_skip_tag(el.tag.as_str()) || is_fo_hidden(doc, cid, styles) {
+                    continue;
+                }
+                if el.tag.eq_ignore_ascii_case("br") {
+                    col.flush_line();
+                    continue;
+                }
+                let is_block = is_fo_block_tag(el.tag.as_str());
+                if is_block {
+                    col.flush_line();
+                }
+                let elem_bg = resolve_fo_bg(doc, cid, styles);
+                let span_bg = if is_block {
+                    if box_bg.is_none() {
+                        *box_bg = elem_bg;
+                    }
+                    st.span_bg
+                } else {
+                    elem_bg.or(st.span_bg)
+                };
+                let next_st = FoStyle {
+                    color: resolve_fo_color(doc, cid, styles, st.color),
+                    font_size: resolve_svg_font_size(doc, cid, st.font_size),
+                    bold: resolve_svg_font_bold(doc, cid, st.bold),
+                    align: resolve_fo_align(doc, cid, st.align),
+                    span_bg,
+                };
+                collect_fo_children(
+                    doc,
+                    cid,
+                    styles,
+                    &next_st,
+                    col,
+                    box_bg,
+                    depth.saturating_add(1),
+                );
+                if is_block {
+                    col.flush_line();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compile_svg_foreign_object(
+    doc: &Document,
+    cid: NodeId,
+    ctx: SvgCtx,
+    styles: Option<&[StyleV2]>,
+    out: &mut Vec<PaintCmd>,
+) {
+    let (bx, by) = ctx.tx(attr_f32(doc, cid, "x", 0.0), attr_f32(doc, cid, "y", 0.0));
+    let bw = ctx.scale_axis(attr_f32(doc, cid, "width", 0.0), false);
+    let bh = ctx.scale_axis(attr_f32(doc, cid, "height", 0.0), true);
+    let has_box = bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0;
+    let base_color = if ctx.current_color.a > 0 { ctx.current_color } else { FO_DEFAULT_TEXT_COLOR };
+    let root_color = resolve_fo_color(doc, cid, styles, base_color);
+    let default_align = if svg_prop_str(doc, cid, "text-anchor")
+        .is_some_and(|v| v.eq_ignore_ascii_case("start"))
+    {
+        FoTextAlign::Left
+    } else if ctx.text_anchor == TextAnchor::End {
+        FoTextAlign::Right
+    } else if has_box || ctx.text_anchor == TextAnchor::Middle {
+        FoTextAlign::Center
+    } else {
+        FoTextAlign::Left
+    };
+    let root_st = FoStyle {
+        color: root_color,
+        font_size: ctx.font_size,
+        bold: ctx.font_bold,
+        align: resolve_fo_align(doc, cid, default_align),
+        span_bg: None,
+    };
+    let mut box_bg = resolve_fo_bg(doc, cid, styles);
+    let mut col = FoCollect::new(root_st.color, root_st.font_size, root_st.bold, root_st.align);
+    collect_fo_children(doc, cid, styles, &root_st, &mut col, &mut box_bg, 0);
+    col.flush_line();
+    if col.lines.is_empty() {
+        return;
+    }
+    if has_box {
+        if let Some(bg) = box_bg.map(|c| scale_color_alpha(c, ctx.opacity)).filter(|c| c.a > 0) {
+            if let Some(rect) = clip_rect_f32_to_dst(bx, by, bw, bh, ctx.dst) {
+                out.push(PaintCmd::FillRect { rect, color: bg, radius: 0 });
+            }
+        }
+    }
+    let total_h: f32 = col
+        .lines
+        .iter()
+        .map(|ln| {
+            let fs = to_u32(ctx.scale_axis(ln.font_size, true)).max(8) as f32;
+            (fs * 1.2).max(fs + 2.0)
+        })
+        .sum();
+    let mut cur_y = if has_box { by + ((bh - total_h) * 0.5).max(0.0) } else { by };
+    for ln in col.lines {
+        let fs = to_u32(ctx.scale_axis(ln.font_size, true)).max(8);
+        let fh = fs as f32;
+        let line_h = (fh * 1.2).max(fh + 2.0);
+        let w = crate::css_text::text_width_px(&ln.text, fs, ln.bold) as f32;
+        let tx = match ln.align {
+            FoTextAlign::Left => bx,
+            FoTextAlign::Center => {
+                if has_box {
+                    bx + ((bw - w) * 0.5).max(0.0)
+                } else {
+                    bx
+                }
+            }
+            FoTextAlign::Right => {
+                if has_box {
+                    bx + (bw - w).max(0.0)
+                } else {
+                    bx - w
+                }
+            }
+        };
+        if let Some(bg) = ln.bg.map(|c| scale_color_alpha(c, ctx.opacity)).filter(|c| c.a > 0) {
+            if let Some(rect) =
+                clip_rect_f32_to_dst(tx - 2.0, cur_y - 1.0, w + 4.0, fh + 2.0, ctx.dst)
+            {
+                out.push(PaintCmd::FillRect { rect, color: bg, radius: 0 });
+            }
+        }
+        let color = scale_color_alpha(ln.color, ctx.opacity);
+        if color.a > 0 {
+            push_clipped_text_run(out, tx, cur_y, w, fh, ln.text, color, fs, ln.bold, ctx.dst);
+        }
+        cur_y += line_h;
+    }
+}
 
 fn get_preserve_aspect_ratio_attr(doc: &Document, id: NodeId) -> PreserveAspectRatio {
     doc.get_attr(id, "preserveaspectratio")
@@ -66,6 +393,16 @@ pub fn compile_svg_element_with_color(
     dst: RectU32,
     current_color: ColorRgba,
 ) -> Vec<PaintCmd> {
+    compile_svg_element_styled(doc, svg_id, dst, current_color, None)
+}
+
+pub fn compile_svg_element_styled(
+    doc: &Document,
+    svg_id: NodeId,
+    dst: RectU32,
+    current_color: ColorRgba,
+    styles: Option<&[StyleV2]>,
+) -> Vec<PaintCmd> {
     if dst.w == 0 || dst.h == 0 || is_svg_display_none(doc, svg_id) {
         return Vec::new();
     }
@@ -82,24 +419,29 @@ pub fn compile_svg_element_with_color(
     let transform = doc
         .get_attr(svg_id, "transform")
         .map_or(AFFINE_IDENTITY, parse_svg_transform);
-    let sw_raw = attr_f32(doc, svg_id, "stroke-width", 1.0);
+    let root_st = styles.and_then(|s| s.get(svg_id));
+    let eff_cur = root_st.map_or(current_color, |s| s.color);
+    let sw_raw = resolve_stroke_width_opt(doc, svg_id, root_st, true).unwrap_or(1.0);
     let par = get_preserve_aspect_ratio_attr(doc, svg_id);
-    let root = SvgCtx::with_viewbox(
+    let mut root = SvgCtx::with_viewbox(
         vb,
         dst,
         (dst.x as f32, dst.y as f32, dst.w as f32, dst.h as f32),
         par,
         transform,
-        current_color,
-        resolve_paint_attr(doc, svg_id, "fill", Some(current_color), current_color),
-        resolve_paint_attr(doc, svg_id, "stroke", None, current_color),
+        eff_cur,
+        resolve_paint_attr_styled(doc, svg_id, "fill", Some(eff_cur), eff_cur, root_st, true),
+        resolve_paint_attr_styled(doc, svg_id, "stroke", None, eff_cur, root_st, true),
         sw_raw,
         resolve_fill_rule(doc, svg_id, FillRule::NonZero),
         resolve_opacity_f32(doc, svg_id, "opacity", 1.0),
     )
     .inherit_text_style(doc, svg_id);
+    if sw_raw <= 0.0 {
+        root.stroke_w = 0;
+    }
     let mut out = Vec::new();
-    compile_svg_children(doc, svg_id, svg_id, root, &mut out, 0, 0);
+    compile_svg_children(doc, svg_id, svg_id, root, styles, &mut out, 0, 0);
     out
 }
 
@@ -122,131 +464,25 @@ pub fn rasterize_svg_element_rgba(
     height: u32,
     current_color: ColorRgba,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    const MAX_RGBA_PIXELS: u32 = 16_777_216;
-    let total_px = width.checked_mul(height)?;
-    if width == 0 || height == 0 || total_px > MAX_RGBA_PIXELS {
-        return None;
-    }
-    let cmds = compile_svg_element_with_color(
+    crate::render::svg_scene::render_svg_element_rgba(doc, svg_id, width, height, current_color)
+}
+
+pub fn rasterize_svg_element_rgba_styled(
+    doc: &Document,
+    svg_id: NodeId,
+    width: u32,
+    height: u32,
+    current_color: ColorRgba,
+    styles: Option<&[StyleV2]>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    crate::render::svg_scene::render_svg_element_rgba_styled(
         doc,
         svg_id,
-        RectU32 { x: 0, y: 0, w: width, h: height },
+        width,
+        height,
         current_color,
-    );
-    let mut rgba = vec![0u8; (total_px as usize).saturating_mul(4)];
-    for cmd in cmds {
-        match cmd {
-            PaintCmd::FillRect { rect, color, radius } => {
-                blit_fill_rect(&mut rgba, width, height, rect, color, radius);
-            }
-            PaintCmd::StrokeRect { rect, color, radius } => {
-                blit_stroke_rect(&mut rgba, width, height, rect, color, radius);
-            }
-            PaintCmd::DrawImage { .. } | PaintCmd::TextRun { .. } => {}
-        }
-    }
-    Some((width, height, rgba))
-}
-
-#[inline]
-fn blend_pixel_over(buf: &mut [u8], idx: usize, c: ColorRgba) {
-    if c.a == 0 {
-        return;
-    }
-    let Some(dst) = buf.get_mut(idx..idx.saturating_add(4)) else {
-        return;
-    };
-    if c.a == 255 {
-        dst[0] = c.r;
-        dst[1] = c.g;
-        dst[2] = c.b;
-        dst[3] = 255;
-        return;
-    }
-    let sa = u32::from(c.a);
-    let inv = 255u32.saturating_sub(sa);
-    let da = u32::from(dst[3]);
-    let out_a = sa.saturating_add((da.saturating_mul(inv) + 127) / 255);
-    if out_a == 0 {
-        return;
-    }
-    let blend_ch = |sc: u8, dc: u8| -> u8 {
-        let num = u32::from(sc).saturating_mul(sa).saturating_add(
-            (u32::from(dc).saturating_mul(da).saturating_mul(inv) + 127) / 255,
-        );
-        (num / out_a).min(255) as u8
-    };
-    dst[0] = blend_ch(c.r, dst[0]);
-    dst[1] = blend_ch(c.g, dst[1]);
-    dst[2] = blend_ch(c.b, dst[2]);
-    dst[3] = out_a.min(255) as u8;
-}
-
-#[inline]
-fn point_in_rounded_rect(px: u32, py: u32, r: RectU32, rad: u32) -> bool {
-    if rad == 0 {
-        return true;
-    }
-    let eff_r = rad.min(r.w / 2).min(r.h / 2);
-    if eff_r == 0 {
-        return true;
-    }
-    let rx0 = r.x.saturating_add(eff_r);
-    let rx1 = r.x.saturating_add(r.w).saturating_sub(eff_r);
-    let ry0 = r.y.saturating_add(eff_r);
-    let ry1 = r.y.saturating_add(r.h).saturating_sub(eff_r);
-    let cx = if px < rx0 { rx0 } else if px >= rx1 { rx1.saturating_sub(1) } else { return true };
-    let cy = if py < ry0 { ry0 } else if py >= ry1 { ry1.saturating_sub(1) } else { return true };
-    let dx = px.abs_diff(cx);
-    let dy = py.abs_diff(cy);
-    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= eff_r.saturating_mul(eff_r)
-}
-
-fn blit_fill_rect(buf: &mut [u8], w: u32, h: u32, rect: RectU32, color: ColorRgba, radius: u32) {
-    if color.a == 0 || rect.w == 0 || rect.h == 0 {
-        return;
-    }
-    let x0 = rect.x.min(w);
-    let y0 = rect.y.min(h);
-    let x1 = rect.x.saturating_add(rect.w).min(w);
-    let y1 = rect.y.saturating_add(rect.h).min(h);
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    for py in y0..y1 {
-        let row_base = (py as usize).saturating_mul(w as usize);
-        for px in x0..x1 {
-            if point_in_rounded_rect(px, py, rect, radius) {
-                let idx = row_base.saturating_add(px as usize).saturating_mul(4);
-                blend_pixel_over(buf, idx, color);
-            }
-        }
-    }
-}
-
-fn blit_stroke_rect(buf: &mut [u8], w: u32, h: u32, rect: RectU32, color: ColorRgba, radius: u32) {
-    if color.a == 0 || rect.w == 0 || rect.h == 0 {
-        return;
-    }
-    let x0 = rect.x.min(w);
-    let y0 = rect.y.min(h);
-    let x1 = rect.x.saturating_add(rect.w).min(w);
-    let y1 = rect.y.saturating_add(rect.h).min(h);
-    let right_edge = rect.x.saturating_add(rect.w).saturating_sub(1);
-    let bot_edge = rect.y.saturating_add(rect.h).saturating_sub(1);
-    for py in y0..y1 {
-        let row_base = (py as usize).saturating_mul(w as usize);
-        for px in x0..x1 {
-            if !point_in_rounded_rect(px, py, rect, radius) {
-                continue;
-            }
-            let on_edge = px == rect.x || px == right_edge || py == rect.y || py == bot_edge;
-            if on_edge {
-                let idx = row_base.saturating_add(px as usize).saturating_mul(4);
-                blend_pixel_over(buf, idx, color);
-            }
-        }
-    }
+        styles,
+    )
 }
 
 fn find_svg_id_in_subtree(
@@ -275,6 +511,7 @@ fn compile_svg_children(
     svg_root: NodeId,
     id: NodeId,
     parent: SvgCtx,
+    styles: Option<&[StyleV2]>,
     out: &mut Vec<PaintCmd>,
     depth: usize,
     use_depth: usize,
@@ -287,7 +524,7 @@ fn compile_svg_children(
         if doc.element(cid).is_some_and(|e| matches!(e.tag.as_str(), "defs" | "symbol")) {
             continue;
         }
-        compile_svg_node(doc, svg_root, cid, parent, out, depth, use_depth);
+        compile_svg_node(doc, svg_root, cid, parent, styles, out, depth, use_depth);
     }
 }
 
@@ -296,6 +533,7 @@ fn compile_svg_use(
     svg_root: NodeId,
     cid: NodeId,
     ctx: SvgCtx,
+    styles: Option<&[StyleV2]>,
     out: &mut Vec<PaintCmd>,
     depth: usize,
     use_depth: usize,
@@ -349,18 +587,21 @@ fn compile_svg_use(
                 .with_parent_text(ctx);
                 sym_ctx.stroke_w = ctx.stroke_w;
                 compile_svg_children(
-                    doc, svg_root, tid, sym_ctx, out, depth.saturating_add(1), use_depth.saturating_add(1),
+                    doc, svg_root, tid, sym_ctx, styles, out,
+                    depth.saturating_add(1), use_depth.saturating_add(1),
                 );
             }
             return;
         }
         compile_svg_children(
-            doc, svg_root, tid, shifted, out, depth.saturating_add(1), use_depth.saturating_add(1),
+            doc, svg_root, tid, shifted, styles, out,
+            depth.saturating_add(1), use_depth.saturating_add(1),
         );
         return;
     }
     compile_svg_node(
-        doc, svg_root, tid, shifted, out, depth.saturating_add(1), use_depth.saturating_add(1),
+        doc, svg_root, tid, shifted, styles, out,
+        depth.saturating_add(1), use_depth.saturating_add(1),
     );
 }
 
@@ -384,6 +625,7 @@ fn compile_svg_node(
     svg_root: NodeId,
     cid: NodeId,
     parent: SvgCtx,
+    styles: Option<&[StyleV2]>,
     out: &mut Vec<PaintCmd>,
     depth: usize,
     use_depth: usize,
@@ -392,22 +634,32 @@ fn compile_svg_node(
         return;
     }
     let Some(el) = doc.element(cid) else { return };
+    let node_st = styles.and_then(|s| s.get(cid));
+    let eff_cur = node_st.map_or(parent.current_color, |s| s.color);
     let transform = doc
         .get_attr(cid, "transform")
         .map_or(parent.transform, |tf| mul_affine(parent.transform, parse_svg_transform(tf)));
     let scale_x = (transform[0] * transform[0] + transform[1] * transform[1]).sqrt();
     let vb_scale = parent.stroke_vb_scale() * scale_x.max(1e-4);
-    let has_sw = doc.get_attr(cid, "stroke-width").is_some();
-    let sw_eff = if has_sw {
-        (attr_f32(doc, cid, "stroke-width", 1.0) * vb_scale).round().max(1.0) as u32
+    let raw_sw_opt = resolve_stroke_width_opt(doc, cid, node_st, false);
+    let sw_eff = if let Some(raw_sw) = raw_sw_opt {
+        if raw_sw <= 0.0 {
+            0
+        } else {
+            (raw_sw * vb_scale).round().max(1.0) as u32
+        }
     } else {
         parent.stroke_w
     };
-    let eff_opacity = (parent.opacity * resolve_opacity_f32(doc, cid, "opacity", 1.0)).min(1.0).max(0.0);
+    let op_mul = parent.opacity * resolve_opacity_f32(doc, cid, "opacity", 1.0);
+    let eff_opacity = op_mul.min(1.0).max(0.0);
     let ctx = SvgCtx {
         transform,
-        fill: resolve_paint_attr(doc, cid, "fill", parent.fill, parent.current_color),
-        stroke: resolve_paint_attr(doc, cid, "stroke", parent.stroke, parent.current_color),
+        current_color: eff_cur,
+        fill: resolve_paint_attr_styled(doc, cid, "fill", parent.fill, eff_cur, node_st, false),
+        stroke: resolve_paint_attr_styled(
+            doc, cid, "stroke", parent.stroke, eff_cur, node_st, false,
+        ),
         stroke_w: sw_eff,
         fill_rule: resolve_fill_rule(doc, cid, parent.fill_rule),
         opacity: eff_opacity,
@@ -416,11 +668,15 @@ fn compile_svg_node(
     .inherit_text_style(doc, cid);
     let hidden = is_svg_visibility_hidden(doc, cid);
     let eff_fill = ctx.fill.map(|c| scale_color_alpha(c, ctx.opacity)).filter(|c| c.a > 0);
-    let eff_stroke = ctx.stroke.map(|c| scale_color_alpha(c, ctx.opacity)).filter(|c| c.a > 0);
+    let eff_stroke = if ctx.stroke_w == 0 {
+        None
+    } else {
+        ctx.stroke.map(|c| scale_color_alpha(c, ctx.opacity)).filter(|c| c.a > 0)
+    };
 
     match el.tag.as_str() {
         "g" => compile_svg_children(
-            doc, svg_root, cid, ctx, out, depth.saturating_add(1), use_depth,
+            doc, svg_root, cid, ctx, styles, out, depth.saturating_add(1), use_depth,
         ),
         "svg" => {
             if cid != svg_root {
@@ -429,7 +685,10 @@ fn compile_svg_node(
                     .or_else(|| doc.get_attr(cid, "viewBox"))
                     .and_then(parse_viewbox)
                 {
-                    let (ox, oy) = ctx.tx(attr_f32(doc, cid, "x", 0.0), attr_f32(doc, cid, "y", 0.0));
+                    let (ox, oy) = ctx.tx(
+                        attr_f32(doc, cid, "x", 0.0),
+                        attr_f32(doc, cid, "y", 0.0),
+                    );
                     let nw = ctx.scale_axis(attr_f32(doc, cid, "width", ctx.vb.width), false);
                     let nh = ctx.scale_axis(attr_f32(doc, cid, "height", ctx.vb.height), true);
                     if let Some(nested_dst) = clip_rect_f32_to_dst(ox, oy, nw, nh, ctx.dst) {
@@ -442,26 +701,29 @@ fn compile_svg_node(
                             ctx.current_color,
                             ctx.fill,
                             ctx.stroke,
-                            attr_f32(doc, cid, "stroke-width", 1.0),
+                            raw_sw_opt.unwrap_or(1.0),
                             ctx.fill_rule,
                             ctx.opacity,
                         )
                         .with_parent_text(ctx);
-                        if !has_sw {
+                        if raw_sw_opt.is_none() {
                             nested_ctx.stroke_w = ctx.stroke_w;
+                        } else if raw_sw_opt.is_some_and(|w| w <= 0.0) {
+                            nested_ctx.stroke_w = 0;
                         }
                         compile_svg_children(
-                            doc, svg_root, cid, nested_ctx, out, depth.saturating_add(1), use_depth,
+                            doc, svg_root, cid, nested_ctx, styles, out,
+                            depth.saturating_add(1), use_depth,
                         );
                     }
                     return;
                 }
             }
             compile_svg_children(
-                doc, svg_root, cid, ctx, out, depth.saturating_add(1), use_depth,
+                doc, svg_root, cid, ctx, styles, out, depth.saturating_add(1), use_depth,
             );
         }
-        "use" => compile_svg_use(doc, svg_root, cid, ctx, out, depth, use_depth),
+        "use" => compile_svg_use(doc, svg_root, cid, ctx, styles, out, depth, use_depth),
         "rect" if !hidden => {
             let x = attr_f32(doc, cid, "x", 0.0);
             let y = attr_f32(doc, cid, "y", 0.0);
@@ -564,7 +826,8 @@ fn compile_svg_node(
         "path" if !hidden => {
             let subpaths = parse_svg_paths(doc.get_attr(cid, "d").unwrap_or(""), ctx);
             if let Some(c) = eff_fill {
-                let polys: Vec<Vec<(f32, f32)>> = subpaths.iter().map(|(pts, _)| pts.clone()).collect();
+                let polys: Vec<Vec<(f32, f32)>> =
+                    subpaths.iter().map(|(pts, _)| pts.clone()).collect();
                 raster_fill_subpaths(out, &polys, ctx.fill_rule, c, ctx.dst);
             }
             if let Some(c) = eff_stroke {
@@ -591,25 +854,22 @@ fn compile_svg_node(
                     DominantBaseline::Hanging => ty,
                     DominantBaseline::Auto => ty - fh * 0.8,
                 };
-                let dx0 = ctx.dst.x as f32;
-                let dy0 = ctx.dst.y as f32;
-                let dx1 = ctx.dst.x.saturating_add(ctx.dst.w) as f32;
-                let dy1 = ctx.dst.y.saturating_add(ctx.dst.h) as f32;
-                if aligned_tx + w > dx0
-                    && aligned_tx < dx1
-                    && aligned_ty + fh > dy0
-                    && aligned_ty <= dy1
-                {
-                    out.push(PaintCmd::TextRun {
-                        x: to_u32(aligned_tx),
-                        y: to_u32(aligned_ty),
-                        text: trimmed.to_string(),
-                        color: eff_fill.unwrap_or(ctx.current_color),
-                        font_size: fs,
-                        bold: ctx.font_bold,
-                    });
-                }
+                push_clipped_text_run(
+                    out,
+                    aligned_tx,
+                    aligned_ty,
+                    w,
+                    fh,
+                    trimmed.to_string(),
+                    eff_fill.unwrap_or(ctx.current_color),
+                    fs,
+                    ctx.font_bold,
+                    ctx.dst,
+                );
             }
+        }
+        "foreignObject" | "foreignobject" if !hidden => {
+            compile_svg_foreign_object(doc, cid, ctx, styles, out);
         }
         _ => {}
     }
@@ -850,7 +1110,7 @@ pub(crate) fn raster_fill_subpaths(
                 }
             }
         }
-        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crate::util_sort::sort_stable_by(&mut crossings, |a, b| a.0.total_cmp(&b.0));
         match fill_rule {
             FillRule::EvenOdd => {
                 for pair in crossings.chunks_exact(2) {

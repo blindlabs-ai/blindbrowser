@@ -1,6 +1,6 @@
 use crate::constants::vm_sentinels::SENTINEL_CHAR;
 use crate::html_dom::Document;
-use crate::nanbox::{HostBuiltin, JsWord, SymId};
+use crate::nanbox::{JsWord, SymId};
 use crate::reg_bytecode::{Inst, RegOp};
 use crate::reg_vm::{NativeFn, RegVm};
 use crate::zero_js_ast::{is_forbidden_global, JsTrap};
@@ -35,7 +35,7 @@ impl RegVm {
         inst: Inst,
         op: RegOp,
         fx: &mut FrameExec<'_>,
-        doc: Option<&mut Document>,
+        mut doc: Option<&mut Document>,
     ) -> Result<(), JsTrap> {
         let (a, b, c) = (inst.a(), inst.b(), inst.c());
         let rb = self.get_r(fx.reg_base, fx.reg_len, b);
@@ -122,9 +122,7 @@ impl RegVm {
                 self.exec_super_method_op(fx, a, site.sym, args.as_slice(), doc)?;
             }
             RegOp::CallSpread => {
-                let args = rc.as_arr_id()
-                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
-                    .unwrap_or_default();
+                let args = self.read_spread_args(rc, doc.as_deref_mut())?;
                 let has_open = fx.open_base < self.frame_open_upvals.len();
                 if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
                 let mut push = None;
@@ -136,9 +134,7 @@ impl RegVm {
                 *fx.pc = fx.pc.saturating_add(1);
                 let site = fx.code.call_sites.get(site_idx).copied()
                     .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
-                let args = rc.as_arr_id()
-                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
-                    .unwrap_or_default();
+                let args = self.read_spread_args(rc, doc.as_deref_mut())?;
                 let has_open = fx.open_base < self.frame_open_upvals.len();
                 if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
                 let mut push = None;
@@ -147,9 +143,7 @@ impl RegVm {
             }
             RegOp::NewCallSpread => {
                 let site = self.get_or_create_alloc_site(fx.proto_id, (*fx.pc).saturating_sub(1));
-                let args = rc.as_arr_id()
-                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
-                    .unwrap_or_default();
+                let args = self.read_spread_args(rc, doc.as_deref_mut())?;
                 let has_open = fx.open_base < self.frame_open_upvals.len();
                 if has_open { self.flush_open_upvals_stack(fx.reg_base, fx.open_base); }
                 let mut push = None;
@@ -157,9 +151,7 @@ impl RegVm {
                 self.finish_call_result(fx, a, has_open, push, out);
             }
             RegOp::SuperCallSpread => {
-                let args = rb.as_arr_id()
-                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
-                    .unwrap_or_default();
+                let args = self.read_spread_args(rb, doc.as_deref_mut())?;
                 self.exec_super_call_op(fx, a, &args, doc)?;
             }
             RegOp::SuperMethodSpread => {
@@ -167,9 +159,7 @@ impl RegVm {
                 *fx.pc = fx.pc.saturating_add(1);
                 let site = fx.code.call_sites.get(site_idx).copied()
                     .ok_or_else(|| JsTrap::RuntimeError("bad call site".to_string()))?;
-                let args = rb.as_arr_id()
-                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
-                    .unwrap_or_default();
+                let args = self.read_spread_args(rb, doc.as_deref_mut())?;
                 self.exec_super_method_op(fx, a, site.sym, &args, doc)?;
             }
             _ => {}
@@ -205,17 +195,13 @@ impl RegVm {
             RegOp::Move => self.set_r(fx.reg_base, fx.reg_len, a, rb),
             RegOp::LoadGlobal => {
                 let sym = fx.code.syms.get(inst.bx()).copied().unwrap_or(SymId(0));
-                let val = if let Some(&v) = self.globals.get(&sym) {
-                    v
-                } else {
-                    self.get_prop_non_obj(JsWord::from_host(HostBuiltin::Window), sym, doc.as_deref())?
-                };
+                let val = self.load_global_binding(sym, doc)?;
                 self.set_r(fx.reg_base, fx.reg_len, a, val);
             }
             RegOp::StoreGlobal => {
                 let sym = fx.code.syms.get(inst.bx()).copied().unwrap_or(SymId(0));
                 let va = self.get_r(fx.reg_base, fx.reg_len, a);
-                self.set_window_prop(sym, va)?;
+                self.store_global_binding(sym, va)?;
             }
             RegOp::StoreGlobalConst => {
                 let sym = fx.code.syms.get(inst.bx()).copied().unwrap_or(SymId(0));
@@ -227,7 +213,7 @@ impl RegVm {
             }
             RegOp::AddGlobal => {
                 let sym = fx.code.syms.get(c).copied().unwrap_or(SymId(0));
-                let cur = self.globals.get(&sym).copied().unwrap_or(JsWord::UNDEFINED);
+                let cur = self.load_global_binding(sym, doc.as_deref_mut())?;
                 let next = if let (Some(lv), Some(rv)) = (cur.as_int(), rb.as_int()) {
                     lv.checked_add(rv)
                         .map_or_else(|| JsWord::from_f64(f64::from(lv) + f64::from(rv)), JsWord::from_int)
@@ -288,10 +274,7 @@ impl RegVm {
                     match op {
                         RegOp::Sub => JsWord::from_num(self.to_num(pb) - self.to_num(pc_v)),
                         RegOp::Mul => JsWord::from_num(self.to_num(pb) * self.to_num(pc_v)),
-                        RegOp::Div => {
-                            let r = self.to_num(pc_v);
-                            JsWord::from_f64(if r == 0.0 { f64::NAN } else { self.to_num(pb) / r })
-                        }
+                        RegOp::Div => JsWord::from_num(self.to_num(pb) / self.to_num(pc_v)),
                         RegOp::Mod => {
                             let r = self.to_num(pc_v);
                             JsWord::from_f64(if r == 0.0 { f64::NAN } else { self.to_num(pb) % r })
@@ -315,8 +298,8 @@ impl RegVm {
                 }
                 self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_num(f64::from(js_to_uint32(self.to_num(pb)).wrapping_shr(js_to_uint32(self.to_num(pc_v)) & 31))));
             }
-            RegOp::Eq => self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_bool(self.loose_eq(rb, rc))),
-            RegOp::Neq => self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_bool(!self.loose_eq(rb, rc))),
+            RegOp::Eq => { let v = self.loose_eq_eval(rb, rc, doc)?; self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_bool(v)); }
+            RegOp::Neq => { let v = self.loose_eq_eval(rb, rc, doc)?; self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_bool(!v)); }
             RegOp::StrictEq => self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_bool(self.strict_eq(rb, rc))),
             RegOp::StrictNeq => self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_bool(!self.strict_eq(rb, rc))),
             RegOp::Lt | RegOp::Le | RegOp::Gt | RegOp::Ge => {
@@ -351,12 +334,26 @@ impl RegVm {
             }
             RegOp::Neg => {
                 let pb = if Self::is_non_prim(rb) { self.to_primitive_num(rb, doc)? } else { rb };
-                let v = if let Some(bid) = pb.as_bigint_id() {
-                    self.alloc_bigint(self.bigint_val(bid).wrapping_neg())?
+                if pb.as_str_id().is_some_and(|sid| self.sym_descs.contains_key(&sid)) {
+                    return Err(JsTrap::TypeError(
+                        "Cannot convert a Symbol value to a number".to_string(),
+                    ));
+                }
+                if c == 1 {
+                    if pb.is_bigint() {
+                        return Err(JsTrap::TypeError(
+                            "Cannot convert a BigInt value to a number".to_string(),
+                        ));
+                    }
+                    self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_num(self.to_num(pb)));
                 } else {
-                    JsWord::from_num(-self.to_num(pb))
-                };
-                self.set_r(fx.reg_base, fx.reg_len, a, v);
+                    let v = if let Some(bid) = pb.as_bigint_id() {
+                        self.alloc_bigint(self.bigint_val(bid).wrapping_neg())?
+                    } else {
+                        JsWord::from_num(-self.to_num(pb))
+                    };
+                    self.set_r(fx.reg_base, fx.reg_len, a, v);
+                }
             }
             RegOp::Not => self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_bool(!self.is_truthy(rb))),
             RegOp::BitNot => {
@@ -409,7 +406,11 @@ impl RegVm {
             }
             RegOp::SetIndex => {
                 let obj = self.get_r(fx.reg_base, fx.reg_len, a);
-                self.set_index_accessor_or_word(obj, rb, rc, doc)?;
+                let prev_strict = self.cur_strict_mode;
+                self.cur_strict_mode = fx.code.is_strict;
+                let res = self.set_index_accessor_or_word(obj, rb, rc, doc);
+                self.cur_strict_mode = prev_strict;
+                res?;
             }
             RegOp::MakeClosure => {
                 let cl = self.alloc_closure_stack(inst.bx() as u32, fx.reg_base, fx.upval_base, fx.upval_len, fx.open_base)?;
@@ -425,14 +426,21 @@ impl RegVm {
                 }
                 let cls_w = JsWord::from_class_id(cid);
                 self.set_r(fx.reg_base, fx.reg_len, a, cls_w);
-                if let Some(init_pid) = self.classes.get(cid as usize).and_then(|c| c.static_fields_init) {
-                    let has_open = fx.open_base < self.frame_open_upvals.len();
-                    if has_open {
-                        self.flush_open_upvals_stack(fx.reg_base, fx.open_base);
-                    }
-                    let _ = self.exec_class_frame(init_pid, cls_w, &[], doc)?;
-                    if has_open {
-                        self.reload_open_upvals_stack(fx.reg_base, fx.open_base);
+            }
+            RegOp::InitClassStatic => {
+                let cls_w = self.get_r(fx.reg_base, fx.reg_len, a);
+                if let Some(cid) = cls_w.as_class_id() {
+                    if let Some(init_pid) =
+                        self.classes.get(cid as usize).and_then(|c| c.static_fields_init)
+                    {
+                        let has_open = fx.open_base < self.frame_open_upvals.len();
+                        if has_open {
+                            self.flush_open_upvals_stack(fx.reg_base, fx.open_base);
+                        }
+                        let _ = self.exec_class_frame(init_pid, cls_w, &[], doc)?;
+                        if has_open {
+                            self.reload_open_upvals_stack(fx.reg_base, fx.open_base);
+                        }
                     }
                 }
             }
@@ -457,9 +465,23 @@ impl RegVm {
                 return Err(JsTrap::RuntimeError(msg));
             }
             RegOp::LoadExc => {
-                let exc = self.last_exc;
-                self.last_exc = JsWord::UNDEFINED;
-                self.set_r(fx.reg_base, fx.reg_len, a, exc);
+                let out = if inst.c() != 0 {
+                    if inst.b() != 0 {
+                        let k = if self.pending_gen_return_val.take().is_some() { 2 } else { 1 };
+                        JsWord::from_int(k)
+                    } else if let Some(ret_val) = self.pending_gen_return_val {
+                        ret_val
+                    } else {
+                        let exc = self.last_exc;
+                        self.last_exc = JsWord::UNDEFINED;
+                        exc
+                    }
+                } else {
+                    let exc = self.last_exc;
+                    self.last_exc = JsWord::UNDEFINED;
+                    exc
+                };
+                self.set_r(fx.reg_base, fx.reg_len, a, out);
             }
             RegOp::Await => {
                 if !fx.code.is_async {
@@ -525,12 +547,8 @@ impl RegVm {
                 self.set_prop_ic(obj, rb, fx.proto_id, site, doc)?;
             }
             RegOp::LoadArgs => {
-                let items = self.value_stack
-                    .get(fx.args_base..fx.args_base.saturating_add(fx.args_len))
-                    .map(<[JsWord]>::to_vec)
-                    .unwrap_or_default();
-                let arr = self.alloc_arr(items)?;
-                self.set_r(fx.reg_base, fx.reg_len, a, arr);
+                let w = self.alloc_arguments_obj(fx.proto_id, fx.code.is_strict, fx.args_base, fx.args_len)?;
+                self.set_r(fx.reg_base, fx.reg_len, a, w);
             }
             RegOp::NewRegex => {
                 let pat = self.format_word(rb);
@@ -539,13 +557,13 @@ impl RegVm {
                 self.set_r(fx.reg_base, fx.reg_len, a, re);
             }
             RegOp::ObjKeys => {
-                let keys = self.collect_obj_keys(rb);
+                let keys = self.collect_obj_keys(rb, doc.as_deref());
                 let arr = self.alloc_arr(keys)?;
                 self.set_r(fx.reg_base, fx.reg_len, a, arr);
             }
             RegOp::DeleteProp | RegOp::DeleteIndex => {
                 let k = self.format_word(rc);
-                let ok = self.delete_prop_name(rb, &k)?;
+                let ok = self.delete_prop_name_doc(rb, &k, doc)?;
                 self.set_r(fx.reg_base, fx.reg_len, a, JsWord::from_bool(ok));
             }
             RegOp::Instanceof => {
@@ -700,6 +718,15 @@ impl RegVm {
                     self.pending_yield = Some((a as u8, rb));
                     return Ok(());
                 }
+            }
+            RegOp::ArrayHole => self.exec_array_hole(fx.reg_base, fx.reg_len, a),
+            RegOp::SetClassParent => {
+                let cls_w = self.get_r(fx.reg_base, fx.reg_len, a);
+                self.exec_set_class_parent(cls_w, rb);
+            }
+            RegOp::IterClose => {
+                let iter_w = self.get_r(fx.reg_base, fx.reg_len, a);
+                self.exec_iter_close(iter_w, rb, fx.reg_base, fx.open_base, doc)?;
             }
             _ => {}
         }

@@ -2,11 +2,11 @@
 
 use crate::constants::vm_sentinels::HOOK_ILLEGAL_CTOR;
 use crate::constants::webapi::{
-    CLS_ABORT_CONTROLLER, CLS_ABORT_SIGNAL, CLS_ANIMATION, CLS_ANIMATION_EVENT, CLS_ARRAY_BUFFER,
+    CLS_ABORT_CONTROLLER, CLS_ABORT_SIGNAL, CLS_ANIMATION_EVENT, CLS_ARRAY_BUFFER,
     CLS_ATTR, CLS_BI64_ARR, CLS_BLOB, CLS_BU64_ARR, CLS_CDATA_SECTION, CLS_CHARACTER_DATA,
     CLS_CLIPBOARD_EVENT, CLS_CLOSE_EVENT, CLS_COMMENT, CLS_CSS, CLS_CSS_STYLE_DECL,
-    CLS_CSS_STYLE_SHEET, CLS_CUSTOM_ELEMENTS, CLS_CUSTOM_ELEMENT_REGISTRY, CLS_CUSTOM_EVENT,
-    CLS_DATA_VIEW, CLS_DATE, CLS_DOCUMENT, CLS_DOCUMENT_FRAGMENT, CLS_DOM_EXCEPTION,
+    CLS_CSS_STYLE_SHEET, CLS_CUSTOM_ELEMENTS, CLS_CUSTOM_EVENT,
+    CLS_DATA_VIEW, CLS_DATE, CLS_DOCUMENT_FRAGMENT, CLS_DOM_EXCEPTION,
     CLS_DOM_MATRIX, CLS_DOM_MATRIX_RO, CLS_DOM_PARSER, CLS_DOM_RECT, CLS_DOM_RECT_RO,
     CLS_DOM_STRING_MAP, CLS_DOM_TOKEN_LIST, CLS_ELEMENT, CLS_ERROR_EVENT, CLS_EVENT,
     CLS_EVENT_TARGET, CLS_F32_ARR, CLS_F64_ARR, CLS_FILE, CLS_FILE_READER, CLS_FOCUS_EVENT,
@@ -17,29 +17,30 @@ use crate::constants::webapi::{
     CLS_MEDIA_QUERY_LIST, CLS_MEDIA_SOURCE, CLS_MESSAGE_CHANNEL, CLS_MESSAGE_EVENT,
     CLS_MESSAGE_PORT, CLS_MOUSE_EVENT, CLS_MUTATION_OBSERVER, CLS_NAMED_NODE_MAP, CLS_NODE,
     CLS_NODE_FILTER, CLS_PERFORMANCE, CLS_PERF_ENTRY, CLS_PERF_OBSERVER, CLS_POINTER_EVENT,
-    CLS_POPSTATE_EVENT, CLS_PROC_INSTR, CLS_PROGRESS_EVENT, CLS_PROM_REJ_EVENT, CLS_RANGE,
+    CLS_POPSTATE_EVENT, CLS_PROGRESS_EVENT, CLS_PROM_REJ_EVENT, CLS_RANGE,
     CLS_READABLE_STREAM, CLS_REQUEST, CLS_RESIZE_OBSERVER, CLS_RESPONSE, CLS_RS_CONTROLLER,
-    CLS_RS_READER, CLS_SESSION_STORAGE, CLS_SHADOW_ROOT, CLS_SOURCE_BUFFER, CLS_STORAGE,
+    CLS_SESSION_STORAGE, CLS_SHADOW_ROOT, CLS_SOURCE_BUFFER, CLS_STORAGE,
     CLS_STORAGE_EVENT, CLS_TEXT, CLS_TEXT_DECODER, CLS_TEXT_ENCODER, CLS_TOUCH_EVENT,
     CLS_TRANSITION_EVENT, CLS_TREE_WALKER, CLS_TRUSTED_HTML, CLS_TRUSTED_POLICY,
     CLS_TRUSTED_SCRIPT, CLS_TRUSTED_SCRIPT_URL, CLS_TRUSTED_TYPES, CLS_U16_ARR, CLS_U32_ARR,
     CLS_U8C_ARR, CLS_UI_EVENT, CLS_URL, CLS_URL_SEARCH_PARAMS, CLS_WEAK_MAP, CLS_WEAK_REF,
     CLS_WEAK_SET, CLS_WHEEL_EVENT, CLS_WINDOW, CLS_XHR, CLS_XML_SERIALIZER, METHODS_ABORT_CTRL,
-    METHODS_ANIMATION, METHODS_ARRAY_BUF, METHODS_BLOB, METHODS_CSS_STYLE,
-    METHODS_CSS_STYLE_SHEET, METHODS_CUSTOM_ELEM_REG, METHODS_DATA_VIEW,
-    METHODS_DOM_PARSER, METHODS_DOM_RECT, METHODS_DOM_TOKEN_LIST,
+    METHODS_ARRAY_BUF, METHODS_BLOB, METHODS_CSS_STYLE,
+    METHODS_CSS_STYLE_SHEET, METHODS_DATA_VIEW,
+    METHODS_DOM_PARSER, METHODS_DOM_RECT,
     METHODS_EVENT_TARGET, METHODS_FILE_READER, METHODS_FONT_FACE_SET, METHODS_FORM_DATA,
     METHODS_HISTORY, METHODS_HTML_MEDIA, METHODS_HTML_SLOT,
     METHODS_MEDIA_SOURCE, METHODS_MESSAGE_PORT, METHODS_NAMED_NODE_MAP, METHODS_NODE,
     METHODS_OBSERVER, METHODS_PERF, METHODS_RANGE, METHODS_READABLE_STREAM, METHODS_REQUEST,
-    METHODS_RESPONSE, METHODS_RS_CTRL, METHODS_RS_READER,
+    METHODS_RESPONSE, METHODS_RS_CTRL,
     METHODS_SOURCE_BUFFER, METHODS_STORAGE, METHODS_TEXT_DEC, METHODS_TEXT_ENC,
     METHODS_TREE_WALKER, METHODS_TRUSTED_POLICY, METHODS_TRUSTED_TYPES, METHODS_TRUSTED_VALUE,
     METHODS_TYPED_ARR, METHODS_URL, METHODS_WEAK_MAP, METHODS_WEAK_REF,
     METHODS_WEAK_SET, METHODS_WINDOW, METHODS_XHR, METHODS_XML_SERIALIZER,
 };
+use super::webapi_token_list::METHODS_DOM_TOKEN_LIST_EXT;
 use super::webidl_table::{
-    METHODS_CHARACTER_DATA_FULL, METHODS_DOCUMENT_FULL, METHODS_DOCUMENT_TYPE,
+    METHODS_CHARACTER_DATA_FULL, METHODS_DOCUMENT_TYPE,
     METHODS_DOC_FRAGMENT, METHODS_ELEMENT_FULL, METHODS_SHADOW_ROOT_FULL, METHODS_URL_UTILS,
 };
 use super::webapi_abort_ws::init_abort_ctrl;
@@ -49,7 +50,7 @@ use super::webapi_dataview::{init_array_buffer, init_data_view};
 use super::webapi_dom_nodes::{
     init_audio_obj, init_char_data_comment, init_char_data_text, init_doc_fragment, init_web_kind,
 };
-use super::webapi_events::{init_event_obj, init_ui_event_obj};
+use super::webapi_events::{init_csp_violation_event, init_event_obj, init_ui_event_obj};
 use super::webapi_fetch::{init_request_obj, init_response_obj};
 use super::webapi_file_css::init_file_reader_obj;
 use super::webapi_geom::{init_dom_matrix_obj, init_dom_rect_obj, init_range_obj};
@@ -202,10 +203,9 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
         init: None,
         proto_methods: METHODS_CHARACTER_DATA_FULL,
     },
-    WebApiCtorDesc { global_name: "Text", internal_tag: CLS_TEXT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_text", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_text), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "Text", internal_tag: CLS_TEXT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_text", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_text), proto_methods: &["splitText"] },
     WebApiCtorDesc { global_name: "Comment", internal_tag: CLS_COMMENT, parent_global: Some("CharacterData"), hook_name: "\x01ctor_comment", argc: 1, check_absent: false, subclass_only: false, init: Some(init_char_data_comment), proto_methods: &[] },
-    WebApiCtorDesc { global_name: "CDATASection", internal_tag: CLS_CDATA_SECTION, parent_global: Some("CharacterData"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
-    WebApiCtorDesc { global_name: "ProcessingInstruction", internal_tag: CLS_PROC_INSTR, parent_global: Some("CharacterData"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
+    WebApiCtorDesc { global_name: "CDATASection", internal_tag: CLS_CDATA_SECTION, parent_global: Some("Text"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "Attr", internal_tag: CLS_ATTR, parent_global: Some("Node"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "TreeWalker", internal_tag: CLS_TREE_WALKER, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_TREE_WALKER },
     WebApiCtorDesc { global_name: "HTMLSlotElement", internal_tag: CLS_HTML_SLOT_EL, parent_global: Some("HTMLElement"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_HTML_SLOT },
@@ -233,15 +233,15 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
         proto_methods: METHODS_URL_UTILS,
     },
     WebApiCtorDesc {
-        global_name: "Document",
-        internal_tag: CLS_DOCUMENT,
-        parent_global: Some("Node"),
+        global_name: "DOMImplementation",
+        internal_tag: "\x01DOMImplementation",
+        parent_global: None,
         hook_name: HOOK_ILLEGAL_CTOR,
         argc: 0,
-        check_absent: false,
+        check_absent: true,
         subclass_only: false,
         init: None,
-        proto_methods: METHODS_DOCUMENT_FULL,
+        proto_methods: &["createDocumentType", "createDocument", "createHTMLDocument", "hasFeature"],
     },
     WebApiCtorDesc { global_name: "HTMLDocument", internal_tag: CLS_HTML_DOCUMENT, parent_global: Some("Document"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc {
@@ -256,7 +256,6 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
         proto_methods: &[],
     },
     WebApiCtorDesc { global_name: "Window", internal_tag: CLS_WINDOW, parent_global: Some("EventTarget"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_WINDOW },
-    WebApiCtorDesc { global_name: "CustomElementRegistry", internal_tag: CLS_CUSTOM_ELEMENT_REGISTRY, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_CUSTOM_ELEM_REG },
     WebApiCtorDesc { global_name: "customElements", internal_tag: CLS_CUSTOM_ELEMENTS, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc {
         global_name: "Headers",
@@ -269,7 +268,7 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
         init: Some(init_headers_obj),
         proto_methods: METHODS_HEADERS_ITER,
     },
-    WebApiCtorDesc { global_name: "DOMTokenList", internal_tag: CLS_DOM_TOKEN_LIST, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_DOM_TOKEN_LIST },
+    WebApiCtorDesc { global_name: "DOMTokenList", internal_tag: CLS_DOM_TOKEN_LIST, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_DOM_TOKEN_LIST_EXT },
     WebApiCtorDesc { global_name: "NamedNodeMap", internal_tag: CLS_NAMED_NODE_MAP, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: METHODS_NAMED_NODE_MAP },
     WebApiCtorDesc { global_name: "MediaQueryList", internal_tag: CLS_MEDIA_QUERY_LIST, parent_global: Some("EventTarget"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
     WebApiCtorDesc { global_name: "localStorage", internal_tag: CLS_LOCAL_STORAGE, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: false, subclass_only: false, init: None, proto_methods: &[] },
@@ -305,7 +304,6 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "KeyboardEvent", internal_tag: CLS_KEYBOARD_EVENT, parent_global: Some("UIEvent"), hook_name: "\x01ctor_keyboard_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, inst, args, _| init_ui_event_obj(vm, inst, args, "KeyboardEvent")), proto_methods: &[] },
     WebApiCtorDesc { global_name: "ReadableStream", internal_tag: CLS_READABLE_STREAM, parent_global: None, hook_name: "\x01ctor_readable_stream", argc: 2, check_absent: true, subclass_only: false, init: Some(init_readable_stream), proto_methods: METHODS_READABLE_STREAM },
     WebApiCtorDesc { global_name: "ReadableStreamDefaultController", internal_tag: CLS_RS_CONTROLLER, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_RS_CTRL },
-    WebApiCtorDesc { global_name: "ReadableStreamDefaultReader", internal_tag: CLS_RS_READER, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_RS_READER },
     WebApiCtorDesc { global_name: "FontFaceSet", internal_tag: CLS_FONT_FACE_SET, parent_global: Some("EventTarget"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_FONT_FACE_SET },
     WebApiCtorDesc { global_name: "ResizeObserver", internal_tag: CLS_RESIZE_OBSERVER, parent_global: None, hook_name: "\x01ctor_resize_observer", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, i, a, d| init_observer_kind(vm, i, a, d, "ResizeObserver")), proto_methods: METHODS_OBSERVER },
     WebApiCtorDesc { global_name: "MutationObserver", internal_tag: CLS_MUTATION_OBSERVER, parent_global: None, hook_name: "\x01ctor_mutation_observer", argc: 1, check_absent: true, subclass_only: false, init: Some(|vm, i, a, d| init_observer_kind(vm, i, a, d, "MutationObserver")), proto_methods: METHODS_OBSERVER },
@@ -338,7 +336,6 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "TrustedScriptURL", internal_tag: CLS_TRUSTED_SCRIPT_URL, parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_TRUSTED_VALUE },
     WebApiCtorDesc { global_name: "MessageChannel", internal_tag: CLS_MESSAGE_CHANNEL, parent_global: None, hook_name: "\x01ctor_message_channel", argc: 0, check_absent: true, subclass_only: false, init: Some(|vm, inst, _, _| init_message_channel(vm, inst)), proto_methods: &[] },
     WebApiCtorDesc { global_name: "MessagePort", internal_tag: CLS_MESSAGE_PORT, parent_global: Some("EventTarget"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_MESSAGE_PORT },
-    WebApiCtorDesc { global_name: "Animation", internal_tag: CLS_ANIMATION, parent_global: Some("EventTarget"), hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: METHODS_ANIMATION },
     WebApiCtorDesc { global_name: "DataView", internal_tag: CLS_DATA_VIEW, parent_global: None, hook_name: "\x01ctor_data_view", argc: 3, check_absent: true, subclass_only: false, init: Some(init_data_view), proto_methods: METHODS_DATA_VIEW },
     WebApiCtorDesc { global_name: "BigInt64Array", internal_tag: CLS_BI64_ARR, parent_global: None, hook_name: "\x01ctor_ta_bi64", argc: 3, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_typed_array(vm, i, a, "BigInt64Array", 8)), proto_methods: METHODS_TYPED_ARR },
     WebApiCtorDesc { global_name: "BigUint64Array", internal_tag: CLS_BU64_ARR, parent_global: None, hook_name: "\x01ctor_ta_bu64", argc: 3, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_typed_array(vm, i, a, "BigUint64Array", 8)), proto_methods: METHODS_TYPED_ARR },
@@ -373,6 +370,8 @@ pub(super) const WEBAPI_CTORS: &[WebApiCtorDesc] = &[
     WebApiCtorDesc { global_name: "ProgressEvent", internal_tag: CLS_PROGRESS_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_progress_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "ProgressEvent")), proto_methods: &[] },
     WebApiCtorDesc { global_name: "ClipboardEvent", internal_tag: CLS_CLIPBOARD_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_clipboard_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "ClipboardEvent")), proto_methods: &[] },
     WebApiCtorDesc { global_name: "CloseEvent", internal_tag: CLS_CLOSE_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_close_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "CloseEvent")), proto_methods: &[] },
+    WebApiCtorDesc { global_name: "ValidityState", internal_tag: "\x01ValidityState", parent_global: None, hook_name: HOOK_ILLEGAL_CTOR, argc: 0, check_absent: true, subclass_only: false, init: None, proto_methods: &[] },
+    WebApiCtorDesc { global_name: "SecurityPolicyViolationEvent", internal_tag: "\x01SecurityPolicyViolationEvent", parent_global: Some("Event"), hook_name: "\x01ctor_csp_violation_event", argc: 2, check_absent: true, subclass_only: false, init: Some(init_csp_violation_event), proto_methods: &[] },
     WebApiCtorDesc { global_name: "StorageEvent", internal_tag: CLS_STORAGE_EVENT, parent_global: Some("Event"), hook_name: "\x01ctor_storage_event", argc: 2, check_absent: true, subclass_only: false, init: Some(|vm, i, a, _| init_event_subclass(vm, i, a, "StorageEvent")), proto_methods: &[] },
     WebApiCtorDesc {
         global_name: "XPathEvaluator",

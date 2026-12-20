@@ -3,14 +3,17 @@
 use crate::constants::codec_util::{decode_base64_bounded, decode_percent_bounded};
 use crate::constants::webapi::{
     KEY_ASYNC_FETCH_FLAG, KEY_FETCH_WAITERS, KEY_HDR_ENTRIES, KEY_KIND, KEY_PENDING_FETCH_Q,
-    KEY_PENDING_FETCH_SEQ, KEY_RESP_U8A, KEY_RESP_USED, KEY_TA_ARR, KEY_XHR_RESP_HEADERS,
+    KEY_PENDING_FETCH_SEQ, KEY_RESP_U8A, KEY_RESP_USED, KEY_RS_CLOSED, KEY_RS_ERRORED,
+    KEY_RS_ERR_VAL, KEY_RS_QUEUE, KEY_TA_ARR, KEY_XHR_RESP_HEADERS,
 };
 use crate::reg_intrinsics_std::resolve_page_url;
+use super::webapi_abort_ws::{create_abort_signal, follow_abort_signal, KEY_REQ_SIGNAL};
 use super::webapi_crypto_text::obj_view_span;
 use super::webapi_events::{alloc_web_obj, get_obj_str_prop};
 use super::webapi_headers_usp::{
     push_header_entry, read_headers_init, read_kv_entries, serialize_usp_obj, write_kv_entries,
 };
+use super::webapi_readable_stream::init_rs_state;
 use super::webapi_xhr::fire_xhr_handler;
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
@@ -104,11 +107,11 @@ pub(super) fn enqueue_fetch_request(
     }
     let hdr_arr = vm.alloc_arr(flat_hdrs)?;
     let body_u8a = alloc_u8a_word(vm, body)?;
-    vm.set_obj_prop_name(req_obj, "id", JsWord::from_f64(next_id as f64))?;
-    vm.set_obj_prop_name(req_obj, "url", url_w)?;
-    vm.set_obj_prop_name(req_obj, "method", meth_w)?;
-    vm.set_obj_prop_name(req_obj, "headers", hdr_arr)?;
-    vm.set_obj_prop_name(req_obj, "body", body_u8a)?;
+    vm.set_own_slot_name(req_obj, "id", JsWord::from_f64(next_id as f64))?;
+    vm.set_own_slot_name(req_obj, "url", url_w)?;
+    vm.set_own_slot_name(req_obj, "method", meth_w)?;
+    vm.set_own_slot_name(req_obj, "headers", hdr_arr)?;
+    vm.set_own_slot_name(req_obj, "body", body_u8a)?;
 
     let q_aid = ensure_global_arr_id(vm, KEY_PENDING_FETCH_Q)?;
     if let Some(q) = vm.arrays.get_mut(q_aid as usize) {
@@ -116,13 +119,13 @@ pub(super) fn enqueue_fetch_request(
     }
 
     let waiter = vm.alloc_obj(None)?;
-    vm.set_obj_prop_name(waiter, "id", JsWord::from_f64(next_id as f64))?;
-    vm.set_obj_prop_name(waiter, "url", url_w)?;
+    vm.set_own_slot_name(waiter, "id", JsWord::from_f64(next_id as f64))?;
+    vm.set_own_slot_name(waiter, "url", url_w)?;
     if let Some(pid) = prom_id {
-        vm.set_obj_prop_name(waiter, "prom", JsWord::from_prom_id(pid))?;
+        vm.set_own_slot_name(waiter, "prom", JsWord::from_prom_id(pid))?;
     }
     if let Some(xhr) = xhr_recv {
-        vm.set_obj_prop_name(waiter, "xhr", xhr)?;
+        vm.set_own_slot_name(waiter, "xhr", xhr)?;
     }
     let w_aid = ensure_global_arr_id(vm, KEY_FETCH_WAITERS)?;
     if let Some(wlist) = vm.arrays.get_mut(w_aid as usize) {
@@ -261,7 +264,10 @@ pub(crate) fn queue_async_fetch_promise(
         }
     }
     let pid = vm.make_pending_promise()?;
-    let _id = enqueue_fetch_request(vm, url, &method, headers, body, Some(pid), None)?;
+    vm.pin_prom(pid);
+    let enq_res = enqueue_fetch_request(vm, url, &method, headers, body, Some(pid), None);
+    vm.unpin_prom(pid);
+    let _id = enq_res?;
     Ok(JsWord::from_prom_id(pid))
 }
 
@@ -303,6 +309,64 @@ pub(crate) fn take_pending_fetches_vm(vm: &mut RegVm) -> Vec<crate::agent_types:
     out
 }
 
+struct ResponseInitSpec<'a> {
+    url: &'a str,
+    status: u16,
+    status_text: String,
+    headers: &'a [(String, String)],
+    body: Vec<u8>,
+    body_word: Option<JsWord>,
+    has_body: bool,
+}
+
+fn make_body_stream_word(vm: &mut RegVm, body: &[u8]) -> Result<JsWord, JsTrap> {
+    let rs = alloc_web_obj(vm, "ReadableStream", "ReadableStream")?;
+    let items = if body.is_empty() {
+        Vec::new()
+    } else {
+        vec![alloc_u8a_word(vm, body.to_vec())?]
+    };
+    let ctrl = init_rs_state(vm, rs, items)?;
+    vm.set_own_slot_name(rs, KEY_RS_CLOSED, JsWord::TRUE)?;
+    vm.set_own_slot_name(ctrl, "desiredSize", JsWord::from_int(0))?;
+    Ok(rs)
+}
+
+fn set_response_fields(
+    vm: &mut RegVm,
+    resp: JsWord,
+    spec: ResponseInitSpec<'_>,
+) -> Result<JsWord, JsTrap> {
+    let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
+    if let Some(h_oid) = headers_w.as_obj_id() {
+        write_kv_entries(vm, headers_w, h_oid, KEY_HDR_ENTRIES, spec.headers, true)?;
+    }
+    let body_w = match spec.body_word {
+        Some(w) => w,
+        None if spec.has_body => make_body_stream_word(vm, &spec.body)?,
+        None => JsWord::NULL,
+    };
+    let u8a_w = alloc_u8a_word(vm, spec.body)?;
+    let kw = vm.alloc_str("Response".to_string());
+    let url_w = vm.alloc_str(spec.url.to_string());
+    let st_w = vm.alloc_str(spec.status_text);
+    for (k, v) in [
+        (KEY_KIND, kw),
+        ("ok", JsWord::from_bool((200..300).contains(&spec.status))),
+        ("status", JsWord::from_int(i32::from(spec.status))),
+        ("statusText", st_w),
+        ("url", url_w),
+        ("headers", headers_w),
+        ("body", body_w),
+        ("bodyUsed", JsWord::FALSE),
+        (KEY_RESP_U8A, u8a_w),
+        (KEY_RESP_USED, JsWord::FALSE),
+    ] {
+        vm.set_own_slot_name(resp, k, v)?;
+    }
+    Ok(resp)
+}
+
 pub(crate) fn make_response_obj(
     vm: &mut RegVm,
     url: &str,
@@ -325,22 +389,21 @@ pub(crate) fn make_response_obj(
         };
         push_header_entry(&mut hdr_entries, "content-type", ct);
     }
-    let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
-    if let Some(h_oid) = headers_w.as_obj_id() {
-        write_kv_entries(vm, headers_w, h_oid, KEY_HDR_ENTRIES, &hdr_entries, true)?;
-    }
-    let u8a_w = alloc_u8a_word(vm, body)?;
-    let url_w = vm.alloc_str(url.to_string());
-    let status_text = vm.alloc_str(if status == 200 { "OK".to_string() } else { format!("HTTP {status}") });
-    vm.set_obj_prop_name(resp, "ok", JsWord::from_bool((200..300).contains(&status)))?;
-    vm.set_obj_prop_name(resp, "status", JsWord::from_int(i32::from(status)))?;
-    vm.set_obj_prop_name(resp, "statusText", status_text)?;
-    vm.set_obj_prop_name(resp, "url", url_w)?;
-    vm.set_obj_prop_name(resp, "headers", headers_w)?;
-    vm.set_obj_prop_name(resp, "bodyUsed", JsWord::FALSE)?;
-    vm.set_obj_prop_name(resp, KEY_RESP_U8A, u8a_w)?;
-    vm.set_obj_prop_name(resp, KEY_RESP_USED, JsWord::FALSE)?;
-    Ok(resp)
+    let status_text = if status == 200 { "OK".to_string() } else { format!("HTTP {status}") };
+    let has_body = !matches!(status, 204 | 205 | 304);
+    set_response_fields(
+        vm,
+        resp,
+        ResponseInitSpec {
+            url,
+            status,
+            status_text,
+            headers: &hdr_entries,
+            body,
+            body_word: None,
+            has_body,
+        },
+    )
 }
 
 pub(super) fn init_response_obj(
@@ -349,7 +412,23 @@ pub(super) fn init_response_obj(
     args: &[JsWord],
     _doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
-    let body = args.first().copied().map(|w| word_to_body_bytes(vm, w)).unwrap_or_default();
+    let body_arg = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+    let existing_stream = body_arg
+        .as_obj_id()
+        .filter(|&o| get_obj_str_prop(vm, o, KEY_KIND).as_deref() == Some("ReadableStream"))
+        .map(|_| body_arg);
+    let has_body = !body_arg.is_nullish();
+    let body = if let Some(soid) = existing_stream.and_then(|w| w.as_obj_id()) {
+        vm.get_obj_prop_by_name(soid, KEY_RS_QUEUE)
+            .and_then(|w| w.as_arr_id())
+            .and_then(|aid| vm.arrays.get(aid as usize))
+            .map(|arr| arr.iter().flat_map(|&c| word_to_body_bytes(vm, c)).collect())
+            .unwrap_or_default()
+    } else if has_body {
+        word_to_body_bytes(vm, body_arg)
+    } else {
+        Vec::new()
+    };
     let init_oid = args.get(1).and_then(|w| w.as_obj_id());
     let status = init_oid
         .and_then(|o| vm.get_obj_prop_by_name(o, "status"))
@@ -362,24 +441,19 @@ pub(super) fn init_response_obj(
         .and_then(|o| vm.get_obj_prop_by_name(o, "headers"))
         .filter(|&w| !w.is_nullish())
         .map_or_else(Vec::new, |w| read_headers_init(vm, w));
-    let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
-    if let Some(h_oid) = headers_w.as_obj_id() {
-        write_kv_entries(vm, headers_w, h_oid, KEY_HDR_ENTRIES, &headers, true)?;
-    }
-    let u8a_w = alloc_u8a_word(vm, body)?;
-    let kw = vm.alloc_str("Response".to_string());
-    let st_w = vm.alloc_str(status_text);
-    let empty_url = vm.alloc_str(String::new());
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
-    vm.set_obj_prop_name(inst, "ok", JsWord::from_bool((200..300).contains(&status)))?;
-    vm.set_obj_prop_name(inst, "status", JsWord::from_int(i32::from(status)))?;
-    vm.set_obj_prop_name(inst, "statusText", st_w)?;
-    vm.set_obj_prop_name(inst, "url", empty_url)?;
-    vm.set_obj_prop_name(inst, "headers", headers_w)?;
-    vm.set_obj_prop_name(inst, "bodyUsed", JsWord::FALSE)?;
-    vm.set_obj_prop_name(inst, KEY_RESP_U8A, u8a_w)?;
-    vm.set_obj_prop_name(inst, KEY_RESP_USED, JsWord::FALSE)?;
-    Ok(inst)
+    set_response_fields(
+        vm,
+        inst,
+        ResponseInitSpec {
+            url: "",
+            status,
+            status_text,
+            headers: &headers,
+            body,
+            body_word: existing_stream,
+            has_body,
+        },
+    )
 }
 
 trait StatusClampExt {
@@ -392,8 +466,8 @@ impl StatusClampExt for i64 {
 }
 
 pub(super) fn consume_body_method(vm: &mut RegVm, recv: JsWord, bytes: Vec<u8>, name: &str) -> Result<JsWord, JsTrap> {
-    vm.set_obj_prop_name(recv, "bodyUsed", JsWord::TRUE)?;
-    vm.set_obj_prop_name(recv, KEY_RESP_USED, JsWord::TRUE)?;
+    vm.set_own_slot_name(recv, "bodyUsed", JsWord::TRUE)?;
+    vm.set_own_slot_name(recv, KEY_RESP_USED, JsWord::TRUE)?;
     match name {
         "text" => {
             let s = String::from_utf8_lossy(&bytes).into_owned();
@@ -418,12 +492,35 @@ pub(super) fn consume_body_method(vm: &mut RegVm, recv: JsWord, bytes: Vec<u8>, 
             let ab = alloc_web_obj(vm, "ArrayBuffer", "ArrayBuffer")?;
             let bl = bytes.len() as i32;
             let u8w = alloc_u8a_word(vm, bytes)?;
-            vm.set_obj_prop_name(ab, "byteLength", JsWord::from_int(bl))?;
-            vm.set_obj_prop_name(ab, KEY_TA_ARR, u8w)?;
+            vm.set_own_slot_name(ab, "byteLength", JsWord::from_int(bl))?;
+            vm.set_own_slot_name(ab, KEY_TA_ARR, u8w)?;
             vm.make_resolved_promise(ab)
         }
         _ => Err(JsTrap::TypeError(format!("unknown body method {name}"))),
     }
+}
+
+fn consume_body_or_stream_err(
+    vm: &mut RegVm,
+    recv: JsWord,
+    oid: u32,
+    bytes: Vec<u8>,
+    name: &str,
+) -> Result<JsWord, JsTrap> {
+    if let Some(reason) = vm
+        .get_obj_prop_by_name(oid, "body")
+        .and_then(|w| w.as_obj_id())
+        .filter(|&soid| vm.get_obj_prop_by_name(soid, KEY_RS_ERRORED) == Some(JsWord::TRUE))
+        .map(|soid| {
+            vm.get_obj_prop_by_name(soid, KEY_RS_ERR_VAL)
+                .unwrap_or(JsWord::UNDEFINED)
+        })
+    {
+        vm.set_own_slot_name(recv, "bodyUsed", JsWord::TRUE)?;
+        vm.set_own_slot_name(recv, KEY_RESP_USED, JsWord::TRUE)?;
+        return vm.make_rejected_promise(reason);
+    }
+    consume_body_method(vm, recv, bytes, name)
 }
 
 pub(super) fn call_response_method(
@@ -443,16 +540,79 @@ pub(super) fn call_response_method(
     match name {
         "clone" => {
             let status = vm.get_obj_prop_by_name(oid, "status").map_or(200, |w| vm.to_num(w) as u16);
+            let status_text = get_obj_str_prop(vm, oid, "statusText")
+                .unwrap_or_else(|| if status == 200 { "OK".to_string() } else { String::new() });
             let url = get_obj_str_prop(vm, oid, "url").unwrap_or_default();
             let headers = vm
                 .get_obj_prop_by_name(oid, "headers")
                 .and_then(|w| w.as_obj_id())
                 .map_or_else(Vec::new, |h| read_kv_entries(vm, h, KEY_HDR_ENTRIES));
-            make_response_obj(vm, &url, status, &headers, bytes)
+            let has_body = vm.get_obj_prop_by_name(oid, "body").is_some_and(|w| !w.is_nullish());
+            let cloned = alloc_web_obj(vm, "Response", "Response")?;
+            set_response_fields(
+                vm,
+                cloned,
+                ResponseInitSpec {
+                    url: &url,
+                    status,
+                    status_text,
+                    headers: &headers,
+                    body: bytes,
+                    body_word: None,
+                    has_body,
+                },
+            )
         }
-        "text" | "json" | "arrayBuffer" | "bytes" | "blob" => consume_body_method(vm, recv, bytes, name),
+        "text" | "json" | "arrayBuffer" | "bytes" | "blob" => {
+            consume_body_or_stream_err(vm, recv, oid, bytes, name)
+        }
         _ => Err(JsTrap::TypeError(format!("unknown Response.{name}"))),
     }
+}
+
+fn resolve_request_signal(
+    vm: &mut RegVm,
+    input: JsWord,
+    init_opt: Option<JsWord>,
+    mut doc: Option<&mut Document>,
+) -> Result<JsWord, JsTrap> {
+    let base_sig = input
+        .as_obj_id()
+        .filter(|&o| get_obj_str_prop(vm, o, KEY_KIND).as_deref() == Some("Request"))
+        .and_then(|o| {
+            vm.get_obj_prop_by_name(o, KEY_REQ_SIGNAL)
+                .or_else(|| vm.get_obj_prop_by_name(o, "signal"))
+        })
+        .filter(|&w| !w.is_nullish());
+    let init_sig = match init_opt.filter(|w| w.as_obj_id().is_some()) {
+        Some(iw) => Some(vm.get_prop_by_name_val(iw, "signal", doc.as_deref_mut())?),
+        None => None,
+    };
+    let chosen = match init_sig {
+        Some(w) if w == JsWord::NULL => None,
+        Some(w) if w == JsWord::UNDEFINED => base_sig,
+        Some(w) => Some(w),
+        None => base_sig,
+    };
+    let Some(sig_w) = chosen else {
+        return create_abort_signal(vm);
+    };
+    let Some(soid) = sig_w.as_obj_id() else {
+        return Err(JsTrap::TypeError(
+            "RequestInit.signal must be an AbortSignal".to_string(),
+        ));
+    };
+    if get_obj_str_prop(vm, soid, KEY_KIND).as_deref() == Some("AbortSignal") {
+        return follow_abort_signal(vm, sig_w);
+    }
+    if vm.get_obj_prop_by_name(soid, "aborted").is_some()
+        || vm.get_obj_prop_by_name(soid, "addEventListener").is_some()
+    {
+        return Ok(sig_w);
+    }
+    Err(JsTrap::TypeError(
+        "RequestInit.signal must be an AbortSignal".to_string(),
+    ))
 }
 
 pub(super) fn init_request_obj(
@@ -462,7 +622,8 @@ pub(super) fn init_request_obj(
     mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     let input = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-    let init_oid = args.get(1).and_then(|w| w.as_obj_id());
+    let init_w = args.get(1).copied();
+    let init_oid = init_w.and_then(|w| w.as_obj_id());
     let (raw_url, base_method, base_headers, base_body) = if let Some(in_oid) = input.as_obj_id() {
         if get_obj_str_prop(vm, in_oid, KEY_KIND).as_deref() == Some("Request") {
             let (u, m, h, b) = extract_request_fields(vm, in_oid);
@@ -490,16 +651,7 @@ pub(super) fn init_request_obj(
         .and_then(|o| vm.get_obj_prop_by_name(o, "body"))
         .filter(|&w| !w.is_nullish())
         .map_or(base_body, |w| word_to_body_bytes(vm, w));
-    let signal = init_oid
-        .and_then(|o| vm.get_obj_prop_by_name(o, "signal"))
-        .filter(|&w| !w.is_nullish())
-        .or_else(|| {
-            input
-                .as_obj_id()
-                .and_then(|o| vm.get_obj_prop_by_name(o, "signal"))
-                .filter(|&w| !w.is_nullish())
-        })
-        .unwrap_or(JsWord::UNDEFINED);
+    let signal = resolve_request_signal(vm, input, init_w, doc)?;
     let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
     if let Some(h_oid) = headers_w.as_obj_id() {
         write_kv_entries(vm, headers_w, h_oid, KEY_HDR_ENTRIES, &headers, true)?;
@@ -507,6 +659,7 @@ pub(super) fn init_request_obj(
     let kw = vm.alloc_str("Request".to_string());
     let uw = vm.alloc_str(resolved);
     let mw = vm.alloc_str(method);
+    let req_body_w = if body.is_empty() { JsWord::NULL } else { make_body_stream_word(vm, &body)? };
     let u8w = alloc_u8a_word(vm, body)?;
     for (k, v) in [
         (KEY_KIND, kw),
@@ -514,15 +667,17 @@ pub(super) fn init_request_obj(
         (KEY_REQ_METHOD, mw),
         (KEY_REQ_HEADERS, headers_w),
         (KEY_REQ_BODY, u8w),
+        (KEY_REQ_SIGNAL, signal),
         ("url", uw),
         ("method", mw),
         ("headers", headers_w),
         ("signal", signal),
+        ("body", req_body_w),
         ("bodyUsed", JsWord::FALSE),
         (KEY_RESP_U8A, u8w),
         (KEY_RESP_USED, JsWord::FALSE),
     ] {
-        vm.set_obj_prop_name(inst, k, v)?;
+        vm.set_own_slot_name(inst, k, v)?;
     }
     Ok(inst)
 }
@@ -541,30 +696,54 @@ pub(super) fn call_request_method(
             let cloned = alloc_web_obj(vm, "Request", "Request")?;
             let (url_opt, method, headers, body_bytes) = extract_request_fields(vm, oid);
             let url = url_opt.unwrap_or_default();
+            let orig_sig = vm
+                .get_obj_prop_by_name(oid, KEY_REQ_SIGNAL)
+                .or_else(|| vm.get_obj_prop_by_name(oid, "signal"))
+                .filter(|&w| !w.is_nullish());
+            let cloned_sig = match orig_sig {
+                Some(sw)
+                    if sw
+                        .as_obj_id()
+                        .and_then(|so| get_obj_str_prop(vm, so, KEY_KIND))
+                        .as_deref()
+                        == Some("AbortSignal") =>
+                {
+                    follow_abort_signal(vm, sw)?
+                }
+                Some(sw) => sw,
+                None => create_abort_signal(vm)?,
+            };
             let headers_w = alloc_web_obj(vm, "Headers", "Headers")?;
             if let Some(h_oid) = headers_w.as_obj_id() {
                 write_kv_entries(vm, headers_w, h_oid, KEY_HDR_ENTRIES, &headers, true)?;
             }
             let uw = vm.alloc_str(url);
             let mw = vm.alloc_str(method);
+            let has_body = vm.get_obj_prop_by_name(oid, "body").is_some_and(|w| !w.is_nullish());
+            let req_body_w = if has_body { make_body_stream_word(vm, &body_bytes)? } else { JsWord::NULL };
             let u8w = alloc_u8a_word(vm, body_bytes)?;
             for (k, v) in [
                 (KEY_REQ_URL, uw),
                 (KEY_REQ_METHOD, mw),
                 (KEY_REQ_HEADERS, headers_w),
                 (KEY_REQ_BODY, u8w),
+                (KEY_REQ_SIGNAL, cloned_sig),
                 ("url", uw),
                 ("method", mw),
                 ("headers", headers_w),
+                ("signal", cloned_sig),
+                ("body", req_body_w),
                 ("bodyUsed", JsWord::FALSE),
                 (KEY_RESP_U8A, u8w),
                 (KEY_RESP_USED, JsWord::FALSE),
             ] {
-                vm.set_obj_prop_name(cloned, k, v)?;
+                vm.set_own_slot_name(cloned, k, v)?;
             }
             Ok(cloned)
         }
-        "text" | "json" | "arrayBuffer" | "bytes" | "blob" => consume_body_method(vm, recv, bytes, name),
+        "text" | "json" | "arrayBuffer" | "bytes" | "blob" => {
+            consume_body_or_stream_err(vm, recv, oid, bytes, name)
+        }
         _ => Err(JsTrap::TypeError(format!("unknown Request.{name}"))),
     }
 }
@@ -598,68 +777,80 @@ pub(crate) fn resolve_fetch_vm(
     let Some((idx, url, prom_opt, xhr_opt)) = found else {
         return Ok(());
     };
+    if let Some(xhr) = xhr_opt {
+        vm.pin_word(xhr);
+    }
     if let Some(wlist) = vm.arrays.get_mut(w_aid as usize) {
         if idx < wlist.len() {
             wlist.remove(idx);
         }
     }
-    if let Some(pid) = prom_opt {
-        if status == 0 {
-            let ew = vm.alloc_str(format!("TypeError: network error fetching {url}"));
-            vm.settle_promise(pid, true, ew)?;
-        } else {
-            let resp = make_response_obj(vm, &url, status, &headers, body.clone())?;
-            vm.settle_promise(pid, false, resp)?;
-        }
-    }
-    if let Some(xhr) = xhr_opt {
-        if let Some(oid) = xhr.as_obj_id() {
-            let hdr_w = alloc_web_obj(vm, "Headers", "Headers")?;
-            if let Some(h_oid) = hdr_w.as_obj_id() {
-                let mut norm = Vec::with_capacity(headers.len());
-                for (k, v) in &headers {
-                    push_header_entry(&mut norm, k, v);
-                }
-                write_kv_entries(vm, hdr_w, h_oid, KEY_HDR_ENTRIES, &norm, true)?;
-            }
-            vm.set_obj_prop_name(xhr, KEY_XHR_RESP_HEADERS, hdr_w)?;
-            if status == 0 {
-                let empty = vm.alloc_str(String::new());
-                let ew = vm.alloc_str("NetworkError".to_string());
-                vm.set_obj_prop_name(xhr, "status", JsWord::from_int(0))?;
-                vm.set_obj_prop_name(xhr, "statusText", ew)?;
-                vm.set_obj_prop_name(xhr, "responseText", empty)?;
-                vm.set_obj_prop_name(xhr, "response", empty)?;
-                vm.set_obj_prop_name(xhr, "readyState", JsWord::from_int(4))?;
-                fire_xhr_handler(vm, xhr, oid, "onreadystatechange", "readystatechange", doc.as_deref_mut())?;
-                fire_xhr_handler(vm, xhr, oid, "onerror", "error", doc)?;
+    let out = (|| -> Result<(), JsTrap> {
+        if let Some(pid) = prom_opt {
+            vm.pin_prom(pid);
+            let settle_res = if status == 0 {
+                let ew = vm.alloc_str(format!("TypeError: network error fetching {url}"));
+                vm.settle_promise(pid, true, ew)
             } else {
-                let text = String::from_utf8_lossy(&body).into_owned();
-                let tw = vm.alloc_str(text);
-                let resp_ty = get_obj_str_prop(vm, oid, "responseType").unwrap_or_default();
-                let resp_val = if resp_ty == "arraybuffer" {
-                    let ab = alloc_web_obj(vm, "ArrayBuffer", "ArrayBuffer")?;
-                    let bl = body.len() as i32;
-                    let u8w = alloc_u8a_word(vm, body)?;
-                    vm.set_obj_prop_name(ab, "byteLength", JsWord::from_int(bl))?;
-                    vm.set_obj_prop_name(ab, KEY_TA_ARR, u8w)?;
-                    ab
+                make_response_obj(vm, &url, status, &headers, body.clone())
+                    .and_then(|resp| vm.settle_promise(pid, false, resp))
+            };
+            vm.unpin_prom(pid);
+            settle_res?;
+        }
+        if let Some(xhr) = xhr_opt {
+            if let Some(oid) = xhr.as_obj_id() {
+                let hdr_w = alloc_web_obj(vm, "Headers", "Headers")?;
+                if let Some(h_oid) = hdr_w.as_obj_id() {
+                    let mut norm = Vec::with_capacity(headers.len());
+                    for (k, v) in &headers {
+                        push_header_entry(&mut norm, k, v);
+                    }
+                    write_kv_entries(vm, hdr_w, h_oid, KEY_HDR_ENTRIES, &norm, true)?;
+                }
+                vm.set_own_slot_name(xhr, KEY_XHR_RESP_HEADERS, hdr_w)?;
+                if status == 0 {
+                    let empty = vm.alloc_str(String::new());
+                    let ew = vm.alloc_str("NetworkError".to_string());
+                    vm.set_own_slot_name(xhr, "status", JsWord::from_int(0))?;
+                    vm.set_own_slot_name(xhr, "statusText", ew)?;
+                    vm.set_own_slot_name(xhr, "responseText", empty)?;
+                    vm.set_own_slot_name(xhr, "response", empty)?;
+                    vm.set_own_slot_name(xhr, "readyState", JsWord::from_int(4))?;
+                    fire_xhr_handler(vm, xhr, oid, "onreadystatechange", "readystatechange", doc.as_deref_mut())?;
+                    fire_xhr_handler(vm, xhr, oid, "onerror", "error", doc)?;
                 } else {
-                    tw
-                };
-                let st_txt = vm.alloc_str(if status == 200 { "OK".to_string() } else { format!("HTTP {status}") });
-                let url_w = vm.alloc_str(url);
-                vm.set_obj_prop_name(xhr, "status", JsWord::from_int(i32::from(status)))?;
-                vm.set_obj_prop_name(xhr, "statusText", st_txt)?;
-                vm.set_obj_prop_name(xhr, "responseText", tw)?;
-                vm.set_obj_prop_name(xhr, "response", resp_val)?;
-                vm.set_obj_prop_name(xhr, "responseURL", url_w)?;
-                vm.set_obj_prop_name(xhr, "readyState", JsWord::from_int(4))?;
-                fire_xhr_handler(vm, xhr, oid, "onreadystatechange", "readystatechange", doc.as_deref_mut())?;
-                fire_xhr_handler(vm, xhr, oid, "onload", "load", doc)?;
+                    let text = String::from_utf8_lossy(&body).into_owned();
+                    let tw = vm.alloc_str(text);
+                    let resp_ty = get_obj_str_prop(vm, oid, "responseType").unwrap_or_default();
+                    let resp_val = if resp_ty == "arraybuffer" {
+                        let ab = alloc_web_obj(vm, "ArrayBuffer", "ArrayBuffer")?;
+                        let bl = body.len() as i32;
+                        let u8w = alloc_u8a_word(vm, body)?;
+                        vm.set_own_slot_name(ab, "byteLength", JsWord::from_int(bl))?;
+                        vm.set_own_slot_name(ab, KEY_TA_ARR, u8w)?;
+                        ab
+                    } else {
+                        tw
+                    };
+                    let st_txt = vm.alloc_str(if status == 200 { "OK".to_string() } else { format!("HTTP {status}") });
+                    let url_w = vm.alloc_str(url);
+                    vm.set_own_slot_name(xhr, "status", JsWord::from_int(i32::from(status)))?;
+                    vm.set_own_slot_name(xhr, "statusText", st_txt)?;
+                    vm.set_own_slot_name(xhr, "responseText", tw)?;
+                    vm.set_own_slot_name(xhr, "response", resp_val)?;
+                    vm.set_own_slot_name(xhr, "responseURL", url_w)?;
+                    vm.set_own_slot_name(xhr, "readyState", JsWord::from_int(4))?;
+                    fire_xhr_handler(vm, xhr, oid, "onreadystatechange", "readystatechange", doc.as_deref_mut())?;
+                    fire_xhr_handler(vm, xhr, oid, "onload", "load", doc)?;
+                }
             }
         }
+        Ok(())
+    })();
+    if let Some(xhr) = xhr_opt {
+        vm.unpin_word(xhr);
     }
-    Ok(())
+    out
 }
 

@@ -3,9 +3,10 @@
 use crate::constants::vm_sentinels::{PREFIX_SYM, PREFIX_SYM_FOR, SENTINEL_CHAR};
 use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
-use crate::zero_js_ast::{is_forbidden_prop, JsTrap};
+use crate::zero_js_ast::JsTrap;
 
 const JSON_MAX_DEPTH: usize = 256;
+const JSON_REVIVER_MAX_DEPTH: usize = 128;
 
 pub(crate) fn json_stringify(vm: &RegVm, w: JsWord, depth: usize) -> Result<String, JsTrap> {
     if depth > JSON_MAX_DEPTH {
@@ -92,6 +93,77 @@ pub(crate) fn json_parse(vm: &mut RegVm, src: &str) -> Result<JsWord, JsTrap> {
         return Err(JsTrap::ParseError("trailing JSON data".to_string()));
     }
     Ok(val)
+}
+
+/// ECMA-262 Sec 25.5.1 `JSON.parse(text, reviver)` with bottom-up `InternalizeJSONProperty`.
+pub(crate) fn json_parse_with_reviver(
+    vm: &mut RegVm,
+    s: &str,
+    reviver: Option<JsWord>,
+) -> Result<JsWord, JsTrap> {
+    let unfiltered = json_parse(vm, s)?;
+    let Some(rev) = reviver.filter(|&w| vm.is_callable_word(w)) else {
+        return Ok(unfiltered);
+    };
+    let root = vm.alloc_obj(None)?;
+    vm.set_own_slot_name(root, "", unfiltered)?;
+    internalize_json_property(vm, root, "", rev, 0)
+}
+
+fn internalize_json_property(
+    vm: &mut RegVm,
+    holder: JsWord,
+    name: &str,
+    reviver: JsWord,
+    depth: usize,
+) -> Result<JsWord, JsTrap> {
+    if depth > JSON_REVIVER_MAX_DEPTH {
+        return Err(JsTrap::RuntimeError("JSON reviver depth exceeded".to_string()));
+    }
+    let name_word = vm.alloc_str(name.to_string());
+    let val = vm.get_index_word(holder, name_word, false, None)?;
+    if let Some(aid) = val.as_arr_id() {
+        let len = vm.arrays.get(aid as usize).map_or(0, Vec::len);
+        for i in 0..len {
+            let key = i.to_string();
+            let new_elem =
+                internalize_json_property(vm, val, &key, reviver, depth.saturating_add(1))?;
+            if new_elem == JsWord::UNDEFINED {
+                let _ = vm.delete_prop_name(val, &key)?;
+            } else {
+                vm.set_own_slot_name(val, &key, new_elem)?;
+            }
+        }
+    } else if let Some(oid) = val.as_obj_id() {
+        let keys: Vec<String> = vm
+            .objects
+            .get(oid as usize)
+            .map(|o| {
+                vm.shapes
+                    .prop_syms(o.shape)
+                    .iter()
+                    .copied()
+                    .filter(|&sym| vm.is_prop_enumerable(oid, sym))
+                    .map(|sym| vm.syms.resolve(sym).to_string())
+                    .filter(|k| {
+                        !k.starts_with(SENTINEL_CHAR)
+                            && !k.starts_with(PREFIX_SYM)
+                            && !k.starts_with(PREFIX_SYM_FOR)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for key in keys {
+            let new_elem =
+                internalize_json_property(vm, val, &key, reviver, depth.saturating_add(1))?;
+            if new_elem == JsWord::UNDEFINED {
+                let _ = vm.delete_prop_name(val, &key)?;
+            } else {
+                vm.set_own_slot_name(val, &key, new_elem)?;
+            }
+        }
+    }
+    vm.call_word(reviver, holder, &[name_word, val], None)
 }
 
 struct JsonParser<'a> {
@@ -277,12 +349,11 @@ impl<'a> JsonParser<'a> {
             if self.peek() == b'}' { self.pos = self.pos.saturating_add(1); break; }
             if self.peek() != b'"' { return Err(JsTrap::ParseError("expected JSON key".to_string())); }
             let k = self.parse_str()?;
-            if is_forbidden_prop(&k) { return Err(JsTrap::PrototypePollutionBlocked); }
             self.skip_ws();
             if self.peek() != b':' { return Err(JsTrap::ParseError("expected ':'".to_string())); }
             self.pos = self.pos.saturating_add(1);
             let v = self.parse_val(vm)?;
-            vm.set_obj_prop_name(obj, &k, v)?;
+            vm.set_own_slot_name(obj, &k, v)?;
             self.skip_ws();
             if self.peek() == b',' { self.pos = self.pos.saturating_add(1); }
             else if self.peek() == b'}' { self.pos = self.pos.saturating_add(1); break; }

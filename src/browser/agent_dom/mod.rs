@@ -81,6 +81,7 @@ pub struct BrowserTab {
     pub(in crate::browser::agent_dom) last_tick_now_ms: u64,
     pub(in crate::browser::agent_dom) dom_content_loaded_fired: bool,
     pub(in crate::browser::agent_dom) window_load_fired: bool,
+    pub(in crate::browser::agent_dom) static_body_onload: Option<String>,
     pub(in crate::browser::agent_dom) pending_script_waiters: BTreeMap<u64, (NodeId, String)>,
     pub(in crate::browser::agent_dom) hydration_faults: Vec<String>,
     pub(in crate::browser::agent_dom) load_page_faults: Vec<ScriptFault>,
@@ -149,6 +150,7 @@ impl BrowserTab {
             last_tick_now_ms: 0,
             dom_content_loaded_fired: false,
             window_load_fired: false,
+            static_body_onload: None,
             pending_script_waiters: BTreeMap::new(),
             hydration_faults: Vec::new(),
             load_page_faults: Vec::new(),
@@ -184,6 +186,12 @@ impl BrowserTab {
             self.vm.globals.insert(coop_sym, JsWord::TRUE);
         } else {
             self.vm.globals.remove(&coop_sym);
+        }
+        let loader_sym = self.vm.syms.intern("\x01script_loader");
+        if self.script_loader.is_some() {
+            self.vm.globals.insert(loader_sym, JsWord::TRUE);
+        } else {
+            self.vm.globals.remove(&loader_sym);
         }
     }
 
@@ -265,6 +273,16 @@ impl BrowserTab {
         src_label: &str,
         source: &str,
     ) -> Result<(), JsTrap> {
+        self.eval_page_script_with_node(script_index, None, src_label, source)
+    }
+
+    pub(super) fn eval_page_script_with_node(
+        &mut self,
+        script_index: usize,
+        node_id: Option<NodeId>,
+        src_label: &str,
+        source: &str,
+    ) -> Result<(), JsTrap> {
         let max_bytes = self.vm.policy().max_script_bytes;
         if source.len() > max_bytes {
             let trap = JsTrap::RuntimeError(format!(
@@ -276,7 +294,10 @@ impl BrowserTab {
             self.record_script_fault(script_index, src_label, err);
             return Err(trap);
         }
-        match self.vm.eval_ts_with_doc(source, Some(&mut self.doc)) {
+        self.vm.set_current_script_node(node_id);
+        let res = self.vm.eval_ts_with_doc(source, Some(&mut self.doc));
+        self.vm.set_current_script_node(None);
+        match res {
             Ok(_) => Ok(()),
             Err(trap) => {
                 if self.vm.blocked_traps.last() != Some(&trap) {
@@ -427,6 +448,9 @@ impl BrowserTab {
         let _ = self
             .vm
             .set_elem_expando_by_name(eid, "naturalHeight", JsWord::from_num(f64::from(h)));
+        if complete && w > 0 && h > 0 && self.doc.set_img_natural_size(nid, w, h) {
+            self.relayout_if_dirty();
+        }
         self.invalidate_state_hash();
     }
 

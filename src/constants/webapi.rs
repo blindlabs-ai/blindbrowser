@@ -284,7 +284,13 @@ pub const MODIFIER_KEYS: &[&str] = &["ctrlKey", "shiftKey", "altKey", "metaKey"]
 pub const MOUSE_COORD_KEYS: &[&str] = &["clientX", "clientY", "screenX", "screenY", "pageX", "pageY", "button", "buttons"];
 pub const WHEEL_DELTA_KEYS: &[&str] = &["deltaX", "deltaY", "deltaZ", "deltaMode"];
 pub const TOUCH_LIST_KEYS: &[&str] = &["touches", "targetTouches", "changedTouches"];
-pub const FN_METHODS: &[&str] = &["call", "apply", "bind", "toString"];
+pub const FN_METHODS: &[&str] = &[
+    "call",
+    "apply",
+    "bind",
+    "toString",
+    "Symbol(Symbol.hasInstance)",
+];
 pub const NUM_PREDICATES: &[&str] = &["isNaN", "isFinite", "isInteger", "isSafeInteger"];
 pub const PERF_ENTRY_TYPES: &[&str] = &["mark", "measure", "navigation", "resource"];
 pub const STORAGE_EVENT_KEYS: &[&str] = &["key", "oldValue", "newValue", "url"];

@@ -532,7 +532,9 @@ impl RegVm {
             BuiltInProtoKind::Map => "Map",
             BuiltInProtoKind::Set => "Set",
             BuiltInProtoKind::Symbol => "Symbol",
+            BuiltInProtoKind::TypedArray => "TypedArray",
             BuiltInProtoKind::Uint8Array => "Uint8Array",
+            BuiltInProtoKind::Iterator => "Iterator",
             BuiltInProtoKind::Document => "Document",
             BuiltInProtoKind::WebClass(cid) => self
                 .classes
@@ -665,7 +667,7 @@ fn write_ranked_map(
     trailing_comma: bool,
 ) {
     let mut entries: Vec<(&String, u64)> = map.iter().map(|(k, &v)| (k, v)).collect();
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    crate::util_sort::sort_stable_by(&mut entries, |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     out.push_str("  \"");
     out.push_str(name);
     if entries.is_empty() {

@@ -1,7 +1,7 @@
 //! Lexical register compiler: compiles JS/TS AST statements into 32-bit register bytecode
 //! with flat r0..r255 local slots, closure upvalues, switch, for..in, classes, and try/catch.
 
-mod ctrl_try;
+pub(crate) mod ctrl_try;
 mod scope_hoist;
 
 use crate::nanbox::SymbolTable;
@@ -11,7 +11,9 @@ use crate::reg_compile_ctx::{Compiler, LocalKind, LocalSlot};
 use crate::reg_compile_ctrl::{compile_cond_loop, compile_for, compile_for_iter, ForIterKind};
 use crate::reg_compile_expr::compile_expr;
 use crate::zero_js_ast::JsTrap;
-use std::collections::HashSet;
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 pub(crate) use super::reg_lazy;
 pub use super::reg_opt::build_try_sidetable;
@@ -104,6 +106,7 @@ pub(crate) fn compile_reg_program_with_mode(
         syms, strings, bigints, proto_base, class_base,
         protos: Vec::new(), classes: Vec::new(), lazy_fns: Vec::new(),
         defer_inner: lazy, stack: Vec::new(), top_level_lexicals,
+        str_const_map: HashMap::new(), bigint_const_map: HashMap::new(),
     };
     c.push_func(0, false, false);
     c.cur()?.is_strict = is_module || has_use_strict_directive(&prog.stmts);
@@ -136,6 +139,8 @@ pub(crate) fn compile_reg_program_with_mode(
                 c.rewind_scratch();
             }
         }
+        let mut hoisted_vars = HashSet::new();
+        hoist_top_level_vars(&mut c, &prog.stmts, ret_r, &mut hoisted_vars)?;
         for (idx, stmt) in prog.stmts.iter().enumerate() {
             let is_last = idx.saturating_add(1) == total;
             if !matches!(stmt, RStmt::FuncDecl { .. }) {
@@ -154,6 +159,66 @@ pub(crate) fn compile_reg_program_with_mode(
         classes: c.classes,
         lazy_fns: c.lazy_fns,
     })
+}
+
+#[cfg(test)]
+mod const_pool_dedup_tests {
+    use super::compile_reg_program_with_mode;
+    use crate::nanbox::SymbolTable;
+    use crate::reg_ast::parse_reg_program;
+
+    #[test]
+    fn repeated_70k_str_and_bigint_use_tiny_const_and_backing_pools() {
+        let mut src = String::from("var s = [");
+        for i in 0..70_000 {
+            if i > 0 {
+                src.push(',');
+            }
+            src.push_str("\"dup\"");
+        }
+        src.push_str("]; var b = [");
+        for i in 0..70_000 {
+            if i > 0 {
+                src.push(',');
+            }
+            src.push_str("123456789012345678901234567890n");
+        }
+        src.push_str("];");
+        let prog = parse_reg_program(&src).expect("parse");
+        let mut syms = SymbolTable::default();
+        let mut strings = Vec::new();
+        let mut bigints = Vec::new();
+        let unit = compile_reg_program_with_mode(
+            &prog, &mut syms, &mut strings, &mut bigints, 0, 0, true, false,
+        )
+        .expect("compile");
+        let main_consts = unit.protos[unit.main_proto as usize].code.consts.len();
+        assert_eq!(strings.len(), 1, "expected 1 interned string, got {}", strings.len());
+        assert_eq!(bigints.len(), 1, "expected 1 interned bigint, got {}", bigints.len());
+        assert!(main_consts < 5, "expected < 5 const slots, got {main_consts}");
+    }
+}
+
+pub(crate) fn intern_pool_u32<T, Q>(
+    items: &mut Vec<T>,
+    map: &mut HashMap<T, u32>,
+    key: &Q,
+    make: impl FnOnce() -> T,
+    err_msg: &'static str,
+) -> Result<u32, JsTrap>
+where
+    T: Eq + Hash + Clone + Borrow<Q>,
+    Q: Eq + Hash + ?Sized,
+{
+    if let Some(&id) = map.get(key) {
+        return Ok(id);
+    }
+    let id = u32::try_from(items.len())
+        .map_err(|_| JsTrap::RuntimeError(err_msg.to_string()))?;
+    let val = make();
+    items.push(val.clone());
+    map.insert(val, id);
+    Ok(id)
 }
 
 pub(crate) fn emit_export_prop(
@@ -175,6 +240,82 @@ pub(crate) fn emit_global_store(
     let sym = c.add_sym(name)?;
     let op = if is_const { RegOp::StoreGlobalConst } else { RegOp::StoreGlobal };
     c.emit(Inst::abx(op, src_r, sym));
+    Ok(())
+}
+
+fn emit_top_level_var_init(
+    c: &mut Compiler<'_>,
+    raw: &str,
+    undef_r: u8,
+    seen: &mut HashSet<String>,
+) -> Result<(), JsTrap> {
+    let (name, is_var, _) = strip_var_pat(raw);
+    if is_var && !c.top_level_lexicals.contains(name) && seen.insert(name.to_string()) {
+        let mut key = String::with_capacity(crate::reg_vm::RegVm::PREFIX_VAR_INIT.len() + name.len());
+        key.push_str(crate::reg_vm::RegVm::PREFIX_VAR_INIT);
+        key.push_str(name);
+        let sym = c.add_sym(&key)?;
+        c.emit(Inst::abx(RegOp::StoreGlobal, undef_r, sym));
+    }
+    Ok(())
+}
+
+fn hoist_top_level_vars(
+    c: &mut Compiler<'_>,
+    stmts: &[RStmt],
+    undef_r: u8,
+    seen: &mut HashSet<String>,
+) -> Result<(), JsTrap> {
+    for stmt in stmts {
+        match stmt {
+            RStmt::VarDecl { pat: Pattern::Ident(raw), .. } => {
+                emit_top_level_var_init(c, raw, undef_r, seen)?;
+            }
+            RStmt::Block(inner) | RStmt::Seq(inner) => {
+                hoist_top_level_vars(c, inner, undef_r, seen)?;
+            }
+            RStmt::If { then_b, else_b, .. } => {
+                hoist_top_level_vars(c, then_b, undef_r, seen)?;
+                hoist_top_level_vars(c, else_b, undef_r, seen)?;
+            }
+            RStmt::While { body, .. } | RStmt::DoWhile { body, .. } => {
+                hoist_top_level_vars(c, body, undef_r, seen)?;
+            }
+            RStmt::For { init, body, .. } => {
+                if let Some(i_stmt) = init {
+                    hoist_top_level_vars(c, std::slice::from_ref(i_stmt.as_ref()), undef_r, seen)?;
+                }
+                hoist_top_level_vars(c, body, undef_r, seen)?;
+            }
+            RStmt::ForOf { var, body, .. } => {
+                emit_top_level_var_init(c, var, undef_r, seen)?;
+                hoist_top_level_vars(c, body, undef_r, seen)?;
+            }
+            RStmt::ForIn { var, is_decl, body, .. } => {
+                if *is_decl {
+                    emit_top_level_var_init(c, var, undef_r, seen)?;
+                }
+                hoist_top_level_vars(c, body, undef_r, seen)?;
+            }
+            RStmt::Switch { cases, .. } => {
+                for cs in cases {
+                    hoist_top_level_vars(c, &cs.body, undef_r, seen)?;
+                }
+            }
+            RStmt::Try { try_b, catch_b, finally_b, .. } => {
+                hoist_top_level_vars(c, try_b, undef_r, seen)?;
+                hoist_top_level_vars(c, catch_b, undef_r, seen)?;
+                hoist_top_level_vars(c, finally_b, undef_r, seen)?;
+            }
+            RStmt::Labeled { stmt: inner, .. } => {
+                hoist_top_level_vars(c, std::slice::from_ref(inner.as_ref()), undef_r, seen)?;
+            }
+            RStmt::ExportDecl { stmt: Some(inner), .. } => {
+                hoist_top_level_vars(c, std::slice::from_ref(inner.as_ref()), undef_r, seen)?;
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -258,6 +399,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             if top_level {
                 let r = c.alloc_reg()?;
                 let pid = c.compile_func_body(params, body, *is_async, *is_generator)?;
+                c.set_proto_name(pid, name);
                 c.emit(Inst::abx(RegOp::MakeClosure, r, pid as u16));
                 emit_global_store(c, name, r, false)?;
                 c.rewind_scratch();
@@ -267,6 +409,7 @@ pub(crate) fn compile_stmt(c: &mut Compiler<'_>, stmt: &RStmt) -> Result<u8, JsT
             let kind = if c.cur()?.scope_depth > 0 { LocalKind::BlockFunc } else { LocalKind::Var };
             let slot = c.alloc_local_slot_kind(name, false, kind)?;
             let pid = c.compile_func_body(params, body, *is_async, *is_generator)?;
+            c.set_proto_name(pid, name);
             match &slot {
                 LocalSlot::Reg(r) => {
                     c.emit(Inst::abx(RegOp::MakeClosure, *r, pid as u16));

@@ -134,7 +134,15 @@ fn bench_spawn_p50(bin: &str, args: &[&str], runs: usize) -> f64 {
         let _ = Command::new(bin).args(args).output();
         samples.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
-    samples.sort_by(|a, b| a.total_cmp(b));
+    for i in 1..samples.len() {
+        let key = samples[i];
+        let mut j = i;
+        while j > 0 && samples[j - 1].total_cmp(&key) == std::cmp::Ordering::Greater {
+            samples[j] = samples[j - 1];
+            j -= 1;
+        }
+        samples[j] = key;
+    }
     samples.get(samples.len() / 2).copied().unwrap_or(0.0)
 }
 

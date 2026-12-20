@@ -118,3 +118,23 @@ pub fn to_webidl_long(vm: &RegVm, val: JsWord) -> Result<i32, JsTrap> {
 pub fn to_webidl_ulong(vm: &RegVm, val: JsWord) -> Result<u32, JsTrap> {
     Ok(f64_to_webidl_ulong(word_to_webidl_number(vm, val)?))
 }
+
+/// Coerces a JS value to WebIDL `double`/`unrestricted double`.
+pub fn to_webidl_double(vm: &RegVm, val: JsWord) -> Result<f64, JsTrap> {
+    word_to_webidl_number(vm, val)
+}
+
+/// Coerces a JS value to WebIDL `ByteString` (rejecting scalar values > 0xFF).
+pub fn to_byte_string(
+    vm: &mut RegVm,
+    val: JsWord,
+    doc: Option<&mut Document>,
+) -> Result<String, JsTrap> {
+    let s = vm.to_string_word(val, doc)?;
+    if s.chars().any(|c| (c as u32) > 0xFF) {
+        return Err(JsTrap::TypeError(
+            "Cannot convert string to ByteString: code point > 255".to_string(),
+        ));
+    }
+    Ok(s)
+}

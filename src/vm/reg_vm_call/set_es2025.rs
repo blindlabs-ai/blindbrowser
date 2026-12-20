@@ -281,7 +281,9 @@ impl RegVm {
 
     pub(crate) fn format_fn_to_string(&self, w: JsWord) -> String {
         if let Some(cid) = w.as_class_id() {
-            if !crate::reg_intrinsics::reg_webapi::is_singleton_class(self, cid) {
+            if self.is_user_class(w).is_some()
+                && !crate::reg_intrinsics::reg_webapi::is_singleton_class(self, cid)
+            {
                 let name = self
                     .classes
                     .get(cid as usize)
@@ -294,6 +296,53 @@ impl RegVm {
                 };
             }
         }
-        "function () { [native code] }".to_string()
+        if let Some(fid) = self.is_user_closure(w) {
+            if self.fn_name_str(w).is_none() {
+                if let Some(cl) = self.closures.get(fid as usize) {
+                    if let Some(proto) = self.protos.get(cl.proto_id as usize) {
+                        let code = &proto.code;
+                        let async_p = if code.is_async { "async " } else { "" };
+                        if code.is_arrow {
+                            return format!("{async_p}() => {{}}");
+                        }
+                        let star = if code.is_generator { "*" } else { "" };
+                        let name = cl
+                            .props_obj
+                            .and_then(|oid| self.get_obj_prop_by_name(oid, "name"))
+                            .and_then(|nw| nw.as_str_id())
+                            .and_then(|sid| self.strings.get(sid as usize).map(String::as_str))
+                            .or_else(|| code.fn_name.map(|s| self.syms.resolve(s)))
+                            .or_else(|| {
+                                self.globals
+                                    .iter()
+                                    .filter(|(_, &gw)| gw == w)
+                                    .map(|(&sym, _)| self.syms.resolve(sym))
+                                    .min()
+                            })
+                            .unwrap_or("");
+                        return if name.is_empty() {
+                            format!("{async_p}function{star} () {{}}")
+                        } else {
+                            format!("{async_p}function{star} {name}() {{}}")
+                        };
+                    }
+                }
+            }
+        }
+        // ECMA-262 Sec 20.2.3.5: bound function exotic objects always format without a name.
+        if let Some(nid) = w.as_nat_id() {
+            if matches!(
+                self.native_fns.get(nid as usize),
+                Some(NativeFn::BoundFn { .. })
+            ) {
+                return "function () { [native code] }".to_string();
+            }
+        }
+        let name = self.fn_name_str(w).unwrap_or_default();
+        if name.is_empty() {
+            "function () { [native code] }".to_string()
+        } else {
+            format!("function {name}() {{ [native code] }}")
+        }
     }
 }

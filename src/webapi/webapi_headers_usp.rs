@@ -58,13 +58,13 @@ pub(super) fn init_usp_obj(
     }
 
     let kind_w = vm.alloc_str("URLSearchParams".to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kind_w)?;
+    vm.set_own_slot_name(inst, KEY_KIND, kind_w)?;
     if let Some(oid) = inst.as_obj_id() {
         write_kv_entries(vm, inst, oid, KEY_USP_ENTRIES, &pairs, true)?;
     }
-    vm.set_obj_prop_name(inst, "size", JsWord::from_int(pairs.len() as i32))?;
+    vm.set_own_slot_name(inst, "size", JsWord::from_int(pairs.len() as i32))?;
     if let Some(owner) = owner_url {
-        vm.set_obj_prop_name(inst, KEY_USP_OWNER, owner)?;
+        vm.set_own_slot_name(inst, KEY_USP_OWNER, owner)?;
     }
     Ok(inst)
 }
@@ -108,7 +108,7 @@ pub(super) fn write_kv_entries(
     }
     if insert_if_absent {
         let arr_w = vm.alloc_arr(flat)?;
-        vm.set_obj_prop_name(recv, key_name, arr_w)?;
+        vm.set_own_slot_name(recv, key_name, arr_w)?;
     }
     Ok(())
 }
@@ -119,7 +119,7 @@ pub(super) fn sync_usp_entries_only(
     entries: &[(String, String)],
 ) -> Result<(), JsTrap> {
     write_kv_entries(vm, JsWord::from_obj_id(oid), oid, KEY_USP_ENTRIES, entries, false)?;
-    vm.set_obj_prop_name(JsWord::from_obj_id(oid), "size", JsWord::from_int(entries.len() as i32))
+    vm.set_own_slot_name(JsWord::from_obj_id(oid), "size", JsWord::from_int(entries.len() as i32))
 }
 
 fn write_usp_entries(vm: &mut RegVm, oid: u32, entries: &[(String, String)]) -> Result<(), JsTrap> {
@@ -237,7 +237,7 @@ pub(super) fn call_kv_pair_list_method(
             Ok(JsWord::UNDEFINED)
         }
         "sort" if !is_headers => {
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            crate::util_sort::sort_stable_by(&mut entries, |a, b| a.0.cmp(&b.0));
             sync_kv_pair_list(vm, oid, false, &entries)?;
             Ok(JsWord::UNDEFINED)
         }
@@ -350,7 +350,7 @@ pub(super) fn init_headers_obj(
 ) -> Result<JsWord, JsTrap> {
     let entries = args.first().copied().filter(|&w| !w.is_nullish()).map_or_else(Vec::new, |w| read_headers_init(vm, w));
     let kw = vm.alloc_str("Headers".to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
+    vm.set_own_slot_name(inst, KEY_KIND, kw)?;
     if let Some(oid) = inst.as_obj_id() {
         write_kv_entries(vm, inst, oid, KEY_HDR_ENTRIES, &entries, true)?;
     }

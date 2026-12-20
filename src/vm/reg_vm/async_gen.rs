@@ -66,7 +66,7 @@ impl RegVm {
     pub(super) fn restore_suspended_frame(
         &mut self,
         frame: SuspendedAsyncFrame,
-        is_reject_or_throw: bool,
+        resume_kind: u8,
         val: JsWord,
         is_async_mode: bool,
     ) -> Result<JsCallFrame, JsTrap> {
@@ -76,7 +76,23 @@ impl RegVm {
         let mut pc = frame.pc;
         let mut early_reject_val = None;
         let mut write_resumed_val = true;
-        if is_reject_or_throw {
+        if resume_kind == 1 {
+            write_resumed_val = false;
+            while let Some(&(_, true)) = try_stack.last() {
+                try_stack.pop();
+                self.catch_depth = self.catch_depth.saturating_sub(1);
+            }
+            let Some((fin_pc, false)) = try_stack.pop() else {
+                self.catch_depth = self
+                    .catch_depth
+                    .saturating_sub(try_stack.iter().filter(|&&(_, c)| c).count() as u32);
+                return Err(JsTrap::RuntimeError(
+                    "missing finally handler on generator return".to_string(),
+                ));
+            };
+            pc = fin_pc;
+            self.pending_gen_return_val = Some(val);
+        } else if resume_kind == 2 {
             write_resumed_val = false;
             self.last_exc = val;
             let trap = JsTrap::RuntimeError(self.format_thrown_word(val));
@@ -99,6 +115,7 @@ impl RegVm {
             .protos
             .get(frame.proto_id as usize)
             .ok_or_else(|| {
+                self.pending_gen_return_val = None;
                 self.catch_depth = self
                     .catch_depth
                     .saturating_sub(try_stack.iter().filter(|&&(_, c)| c).count() as u32);
@@ -225,7 +242,8 @@ impl RegVm {
             .and_then(Option::take)
             .ok_or_else(|| JsTrap::RuntimeError("missing suspended frame".to_string()))?;
         self.free_suspended_frames.push(fid);
-        self.restore_suspended_frame(frame, is_reject, awaited_val, true)
+        let resume_kind = if is_reject { 2 } else { 0 };
+        self.restore_suspended_frame(frame, resume_kind, awaited_val, true)
     }
 
     #[inline(never)]
@@ -233,10 +251,13 @@ impl RegVm {
         if let Some(oid) = self.generator_proto {
             return Ok(oid);
         }
-        let obj_proto = self
-            .resolve_proto_prop_mut(JsWord::from_host(HostBuiltin::Object))?
-            .and_then(|w| w.as_obj_id());
-        let proto_w = self.alloc_obj_with_proto(None, obj_proto, false, false)?;
+        let iter_proto = match self.resolve_iterator_proto_oid(0)? {
+            Some(oid) => Some(oid),
+            None => self
+                .resolve_proto_prop_mut(JsWord::from_host(HostBuiltin::Object))?
+                .and_then(|w| w.as_obj_id()),
+        };
+        let proto_w = self.alloc_obj_with_proto(None, iter_proto, false, false)?;
         let oid = proto_w
             .as_obj_id()
             .ok_or_else(|| JsTrap::RuntimeError("generator proto alloc failed".to_string()))?;
@@ -251,6 +272,12 @@ impl RegVm {
         if let Some(sym_w) = self.get_symbol_static_prop("iterator")? {
             let key = self.format_word(sym_w);
             self.set_obj_prop_name(proto_w, &key, self_fn)?;
+        }
+        let gen_tag = self.alloc_str("Generator".to_string());
+        self.set_obj_prop_name(proto_w, "Symbol(Symbol.toStringTag)", gen_tag)?;
+        if let Some(sym_w) = self.get_symbol_static_prop("toStringTag")? {
+            let key = self.format_word(sym_w);
+            self.set_obj_prop_name(proto_w, &key, gen_tag)?;
         }
         if let Some(o) = self.objects.get_mut(oid as usize) {
             o.sealed_proto = true;
@@ -312,9 +339,9 @@ impl RegVm {
             } => self.prepare_call_frame(proto_id, this_val, &args, &upvals, 0, None),
             GenExecMode::Resume {
                 frame,
-                is_throw,
+                kind,
                 val,
-            } => self.restore_suspended_frame(frame, is_throw, val, false),
+            } => self.restore_suspended_frame(frame, kind, val, false),
         }
     }
 
@@ -369,6 +396,7 @@ impl RegVm {
                 self.pending_yield = None;
                 self.pending_yielded_frame = None;
                 self.pending_resume_gen = None;
+                self.pending_gen_return_val = None;
                 self.gen_states.insert(oid, GenState::Completed);
                 Err(trap)
             }
@@ -436,16 +464,21 @@ impl RegVm {
                 self.pending_resume_gen = Some(mode);
                 self.finish_running_gen_step(oid, proto_id, gen_this, doc)
             }
-            GenState::Suspended(frame) => {
+            GenState::Suspended(mut frame) => {
                 if kind == 1 {
-                    self.gen_states.insert(oid, GenState::Completed);
-                    return self.make_iter_result(arg, true);
+                    while let Some(&(_, true)) = frame.try_stack.last() {
+                        frame.try_stack.pop();
+                    }
+                    if frame.try_stack.is_empty() {
+                        self.gen_states.insert(oid, GenState::Completed);
+                        return self.make_iter_result(arg, true);
+                    }
                 }
                 let proto_id = frame.proto_id;
                 self.gen_states.insert(oid, GenState::Executing);
                 let mode = GenExecMode::Resume {
                     frame,
-                    is_throw: kind == 2,
+                    kind,
                     val: arg,
                 };
                 if let Some(d) = defer {

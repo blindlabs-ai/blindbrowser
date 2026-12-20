@@ -16,7 +16,7 @@ pub(crate) fn compile_expr(
     hint: Option<u8>,
 ) -> Result<u8, JsTrap> {
     match expr {
-        RExpr::Undefined => emit_spec(c, hint, 0),
+        RExpr::Undefined | RExpr::Hole => emit_spec(c, hint, 0),
         RExpr::Null => emit_spec(c, hint, 1),
         RExpr::Bool(false) => emit_spec(c, hint, 2),
         RExpr::Bool(true) => emit_spec(c, hint, 3),
@@ -94,24 +94,7 @@ pub(crate) fn compile_expr(
         RExpr::NewTarget => emit_spec(c, hint, 4),
         RExpr::ImportMeta => emit_spec(c, hint, 5),
         RExpr::Spread(inner) => compile_expr(c, inner, hint),
-        RExpr::Ident(name) => {
-            let fi = c.stack.len().saturating_sub(1);
-            if let Some((slot, _)) = c.resolve_local_slot(fi, name) {
-                return c.load_local_slot(&slot, hint);
-            }
-            let dst = dst_or_alloc(c, hint)?;
-            if let Some(acc) = c.resolve_upval_access(fi, name) {
-                c.load_upval_access(&acc, dst)?;
-                return Ok(dst);
-            }
-            if name == "arguments" && c.stack.len() > 1 {
-                c.emit(Inst::abc(RegOp::LoadArgs, dst, 0, 0));
-                return Ok(dst);
-            }
-            let sym_i = c.add_sym(name)?;
-            c.emit(Inst::abx(RegOp::LoadGlobal, dst, sym_i));
-            Ok(dst)
-        }
+        RExpr::Ident(name) => compile_ident_lookup(c, name, hint, false),
         RExpr::Array(items) => {
             let dst = dst_or_alloc(c, hint)?;
             compile_array_items(c, items, dst)?;
@@ -164,6 +147,7 @@ pub(crate) fn compile_expr(
                 let res = c.compile_func_body(params, body, *is_async, *is_generator);
                 let was_captured = c.pop_local()?.is_some_and(|lv| lv.captured);
                 let pid = res?;
+                c.set_proto_name(pid, fname);
                 if !was_captured && !had_env {
                     c.cur()?.env_reg = None;
                 }
@@ -177,7 +161,11 @@ pub(crate) fn compile_expr(
             let pid = if *is_arrow {
                 c.compile_arrow_body(params, body, *is_async)?
             } else {
-                c.compile_func_body(params, body, *is_async, *is_generator)?
+                let p = c.compile_func_body(params, body, *is_async, *is_generator)?;
+                if let Some(n) = name.as_deref() {
+                    c.set_proto_name(p, n);
+                }
+                p
             };
             c.emit(Inst::abx(RegOp::MakeClosure, dst, pid as u16));
             Ok(dst)
@@ -193,6 +181,24 @@ pub(crate) fn compile_expr(
                     Ok(dst)
                 }
                 RUnOp::Delete => compile_delete(c, expr, dst),
+                RUnOp::Plus => {
+                    let saved = c.cur()?.next_reg;
+                    let src = compile_expr(c, expr, None)?;
+                    c.emit(Inst::abc(RegOp::Neg, dst, src, 1));
+                    c.cur()?.next_reg = saved;
+                    Ok(dst)
+                }
+                RUnOp::Typeof => {
+                    let saved = c.cur()?.next_reg;
+                    let src = if let RExpr::Ident(name) = expr.as_ref() {
+                        compile_ident_lookup(c, name, None, true)?
+                    } else {
+                        compile_expr(c, expr, None)?
+                    };
+                    c.emit(Inst::abc(RegOp::Typeof, dst, src, 0));
+                    c.cur()?.next_reg = saved;
+                    Ok(dst)
+                }
                 _ => {
                     let saved = c.cur()?.next_reg;
                     let src = compile_expr(c, expr, None)?;
@@ -200,8 +206,7 @@ pub(crate) fn compile_expr(
                         RUnOp::Neg => RegOp::Neg,
                         RUnOp::Not => RegOp::Not,
                         RUnOp::BitNot => RegOp::BitNot,
-                        RUnOp::Typeof => RegOp::Typeof,
-                        RUnOp::Void | RUnOp::Delete => RegOp::Not,
+                        RUnOp::Typeof | RUnOp::Plus | RUnOp::Void | RUnOp::Delete => RegOp::Not,
                     };
                     c.emit(Inst::abc(rop, dst, src, 0));
                     c.cur()?.next_reg = saved;
@@ -383,6 +388,9 @@ pub(crate) fn compile_expr(
             c.cur()?.next_reg = if hint.is_some() { base } else { base.saturating_add(1) };
             Ok(dst)
         }
+        RExpr::PrivateIn { name, obj } => {
+            super::reg_syntax_laws::compile_private_in(c, name, obj, hint)
+        }
         RExpr::DynamicImport(spec) => {
             let saved = c.cur()?.next_reg;
             let spec_r = compile_expr(c, spec, None)?;
@@ -464,12 +472,55 @@ fn compile_delete(c: &mut Compiler<'_>, expr: &RExpr, dst: u8) -> Result<u8, JsT
             let ir = compile_expr(c, idx, None)?;
             c.emit(Inst::abc(RegOp::DeleteIndex, dst, or, ir));
         }
+        RExpr::Ident(name) => {
+            let fi = c.stack.len().saturating_sub(1);
+            let is_local = c.resolve_local_slot(fi, name).is_some()
+                || c.resolve_upval_access(fi, name).is_some()
+                || (name == "arguments" && c.stack.len() > 1);
+            c.emit(Inst::abc(RegOp::LoadSpec, dst, if is_local { 2 } else { 3 }, 0));
+        }
         _ => {
             let _ = compile_expr(c, expr, None)?;
             c.emit(Inst::abc(RegOp::LoadSpec, dst, 3, 0));
         }
     }
     c.cur()?.next_reg = saved;
+    Ok(dst)
+}
+
+fn compile_ident_lookup(
+    c: &mut Compiler<'_>,
+    name: &str,
+    hint: Option<u8>,
+    allow_missing_global: bool,
+) -> Result<u8, JsTrap> {
+    let fi = c.stack.len().saturating_sub(1);
+    if let Some((slot, _)) = c.resolve_local_slot(fi, name) {
+        return c.load_local_slot(&slot, hint);
+    }
+    let dst = dst_or_alloc(c, hint)?;
+    if let Some(acc) = c.resolve_upval_access(fi, name) {
+        c.load_upval_access(&acc, dst)?;
+        return Ok(dst);
+    }
+    if name == "undefined" {
+        return emit_spec(c, Some(dst), 0);
+    }
+    if name == "arguments" && c.stack.len() > 1 {
+        c.emit(Inst::abc(RegOp::LoadArgs, dst, 0, 0));
+        return Ok(dst);
+    }
+    let sym_i = if allow_missing_global {
+        let mut buf = String::with_capacity(
+            crate::reg_vm::RegVm::PREFIX_TYPEOF_GLOBAL.len() + name.len(),
+        );
+        buf.push_str(crate::reg_vm::RegVm::PREFIX_TYPEOF_GLOBAL);
+        buf.push_str(name);
+        c.add_sym(&buf)?
+    } else {
+        c.add_sym(name)?
+    };
+    c.emit(Inst::abx(RegOp::LoadGlobal, dst, sym_i));
     Ok(dst)
 }
 
@@ -499,9 +550,9 @@ fn emit_spec(c: &mut Compiler<'_>, hint: Option<u8>, code: u8) -> Result<u8, JsT
 }
 
 pub(crate) fn compile_array_items(c: &mut Compiler<'_>, items: &[RExpr], dst: u8) -> Result<(), JsTrap> {
-    let has_spread = items.iter().any(|it| matches!(it, RExpr::Spread(_)));
+    let has_spread_or_hole = items.iter().any(|it| matches!(it, RExpr::Spread(_) | RExpr::Hole));
     let cur_next = usize::from(c.cur()?.next_reg);
-    if !has_spread && items.len() <= 8 && cur_next.saturating_add(items.len()) < 216 {
+    if !has_spread_or_hole && items.len() <= 8 && cur_next.saturating_add(items.len()) < 216 {
         let base = c.cur()?.next_reg;
         for _ in items {
             let _ = c.alloc_reg()?;
@@ -515,7 +566,9 @@ pub(crate) fn compile_array_items(c: &mut Compiler<'_>, items: &[RExpr], dst: u8
         c.emit(Inst::abc(RegOp::NewArr, dst, 0, 0));
         for item in items {
             let saved = c.cur()?.next_reg;
-            if let RExpr::Spread(inner) = item {
+            if matches!(item, RExpr::Hole) {
+                c.emit(Inst::abc(RegOp::ArrayHole, dst, 0, 0));
+            } else if let RExpr::Spread(inner) = item {
                 let er = compile_expr(c, inner, None)?;
                 c.emit(Inst::abc(RegOp::ArraySpread, dst, er, 0));
             } else {

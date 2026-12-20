@@ -18,7 +18,7 @@ impl RegVm {
         recv: JsWord,
         name: &str,
         args: &[JsWord],
-        doc: Option<&mut Document>,
+        mut doc: Option<&mut Document>,
         defer: Option<&mut Option<PendingFramePush>>,
     ) -> Result<Option<JsWord>, JsTrap> {
         match name {
@@ -29,11 +29,8 @@ impl RegVm {
             }
             "apply" => {
                 let this_arg = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-                let arr_args = args
-                    .get(1)
-                    .and_then(|&w| w.as_arr_id())
-                    .and_then(|aid| self.arrays.get(aid as usize).cloned())
-                    .unwrap_or_default();
+                let arg_list = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+                let arr_args = self.read_apply_args_list(arg_list, true, doc.as_deref_mut())?;
                 Ok(Some(self.call_word_inner_impl(recv, this_arg, &arr_args, doc, defer)?))
             }
             "bind" => {
@@ -57,7 +54,8 @@ impl RegVm {
         args: &[JsWord],
         doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
-        self.call_method_sym_impl(recv, sym, args, doc, None)
+        let res = self.call_method_sym_impl(recv, sym, args, doc, None);
+        self.map_webidl_catch_type_error(res)
     }
 
     pub(crate) fn call_method_sym_or_defer(
@@ -68,7 +66,8 @@ impl RegVm {
         doc: Option<&mut Document>,
         defer: &mut Option<PendingFramePush>,
     ) -> Result<JsWord, JsTrap> {
-        self.call_method_sym_impl(recv, sym, args, doc, Some(defer))
+        let res = self.call_method_sym_impl(recv, sym, args, doc, Some(defer));
+        self.map_webidl_catch_type_error(res)
     }
 
     fn call_method_sym_impl(
@@ -79,8 +78,8 @@ impl RegVm {
         mut doc: Option<&mut Document>,
         mut defer: Option<&mut Option<PendingFramePush>>,
     ) -> Result<JsWord, JsTrap> {
-        if sym == self.sym_dunder_proto && !self.is_allowed_dunder_proto_read(recv) {
-            return Err(JsTrap::PrototypePollutionBlocked);
+        if sym == self.sym_dunder_proto {
+            self.guard_capability(recv, crate::reg_mop::CapEffect::ReadDunderProto)?;
         }
         if let Some(oid) = recv.as_obj_id() {
             if !self.proxy_targets.is_empty() && self.proxy_targets.contains_key(&oid) {
@@ -216,7 +215,7 @@ impl RegVm {
             if name == "constructor" {
                 return Err(JsTrap::DynamicCodeForbidden);
             }
-            if matches!(name.as_str(), "call" | "apply" | "bind") {
+            if matches!(name.as_str(), "call" | "apply" | "bind" | "toString") {
                 if let Some(res) = self.try_call_fn_method(
                     recv,
                     &name,
@@ -408,8 +407,27 @@ impl RegVm {
             }
             return call_method_builtin(self, recv, &name, args, doc.as_deref_mut());
         }
-        if let Some(aid) = recv.as_arr_id() {
-            if let Some(&cid) = self.arr_class_id.get(&aid) {
+        if recv.as_arr_id().is_some() {
+            if let Some(cid) = self.container_class_id_of(recv) {
+                if let Some(pid) = self.lookup_class_method(cid, sym) {
+                    return self.exec_class_frame_impl(pid, recv, args, doc, defer);
+                }
+            }
+            if let Some(poid) = self.get_callable_props_oid(recv) {
+                if !self.arr_oid_has_proto_kind(poid, BuiltInProtoKind::Array) {
+                    let name = self.syms.resolve(sym).to_string();
+                    if self.arr_oid_has_proto_kind(poid, BuiltInProtoKind::Object)
+                        && crate::reg_intrinsics_std::is_object_proto_method(&name)
+                    {
+                        return crate::reg_intrinsics_std::call_object_proto_method(
+                            self, recv, &name, args, doc,
+                        );
+                    }
+                    return Err(JsTrap::TypeError(format!("{name} is not a function")));
+                }
+            }
+        } else if self.get_callable_props_oid(recv).is_none() {
+            if let Some(cid) = self.container_class_id_of(recv) {
                 if let Some(pid) = self.lookup_class_method(cid, sym) {
                     return self.exec_class_frame_impl(pid, recv, args, doc, defer);
                 }

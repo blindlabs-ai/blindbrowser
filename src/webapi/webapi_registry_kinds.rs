@@ -5,6 +5,9 @@ use crate::constants::vm_sentinels::{
     HOOK_MATCH_MEDIA, HOOK_RAF, KEY_CANCEL_RAF, KEY_RIC, KEY_SET_INTERVAL,
 };
 use super::webapi_abort_ws::{call_abort_ctrl_method, call_abort_signal_method};
+use super::webapi_canvas2d::{
+    call_canvas2d_method, call_canvas_gradient_method, call_canvas_pattern_method,
+};
 use super::webapi_crypto_text::{call_text_decoder_method, call_text_encoder_method};
 use super::webapi_cssom::{
     call_css_style_method, call_css_style_sheet_method, call_font_face_set_method,
@@ -14,11 +17,11 @@ use super::webapi_dataview::{call_array_buffer_method, call_data_view_method};
 use super::webapi_doc::{
     call_dom_implementation_method, call_html_document_method, call_html_script_method,
 };
+use super::webapi_dom_idl_ext::{call_collection_method, call_node_iterator_method};
 use super::webapi_dom_nodes::call_web_node_elem_method;
 use super::webapi_dom_parser::call_dom_parser_method;
-use super::webapi_elem::{
-    call_dom_token_list_method, call_element_internals_method, call_named_node_map_method,
-};
+use super::webapi_elem::{call_element_internals_method, call_named_node_map_method};
+use super::webapi_token_list::call_dom_token_list_method;
 use super::webapi_events::call_event_method;
 use super::webapi_fetch::{call_request_method, call_response_method};
 use super::webapi_file_css::call_file_reader_method;
@@ -33,8 +36,10 @@ use super::webapi_observers::call_observer_method;
 use super::webapi_platform::{
     call_blob_method, call_form_data_method, call_xml_serializer_method,
 };
-use super::webapi_readable_stream::{
-    call_readable_stream_method, call_rs_controller_method, call_rs_reader_method,
+use super::webapi_readable_stream::{call_rs_controller_method, call_rs_reader_method};
+use super::webapi_streams::{
+    call_readable_stream_method_ext, call_tf_controller_method, call_transform_stream_method,
+    call_writable_stream_method, call_ws_writer_method,
 };
 use super::webapi_streams_intl::call_intl_fmt_method;
 use super::webapi_timers::call_date_ms_method;
@@ -88,17 +93,31 @@ pub(super) const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "URLSearchParams", call: |vm, r, oid, n, a, d| call_kv_pair_list_method(vm, r, oid, n, a, d, false) },
     WebApiKindDesc { kind: "Headers", call: |vm, r, oid, n, a, d| call_kv_pair_list_method(vm, r, oid, n, a, d, true) },
     WebApiKindDesc { kind: "AbortController", call: |vm, _r, oid, n, a, d| call_abort_ctrl_method(vm, oid, n, a, d) },
-    WebApiKindDesc { kind: "AbortSignal", call: |vm, _r, oid, n, a, _d| call_abort_signal_method(vm, oid, n, a) },
+    WebApiKindDesc {
+        kind: "AbortSignal",
+        call: |vm, r, oid, n, a, d| call_abort_signal_method(vm, r, oid, n, a, d),
+    },
     WebApiKindDesc { kind: "TextEncoder", call: |vm, _r, _o, n, a, _d| call_text_encoder_method(vm, n, a) },
     WebApiKindDesc { kind: "TextDecoder", call: |vm, _r, oid, n, a, _d| call_text_decoder_method(vm, oid, n, a) },
     WebApiKindDesc { kind: "XMLHttpRequest", call: |vm, recv, oid, n, a, d| call_xhr_method(vm, recv, oid, n, a, d) },
     WebApiKindDesc { kind: "Date", call: call_date_ms_method },
     WebApiKindDesc { kind: "DOMTokenList", call: |vm, r, oid, n, a, d| call_dom_token_list_method(vm, r, oid, n, a, d) },
+    WebApiKindDesc { kind: "NodeList", call: |vm, r, oid, n, a, d| call_collection_method(vm, r, oid, "NodeList", n, a, d) },
+    WebApiKindDesc { kind: "HTMLCollection", call: |vm, r, oid, n, a, d| call_collection_method(vm, r, oid, "HTMLCollection", n, a, d) },
+    WebApiKindDesc { kind: "NodeIterator", call: |vm, r, oid, n, _a, d| call_node_iterator_method(vm, r, oid, n, d) },
+    WebApiKindDesc { kind: "Attr", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "NamedNodeMap", call: call_named_node_map_method },
     WebApiKindDesc { kind: "Event", call: call_event_method },
-    WebApiKindDesc { kind: "ReadableStream", call: call_readable_stream_method },
+    WebApiKindDesc { kind: "ReadableStream", call: call_readable_stream_method_ext },
     WebApiKindDesc { kind: "ReadableStreamDefaultController", call: call_rs_controller_method },
     WebApiKindDesc { kind: "ReadableStreamDefaultReader", call: call_rs_reader_method },
+    WebApiKindDesc { kind: "WritableStream", call: call_writable_stream_method },
+    WebApiKindDesc { kind: "WritableStreamDefaultWriter", call: call_ws_writer_method },
+    WebApiKindDesc { kind: "TransformStream", call: call_transform_stream_method },
+    WebApiKindDesc { kind: "TransformStreamDefaultController", call: call_tf_controller_method },
+    WebApiKindDesc { kind: "TextEncoderStream", call: call_transform_stream_method },
+    WebApiKindDesc { kind: "TextDecoderStream", call: call_transform_stream_method },
+    WebApiKindDesc { kind: "DecompressionStream", call: call_transform_stream_method },
     WebApiKindDesc { kind: "FontFaceSet", call: call_font_face_set_method },
     WebApiKindDesc { kind: "Observer", call: call_observer_method },
     WebApiKindDesc { kind: "MediaQueryList", call: call_inert_event_target_method },
@@ -121,6 +140,7 @@ pub(super) const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "ProcessingInstruction", call: call_web_node_elem_method },
     WebApiKindDesc { kind: "DOMImplementation", call: call_dom_implementation_method },
     WebApiKindDesc { kind: "HTMLDocument", call: call_html_document_method },
+    WebApiKindDesc { kind: "Document", call: call_html_document_method },
     WebApiKindDesc { kind: "TreeWalker", call: call_tree_walker_method },
     WebApiKindDesc { kind: "ArrayBuffer", call: call_array_buffer_method },
     WebApiKindDesc { kind: "TypedArray", call: call_typed_array_method },
@@ -156,5 +176,8 @@ pub(super) const WEBAPI_KINDS: &[WebApiKindDesc] = &[
     WebApiKindDesc { kind: "XPathEvaluator", call: call_xpath_evaluator_method },
     WebApiKindDesc { kind: "XPathExpression", call: call_xpath_expression_method },
     WebApiKindDesc { kind: "XPathResult", call: call_xpath_result_method },
+    WebApiKindDesc { kind: "CanvasRenderingContext2D", call: call_canvas2d_method },
+    WebApiKindDesc { kind: "CanvasGradient", call: call_canvas_gradient_method },
+    WebApiKindDesc { kind: "CanvasPattern", call: call_canvas_pattern_method },
 ];
 

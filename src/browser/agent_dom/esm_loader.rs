@@ -1,12 +1,10 @@
 //! ES module graph records, import maps, DFS evaluation, dynamic imports, and pumping.
 
 use super::super::canonical_url::CanonicalHttpUrl;
-use super::url_airlock::{is_html_script_fallback, resolve_script_url};
+use super::url_airlock::{decode_data_js_url, is_html_script_fallback, resolve_script_url};
 use super::BrowserTab;
 use crate::agent_types::{effect_lane, EventLoopTick};
-use crate::browser::module_loader::{
-    extract_module_specifiers, is_url_like_specifier, ImportMap, RootModuleEntry,
-};
+use crate::browser::module_loader::{is_url_like_specifier, ImportMap, RootModuleEntry};
 use crate::constants::vm_sentinels::MAX_DYNAMIC_SCRIPT_CHUNKS;
 use crate::html_dom::{NodeId, NodeKind};
 use crate::nanbox::JsWord;
@@ -97,7 +95,21 @@ impl BrowserTab {
                 self.module_graph
                     .import_map
                     .merge(ImportMap::parse(&json, &doc_base));
+                self.module_graph.bump_revision();
             }
+            self.sync_import_map_aliases_to_vm();
+        }
+    }
+
+    pub(super) fn sync_import_map_aliases_to_vm(&mut self) {
+        let pairs: Vec<(String, String)> = self
+            .module_graph
+            .import_map
+            .import_aliases()
+            .map(|(bare, canonical)| (bare.to_string(), canonical.to_string()))
+            .collect();
+        for (bare, canonical) in pairs {
+            self.vm.register_module_alias(bare, canonical);
         }
     }
 
@@ -113,17 +125,22 @@ impl BrowserTab {
     pub(super) fn sync_bare_module_aliases(&mut self) {
         let pairs = self.bare_module_aliases.clone();
         for (bare, target) in pairs {
-            if let Some(&ns) = self.vm.module_namespaces.get(&target) {
-                self.vm.module_namespaces.entry(bare.clone()).or_insert(ns);
-            } else if let Some(src) = self.module_graph.sources.get(&target).cloned() {
-                self.vm.register_module_source(bare, src);
+            if self.module_graph.evaluated_modules.contains(&target) {
+                if let Some(&ns) = self.vm.module_namespaces.get(&target) {
+                    self.vm.module_namespaces.entry(bare).or_insert(ns);
+                }
             }
         }
     }
 
-    pub(super) fn sync_unscoped_bare_aliases_for_source(&mut self, source: &str, base_url: &str) {
+    pub(super) fn sync_unscoped_bare_aliases_for_key(&mut self, key: &str, base_url: &str) {
         let doc_base = self.document_base_url();
-        for raw_spec in extract_module_specifiers(source) {
+        let specs: Vec<String> = self
+            .module_graph
+            .cached_specifiers(key)
+            .map(str::to_string)
+            .collect();
+        for raw_spec in specs {
             let trimmed = raw_spec.trim();
             if trimmed.is_empty() || is_url_like_specifier(trimmed) {
                 continue;
@@ -168,11 +185,25 @@ impl BrowserTab {
     }
 
     pub(super) fn sync_module_records(&mut self) {
-        let vm_ns_keys: Vec<String> = self.vm.module_namespaces.keys().cloned().collect();
+        let rev = self.module_graph.revision();
+        let ns_len = self.vm.module_namespaces.len();
+        if rev == self.module_graph.synced_revision && ns_len == self.module_graph.synced_ns_len {
+            return;
+        }
+        let vm_ns_keys: Vec<String> = self
+            .vm
+            .module_namespaces
+            .keys()
+            .filter(|k| {
+                !self.module_graph.failed_modules.contains(*k)
+                    && !self.module_graph.sources.contains_key(*k)
+                    && !self.bare_module_aliases.iter().any(|(b, _)| b == *k)
+                    && !self.module_graph.evaluated_modules.contains(*k)
+            })
+            .cloned()
+            .collect();
         for key in vm_ns_keys {
-            if !self.module_graph.failed_modules.contains(&key) {
-                self.module_graph.evaluated_modules.insert(key);
-            }
+            self.module_graph.mark_evaluated(key);
         }
         let failed: Vec<String> = self.module_graph.failed_modules.iter().cloned().collect();
         for key in failed {
@@ -184,21 +215,17 @@ impl BrowserTab {
                 self.upsert_module_record(&key, &key, ModuleRecordState::Evaluated, None);
             }
         }
-        let sources: Vec<(String, String)> = self
-            .module_graph
-            .sources
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (key, src) in sources {
+        let source_keys: Vec<String> = self.module_graph.sources.keys().cloned().collect();
+        for key in source_keys {
             let base = self
                 .module_records
                 .get(&key)
                 .map(|r| r.base_url.clone())
                 .unwrap_or_else(|| key.clone());
-            let deps: Vec<String> = extract_module_specifiers(&src)
-                .into_iter()
-                .map(|s| self.module_graph.resolve_specifier(&s, &base))
+            let deps: Vec<String> = self
+                .module_graph
+                .cached_specifiers(&key)
+                .map(|s| self.module_graph.resolve_specifier(s, &base))
                 .collect();
             let (ready, has_failed_dep) = self.module_graph_status(&key, &base);
             let next = if self.module_graph.failed_modules.contains(&key) || has_failed_dep {
@@ -228,6 +255,8 @@ impl BrowserTab {
             }
         }
         self.settle_module_record_promises();
+        self.module_graph.synced_revision = self.module_graph.revision;
+        self.module_graph.synced_ns_len = self.vm.module_namespaces.len();
     }
 
     fn settle_module_record_promises(&mut self) {
@@ -258,6 +287,7 @@ impl BrowserTab {
                     if let Err(trap) = self.vm.settle_promise(pid, false, ns) {
                         self.vm.blocked_traps.push(trap);
                     }
+                    self.vm.unpin_prom(pid);
                 }
             } else {
                 let msg = self
@@ -271,6 +301,7 @@ impl BrowserTab {
                     if let Err(trap) = self.vm.settle_promise(pid, true, err_w) {
                         self.vm.blocked_traps.push(trap);
                     }
+                    self.vm.unpin_prom(pid);
                 }
             }
         }
@@ -301,9 +332,11 @@ impl BrowserTab {
             if resolved != req_url {
                 self.record_bare_alias(&req_url, &resolved);
             }
-            if let Some(&ns) = self.vm.module_namespaces.get(&resolved) {
-                if req_url != resolved {
-                    self.vm.module_namespaces.insert(req_url, ns);
+            if self.module_graph.evaluated_modules.contains(&resolved) {
+                if let Some(&ns) = self.vm.module_namespaces.get(&resolved) {
+                    if req_url != resolved {
+                        self.vm.module_namespaces.insert(req_url, ns);
+                    }
                 }
                 continue;
             }
@@ -322,9 +355,7 @@ impl BrowserTab {
             }
             let state = if self.module_graph.failed_modules.contains(&resolved) {
                 ModuleRecordState::Failed
-            } else if self.module_graph.evaluated_modules.contains(&resolved)
-                || self.vm.module_namespaces.contains_key(&resolved)
-            {
+            } else if self.module_graph.evaluated_modules.contains(&resolved) {
                 ModuleRecordState::Evaluated
             } else if self.module_graph.sources.contains_key(&resolved) {
                 self.ensure_dynamic_root_entry(&resolved);
@@ -339,6 +370,8 @@ impl BrowserTab {
             if let Some(rec) = self.module_records.get_mut(&resolved) {
                 if !rec.pending_promises.contains(&pid) {
                     rec.pending_promises.push(pid);
+                    self.vm.pin_prom(pid);
+                    self.module_graph.bump_revision();
                 }
             }
             added = true;
@@ -362,12 +395,12 @@ impl BrowserTab {
             if self.module_graph.evaluated_modules.contains(&key) {
                 continue;
             }
-            let Some(src) = self.module_graph.sources.get(&key) else {
+            if !self.module_graph.sources.contains_key(&key) {
                 ready = false;
                 continue;
-            };
-            for raw_spec in extract_module_specifiers(src) {
-                let dep_key = self.module_graph.resolve_specifier(&raw_spec, &base);
+            }
+            for raw_spec in self.module_graph.cached_specifiers(&key) {
+                let dep_key = self.module_graph.resolve_specifier(raw_spec, &base);
                 if dep_key == key {
                     continue;
                 }
@@ -415,7 +448,11 @@ impl BrowserTab {
         };
         visiting.insert(key.to_string());
 
-        let raw_specs = extract_module_specifiers(&source);
+        let raw_specs: Vec<String> = self
+            .module_graph
+            .cached_specifiers(key)
+            .map(str::to_string)
+            .collect();
         let mut deps: Vec<(String, String)> = Vec::with_capacity(raw_specs.len());
         let mut executed_count = 0usize;
         for raw_spec in raw_specs {
@@ -423,7 +460,7 @@ impl BrowserTab {
             if dep_key != key {
                 if self.module_graph.failed_modules.contains(&dep_key) {
                     visiting.remove(key);
-                    self.module_graph.failed_modules.insert(key.to_string());
+                    self.module_graph.mark_failed(key.to_string());
                     return Err(JsTrap::RuntimeError(format!("module_failed:{dep_key}")));
                 }
                 if self.module_graph.sources.contains_key(&dep_key)
@@ -433,7 +470,7 @@ impl BrowserTab {
                         Ok(cnt) => executed_count = executed_count.saturating_add(cnt),
                         Err(trap) => {
                             visiting.remove(key);
-                            self.module_graph.failed_modules.insert(key.to_string());
+                            self.module_graph.mark_failed(key.to_string());
                             return Err(trap);
                         }
                     }
@@ -476,6 +513,7 @@ impl BrowserTab {
             self.vm.blocked_traps.push(trap.clone());
             Err(trap)
         } else {
+            self.vm.register_module_source(key.to_string(), source.clone());
             self.vm.eval_module_with_doc(key, &source, Some(&mut self.doc))
         };
 
@@ -493,7 +531,8 @@ impl BrowserTab {
         visiting.remove(key);
         match eval_res {
             Ok(_) => {
-                self.module_graph.evaluated_modules.insert(key.to_string());
+                self.module_graph.mark_evaluated(key.to_string());
+                self.sync_bare_module_aliases();
                 Ok(executed_count.saturating_add(1))
             }
             Err(trap) => {
@@ -502,7 +541,7 @@ impl BrowserTab {
                 }
                 let fault_label = if is_inline { "<inline-module>" } else { key };
                 self.record_script_fault(script_index, fault_label, format!("{trap:?}"));
-                self.module_graph.failed_modules.insert(key.to_string());
+                self.module_graph.mark_failed(key.to_string());
                 Err(trap)
             }
         }
@@ -521,7 +560,7 @@ impl BrowserTab {
             let (ready, has_failed_dep) =
                 self.module_graph_status(&root.specifier_key, &root.base_url);
             if has_failed_dep {
-                self.module_graph.failed_modules.insert(root.specifier_key);
+                self.module_graph.mark_failed(root.specifier_key);
                 continue;
             }
             if !ready {
@@ -553,17 +592,118 @@ impl BrowserTab {
 
     fn record_module_failure(&mut self, urls: &[&str], err_label: &str) {
         for u in urls {
-            self.module_graph.pending_queue.retain(|p| p != u);
-            self.module_graph.failed_modules.insert((*u).to_string());
+            self.module_graph.remove_pending_and_speculative(u);
+            self.module_graph.mark_failed((*u).to_string());
         }
         let primary = urls.first().copied().unwrap_or("");
         self.record_script_fault(self.doc.script_tags.len(), primary, err_label.to_string());
     }
 
-    pub(super) fn pump_module_loader(&mut self) -> bool {
-        let Some(loader) = self.script_loader.as_ref().or(self.fetch_hook.as_ref()).cloned() else {
+    fn drop_speculative_preload(&mut self, urls: &[&str]) {
+        for u in urls {
+            self.module_graph.drop_speculative(u);
+        }
+    }
+
+    fn admit_module_source(
+        &mut self,
+        mod_url: &str,
+        clean: &str,
+        base_url: &str,
+        src: &str,
+        is_speculative: bool,
+    ) -> bool {
+        if is_html_script_fallback(src) {
+            if is_speculative {
+                self.drop_speculative_preload(&[clean, mod_url]);
+            } else {
+                self.vm.blocked_traps.push(JsTrap::EgressBlocked(
+                    "script_mime_rejected:text/html".to_string(),
+                ));
+                self.record_module_failure(&[clean, mod_url], "script_mime_rejected:text/html");
+            }
             return false;
+        }
+        if src.len() > self.vm.policy().max_script_bytes {
+            if is_speculative {
+                self.drop_speculative_preload(&[clean, mod_url]);
+            } else {
+                let trap = JsTrap::RuntimeError(format!(
+                    "script_bytes_exceeded:{}>{}",
+                    src.len(),
+                    self.vm.policy().max_script_bytes
+                ));
+                self.vm.blocked_traps.push(trap.clone());
+                let msg = format!("{trap:?}");
+                self.record_module_failure(&[clean, mod_url], &msg);
+            }
+            return false;
+        }
+        let _ = self.module_graph.register_source(clean.to_string(), base_url, src.to_string());
+        if mod_url != clean {
+            let _ = self.module_graph.register_source(
+                mod_url.to_string(),
+                base_url,
+                src.to_string(),
+            );
+        }
+        self.sync_unscoped_bare_aliases_for_key(clean, base_url);
+        true
+    }
+
+    fn promote_preseeded_module(
+        &mut self,
+        mod_url: &str,
+        doc_base: &str,
+        is_speculative: bool,
+    ) -> Option<bool> {
+        if self.preseeded_modules.is_empty() {
+            return None;
+        }
+        let raw_key = if self.preseeded_modules.contains_key(mod_url) {
+            mod_url.to_string()
+        } else {
+            self.preseeded_modules.keys().find(|k| {
+                let t = k.trim();
+                let r = if !is_url_like_specifier(t) {
+                    self.module_graph.resolve_specifier(t, doc_base)
+                } else if let Ok(c) = CanonicalHttpUrl::resolve(doc_base, t) {
+                    c.into_string()
+                } else {
+                    return false;
+                };
+                r == mod_url
+            })?.clone()
         };
+        let src = self.preseeded_modules.get(&raw_key)?.clone();
+        if crate::zero_js_dom::url_has_path_smuggling(mod_url)
+            || (is_url_like_specifier(mod_url)
+                && crate::reg_intrinsics_std::check_url_hygiene(mod_url).is_err())
+        {
+            return None;
+        }
+        if !self.vm.policy().net.allowed_hosts.is_empty()
+            && crate::zero_js_dom::check_egress_url(mod_url, &self.vm.policy().net).is_err()
+        {
+            return None;
+        }
+        let ok = self.admit_module_source(mod_url, mod_url, mod_url, &src, is_speculative);
+        if ok {
+            if !self.async_fetch_enabled && self.script_loader.is_none() {
+                self.vm.register_module_source(mod_url.to_string(), src);
+            }
+            let rt = raw_key.trim();
+            if rt != mod_url && !rt.starts_with('.') {
+                self.record_bare_alias(rt, mod_url);
+                self.vm.register_module_alias(rt.to_string(), mod_url.to_string());
+            }
+        }
+        Some(ok)
+    }
+
+    pub(super) fn pump_module_loader(&mut self) -> bool {
+        let loader = self.script_loader.as_ref().or(self.fetch_hook.as_ref()).cloned();
+        let doc_base = self.document_base_url();
         let mut fetched_any = false;
         for _ in 0..MAX_DYNAMIC_SCRIPT_CHUNKS {
             let pending = self.module_graph.pending_urls();
@@ -572,42 +712,53 @@ impl BrowserTab {
             }
             let mut progressed = false;
             for mod_url in pending {
+                let is_speculative = self.module_graph.speculative_preloads.contains(&mod_url);
+                match decode_data_js_url(&mod_url) {
+                    Ok(Some(src)) => {
+                        if self.admit_module_source(
+                            &mod_url,
+                            &mod_url,
+                            &doc_base,
+                            &src,
+                            is_speculative,
+                        ) {
+                            fetched_any = true;
+                            progressed = true;
+                        }
+                        continue;
+                    }
+                    Err(trap) => {
+                        self.vm.blocked_traps.push(trap.clone());
+                        if is_speculative {
+                            self.drop_speculative_preload(&[&mod_url]);
+                        } else {
+                            self.record_module_failure(&[&mod_url], &format!("{trap:?}"));
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                }
+                if let Some(ok) = self.promote_preseeded_module(&mod_url, &doc_base, is_speculative)
+                {
+                    if ok {
+                        fetched_any = true;
+                        progressed = true;
+                    }
+                    continue;
+                }
+                let Some(ref loader) = loader else {
+                    continue;
+                };
                 match self.gate_external_script_url(&mod_url, &mod_url) {
                     Ok(clean) => match (loader.0)(&clean) {
                         Ok(src) => {
-                            if is_html_script_fallback(&src) {
-                                self.vm.blocked_traps.push(JsTrap::EgressBlocked(
-                                    "script_mime_rejected:text/html".to_string(),
-                                ));
-                                self.record_module_failure(
-                                    &[&clean, &mod_url],
-                                    "script_mime_rejected:text/html",
-                                );
-                            } else if src.len() > self.vm.policy().max_script_bytes {
-                                let trap = JsTrap::RuntimeError(format!(
-                                    "script_bytes_exceeded:{}>{}",
-                                    src.len(),
-                                    self.vm.policy().max_script_bytes
-                                ));
-                                self.vm.blocked_traps.push(trap.clone());
-                                let msg = format!("{trap:?}");
-                                self.record_module_failure(&[&clean, &mod_url], &msg);
-                            } else {
-                                self.vm.register_module_source(clean.clone(), src.clone());
-                                let _ = self.module_graph.register_source(
-                                    clean.clone(),
-                                    &clean,
-                                    src.clone(),
-                                );
-                                if mod_url != clean {
-                                    self.vm.register_module_source(mod_url.clone(), src.clone());
-                                    let _ = self.module_graph.register_source(
-                                        mod_url.clone(),
-                                        &clean,
-                                        src.clone(),
-                                    );
-                                }
-                                self.sync_unscoped_bare_aliases_for_source(&src, &clean);
+                            if self.admit_module_source(
+                                &mod_url,
+                                &clean,
+                                &clean,
+                                &src,
+                                is_speculative,
+                            ) {
                                 self.effect_epoch[effect_lane::NET] =
                                     self.effect_epoch[effect_lane::NET].saturating_add(1);
                                 fetched_any = true;
@@ -615,13 +766,21 @@ impl BrowserTab {
                             }
                         }
                         Err(err) => {
-                            let msg = format!("module_fetch_failed:{err}");
-                            self.record_module_failure(&[&clean, &mod_url], &msg);
+                            if is_speculative {
+                                self.drop_speculative_preload(&[&clean, &mod_url]);
+                            } else {
+                                let msg = format!("module_fetch_failed:{err}");
+                                self.record_module_failure(&[&clean, &mod_url], &msg);
+                            }
                         }
                     },
                     Err(trap) => {
                         self.vm.blocked_traps.push(trap.clone());
-                        self.record_module_failure(&[&mod_url], &format!("{trap:?}"));
+                        if is_speculative {
+                            self.drop_speculative_preload(&[&mod_url]);
+                        } else {
+                            self.record_module_failure(&[&mod_url], &format!("{trap:?}"));
+                        }
                     }
                 }
             }
@@ -658,19 +817,7 @@ impl BrowserTab {
         if key.is_empty() {
             return;
         }
-        self.preseeded_modules.insert(key.clone(), source.to_string());
-        let hygiene_ok = self.url != "about:blank"
-            || (!crate::zero_js_dom::url_has_path_smuggling(&key)
-                && crate::reg_intrinsics_std::check_url_hygiene(&key).is_ok());
-        if source.len() <= self.vm.policy().max_script_bytes && hygiene_ok {
-            self.vm.register_module_source(key.clone(), source.to_string());
-            if trimmed != key && !trimmed.starts_with('.') {
-                self.record_bare_alias(trimmed, &key);
-                self.vm.register_module_source(trimmed.to_string(), source.to_string());
-            }
-            let _ = self.module_graph.register_source(key.clone(), &key, source.to_string());
-            self.sync_unscoped_bare_aliases_for_source(source, &key);
-        }
+        self.preseeded_modules.insert(key, source.to_string());
     }
 
     pub fn pending_module_urls(&self) -> Vec<String> {
@@ -706,15 +853,25 @@ impl BrowserTab {
         {
             return;
         }
-        let clean = match self.gate_external_script_url(url, &key) {
-            Ok(c) => c,
+        let (clean, owned_src) = match decode_data_js_url(&key) {
+            Ok(Some(js_src)) => (key.clone(), Some(js_src)),
             Err(trap) => {
                 self.vm.blocked_traps.push(trap.clone());
                 self.record_module_failure(&[&key], &format!("{trap:?}"));
                 return;
             }
+            Ok(None) => match self.gate_external_script_url(url, &key) {
+                Ok(c) => (c, None),
+                Err(trap) => {
+                    self.vm.blocked_traps.push(trap.clone());
+                    self.record_module_failure(&[&key], &format!("{trap:?}"));
+                    return;
+                }
+            },
         };
-        if is_html_script_fallback(source) {
+        let eff_base = if owned_src.is_some() { doc_base.as_str() } else { clean.as_str() };
+        let eff_source = owned_src.as_deref().unwrap_or(source);
+        if is_html_script_fallback(eff_source) {
             self.vm.blocked_traps.push(JsTrap::EgressBlocked(
                 "script_mime_rejected:text/html".to_string(),
             ));
@@ -723,10 +880,10 @@ impl BrowserTab {
             self.finish_dom_mutation();
             return;
         }
-        if source.len() > self.vm.policy().max_script_bytes {
+        if eff_source.len() > self.vm.policy().max_script_bytes {
             let trap = JsTrap::RuntimeError(format!(
                 "script_bytes_exceeded:{}>{}",
-                source.len(),
+                eff_source.len(),
                 self.vm.policy().max_script_bytes
             ));
             self.vm.blocked_traps.push(trap.clone());
@@ -734,10 +891,12 @@ impl BrowserTab {
             return;
         }
         self.sync_dynamic_import_maps();
-        self.vm.register_module_source(clean.clone(), source.to_string());
+        if !self.async_fetch_enabled && self.script_loader.is_none() {
+            self.vm.register_module_source(clean.clone(), eff_source.to_string());
+        }
         let raw_trimmed = url.trim();
         if raw_trimmed != clean && !raw_trimmed.starts_with('.') {
-            self.vm.register_module_source(raw_trimmed.to_string(), source.to_string());
+            self.vm.register_module_alias(raw_trimmed.to_string(), clean.clone());
         }
         let canon_pending: Vec<String> = self
             .module_graph
@@ -750,14 +909,20 @@ impl BrowserTab {
             })
             .collect();
         for p in canon_pending {
-            self.vm.register_module_source(p.clone(), source.to_string());
-            let _ = self.module_graph.register_source(p, &clean, source.to_string());
+            if !self.async_fetch_enabled && self.script_loader.is_none() {
+                self.vm.register_module_source(p.clone(), eff_source.to_string());
+            }
+            let _ = self.module_graph.register_source(p, eff_base, eff_source.to_string());
         }
-        let _ = self.module_graph.register_source(clean.clone(), &clean, source.to_string());
-        self.sync_unscoped_bare_aliases_for_source(source, &clean);
+        let _ = self.module_graph.register_source(
+            clean.clone(),
+            eff_base,
+            eff_source.to_string(),
+        );
+        self.sync_unscoped_bare_aliases_for_key(&clean, eff_base);
         self.effect_epoch[effect_lane::NET] =
             self.effect_epoch[effect_lane::NET].saturating_add(1);
-        let (esm_dirty, _) = self.drain_and_settle_esm("module", None);
+        let (esm_dirty, _) = self.drain_and_settle_esm("module", None, 16);
         if esm_dirty {
             self.effect_epoch[effect_lane::ESM] =
                 self.effect_epoch[effect_lane::ESM].saturating_add(1);
@@ -769,25 +934,31 @@ impl BrowserTab {
         &mut self,
         trap_prefix: &str,
         mut tick_opt: Option<&mut EventLoopTick>,
+        max_rounds: usize,
     ) -> (bool, usize) {
+        let initial_load_epoch = max_rounds <= 1;
         let mut esm_dirty = false;
         let mut total_ran = 0usize;
-        for _ in 0..8 {
+        for _ in 0..max_rounds {
             let mut round_progressed = false;
-            if self.drain_vm_requested_modules() {
+            if !initial_load_epoch && self.drain_vm_requested_modules() {
                 esm_dirty = true;
                 round_progressed = true;
             }
             if self.pump_module_loader() {
                 self.effect_epoch[effect_lane::NET] =
                     self.effect_epoch[effect_lane::NET].saturating_add(1);
-                esm_dirty = true;
+                if !initial_load_epoch {
+                    esm_dirty = true;
+                }
                 round_progressed = true;
             }
             let (_, ran_any) = self.evaluate_ready_module_roots();
             if ran_any > 0 {
                 total_ran = total_ran.saturating_add(ran_any);
-                esm_dirty = true;
+                if !initial_load_epoch {
+                    esm_dirty = true;
+                }
                 round_progressed = true;
             }
             self.sync_bare_module_aliases();
@@ -797,7 +968,13 @@ impl BrowserTab {
                 let tick_ref = tick_opt.as_deref_mut().unwrap_or(&mut dummy);
                 self.drain_microtasks_or_record(&format!("{trap_prefix}_microtask_trap"), tick_ref);
                 round_progressed = true;
+                if !initial_load_epoch {
+                    esm_dirty = true;
+                }
+            }
+            if !initial_load_epoch && self.dispatch_dynamic_stylesheet_loads() > 0 {
                 esm_dirty = true;
+                round_progressed = true;
             }
             if self.drain_vm_requested_modules() {
                 esm_dirty = true;

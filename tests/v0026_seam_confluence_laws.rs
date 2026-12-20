@@ -12,19 +12,25 @@
 //!  10. Primordial-Only Prototype Pollution Guard (`isPrimordial` + non-autoimmune + knockouts)
 //!  11. Re-Entrant Guest+Host Bisimulation, Host-Trace Replay, Uncatchable Trap & Knockouts
 //!  12. Declarative WebIDL DAG Acyclicity, [Reflect] Lens Laws & Primordial Isolation
+//!  13. WHATWG Entity Prefix-Trie Longest-Match, WebIDL Non-Node Brand Safety & Arity/Coercion
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
+use blindbrowser::html5_entities::{decode_html_entities, decode_html_entities_in_attr};
 use blindbrowser::js_policy::{check_egress_url, url_has_path_smuggling};
 use blindbrowser::webapi::webapi_url::canonicalize_http_url;
+use blindbrowser::webapi::webidl_coerce::{
+    dom_string_to_usv, f64_to_webidl_long, f64_to_webidl_ulong,
+};
+use blindbrowser::webapi::webidl_table::{dag_inherits, dag_is_acyclic};
 use blindbrowser::{
     BrowserTab, ColorRgba, FetchHook, JsPolicy, JsTrap, JsVal, NetCapability, PaintCmd, RectU32,
 };
 
 pub const BLINDBROWSER_SEAM_CONFLUENCE_SHA256: &str =
-    "f48fcd5a312356614b6da2ec5e9edd3b126bef0d114dafc463834bbe4949b4c2";
+    "5df9724d5d5708567add1cbdefe20dc402aca7a9972f56be72caa962fa68a10a";
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -171,8 +177,8 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         .filter(|line| line.trim_start().starts_with("theorem "))
         .count();
     assert!(
-        theorem_count >= 111,
-        "expected >= 111 Lean theorems in BlindBrowserSeamConfluence.lean, got {theorem_count}"
+        theorem_count >= 131,
+        "expected >= 131 Lean theorems in BlindBrowserSeamConfluence.lean, got {theorem_count}"
     );
 
     for theorem in [
@@ -278,6 +284,23 @@ fn blindbrowser_seam_confluence_lean_sha256_and_zero_tcb_audit() {
         "cyclic_webidl_parent_breaks_rank",
         "broken_bool_reflect_leaves_attr_on_false",
         "installing_webidl_on_primordial_breaks_isolation",
+        "longestMatchAux_mono",
+        "longestMatchAux_prefix_ge",
+        "longestMatchAux_sound",
+        "entity_trie_longest_match_deterministic",
+        "entity_trie_non_entity_identity",
+        "entity_trie_prefers_longer_prefix",
+        "nonNodeParentOf_rank_decreases",
+        "webidl_brand_check_reflexive",
+        "webidl_brand_check_subtype_accepts",
+        "webidl_brand_check_unrelated_traps",
+        "webidl_non_node_dispatch_commutes_disjoint",
+        "webidl_arity_guard_rejects_underflow",
+        "webidl_arity_guard_accepts_sufficient",
+        "webidl_coercion_wrapper_preserves_primordials",
+        "first_match_trie_breaks_longest_match",
+        "exact_only_brand_breaks_subtype_dispatch",
+        "unchecked_brand_allows_cross_interface_confusion",
     ] {
         assert!(code_only.contains(theorem), "missing Lean theorem {theorem}");
     }
@@ -2822,4 +2845,627 @@ fn seam12_webidl_install_primordial_isolation_knockout() {
     assert_eq!(o1, format!("1|3|box-{c1:08x}|false|{c1:08x}"));
     assert_eq!(o2, format!("1|3|box-{c2:08x}|false|{c2:08x}"));
     assert_ne!(o1, o2);
+}
+
+#[derive(Clone, Debug)]
+struct EntityTrieNodeModel {
+    val: Option<u32>,
+    edges: Vec<(u8, EntityTrieNodeModel)>,
+}
+
+impl EntityTrieNodeModel {
+    fn lookup_edge(&self, b: u8) -> Option<&EntityTrieNodeModel> {
+        self.edges.iter().find(|&&(k, _)| k == b).map(|(_, child)| child)
+    }
+
+    fn walk_prefix(&self, bytes: &[u8]) -> Option<u32> {
+        let mut cur = self;
+        for &b in bytes {
+            cur = cur.lookup_edge(b)?;
+        }
+        cur.val
+    }
+
+    fn longest_match(&self, bytes: &[u8]) -> Option<(usize, u32)> {
+        let mut cur = self;
+        let mut best = cur.val.map(|v| (0usize, v));
+        for (idx, &b) in bytes.iter().enumerate() {
+            let Some(child) = cur.lookup_edge(b) else {
+                break;
+            };
+            cur = child;
+            let depth = idx + 1;
+            if let Some(v) = cur.val {
+                best = Some((depth, v));
+            }
+        }
+        best
+    }
+
+    fn first_match(&self, bytes: &[u8]) -> Option<(usize, u32)> {
+        let mut cur = self;
+        if let Some(v) = cur.val {
+            return Some((0, v));
+        }
+        for (idx, &b) in bytes.iter().enumerate() {
+            let Some(child) = cur.lookup_edge(b) else {
+                return None;
+            };
+            cur = child;
+            if let Some(v) = cur.val {
+                return Some((idx + 1, v));
+            }
+        }
+        None
+    }
+
+    fn decode_entities(&self, bytes: &[u8]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'&' {
+                if let Some((len, cp)) = self.longest_match(&bytes[i + 1..]) {
+                    if len > 0 {
+                        out.push(cp);
+                        i += 1 + len;
+                        continue;
+                    }
+                }
+            }
+            out.push(u32::from(b));
+            i += 1;
+        }
+        out
+    }
+}
+
+fn sample_entity_trie_model() -> EntityTrieNodeModel {
+    let semi_notin = EntityTrieNodeModel { val: Some(8713), edges: Vec::new() };
+    let n_notin = EntityTrieNodeModel { val: None, edges: vec![(b';', semi_notin)] };
+    let i_notin = EntityTrieNodeModel { val: None, edges: vec![(b'n', n_notin)] };
+    let semi_not = EntityTrieNodeModel { val: Some(172), edges: Vec::new() };
+    let t_not = EntityTrieNodeModel {
+        val: Some(172),
+        edges: vec![(b';', semi_not), (b'i', i_notin)],
+    };
+    let o_not = EntityTrieNodeModel { val: None, edges: vec![(b't', t_not)] };
+    let n_root = EntityTrieNodeModel { val: None, edges: vec![(b'o', o_not)] };
+    let amp_leaf = EntityTrieNodeModel { val: Some(38), edges: Vec::new() };
+    let p_amp = EntityTrieNodeModel { val: None, edges: vec![(b';', amp_leaf)] };
+    let m_amp = EntityTrieNodeModel { val: None, edges: vec![(b'p', p_amp)] };
+    let a_root = EntityTrieNodeModel { val: None, edges: vec![(b'm', m_amp)] };
+    let lt_leaf = EntityTrieNodeModel { val: Some(60), edges: Vec::new() };
+    let t_lt = EntityTrieNodeModel { val: None, edges: vec![(b';', lt_leaf)] };
+    let l_root = EntityTrieNodeModel { val: None, edges: vec![(b't', t_lt)] };
+    EntityTrieNodeModel {
+        val: None,
+        edges: vec![(b'n', n_root), (b'a', a_root), (b'l', l_root)],
+    }
+}
+
+fn non_node_parent_of(iface: usize) -> Option<usize> {
+    match iface {
+        2 | 3 => Some(1),
+        4 => Some(0),
+        5 => Some(4),
+        _ => None,
+    }
+}
+
+fn brand_ok_model(fuel: usize, recv: usize, expected: usize) -> bool {
+    let mut cur = Some(recv);
+    for step in 0..=fuel {
+        let Some(iface) = cur else {
+            return false;
+        };
+        if iface == expected {
+            return true;
+        }
+        if step == fuel {
+            break;
+        }
+        cur = non_node_parent_of(iface);
+    }
+    false
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NonNodeStateModel {
+    brands: std::collections::BTreeMap<u32, usize>,
+    fields: std::collections::BTreeMap<(u32, u32), u64>,
+}
+
+impl NonNodeStateModel {
+    fn new() -> Self {
+        Self {
+            brands: std::collections::BTreeMap::new(),
+            fields: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn dispatch_get(
+        &self,
+        fuel: usize,
+        expected: usize,
+        field: u32,
+        recv: u32,
+    ) -> Result<u64, JsTrap> {
+        let Some(&b) = self.brands.get(&recv) else {
+            return Err(JsTrap::TypeError("Illegal invocation".to_string()));
+        };
+        if brand_ok_model(fuel, b, expected) {
+            Ok(self.fields.get(&(recv, field)).copied().unwrap_or(0))
+        } else {
+            Err(JsTrap::TypeError("Illegal invocation".to_string()))
+        }
+    }
+
+    fn dispatch_set(
+        &mut self,
+        fuel: usize,
+        expected: usize,
+        field: u32,
+        recv: u32,
+        val: u64,
+    ) -> Result<(), JsTrap> {
+        let Some(&b) = self.brands.get(&recv) else {
+            return Err(JsTrap::TypeError("Illegal invocation".to_string()));
+        };
+        if brand_ok_model(fuel, b, expected) {
+            self.fields.insert((recv, field), val);
+            Ok(())
+        } else {
+            Err(JsTrap::TypeError("Illegal invocation".to_string()))
+        }
+    }
+
+    fn exact_only_dispatch_get(
+        &self,
+        expected: usize,
+        field: u32,
+        recv: u32,
+    ) -> Result<u64, JsTrap> {
+        let Some(&b) = self.brands.get(&recv) else {
+            return Err(JsTrap::TypeError("Illegal invocation".to_string()));
+        };
+        if b == expected {
+            Ok(self.fields.get(&(recv, field)).copied().unwrap_or(0))
+        } else {
+            Err(JsTrap::TypeError("Illegal invocation".to_string()))
+        }
+    }
+
+    fn unchecked_dispatch_set(&mut self, field: u32, recv: u32, val: u64) {
+        self.fields.insert((recv, field), val);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoerceKindModel {
+    DomString,
+    UsvString,
+    Boolean,
+    Long,
+    ULong,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsArgValModel {
+    Int(u64),
+    Str(u64),
+    LoneSurrogate,
+    Bool(bool),
+    Undef,
+    Null,
+    BigInt(u64),
+    Symbol(u64),
+}
+
+fn coerce_one_model(kind: CoerceKindModel, arg: JsArgValModel) -> Result<u64, JsTrap> {
+    match kind {
+        CoerceKindModel::DomString => match arg {
+            JsArgValModel::Str(n) | JsArgValModel::Int(n) | JsArgValModel::BigInt(n) => Ok(n),
+            JsArgValModel::LoneSurrogate => Ok(0xD800),
+            JsArgValModel::Bool(b) => Ok(u64::from(b)),
+            JsArgValModel::Undef | JsArgValModel::Null => Ok(0),
+            JsArgValModel::Symbol(_) => {
+                Err(JsTrap::TypeError("Cannot convert Symbol to DOMString".to_string()))
+            }
+        },
+        CoerceKindModel::UsvString => match arg {
+            JsArgValModel::LoneSurrogate => Ok(0xFFFD),
+            JsArgValModel::Str(n) | JsArgValModel::Int(n) | JsArgValModel::BigInt(n) => Ok(n),
+            JsArgValModel::Bool(b) => Ok(u64::from(b)),
+            JsArgValModel::Undef | JsArgValModel::Null => Ok(0),
+            JsArgValModel::Symbol(_) => {
+                Err(JsTrap::TypeError("Cannot convert Symbol to USVString".to_string()))
+            }
+        },
+        CoerceKindModel::Boolean => match arg {
+            JsArgValModel::Bool(b) => Ok(u64::from(b)),
+            JsArgValModel::Int(n) | JsArgValModel::Str(n) | JsArgValModel::BigInt(n) => {
+                Ok(u64::from(n != 0))
+            }
+            JsArgValModel::LoneSurrogate | JsArgValModel::Symbol(_) => Ok(1),
+            JsArgValModel::Undef | JsArgValModel::Null => Ok(0),
+        },
+        CoerceKindModel::Long | CoerceKindModel::ULong => match arg {
+            JsArgValModel::Int(n) | JsArgValModel::Str(n) => Ok(n % 4_294_967_296),
+            JsArgValModel::Bool(b) => Ok(u64::from(b)),
+            JsArgValModel::LoneSurrogate | JsArgValModel::Undef | JsArgValModel::Null => Ok(0),
+            JsArgValModel::BigInt(_) | JsArgValModel::Symbol(_) => {
+                Err(JsTrap::TypeError("Cannot convert BigInt/Symbol to number".to_string()))
+            }
+        },
+    }
+}
+
+fn check_arity_and_coerce_model(
+    min_arity: usize,
+    kinds: &[CoerceKindModel],
+    args: &[JsArgValModel],
+    heap: &mut CapHeapModel,
+    target_obj: u32,
+    prop_key: &str,
+) -> Result<Vec<u64>, JsTrap> {
+    if args.len() < min_arity {
+        return Err(JsTrap::TypeError(format!(
+            "Failed to execute: {} arguments required, but only {} present.",
+            min_arity,
+            args.len()
+        )));
+    }
+    let mut vals = Vec::with_capacity(kinds.len());
+    for (idx, &k) in kinds.iter().enumerate() {
+        let arg = args.get(idx).copied().unwrap_or(JsArgValModel::Undef);
+        vals.push(coerce_one_model(k, arg)?);
+    }
+    let written = vals.first().copied().unwrap_or(0);
+    heap.write_prop(target_obj, prop_key, written)?;
+    Ok(vals)
+}
+
+#[test]
+fn seam13_entity_trie_and_brand_check_conformance() {
+    let mut rng = 0x5EA1_1300_CAFE_7788u64;
+    let trie = sample_entity_trie_model();
+
+    // 1. Entity prefix-trie longest-match determinism, non-entity identity & Knockout (1).
+    for _ in 0..16 {
+        let s1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let s2 = s1 ^ 0x4E4E_2727;
+        assert_ne!(s1, s2);
+
+        let plain1 = format!("plain-{s1:08x}-data&unknown;");
+        let plain2 = format!("plain-{s2:08x}-data&unknown;");
+        let dec1 = trie.decode_entities(plain1.as_bytes());
+        let dec2 = trie.decode_entities(plain2.as_bytes());
+        let exp1: Vec<u32> = plain1.bytes().map(u32::from).collect();
+        let exp2: Vec<u32> = plain2.bytes().map(u32::from).collect();
+        assert_eq!(dec1, exp1, "non-entity stream must pass through unchanged");
+        assert_eq!(dec2, exp2, "non-entity stream must pass through unchanged");
+        assert_ne!(dec1, dec2, "SplitMix64 counterfactuals must separate non-entity output");
+
+        // Longest-match preference & Knockout (1): &not vs &notin;
+        assert_eq!(trie.longest_match(b"not"), Some((3, 172)));
+        assert_eq!(trie.longest_match(b"not;"), Some((4, 172)));
+        assert_eq!(trie.longest_match(b"notin;"), Some((6, 8713)));
+        assert_eq!(trie.walk_prefix(b"notin;"), Some(8713));
+        assert_eq!(trie.first_match(b"notin;"), Some((3, 172)));
+        assert_ne!(trie.first_match(b"notin;"), trie.longest_match(b"notin;"));
+
+        let mixed1 = format!("&notin;{s1:08x}&notit&amp;&lt;");
+        let mixed2 = format!("&notin;{s2:08x}&notit&amp;&lt;");
+        let out1 = trie.decode_entities(mixed1.as_bytes());
+        let out2 = trie.decode_entities(mixed2.as_bytes());
+        assert_eq!(out1[0], 8713);
+        assert_eq!(out1[9], 172);
+        assert_ne!(out1, out2);
+
+        // Live entity decoder counterfactual check.
+        let live1 = decode_html_entities(&format!("A-{s1:08x}-&amp;&lt;&notin;&not;"));
+        let live2 = decode_html_entities(&format!("A-{s2:08x}-&amp;&lt;&notin;&not;"));
+        assert_eq!(live1, format!("A-{s1:08x}-&<\u{2209}\u{00AC}"));
+        assert_eq!(live2, format!("A-{s2:08x}-&<\u{2209}\u{00AC}"));
+        assert_ne!(live1, live2);
+        assert_eq!(decode_html_entities_in_attr("x&amp=1&not=1"), "x&amp=1&not=1");
+    }
+
+    // 2. WebIDL receiver brand check, disjoint non-Node dispatch & Knockouts (2) and (3).
+    assert!(dag_is_acyclic(), "live WEBIDL_DAG must remain acyclic");
+    assert!(dag_inherits("CustomEvent", "Event"));
+    assert!(dag_inherits("Event", "Event"));
+    assert!(!dag_inherits("Headers", "Event"));
+
+    for _ in 0..16 {
+        let v1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let v2 = v1 ^ 0x7171_9393;
+        assert_ne!(v1, v2);
+
+        for iface in 0usize..=7 {
+            assert!(brand_ok_model(16, iface, iface), "brand_ok must be reflexive");
+        }
+        assert!(brand_ok_model(16, 2, 1), "CustomEvent <: Event");
+        assert!(brand_ok_model(16, 5, 0), "XMLHttpRequest <: EventTarget");
+        assert!(!brand_ok_model(16, 6, 1), "Headers </: Event");
+        assert!(!brand_ok_model(16, 5, 6), "XMLHttpRequest </: Headers");
+        assert!(!brand_ok_model(16, 1, 5), "Event </: XMLHttpRequest");
+
+        let mut st = NonNodeStateModel::new();
+        st.brands.insert(10, 2); // CustomEvent
+        st.brands.insert(20, 6); // Headers
+        st.brands.insert(30, 5); // XMLHttpRequest
+        st.fields.insert((10, 0), v1);
+
+        // Subtype dispatch succeeds, unrelated brand traps with IllegalInvocation.
+        assert_eq!(st.dispatch_get(16, 1, 0, 10), Ok(v1));
+        assert_eq!(
+            st.dispatch_get(16, 1, 0, 20),
+            Err(JsTrap::TypeError("Illegal invocation".to_string()))
+        );
+        assert_eq!(
+            st.dispatch_set(16, 5, 3, 20, v2),
+            Err(JsTrap::TypeError("Illegal invocation".to_string()))
+        );
+
+        // Negative Knockout (2): exact-only brand check falsely rejects CustomEvent <: Event.
+        assert_eq!(
+            st.exact_only_dispatch_get(1, 0, 10),
+            Err(JsTrap::TypeError("Illegal invocation".to_string()))
+        );
+        assert_ne!(st.exact_only_dispatch_get(1, 0, 10), st.dispatch_get(16, 1, 0, 10));
+
+        // Negative Knockout (3): unchecked brand dispatch mutates Headers under XHR setter.
+        let mut bad_st = st.clone();
+        bad_st.unchecked_dispatch_set(3, 20, v2);
+        assert_eq!(bad_st.fields.get(&(20, 3)), Some(&v2));
+        assert_ne!(bad_st, st);
+
+        // Disjoint non-Node dispatch commutes cleanly (o1=10 CustomEvent, o2=30 XHR).
+        let mut ab = st.clone();
+        assert_eq!(ab.dispatch_set(16, 1, 1, 10, v1), Ok(()));
+        assert_eq!(ab.dispatch_set(16, 0, 2, 30, v2), Ok(()));
+        let mut ba = st.clone();
+        assert_eq!(ba.dispatch_set(16, 0, 2, 30, v2), Ok(()));
+        assert_eq!(ba.dispatch_set(16, 1, 1, 10, v1), Ok(()));
+        assert_eq!(ab, ba);
+        assert_eq!(ab.dispatch_get(16, 1, 1, 10), Ok(v1));
+        assert_eq!(ab.dispatch_get(16, 5, 2, 30), Ok(v2));
+    }
+
+    // 3. Live BrowserTab non-Node WebIDL dispatch & counterfactual separation.
+    let s1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+    let s2 = s1 ^ 0x2B2B_C4C4;
+    assert_ne!(s1, s2);
+    let run_non_node_tab = |tag: u64| -> String {
+        let mut tab = BrowserTab::new(640, 480);
+        tab.load_page(
+            "https://non-node.test/",
+            "<!doctype html><html><body></body></html>",
+            "",
+            JsPolicy::default(),
+        )
+        .expect("load non-node page");
+        eval_string(
+            &mut tab,
+            &format!(
+                r#"
+                const ev = new Event("ping-{tag:08x}", {{ bubbles: true, cancelable: true }});
+                ev.preventDefault();
+                const cev = new CustomEvent("custom-{tag:08x}", {{ detail: "{tag:08x}" }});
+                const hdr = new Headers();
+                hdr.set("X-Tag", "{tag:08x}");
+                const usp = new URLSearchParams("k={tag:08x}");
+                const xhr = new XMLHttpRequest();
+                [
+                    ev.type,
+                    String(ev.defaultPrevented),
+                    cev.detail,
+                    String(cev instanceof CustomEvent),
+                    String(cev instanceof Event),
+                    hdr.get("x-tag"),
+                    usp.get("k"),
+                    String(xhr instanceof XMLHttpRequest),
+                    String(xhr instanceof Event)
+                ].join("|")
+                "#
+            ),
+        )
+    };
+    let live1 = run_non_node_tab(s1);
+    let live2 = run_non_node_tab(s2);
+    assert_eq!(
+        live1,
+        format!("ping-{s1:08x}|true|{s1:08x}|true|true|{s1:08x}|{s1:08x}|true|false")
+    );
+    assert_eq!(
+        live2,
+        format!("ping-{s2:08x}|true|{s2:08x}|true|true|{s2:08x}|{s2:08x}|true|false")
+    );
+    assert_ne!(live1, live2);
+}
+
+#[test]
+fn seam13_arity_guard_and_primordial_isolation_knockout() {
+    let mut rng = 0x5EA1_13FF_DEAD_9900u64;
+
+    // 1. Arity guard underflow trap, coercion & 8 PrimordialCore prototype preservation.
+    for _ in 0..16 {
+        let a1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+        let a2 = a1 ^ 0x6D6D_1212;
+        assert_ne!(a1, a2);
+
+        let mut heap = CapHeapModel::new(8);
+        let kinds = [CoerceKindModel::DomString, CoerceKindModel::ULong];
+
+        // Arity underflow (< min_arity = 2) traps with TypeError and leaves heap unchanged.
+        let before_underflow = heap.clone();
+        let underflow = check_arity_and_coerce_model(
+            2,
+            &kinds,
+            &[JsArgValModel::Str(a1)],
+            &mut heap,
+            12,
+            "data",
+        );
+        assert!(matches!(underflow, Err(JsTrap::TypeError(_))));
+        assert_eq!(heap, before_underflow);
+
+        // BigInt / Symbol numeric coercion traps with TypeError and leaves heap unchanged.
+        let sym_trap = check_arity_and_coerce_model(
+            2,
+            &kinds,
+            &[JsArgValModel::Str(a1), JsArgValModel::Symbol(7)],
+            &mut heap,
+            12,
+            "data",
+        );
+        assert!(matches!(sym_trap, Err(JsTrap::TypeError(_))));
+        assert_eq!(heap, before_underflow);
+
+        // Sufficient arity on non-primordial succeeds and preserves all 8 PrimordialCore slots.
+        let ok1 = check_arity_and_coerce_model(
+            2,
+            &kinds,
+            &[JsArgValModel::Str(a1), JsArgValModel::Int(a2)],
+            &mut heap,
+            12,
+            "data",
+        )
+        .expect("sufficient arity");
+        assert_eq!(ok1, vec![a1, a2 % 4_294_967_296]);
+        assert_eq!(heap.props.get(&(12, "data".to_string())), Some(&a1));
+
+        let mut heap2 = CapHeapModel::new(8);
+        let ok2 = check_arity_and_coerce_model(
+            2,
+            &kinds,
+            &[JsArgValModel::Str(a2), JsArgValModel::Int(a1)],
+            &mut heap2,
+            12,
+            "data",
+        )
+        .expect("counterfactual arity");
+        assert_ne!(ok1, ok2);
+
+        // Targeting any of the 8 PrimordialCore prototypes (0..8) blocks pollution cleanly.
+        for prim_id in 0u32..8 {
+            let blocked = check_arity_and_coerce_model(
+                1,
+                &[CoerceKindModel::UsvString],
+                &[JsArgValModel::LoneSurrogate],
+                &mut heap,
+                prim_id,
+                "polluted",
+            );
+            assert_eq!(blocked, Err(JsTrap::PrototypePollutionBlocked));
+            assert!(!heap.props.contains_key(&(prim_id, "polluted".to_string())));
+        }
+
+        // Exercise all CoerceKindModel & JsArgValModel variants cleanly.
+        let mut heap_all = CapHeapModel::new(8);
+        let all_kinds = [
+            CoerceKindModel::DomString,
+            CoerceKindModel::UsvString,
+            CoerceKindModel::Boolean,
+            CoerceKindModel::Long,
+            CoerceKindModel::ULong,
+        ];
+        let all_vals = check_arity_and_coerce_model(
+            5,
+            &all_kinds,
+            &[
+                JsArgValModel::Str(a1),
+                JsArgValModel::LoneSurrogate,
+                JsArgValModel::Bool(true),
+                JsArgValModel::Null,
+                JsArgValModel::Int(a2),
+            ],
+            &mut heap_all,
+            14,
+            "all",
+        )
+        .expect("all coercion kinds");
+        assert_eq!(all_vals, vec![a1, 0xFFFD, 1, 0, a2 % 4_294_967_296]);
+        let bigint_trap = check_arity_and_coerce_model(
+            1,
+            &[CoerceKindModel::Long],
+            &[JsArgValModel::BigInt(a1)],
+            &mut heap_all,
+            14,
+            "bad_num",
+        );
+        assert!(matches!(bigint_trap, Err(JsTrap::TypeError(_))));
+
+        // Direct webidl_coerce helper checks with SplitMix64 counterfactuals.
+        let usv = dom_string_to_usv("ok\u{FFFD}end");
+        assert_eq!(usv, "ok\u{FFFD}end");
+        let l1 = f64_to_webidl_long(f64::from(a1 as u32) + 0.75);
+        let l2 = f64_to_webidl_long(f64::from(a2 as u32) + 0.75);
+        assert_ne!(l1, l2);
+        let u1 = f64_to_webidl_ulong(-1.0);
+        assert_eq!(u1, u32::MAX);
+    }
+
+    // 2. Live BrowserTab verification across all 8 PrimordialCore prototypes + WebIDL isolation.
+    let mut tab = BrowserTab::new(640, 480);
+    tab.load_page(
+        "https://primordial8.test/",
+        "<!doctype html><html><body><div id=\"n\"></div></body></html>",
+        "",
+        JsPolicy::default(),
+    )
+    .expect("load primordial8 page");
+
+    for attack in [
+        "Object.prototype.webidlPoison = 1;",
+        "Array.prototype.webidlPoison = 1;",
+        "Function.prototype.webidlPoison = 1;",
+        "String.prototype.webidlPoison = 1;",
+        "Number.prototype.webidlPoison = 1;",
+        "Boolean.prototype.webidlPoison = 1;",
+        "RegExp.prototype.webidlPoison = 1;",
+        "Promise.prototype.webidlPoison = 1;",
+    ] {
+        assert_eq!(
+            tab.eval_zerojs(attack),
+            Err(JsTrap::PrototypePollutionBlocked),
+            "PrimordialCore mutation must trap: {attack}"
+        );
+    }
+
+    let c1 = (splitmix64(&mut rng) & 0xFFFF_FFFF) | 1;
+    let c2 = c1 ^ 0x3F3F_8181;
+    assert_ne!(c1, c2);
+    let check_live_arity = |tag: u64| -> String {
+        let mut ptab = BrowserTab::new(640, 480);
+        ptab.load_page(
+            "https://primordial8.test/",
+            "<!doctype html><html><body><div id=\"n\"></div></body></html>",
+            "",
+            JsPolicy::default(),
+        )
+        .expect("load arity probe page");
+        eval_string(
+            &mut ptab,
+            &format!(
+                r#"
+                const n = document.getElementById("n");
+                n.setAttribute("data-v", "{tag:08x}");
+                const ok = n.getAttribute("data-v");
+                let errCount = 0;
+                try {{ new URL("not_a_valid_url"); }} catch (_e) {{ errCount = errCount + 1; }}
+                try {{ new XMLHttpRequest().open("BAD", "/"); }}
+                catch (_e) {{ errCount = errCount + 1; }}
+                [ok, String(errCount), typeof Object.prototype.webidlPoison].join("|")
+                "#
+            ),
+        )
+    };
+    let r1 = check_live_arity(c1);
+    let r2 = check_live_arity(c2);
+    assert_eq!(r1, format!("{c1:08x}|2|undefined"));
+    assert_eq!(r2, format!("{c2:08x}|2|undefined"));
+    assert_ne!(r1, r2);
 }

@@ -103,17 +103,28 @@ fn composed_tree_shadow_root_slot_and_contents_counterfactual_laws() {
     }
 
     // Slot fallback & display:contents flattening inside declarative shadow root.
+    // Host has no whitespace Text children (WHATWG DOM Sec. 4.2.2.3 assigns Text to default slot).
     let doc_fb = parse_html5(
-        r#"<!doctype html><html><body style="margin:0;">
-          <x-box id="decl">
-            <template shadowrootmode="open">
-              <div style="display:contents;"><slot>FallbackText</slot></div>
-            </template>
-          </x-box>
-        </body></html>"#,
+        concat!(
+            "<!doctype html><html><body style=\"margin:0;\">",
+            "<x-box id=\"decl\"><template shadowrootmode=\"open\">",
+            "<div style=\"display:contents;\"><slot>FallbackText</slot></div>",
+            "</template></x-box>",
+            "</body></html>",
+        ),
     );
     let scene_fb = layout_document_v2(&doc_fb, "", &env);
     assert!(has_text_run(&scene_fb.paint_cmds, "FallbackText"));
+
+    // Counterfactual: whitespace Text children inside host ARE slottable and suppress fallback.
+    let doc_ws = parse_html5(
+        "<!doctype html><html><body style=\"margin:0;\"><x-box id=\"decl\">\n\
+         <template shadowrootmode=\"open\">\
+         <div style=\"display:contents;\"><slot>FallbackText</slot></div>\
+         </template>\n</x-box></body></html>",
+    );
+    let scene_ws = layout_document_v2(&doc_ws, "", &env);
+    assert!(!has_text_run(&scene_ws.paint_cmds, "FallbackText"));
 }
 
 #[test]

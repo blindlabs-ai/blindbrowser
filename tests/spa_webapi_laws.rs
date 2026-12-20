@@ -826,7 +826,9 @@ const te = new TextEncoder();
 const td = new TextDecoder();
 const encoded = te.encode("abc");
 
-const wsAbsent = typeof WritableStream === "undefined";
+// WritableStream is genuinely implemented (webapi_streams.rs);
+// OffscreenCanvas and FontFace remain honest undefined.
+const wsPresent = typeof WritableStream === "function";
 const ocAbsent = typeof OffscreenCanvas === "undefined";
 const ffAbsent = typeof FontFace === "undefined";
 
@@ -842,7 +844,7 @@ const ffAbsent = typeof FontFace === "undefined";
   exc.name === "SyntaxError" && exc.code === 12,
   frLoaded === "hello" && fr.readyState === 2,
   td.decode(encoded) === "abc",
-  wsAbsent,
+  wsPresent,
   ocAbsent && ffAbsent,
   CSS.supports("display", "grid") && !CSS.supports("") && CSS.escape("1a:b") === "\\31 a\\:b",
   Intl.getCanonicalLocales("en-us").join(",") === "en-US" && new Intl.NumberFormat("en-us").format(42) === "42"

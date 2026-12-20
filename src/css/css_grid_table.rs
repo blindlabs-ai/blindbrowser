@@ -1,4 +1,4 @@
-//! Multi-mode V2 layout engine: Word-Wrap Inline, Block, Flexbox, CSS Grid, Table, SVG, z-index.
+//! Multi-mode V2 layout engine backed by the W3C recursive constraint solver.
 
 pub(crate) use super::css_stack;
 
@@ -9,36 +9,34 @@ pub use crate::css_measure::{
 
 use std::sync::OnceLock;
 
+use crate::constants::codec_util::{decode_base64_bounded, decode_percent_bounded};
 use crate::css_cascade::{
-    BoxSizingV2, ClearV2, CssRuleV2, DisplayV2, FloatV2, MediaEnv, PositionV2, RuleIndex,
-    StyleV2, TextAlign,
+    BgImageV2, BgSizeV2, CssRuleV2, DisplayV2, MediaEnv, PositionV2, RuleIndex, StyleV2,
+    DATA_SVG_PREFIX,
 };
-use crate::css_flex_table::{layout_flex, layout_grid, layout_table};
 use crate::css_grid_table::css_stack::{
     apply_opacity_to_cmd, clip_hit_region, clip_paint_cmd, clip_signed_rect_to_u32,
     compute_transform_delta, establishes_stacking_context, is_offscreen_neg, resolve_sticky_pos,
-    scale_color_opacity, split_signed_u32, FrameCtx, StackPath,
+    scale_color_opacity, FrameCtx, StackPath,
 };
 use crate::css_layout::{rect_intersect, ColorRgba, HitRegion, LayoutScene, PaintCmd, RectU32};
 use crate::css_measure::{
     collect_composed_children, compute_box_styles_with_rules as build_styles_with_rules,
-    measure_v2, measure_v2_ex, parse_doc_rules_and_index,
+    parse_doc_rules_and_index,
 };
-use crate::css_text::{
-    space_width_px, text_width_px_styled, truncate_text_ellipsis, wrap_text_lines_v2,
-};
-use crate::css::float_shelf::{
-    establishes_bfc, inline_ends_with_collapsible_ws, step_text_ifc, FloatRect, FloatShelf,
-    IfcState,
-};
+use crate::css_text::{text_width_px_styled, truncate_text_ellipsis};
+use crate::css::solver::solve_document_layout;
+use crate::css::solver::types::NodeLayout;
 use crate::html_dom::{Document, NodeId, NodeKind};
 use crate::svg_canvas::compile_svg_element_with_color;
+use crate::svg_raster::compile_svg_element_styled;
 
-pub(crate) struct Ctx<'a> {
-    pub(crate) doc: &'a Document,
-    pub(crate) styles: Vec<StyleV2>,
-    pub(crate) env: &'a MediaEnv,
-    pub(crate) min_content_cache: Vec<Option<u32>>,
+struct SceneCtx<'a> {
+    doc: &'a Document,
+    styles: Vec<StyleV2>,
+    env: &'a MediaEnv,
+    layouts: Vec<NodeLayout>,
+    origins: Vec<(f32, f32, i32, i32)>,
     paints: Vec<(StackPath, usize, (NodeId, PaintCmd))>,
     hits: Vec<(StackPath, usize, HitRegion)>,
     clips: Vec<(NodeId, RectU32)>,
@@ -46,8 +44,8 @@ pub(crate) struct Ctx<'a> {
     next_sc_id: usize,
 }
 
-impl Ctx<'_> {
-    pub(crate) fn style(&self, id: NodeId) -> &StyleV2 {
+impl SceneCtx<'_> {
+    fn style(&self, id: NodeId) -> &StyleV2 {
         static DEFAULT_STYLE: OnceLock<StyleV2> = OnceLock::new();
         self.styles
             .get(id)
@@ -55,22 +53,12 @@ impl Ctx<'_> {
             .unwrap_or_else(|| DEFAULT_STYLE.get_or_init(StyleV2::default))
     }
 
-    pub(crate) fn alloc_sc_id(&mut self) -> usize {
+    fn alloc_sc_id(&mut self) -> usize {
         self.next_sc_id = self.next_sc_id.saturating_add(1);
         self.next_sc_id
     }
 
-    pub(crate) fn push_paint(
-        &mut self,
-        path: &StackPath,
-        clip: Option<RectU32>,
-        ellipsis: bool,
-        cmd: PaintCmd,
-    ) {
-        self.push_paint_for(usize::MAX, path, clip, ellipsis, cmd);
-    }
-
-    pub(crate) fn push_paint_for(
+    fn push_paint_for(
         &mut self,
         node_id: NodeId,
         path: &StackPath,
@@ -83,7 +71,7 @@ impl Ctx<'_> {
         });
     }
 
-    pub(crate) fn push_paint_opacity(
+    fn push_paint_opacity(
         &mut self,
         node_id: NodeId,
         path: &StackPath,
@@ -97,11 +85,11 @@ impl Ctx<'_> {
         }
     }
 
-    pub(crate) fn push_hit(&mut self, path: &StackPath, clip: Option<RectU32>, hit: HitRegion) {
+    fn push_hit(&mut self, path: &StackPath, clip: Option<RectU32>, hit: HitRegion) {
         push_clipped(&mut self.hits, &mut self.seq, path, clip, hit, clip_hit_region);
     }
 
-    pub(crate) fn push_clip(&mut self, id: NodeId, rect: RectU32) {
+    fn push_clip(&mut self, id: NodeId, rect: RectU32) {
         self.clips.push((id, rect));
     }
 }
@@ -125,13 +113,15 @@ fn push_clipped<T>(
     *seq = seq.saturating_add(1);
 }
 
-fn find_canvas_bg(ctx: &Ctx<'_>) -> ColorRgba {
+fn find_canvas_bg(ctx: &SceneCtx<'_>) -> ColorRgba {
     for want in ["body", "html"] {
         for n in &ctx.doc.nodes {
             if let NodeKind::Element(el) = &n.kind {
                 if el.tag == want && !ctx.doc.is_in_inert_template(n.id) {
                     let bg = ctx.style(n.id).background;
-                    if bg.a > 0 { return bg; }
+                    if bg.a > 0 {
+                        return bg;
+                    }
                 }
             }
         }
@@ -152,28 +142,32 @@ pub fn layout_document_v2_with_rules(
     env: &MediaEnv,
 ) -> (LayoutScene, Vec<StyleV2>, Vec<Vec<usize>>) {
     let styles = build_styles_with_rules(doc, rules, index, env);
-    let mut ctx = Ctx {
+    let layouts = solve_document_layout(doc, &styles, env);
+    let root_h = layouts.get(doc.root).map_or(0, |l| l.size.height.round().max(0.0) as u32);
+    let n_nodes = doc.nodes.len();
+    let mut ctx = SceneCtx {
         doc,
         styles,
         env,
-        min_content_cache: vec![None; doc.nodes.len()],
+        layouts,
+        origins: vec![(0.0, 0.0, 0, 0); n_nodes],
         paints: Vec::new(),
         hits: Vec::new(),
         clips: Vec::new(),
         seq: 0,
         next_sc_id: 0,
     };
-    let vp = RectU32 { x: 0, y: 0, w: env.viewport_w, h: env.viewport_h };
     let canvas_bg = find_canvas_bg(&ctx);
     let root_frame = FrameCtx::root();
-    let total_h = layout_block(&mut ctx, doc.root, vp, vp, &root_frame);
-    let painted_h = ctx.paints.iter().fold(total_h, |acc, (_, _, (_, cmd))| match cmd {
+    emit_node_scene(&mut ctx, doc.root, &root_frame);
+
+    let painted_h = ctx.paints.iter().fold(root_h, |acc, (_, _, (_, cmd))| match cmd {
         PaintCmd::FillRect { rect, .. }
         | PaintCmd::StrokeRect { rect, .. }
-        | PaintCmd::DrawImage { rect, .. } => {
-            acc.max(rect.y.saturating_add(rect.h))
+        | PaintCmd::DrawImage { rect, .. } => acc.max(rect.y.saturating_add(rect.h)),
+        PaintCmd::TextRun { y, font_size, .. } => {
+            acc.max(y.saturating_add(*font_size).saturating_add(8))
         }
-        PaintCmd::TextRun { y, font_size, .. } => acc.max(y.saturating_add(*font_size).saturating_add(8)),
     });
     let full_h = painted_h.max(env.viewport_h);
     let bg_rect = RectU32 { x: 0, y: 0, w: env.viewport_w, h: full_h };
@@ -182,13 +176,13 @@ pub fn layout_document_v2_with_rules(
         0,
         (usize::MAX, PaintCmd::FillRect { rect: bg_rect, color: canvas_bg, radius: 0 }),
     ));
-    ctx.paints.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    ctx.hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let node_count = doc.nodes.len();
-    let mut node_to_paint_cmd = vec![Vec::new(); node_count];
+    crate::util_sort::sort_stable_by(&mut ctx.paints, |a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    crate::util_sort::sort_stable_by(&mut ctx.hits, |a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut node_to_paint_cmd = vec![Vec::new(); n_nodes];
     let mut paint_cmds = Vec::with_capacity(ctx.paints.len());
     for (cmd_idx, (_, _, (nid, cmd))) in ctx.paints.into_iter().enumerate() {
-        if nid < node_count {
+        if nid < n_nodes {
             if let Some(slot) = node_to_paint_cmd.get_mut(nid) {
                 slot.push(cmd_idx);
             }
@@ -215,530 +209,121 @@ pub fn layout_document_v2_with_rules(
     (scene, ctx.styles, node_to_paint_cmd)
 }
 
-pub(crate) fn layout_out_of_flow(
-    ctx: &mut Ctx<'_>,
-    cid: NodeId,
-    area: RectU32,
-    cb: RectU32,
-    frame: &FrameCtx,
-) {
-    let cst = ctx.style(cid).clone();
-    let base = if cst.position == PositionV2::Fixed {
-        frame.fixed_cb.unwrap_or(RectU32 {
-            x: 0,
-            y: ctx.env.scroll_y,
-            w: ctx.env.viewport_w,
-            h: ctx.env.viewport_h,
-        })
-    } else {
-        cb
-    };
-    let next_depth = frame.depth.saturating_add(1);
-    let (mut amw, mut amh) = if cst.width.is_none() {
-        if let (Some(l), Some(r)) = (cst.left, cst.right) {
-            let lr_i = (base.w as i32).saturating_sub(l).saturating_sub(r);
-            let mut lr_w = if lr_i <= 0 { 0 } else { lr_i as u32 };
-            if let Some(mx) = cst.max_width { lr_w = lr_w.min(mx); }
-            if let Some(mn) = cst.min_width { lr_w = lr_w.max(mn); }
-            let (_, mh) = measure_v2_ex(ctx, cid, lr_w, next_depth, false);
-            (lr_w, mh)
-        } else {
-            measure_v2_ex(ctx, cid, base.w.max(area.w), next_depth, true)
-        }
-    } else {
-        measure_v2_ex(ctx, cid, base.w.max(area.w), next_depth, false)
-    };
-    if cst.height.is_none() {
-        if let (Some(t), Some(b)) = (cst.top, cst.bottom) {
-            if base.h > 0 {
-                let tb_i = (base.h as i32).saturating_sub(t).saturating_sub(b);
-                let tb_h = if tb_i <= 0 { 0 } else { tb_i as u32 };
-                amh = tb_h.max(cst.min_height.unwrap_or(0));
-            }
-        }
-    }
-    if let Some(ew) = cst.width {
-        let hp = if cst.box_sizing == BoxSizingV2::ContentBox {
-            cst.padding[1].saturating_add(cst.padding[3])
-        } else {
-            0
-        };
-        amw = ew.saturating_add(hp);
-    }
-    let ax_i = if let Some(l) = cst.left {
-        (base.x as i32).saturating_add(l)
-    } else if let Some(r) = cst.right {
-        (base.x.saturating_add(base.w).saturating_sub(amw) as i32).saturating_sub(r)
-    } else {
-        base.x as i32
-    };
-    let ay_i = if let Some(t) = cst.top {
-        (base.y as i32).saturating_add(t)
-    } else if let Some(b) = cst.bottom {
-        (base.y.saturating_add(base.h).saturating_sub(amh) as i32).saturating_sub(b)
-    } else {
-        base.y as i32
-    };
-    let mut oof_frame = frame.next_depth();
-    if cst.position == PositionV2::Fixed {
-        if frame.fixed_cb.is_none() {
-            oof_frame.clip = None;
-            oof_frame.ellipsis = false;
-        }
-        oof_frame.tx = frame.fixed_tx;
-        oof_frame.ty = frame.fixed_ty;
-    }
-    let ax = if ax_i < 0 {
-        oof_frame.tx = oof_frame.tx.saturating_add(ax_i);
-        0
-    } else {
-        ax_i as u32
-    };
-    let ay = if ay_i < 0 {
-        oof_frame.ty = oof_frame.ty.saturating_add(ay_i);
-        0
-    } else {
-        ay_i as u32
-    };
-    let slot = RectU32 { x: ax, y: ay, w: amw, h: amh };
-    let _ = layout_node(ctx, cid, slot, base, Some((amw, amh)), &oof_frame);
-}
-
-fn align_text_x(area: RectU32, lw: u32, text_align: TextAlign) -> u32 {
-    match text_align {
-        TextAlign::Center => area.x.saturating_add(area.w.saturating_sub(lw) / 2),
-        TextAlign::Right => area.x.saturating_add(area.w.saturating_sub(lw)),
-        TextAlign::Left => area.x,
-    }
-}
-
-struct TextEmitArgs<'a> {
-    id: NodeId,
-    paint_path: &'a StackPath,
-    st: &'a StyleV2,
-    frame: &'a FrameCtx,
-    use_ellipsis: bool,
-    text_color: ColorRgba,
-}
-
-fn push_packed_text_run(
-    ctx: &mut Ctx<'_>,
-    args: &TextEmitArgs<'_>,
-    line: String,
-    tx: u32,
-    ty: u32,
-    max_w: u32,
-) {
-    let text = if args.use_ellipsis
-        && text_width_px_styled(&line, args.st.font_size, args.st.font_bold, args.st.font_mono) > max_w
-    {
-        truncate_text_ellipsis(&line, args.st.font_size, args.st.font_bold, max_w)
-    } else {
-        line
-    };
-    let lw = text_width_px_styled(&text, args.st.font_size, args.st.font_bold, args.st.font_mono);
-    let lead = args.st.line_height.saturating_sub(args.st.font_size) / 2;
-    let sx_i = (tx as i32).saturating_add(args.frame.tx);
-    let sy_i = (ty.saturating_add(lead) as i32).saturating_add(args.frame.ty);
-    if !is_offscreen_neg(sx_i, sy_i, lw, args.st.font_size) {
-        let px = if sx_i < 0 { 0 } else { sx_i as u32 };
-        let py = if sy_i < 0 { 0 } else { sy_i as u32 };
-        ctx.push_paint_for(
-            args.id,
-            args.paint_path,
-            args.frame.clip,
-            args.use_ellipsis,
-            PaintCmd::TextRun {
-                x: px,
-                y: py,
-                text,
-                color: args.text_color,
-                font_size: args.st.font_size,
-                bold: args.st.font_bold,
-            },
-        );
-    }
-}
-
-fn emit_text_ifc(
-    ctx: &mut Ctx<'_>,
-    id: NodeId,
-    t: &str,
-    area: RectU32,
-    st: &StyleV2,
-    frame: &FrameCtx,
-    shelf: &FloatShelf,
-    cur: &mut IfcState,
-    next_inline_on_line: bool,
-) {
-    if t.is_empty() {
+fn emit_node_scene(ctx: &mut SceneCtx<'_>, id: NodeId, frame: &FrameCtx) {
+    if frame.depth > 64 {
         return;
     }
-    let mut paint_path = frame.stack.clone();
-    paint_path.push((0, 0));
-    let use_ellipsis = st.nowrap
-        && (st.overflow_hidden || frame.clip.is_some())
-        && (st.text_ellipsis || frame.ellipsis);
-    let text_color = if !st.visibility_hidden && frame.eff_opacity > 0.001 {
-        scale_color_opacity(st.color, frame.eff_opacity)
-    } else {
-        None
-    };
-    let area_right = area.x.saturating_add(area.w);
-    step_text_ifc(
-        t,
-        st,
-        area.x,
-        area_right,
-        area.y,
-        shelf,
-        cur,
-        next_inline_on_line,
-        |run, tx, ty, mw| {
-        if let Some(col) = text_color {
-            let args = TextEmitArgs {
-                id,
-                paint_path: &paint_path,
-                st,
-                frame,
-                use_ellipsis,
-                text_color: col,
-            };
-            push_packed_text_run(ctx, &args, run, tx, ty, mw);
-        }
-    });
-}
-
-fn layout_block(ctx: &mut Ctx<'_>, pid: NodeId, area: RectU32, cb: RectU32, frame: &FrameCtx) -> u32 {
-    layout_block_with_shelf(ctx, pid, area, cb, frame, None)
-}
-
-fn layout_block_with_shelf(
-    ctx: &mut Ctx<'_>,
-    pid: NodeId,
-    area: RectU32,
-    cb: RectU32,
-    frame: &FrameCtx,
-    parent_shelf: Option<&mut FloatShelf>,
-) -> u32 {
-    if frame.depth > 48 { return 0; }
-    let mut own_shelf = FloatShelf::new();
-    let (pst_clear_before, is_bfc) = {
-        let pst = ctx.style(pid);
-        let tag = ctx.doc.element(pid).map(|e| e.tag.as_str()).unwrap_or("");
-        (pst.clear_before, parent_shelf.is_none() || establishes_bfc(pst, tag))
-    };
-    let shelf: &mut FloatShelf = match parent_shelf {
-        Some(outer) if !is_bfc => outer,
-        _ => &mut own_shelf,
-    };
-    let children = collect_composed_children(ctx.doc, &ctx.styles, pid);
-    let child_frame = frame.next_depth();
-    let area_right = area.x.saturating_add(area.w);
-    let mut cur = IfcState {
-        cy: area.y,
-        ix: shelf.band_at(area.y, area.x, area_right).0,
-        lh: 0,
-        max_x: area.x,
-        pending_space: false,
-    };
-    if pst_clear_before != ClearV2::None {
-        cur.cy = cur.cy.max(shelf.clear_y(pst_clear_before));
-        cur.ix = shelf.band_at(cur.cy, area.x, area_right).0;
-    }
-    for (idx, &cid) in children.iter().enumerate() {
-        let (display, position, inline_flex, float_mode, clear_mode, clear_before) = {
-            let cst = ctx.style(cid);
-            (
-                cst.display,
-                cst.position,
-                cst.inline_flex,
-                cst.float_mode,
-                cst.clear_mode,
-                cst.clear_before,
-            )
-        };
-        if display == DisplayV2::None { continue; }
-        if matches!(position, PositionV2::Absolute | PositionV2::Fixed) {
-            layout_out_of_flow(ctx, cid, area, cb, frame);
-            continue;
-        }
-        if float_mode != FloatV2::None {
-            if cur.lh > 0 {
-                cur.cy = cur.cy.saturating_add(cur.lh);
-                cur.lh = 0;
-            }
-            cur.pending_space = false;
-            let start_y = cur.cy.max(shelf.clear_y(clear_mode));
-            let (fw, fh) = measure_v2_ex(ctx, cid, area.w, child_frame.depth, true);
-            let cst = ctx.style(cid).clone();
-            let fmw = fw.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
-            let (fx, fy) = shelf.place_float(float_mode, start_y, area.x, area_right, fmw);
-            let slot = RectU32 { x: fx, y: fy, w: fw, h: fh };
-            let used_h =
-                layout_node_with_shelf(ctx, cid, slot, cb, Some((fw, fh)), &child_frame, None);
-            shelf.push(FloatRect {
-                side: float_mode,
-                x: fx,
-                y: fy,
-                w: fmw,
-                bottom: fy.saturating_add(used_h),
-            });
-            cur.ix = shelf.band_at(cur.cy, area.x, area_right).0;
-            continue;
-        }
-        if let Some(NodeKind::Text(t)) = ctx.doc.node(cid).map(|n| &n.kind) {
-            let cst = ctx.style(cid).clone();
-            let next_inline_on_line = children.get(idx + 1..).is_some_and(|rest| {
-                rest.iter().any(|&nid| {
-                    let nst = ctx.style(nid);
-                    nst.display != DisplayV2::None
-                        && nst.float_mode == FloatV2::None
-                        && !matches!(nst.position, PositionV2::Absolute | PositionV2::Fixed)
-                        && (matches!(nst.display, DisplayV2::Inline | DisplayV2::InlineBlock)
-                            || nst.inline_flex
-                            || ctx.doc.element(nid).is_none())
-                })
-            });
-            emit_text_ifc(
-                ctx,
-                cid,
-                t,
-                area,
-                &cst,
-                &child_frame,
-                shelf,
-                &mut cur,
-                next_inline_on_line,
-            );
-            continue;
-        }
-        let is_inline_elem = (matches!(display, DisplayV2::Inline | DisplayV2::InlineBlock)
-            || inline_flex)
-            && ctx.doc.element(cid).is_some();
-        if is_inline_elem {
-            let (mw, mh) = measure_v2(ctx, cid, area.w, child_frame.depth);
-            let cst = ctx.style(cid);
-            let wm = mw.saturating_add(cst.margin[1]).saturating_add(cst.margin[3]);
-            let (mut band_l, band_r) = shelf.band_at(cur.cy, area.x, area_right);
-            if cur.ix < band_l {
-                cur.ix = band_l;
-            }
-            let sp = if cur.pending_space && cur.ix > band_l {
-                space_width_px(cst.font_size, cst.font_bold, cst.font_mono)
-            } else {
-                0
-            };
-            let nowrap = cst.nowrap;
-            if !nowrap && cur.ix > band_l && cur.ix.saturating_add(sp).saturating_add(wm) > band_r {
-                cur.cy = cur.cy.saturating_add(cur.lh);
-                let (nl, _) = shelf.band_at(cur.cy, area.x, area_right);
-                band_l = nl;
-                cur.ix = band_l;
-                cur.lh = 0;
-                cur.pending_space = false;
-            }
-            if cur.pending_space && cur.ix > band_l {
-                cur.ix = cur.ix.saturating_add(sp);
-            }
-            let slot = RectU32 { x: cur.ix, y: cur.cy, w: mw, h: mh };
-            let h = layout_node_with_shelf(ctx, cid, slot, cb, Some((mw, mh)), &child_frame, None);
-            cur.ix = cur.ix.saturating_add(wm);
-            cur.lh = cur.lh.max(h);
-            cur.pending_space = inline_ends_with_collapsible_ws(ctx.doc, &ctx.styles, cid);
-        } else {
-            if cur.lh > 0 {
-                cur.cy = cur.cy.saturating_add(cur.lh);
-                cur.lh = 0;
-            }
-            cur.pending_space = false;
-            if clear_mode != ClearV2::None {
-                cur.cy = cur.cy.max(shelf.clear_y(clear_mode));
-            }
-            let cid_tag = ctx.doc.element(cid).map(|e| e.tag.as_str()).unwrap_or("");
-            let cid_bfc = establishes_bfc(ctx.style(cid), cid_tag) || clear_before != ClearV2::None;
-            let slot = if cid_bfc && !shelf.is_empty() {
-                let (bl, br) = shelf.band_at(cur.cy, area.x, area_right);
-                RectU32 { x: bl, y: cur.cy, w: br.saturating_sub(bl), h: area.h }
-            } else {
-                RectU32 { x: area.x, y: cur.cy, w: area.w, h: area.h }
-            };
-            let pass_shelf = if !cid_bfc && !shelf.is_empty() { Some(&mut *shelf) } else { None };
-            let h = layout_node_with_shelf(ctx, cid, slot, cb, None, &child_frame, pass_shelf);
-            cur.cy = cur.cy.saturating_add(h);
-            cur.ix = shelf.band_at(cur.cy, area.x, area_right).0;
-        }
-    }
-    let flow_end = cur.cy.saturating_add(cur.lh);
-    let end_y = if is_bfc { flow_end.max(shelf.max_bottom()) } else { flow_end };
-    end_y.saturating_sub(area.y)
-}
-
-fn emit_text_node(
-    ctx: &mut Ctx<'_>,
-    id: NodeId,
-    t: &str,
-    area: RectU32,
-    st: &StyleV2,
-    frame: &FrameCtx,
-) -> u32 {
-    let mut paint_path = frame.stack.clone();
-    paint_path.push((0, 0));
-    let use_ellipsis = st.nowrap
-        && (st.overflow_hidden || frame.clip.is_some())
-        && (st.text_ellipsis || frame.ellipsis);
-    let lines = wrap_text_lines_v2(
-        t, st.font_size, st.font_bold, area.w, st.preserve_newlines, st.nowrap, st.font_mono,
-    );
-    let can_paint = !st.visibility_hidden && frame.eff_opacity > 0.001;
-    let text_color = if can_paint {
-        scale_color_opacity(st.color, frame.eff_opacity)
-    } else {
-        None
-    };
-    let mut ty = area.y;
-    for line in lines {
-        if let Some(col) = text_color {
-            let lw = text_width_px_styled(&line, st.font_size, st.font_bold, st.font_mono);
-            let tx = align_text_x(area, lw, st.text_align);
-            let args = TextEmitArgs {
-                id,
-                paint_path: &paint_path,
-                st,
-                frame,
-                use_ellipsis,
-                text_color: col,
-            };
-            push_packed_text_run(ctx, &args, line, tx, ty, area.w);
-        }
-        ty = ty.saturating_add(st.line_height);
-    }
-    ty.saturating_sub(area.y)
-}
-
-fn muted_placeholder_color(fg: ColorRgba, bg: ColorRgba) -> ColorRgba {
-    let target = if bg.a > 0 && bg != fg {
-        bg
-    } else {
-        let lum = (u16::from(fg.r) * 299 + u16::from(fg.g) * 587 + u16::from(fg.b) * 114) / 1000;
-        if lum < 128 {
-            ColorRgba { r: 226, g: 232, b: 240, a: fg.a }
-        } else {
-            ColorRgba { r: 30, g: 41, b: 59, a: fg.a }
-        }
-    };
-    let mix = |a: u8, b: u8| -> u8 { ((u16::from(a) * 11 + u16::from(b) * 9) / 20) as u8 };
-    let mut out = ColorRgba {
-        r: mix(fg.r, target.r),
-        g: mix(fg.g, target.g),
-        b: mix(fg.b, target.b),
-        a: fg.a,
-    };
-    if out == fg {
-        out.r = if out.r < 128 { out.r.saturating_add(48) } else { out.r.saturating_sub(48) };
-    }
-    out
-}
-
-fn emit_element_self_paint(
-    ctx: &mut Ctx<'_>,
-    id: NodeId,
-    own_path: &StackPath,
-    screen_rect: Option<RectU32>,
-    st: &StyleV2,
-    frame: &FrameCtx,
-    node_opacity: f32,
-) {
-    let Some(sr) = screen_rect else { return };
-    if st.visibility_hidden || node_opacity <= 0.001 {
-        return;
-    }
-    if let Some(bg) = scale_color_opacity(st.background, node_opacity) {
-        ctx.push_paint_for(
-            id,
-            own_path,
-            frame.clip,
-            frame.ellipsis,
-            PaintCmd::FillRect { rect: sr, color: bg, radius: st.border_radius },
-        );
-    }
-    if st.border_width > 0 {
-        if let Some(bc) = st.border_color.and_then(|c| scale_color_opacity(c, node_opacity)) {
-            ctx.push_paint_for(
-                id,
-                own_path,
-                frame.clip,
-                frame.ellipsis,
-                PaintCmd::StrokeRect { rect: sr, color: bc, radius: st.border_radius },
-            );
-        }
-    }
-}
-
-pub(crate) fn layout_node(
-    ctx: &mut Ctx<'_>,
-    id: NodeId,
-    area: RectU32,
-    cb: RectU32,
-    forced: Option<(u32, u32)>,
-    frame: &FrameCtx,
-) -> u32 {
-    layout_node_with_shelf(ctx, id, area, cb, forced, frame, None)
-}
-
-fn layout_node_with_shelf(
-    ctx: &mut Ctx<'_>,
-    id: NodeId,
-    area: RectU32,
-    cb: RectU32,
-    forced: Option<(u32, u32)>,
-    frame: &FrameCtx,
-    parent_shelf: Option<&mut FloatShelf>,
-) -> u32 {
-    if frame.depth > 48 { return 0; }
-    let Some(node) = ctx.doc.node(id) else { return 0 };
-    let st = ctx.style(id).clone();
+    let Some(node) = ctx.doc.node(id) else { return };
     match &node.kind {
-        NodeKind::Document | NodeKind::Comment(_) => 0,
-        NodeKind::Text(t) => emit_text_node(ctx, id, t, area, &st, frame),
-        NodeKind::Element(el) => {
-            if st.display == DisplayV2::None { return 0; }
-            if st.display == DisplayV2::Contents {
-                return layout_block_with_shelf(ctx, id, area, cb, frame, parent_shelf);
+        NodeKind::Comment(_) => {}
+        NodeKind::Document => {
+            let nl = ctx.layouts.get(id).cloned().unwrap_or_default();
+            if let Some(slot) = ctx.origins.get_mut(id) {
+                *slot = (0.0, 0.0, 0, 0);
             }
-            let (bw, bh) = forced.unwrap_or_else(|| measure_v2(ctx, id, area.w, frame.depth));
-            let mut bx = if st.margin_auto_x && bw < area.w {
-                area.x.saturating_add(area.w.saturating_sub(bw) / 2)
-            } else {
-                area.x.saturating_add(st.margin[3])
+            let vp = RectU32 {
+                x: 0,
+                y: 0,
+                w: nl.size.width.round().max(0.0) as u32,
+                h: nl.size.height.round().max(0.0) as u32,
             };
-            let mut by = area.y.saturating_add(st.margin[0]);
-            let (mut rel_dx, mut rel_dy) = (0i32, 0i32);
+            let mut next_frame = frame.next_depth();
+            next_frame.flow_cb = Some(vp);
+            let kids = collect_composed_children(ctx.doc, &ctx.styles, id);
+            for cid in kids {
+                emit_node_scene(ctx, cid, &next_frame);
+            }
+        }
+        NodeKind::Text(_) => {
+            let nl = ctx.layouts.get(id).cloned().unwrap_or_default();
+            if !nl.placed || nl.text_runs.is_empty() {
+                return;
+            }
+            let (cb_x, cb_y, cb_tx, cb_ty) =
+                ctx.origins.get(nl.cb_node).copied().unwrap_or((0.0, 0.0, 0, 0));
+            let bx_f = cb_x + nl.location.x;
+            let by_f = cb_y + nl.location.y;
+            let mut paint_path = frame.stack.clone();
+            paint_path.push((0, 0));
+            let st = ctx.style(id).clone();
+            emit_solved_text_runs(
+                ctx,
+                &nl.text_runs,
+                &paint_path,
+                (bx_f, by_f, cb_tx, cb_ty),
+                frame,
+                &st,
+            );
+        }
+        NodeKind::Element(el) => {
+            let st = ctx.style(id).clone();
+            if st.display == DisplayV2::None {
+                return;
+            }
+            let nl = ctx.layouts.get(id).cloned().unwrap_or_default();
+            if !nl.placed {
+                let kids = collect_composed_children(ctx.doc, &ctx.styles, id);
+                let next_frame = frame.next_depth();
+                for cid in kids {
+                    emit_node_scene(ctx, cid, &next_frame);
+                }
+                return;
+            }
+
+            let is_untransformed_fixed =
+                st.position == PositionV2::Fixed && frame.fixed_cb.is_none();
+            let (cb_x, cb_y, cb_tx, cb_ty) = if is_untransformed_fixed {
+                (0.0, 0.0, frame.fixed_tx, frame.fixed_ty)
+            } else {
+                ctx.origins.get(nl.cb_node).copied().unwrap_or((0.0, 0.0, 0, 0))
+            };
+            let eff_clip = if is_untransformed_fixed { None } else { frame.clip };
+            let eff_ellipsis = if is_untransformed_fixed { false } else { frame.ellipsis };
+
+            let bx_f = cb_x + nl.location.x;
+            let by_f = cb_y + nl.location.y;
+            let bw = nl.size.width.round().max(0.0) as u32;
+            let bh = nl.size.height.round().max(0.0) as u32;
+
+            let mut bx_i = bx_f.round() as i32;
+            let mut by_i = by_f.round() as i32;
+            let mut raw_bx_f = bx_f;
+            let mut raw_by_f = by_f;
+            let mut rel_dx = 0i32;
+            let mut rel_dy = 0i32;
             if st.position == PositionV2::Relative {
-                let (nx, rdx) = split_signed_u32(bx, st.left.unwrap_or(0));
-                let (ny, rdy) = split_signed_u32(by, st.top.unwrap_or(0));
-                bx = nx;
-                by = ny;
-                rel_dx = rdx;
-                rel_dy = rdy;
+                rel_dx = st.left.or_else(|| st.right.map(|r| -r)).unwrap_or(0);
+                rel_dy = st.top.or_else(|| st.bottom.map(|b| -b)).unwrap_or(0);
             } else if st.position == PositionV2::Sticky {
-                let sticky_bounds = frame.flow_cb.unwrap_or(cb);
+                let sticky_bounds = frame.flow_cb.unwrap_or(RectU32 {
+                    x: 0,
+                    y: 0,
+                    w: ctx.env.viewport_w,
+                    h: ctx.env.viewport_h,
+                });
+                let bx_u = bx_i.max(0) as u32;
+                let by_u = by_i.max(0) as u32;
                 let (sx, sy) = resolve_sticky_pos(
-                    bx, by, bw, bh, sticky_bounds, &st, ctx.env.scroll_y,
+                    bx_u, by_u, bw, bh, sticky_bounds, &st, ctx.env.scroll_y,
                 );
-                bx = sx;
-                by = sy;
+                bx_i = sx as i32;
+                by_i = sy as i32;
+                raw_bx_f = bx_i as f32;
+                raw_by_f = by_i as f32;
             }
             let (own_dx, own_dy) = compute_transform_delta(bw, bh, &st);
-            let total_tx = frame.tx.saturating_add(own_dx).saturating_add(rel_dx);
-            let total_ty = frame.ty.saturating_add(own_dy).saturating_add(rel_dy);
-            let screen_x_i = (bx as i32).saturating_add(total_tx);
-            let screen_y_i = (by as i32).saturating_add(total_ty);
-            if bw > 0 && bh > 0 && is_offscreen_neg(screen_x_i, screen_y_i, bw, bh) {
-                return bh.saturating_add(st.margin[0]).saturating_add(st.margin[2]);
+            let total_tx = cb_tx.saturating_add(own_dx).saturating_add(rel_dx);
+            let total_ty = cb_ty.saturating_add(own_dy).saturating_add(rel_dy);
+            let screen_x_i = bx_i.saturating_add(total_tx);
+            let screen_y_i = by_i.saturating_add(total_ty);
+            let raw_x = raw_bx_f + total_tx as f32;
+            let raw_y = raw_by_f + total_ty as f32;
+
+            if let Some(slot) = ctx.origins.get_mut(id) {
+                *slot = (raw_bx_f, raw_by_f, total_tx, total_ty);
             }
+
             let node_opacity = frame.eff_opacity * st.opacity;
-            let layout_rect = RectU32 { x: bx, y: by, w: bw, h: bh };
             let screen_rect = clip_signed_rect_to_u32(screen_x_i, screen_y_i, bw, bh);
             let (own_path, child_stack) = if establishes_stacking_context(&st) {
                 let sc_id = ctx.alloc_sc_id();
@@ -751,21 +336,32 @@ fn layout_node_with_shelf(
                 norm_path.push((0, 0));
                 (norm_path, frame.stack.clone())
             };
-            let ncb = if st.position != PositionV2::Static || st.has_transform {
-                layout_rect
-            } else {
-                cb
-            };
+
+            let pad_l = st.padding[3].saturating_add(st.border_widths[3]);
+            let pad_t = st.padding[0].saturating_add(st.border_widths[0]);
+            let pad_r = st.padding[1].saturating_add(st.border_widths[1]);
+            let pad_b = st.padding[2].saturating_add(st.border_widths[2]);
+            let inner_w = bw.saturating_sub(pad_r).saturating_sub(pad_l);
+            let inner_h = bh.saturating_sub(pad_t).saturating_sub(pad_b);
+            let not_root = !matches!(el.tag.as_str(), "html" | "body");
             let zero_h_clip = st.overflow_hidden
-                && st.height == Some(0)
-                && bh == 0
-                && !matches!(el.tag.as_str(), "html" | "body");
+                && not_root
+                && inner_h == 0
+                && (bh == 0 || st.height == Some(0) || st.max_height == Some(0));
             if !zero_h_clip {
-                emit_element_self_paint(ctx, id, &own_path, screen_rect, &st, frame, node_opacity);
+                emit_element_self_paint(
+                    ctx,
+                    id,
+                    &own_path,
+                    screen_rect,
+                    &st,
+                    (eff_clip, eff_ellipsis, node_opacity),
+                );
             }
-            if let Some(sr) = screen_rect {
-                let hit_clip = if (sr.w == 0 || sr.h == 0)
-                    && frame.clip.is_some_and(|c| {
+
+            let (hx, hy, hw, hh, hit_clip) = if let Some(sr) = screen_rect {
+                let hc = if (sr.w == 0 || sr.h == 0)
+                    && eff_clip.is_some_and(|c| {
                         sr.x >= c.x
                             && sr.x <= c.x.saturating_add(c.w)
                             && sr.y >= c.y
@@ -774,36 +370,54 @@ fn layout_node_with_shelf(
                 {
                     None
                 } else {
-                    frame.clip
+                    eff_clip
                 };
-                ctx.push_hit(
-                    &own_path,
-                    hit_clip,
-                    HitRegion {
-                        node_id: id, x: sr.x, y: sr.y, w: sr.w, h: sr.h, role: el.tag.clone(),
-                    },
-                );
-            }
+                (sr.x, sr.y, sr.w, sr.h, hc)
+            } else {
+                (0, 0, 0, 0, None)
+            };
+            ctx.push_hit(
+                &own_path,
+                hit_clip,
+                HitRegion {
+                    node_id: id,
+                    x: hx,
+                    y: hy,
+                    w: hw,
+                    h: hh,
+                    raw_x,
+                    raw_y,
+                    raw_w: nl.size.width.max(0.0),
+                    raw_h: nl.size.height.max(0.0),
+                    role: el.tag.clone(),
+                },
+            );
             if zero_h_clip {
                 ctx.push_clip(id, RectU32 { x: 0, y: 0, w: 0, h: 0 });
-                return bh.saturating_add(st.margin[0]).saturating_add(st.margin[2]);
+                return;
             }
             let inner = RectU32 {
-                x: bx.saturating_add(st.padding[3]),
-                y: by.saturating_add(st.padding[0]),
-                w: bw.saturating_sub(st.padding[1]).saturating_sub(st.padding[3]),
-                h: bh.saturating_sub(st.padding[0]).saturating_sub(st.padding[2]),
+                x: bx_i.max(0) as u32 + pad_l,
+                y: by_i.max(0) as u32 + pad_t,
+                w: inner_w,
+                h: inner_h,
             };
             let screen_inner = clip_signed_rect_to_u32(
-                screen_x_i.saturating_add(st.padding[3] as i32),
-                screen_y_i.saturating_add(st.padding[0] as i32),
-                inner.w,
-                inner.h,
+                screen_x_i.saturating_add(pad_l as i32),
+                screen_y_i.saturating_add(pad_t as i32),
+                inner_w,
+                inner_h,
             );
-            let not_root = !matches!(el.tag.as_str(), "html" | "body");
+
+            let has_v_bound = st.height.is_some()
+                || st.height_pct.is_some()
+                || st.height_calc.is_some()
+                || st.max_height.is_some()
+                || st.max_height_pct.is_some()
+                || nl.content_size.height > nl.size.height + 1.0;
             let hard_clip = st.overflow_hidden
                 && not_root
-                && st.height.is_some()
+                && has_v_bound
                 && bw > 0
                 && bh > 0
                 && bh < ctx.env.viewport_h;
@@ -823,16 +437,22 @@ fn layout_node_with_shelf(
             };
             let child_clip = if hard_clip || narrow_horiz_clip {
                 let eff = clip_box
-                    .and_then(|r| frame.clip.map_or(Some(r), |pc| rect_intersect(r, pc)))
+                    .and_then(|r| eff_clip.map_or(Some(r), |pc| rect_intersect(r, pc)))
                     .unwrap_or(RectU32 { x: 0, y: 0, w: 0, h: 0 });
                 ctx.push_clip(id, eff);
                 Some(eff)
             } else {
-                frame.clip
+                eff_clip
             };
-            let child_ellipsis = st.text_ellipsis || frame.ellipsis;
+            let child_ellipsis = st.text_ellipsis || eff_ellipsis;
             let next_flow_cb = if inner.h > 0 { Some(inner) } else { frame.flow_cb };
             let (fixed_cb, fixed_tx, fixed_ty) = if st.has_transform {
+                let layout_rect = RectU32 {
+                    x: bx_i.max(0) as u32,
+                    y: by_i.max(0) as u32,
+                    w: bw,
+                    h: bh,
+                };
                 (Some(layout_rect), total_tx, total_ty)
             } else {
                 (frame.fixed_cb, frame.fixed_tx, frame.fixed_ty)
@@ -842,7 +462,7 @@ fn layout_node_with_shelf(
                 clip: child_clip,
                 flow_cb: next_flow_cb,
                 ellipsis: child_ellipsis,
-                depth: frame.depth,
+                depth: frame.depth.saturating_add(1),
                 eff_opacity: node_opacity,
                 tx: total_tx,
                 ty: total_ty,
@@ -850,8 +470,9 @@ fn layout_node_with_shelf(
                 fixed_tx,
                 fixed_ty,
             };
+
             let can_paint = !st.visibility_hidden && node_opacity > 0.001;
-            let used_inner_h = if el.tag == "img" {
+            if el.tag == "img" {
                 let src = ctx.doc.get_attr(id, "src").unwrap_or("").to_string();
                 let alt = ctx.doc.get_attr(id, "alt").unwrap_or("").to_string();
                 if can_paint && !src.is_empty() {
@@ -872,21 +493,34 @@ fn layout_node_with_shelf(
                         );
                     }
                 }
-                inner.h
-            } else if el.tag == "svg" {
+                return;
+            }
+            if el.tag == "svg" {
                 if can_paint {
                     if let Some(ir) = screen_inner.filter(|r| r.w > 0 && r.h > 0) {
-                        if frame.clip.is_none_or(|c| rect_intersect(ir, c).is_some()) {
-                            for cmd in compile_svg_element_with_color(ctx.doc, id, ir, st.color) {
+                        if eff_clip.is_none_or(|c| rect_intersect(ir, c).is_some()) {
+                            for cmd in compile_svg_element_styled(
+                                ctx.doc,
+                                id,
+                                ir,
+                                st.color,
+                                Some(&ctx.styles),
+                            ) {
                                 ctx.push_paint_opacity(
-                                    id, &own_path, child_clip, child_ellipsis, node_opacity, cmd,
+                                    id,
+                                    &own_path,
+                                    child_clip,
+                                    child_ellipsis,
+                                    node_opacity,
+                                    cmd,
                                 );
                             }
                         }
                     }
                 }
-                inner.h
-            } else if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
+                return;
+            }
+            if matches!(el.tag.as_str(), "input" | "textarea" | "select") {
                 let is_placeholder = el.value.is_empty();
                 let txt = if !is_placeholder {
                     el.value.as_str()
@@ -922,31 +556,265 @@ fn layout_node_with_shelf(
                         );
                     }
                 }
-                inner.h
+                return;
+            }
+
+            if !nl.text_runs.is_empty() {
+                emit_solved_text_runs(
+                    ctx,
+                    &nl.text_runs,
+                    &own_path,
+                    (bx_i as f32, by_i as f32, total_tx, total_ty),
+                    &child_frame,
+                    &st,
+                );
+            }
+
+            let kids = collect_composed_children(ctx.doc, &ctx.styles, id);
+            for cid in kids {
+                emit_node_scene(ctx, cid, &child_frame);
+            }
+        }
+    }
+}
+
+fn emit_solved_text_runs(
+    ctx: &mut SceneCtx<'_>,
+    runs: &[crate::css::solver::types::SolvedTextRun],
+    paint_path: &StackPath,
+    origin: (f32, f32, i32, i32),
+    frame: &FrameCtx,
+    container_st: &StyleV2,
+) {
+    let (bx_f, by_f, total_tx, total_ty) = origin;
+    for run in runs {
+        let rst = ctx.style(run.node_id).clone();
+        if rst.visibility_hidden || frame.eff_opacity <= 0.001 {
+            continue;
+        }
+        let Some(col) = scale_color_opacity(rst.color, frame.eff_opacity) else {
+            continue;
+        };
+        let use_ellipsis = rst.nowrap
+            && (container_st.overflow_hidden || frame.clip.is_some())
+            && (rst.text_ellipsis || container_st.text_ellipsis || frame.ellipsis);
+        let max_w = run.max_w.round().max(0.0) as u32;
+        let text = if use_ellipsis
+            && text_width_px_styled(&run.text, rst.font_size, rst.font_bold, rst.font_mono) > max_w
+        {
+            truncate_text_ellipsis(&run.text, rst.font_size, rst.font_bold, max_w)
+        } else {
+            run.text.clone()
+        };
+        let lw = text_width_px_styled(&text, rst.font_size, rst.font_bold, rst.font_mono);
+        let lead = rst.line_height.saturating_sub(rst.font_size) / 2;
+        let sx_i = (bx_f + run.x).round() as i32 + total_tx;
+        let sy_i = ((by_f + run.y).round() as i32)
+            .saturating_add(lead as i32)
+            .saturating_add(total_ty);
+        if !is_offscreen_neg(sx_i, sy_i, lw, rst.font_size) {
+            let px = if sx_i < 0 { 0 } else { sx_i as u32 };
+            let py = if sy_i < 0 { 0 } else { sy_i as u32 };
+            ctx.push_paint_for(
+                run.node_id,
+                paint_path,
+                frame.clip,
+                use_ellipsis,
+                PaintCmd::TextRun {
+                    x: px,
+                    y: py,
+                    text,
+                    color: col,
+                    font_size: rst.font_size,
+                    bold: rst.font_bold,
+                },
+            );
+        }
+    }
+}
+
+fn muted_placeholder_color(fg: ColorRgba, bg: ColorRgba) -> ColorRgba {
+    let target = if bg.a > 0 && bg != fg {
+        bg
+    } else {
+        let lum = (u16::from(fg.r) * 299 + u16::from(fg.g) * 587 + u16::from(fg.b) * 114) / 1000;
+        if lum < 128 {
+            ColorRgba { r: 226, g: 232, b: 240, a: fg.a }
+        } else {
+            ColorRgba { r: 30, g: 41, b: 59, a: fg.a }
+        }
+    };
+    let mix = |a: u8, b: u8| -> u8 { ((u16::from(a) * 11 + u16::from(b) * 9) / 20) as u8 };
+    let mut out = ColorRgba {
+        r: mix(fg.r, target.r),
+        g: mix(fg.g, target.g),
+        b: mix(fg.b, target.b),
+        a: fg.a,
+    };
+    if out == fg {
+        out.r = if out.r < 128 { out.r.saturating_add(48) } else { out.r.saturating_sub(48) };
+    }
+    out
+}
+
+const MAX_BG_SVG_BYTES: usize = 256 * 1024;
+const MAX_BG_SVG_DIM: u32 = 4096;
+const MAX_BG_SVG_PIXELS: u64 = 16_777_216;
+
+fn decode_svg_data_uri(uri: &str) -> Option<String> {
+    let plen = DATA_SVG_PREFIX.len();
+    let rest = uri
+        .get(..plen)
+        .filter(|h| h.eq_ignore_ascii_case(DATA_SVG_PREFIX))
+        .and_then(|_| uri.get(plen..))?;
+    let (meta, payload) = rest.split_once(',')?;
+    let is_b64 = meta.split(';').any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    let bytes = if is_b64 {
+        decode_base64_bounded(payload, MAX_BG_SVG_BYTES).ok()?
+    } else {
+        decode_percent_bounded(payload, MAX_BG_SVG_BYTES).ok()?
+    };
+    String::from_utf8(bytes).ok()
+}
+
+fn emit_bg_image_paint(
+    ctx: &mut SceneCtx<'_>,
+    id: NodeId,
+    own_path: &StackPath,
+    sr: RectU32,
+    st: &StyleV2,
+    paint_ctx: (Option<RectU32>, bool, f32),
+) {
+    let (clip, ellipsis, node_opacity) = paint_ctx;
+    match &st.bg_image {
+        BgImageV2::None => {}
+        BgImageV2::GradientColor(gc) => {
+            if let Some(bg) = scale_color_opacity(*gc, node_opacity) {
+                ctx.push_paint_for(
+                    id,
+                    own_path,
+                    clip,
+                    ellipsis,
+                    PaintCmd::FillRect { rect: sr, color: bg, radius: st.border_radius },
+                );
+            }
+        }
+        BgImageV2::SvgData(uri) => {
+            if sr.w == 0 || sr.h == 0 {
+                return;
+            }
+            let bg_clip = match clip {
+                Some(c) => rect_intersect(sr, c),
+                None => Some(sr),
+            };
+            let Some(bg_clip_rect) = bg_clip else { return };
+            let eff_w = sr.w.min(MAX_BG_SVG_DIM);
+            let eff_h = sr.h.min(MAX_BG_SVG_DIM);
+            if u64::from(eff_w).saturating_mul(u64::from(eff_h)) > MAX_BG_SVG_PIXELS {
+                return;
+            }
+            let Some(svg_xml) = decode_svg_data_uri(uri) else { return };
+            let mut svg_doc = crate::html5_tree::parse_html5(&svg_xml);
+            let Some(svg_id) = (0..svg_doc.nodes.len())
+                .find(|&nid| svg_doc.element(nid).is_some_and(|e| e.tag == "svg"))
+            else {
+                return;
+            };
+            if st.bg_size != BgSizeV2::Auto || st.bg_pos.is_some() {
+                let (ax, ay) = st.bg_pos.unwrap_or((0, 0));
+                let x_tok = match ax { 0 => "xMin", 1 => "xMid", _ => "xMax" };
+                let y_tok = match ay { 0 => "YMin", 1 => "YMid", _ => "YMax" };
+                let mode_tok = if st.bg_size == BgSizeV2::Cover { "slice" } else { "meet" };
+                svg_doc.set_attr(svg_id, "preserveaspectratio", &format!("{x_tok}{y_tok} {mode_tok}"));
+            }
+            let dst = RectU32 { x: sr.x, y: sr.y, w: eff_w, h: eff_h };
+            for cmd in compile_svg_element_with_color(&svg_doc, svg_id, dst, st.color) {
+                ctx.push_paint_opacity(id, own_path, Some(bg_clip_rect), ellipsis, node_opacity, cmd);
+            }
+        }
+    }
+}
+
+fn emit_element_self_paint(
+    ctx: &mut SceneCtx<'_>,
+    id: NodeId,
+    own_path: &StackPath,
+    screen_rect: Option<RectU32>,
+    st: &StyleV2,
+    paint_ctx: (Option<RectU32>, bool, f32),
+) {
+    let (clip, ellipsis, node_opacity) = paint_ctx;
+    let Some(sr) = screen_rect else { return };
+    if st.visibility_hidden || node_opacity <= 0.001 {
+        return;
+    }
+    if let Some(bg) = scale_color_opacity(st.background, node_opacity) {
+        ctx.push_paint_for(
+            id,
+            own_path,
+            clip,
+            ellipsis,
+            PaintCmd::FillRect { rect: sr, color: bg, radius: st.border_radius },
+        );
+    }
+    emit_bg_image_paint(ctx, id, own_path, sr, st, paint_ctx);
+    let [bt, br, bb, bl] = st.border_widths;
+    let has_any_side = bt > 0 || br > 0 || bb > 0 || bl > 0;
+    if has_any_side || st.border_width > 0 {
+        if let Some(bc) = st.border_color.and_then(|c| scale_color_opacity(c, node_opacity)) {
+            if !has_any_side || (bt == br && br == bb && bb == bl) {
+                ctx.push_paint_for(
+                    id,
+                    own_path,
+                    clip,
+                    ellipsis,
+                    PaintCmd::StrokeRect { rect: sr, color: bc, radius: st.border_radius },
+                );
             } else {
-                match st.display {
-                    DisplayV2::Flex => layout_flex(ctx, id, &st, inner, ncb, &child_frame),
-                    DisplayV2::Grid => layout_grid(ctx, id, &st, inner, ncb, &child_frame),
-                    DisplayV2::Table => layout_table(ctx, id, inner, ncb, &child_frame),
-                    _ => {
-                        let pass = if st.position == PositionV2::Static
-                            && !st.has_transform
-                            && !establishes_bfc(&st, &el.tag)
-                        {
-                            parent_shelf
-                        } else {
-                            None
-                        };
-                        layout_block_with_shelf(ctx, id, inner, ncb, &child_frame, pass)
+                let emit_strip = |ctx: &mut SceneCtx<'_>, rect: RectU32| {
+                    if rect.w > 0 && rect.h > 0 {
+                        ctx.push_paint_for(
+                            id,
+                            own_path,
+                            clip,
+                            ellipsis,
+                            PaintCmd::FillRect { rect, color: bc, radius: 0 },
+                        );
                     }
+                };
+                if bt > 0 {
+                    let h = bt.min(sr.h);
+                    emit_strip(ctx, RectU32 { x: sr.x, y: sr.y, w: sr.w, h });
                 }
-            };
-            let actual_bh = if st.height.is_some() || hard_clip || st.aspect_ratio.is_some() {
-                bh
-            } else {
-                bh.max(used_inner_h.saturating_add(st.padding[0]).saturating_add(st.padding[2]))
-            };
-            actual_bh.saturating_add(st.margin[0]).saturating_add(st.margin[2])
+                if bb > 0 {
+                    let h = bb.min(sr.h);
+                    emit_strip(
+                        ctx,
+                        RectU32 {
+                            x: sr.x,
+                            y: sr.y.saturating_add(sr.h.saturating_sub(h)),
+                            w: sr.w,
+                            h,
+                        },
+                    );
+                }
+                if bl > 0 {
+                    let w = bl.min(sr.w);
+                    emit_strip(ctx, RectU32 { x: sr.x, y: sr.y, w, h: sr.h });
+                }
+                if br > 0 {
+                    let w = br.min(sr.w);
+                    emit_strip(
+                        ctx,
+                        RectU32 {
+                            x: sr.x.saturating_add(sr.w.saturating_sub(w)),
+                            y: sr.y,
+                            w,
+                            h: sr.h,
+                        },
+                    );
+                }
+            }
         }
     }
 }

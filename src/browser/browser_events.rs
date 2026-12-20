@@ -104,7 +104,7 @@ pub struct StyleBoxMetrics {
     pub node_id: NodeId,
     pub tag: String,
     pub rect: RectU32,
-    pub margin: [u32; 4],
+    pub margin: [i32; 4],
     pub padding: [u32; 4],
     pub z_index: i32,
 }

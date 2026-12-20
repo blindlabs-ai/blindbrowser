@@ -8,6 +8,24 @@ pub fn eval_length_px(raw: &str, parent_px: u32, font_px: u32, env: &MediaEnv) -
     eval_length_px_opt(raw, Some(parent_px), font_px, env)
 }
 
+/// Evaluates a linear CSS length/percentage/calc expression into `(px_offset, pct_ratio)`.
+/// Resolved value for any parent basis `p` is `px_offset + pct_ratio * p`.
+pub(crate) fn eval_length_linear(raw: &str, font_px: u32, env: &MediaEnv) -> Option<(f32, f32)> {
+    let s = raw.trim();
+    if !s.contains('%') {
+        let v = eval_length_f64(s, None, font_px, env, 0)?;
+        return Some((v as f32, 0.0));
+    }
+    let low = s.to_ascii_lowercase();
+    if low.contains("min(") || low.contains("max(") || low.contains("clamp(") {
+        return None;
+    }
+    let v0 = eval_length_f64(s, Some(0), font_px, env, 0)?;
+    let v1000 = eval_length_f64(s, Some(1000), font_px, env, 0)?;
+    let pct_ratio = ((v1000 - v0) / 1000.0) as f32;
+    Some((v0 as f32, pct_ratio))
+}
+
 pub(crate) fn eval_length_px_opt(
     raw: &str,
     parent_px: Option<u32>,
@@ -30,6 +48,8 @@ fn unit_multiplier(
         "em" => Some(f64::from(font_px)),
         "vw" => Some(f64::from(env.viewport_w) / 100.0),
         "dvh" | "svh" | "vh" => Some(f64::from(env.viewport_h) / 100.0),
+        "vmin" => Some(f64::from(env.viewport_w.min(env.viewport_h)) / 100.0),
+        "vmax" => Some(f64::from(env.viewport_w.max(env.viewport_h)) / 100.0),
         "%" => parent_px.map(|p| f64::from(p) / 100.0),
         _ => None,
     }
@@ -246,6 +266,24 @@ impl<'a> CalcCursor<'a> {
         if !seen_digit {
             return None;
         }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            let saved = self.pos;
+            self.pos = self.pos.saturating_add(1);
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos = self.pos.saturating_add(1);
+            }
+            let exp_start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b.is_ascii_digit() {
+                    self.pos = self.pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if self.pos == exp_start {
+                self.pos = saved;
+            }
+        }
         let num_end = self.pos;
         let num_val = self
             .src
@@ -298,6 +336,16 @@ fn eval_calc_expr_f64(
     Some(val)
 }
 
+pub(crate) fn expand_edges_4<T: Copy>(vals: &[T], zero: T) -> [T; 4] {
+    match vals {
+        [a] => [*a, *a, *a, *a],
+        [v, h] => [*v, *h, *v, *h],
+        [t, h, b] => [*t, *h, *b, *h],
+        [t, r, b, l, ..] => [*t, *r, *b, *l],
+        [] => [zero; 4],
+    }
+}
+
 pub(crate) fn parse_edges_v2(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> [u32; 4] {
     let vals: Vec<u32> = split_top_level(raw, b' ')
         .into_iter()
@@ -309,11 +357,19 @@ pub(crate) fn parse_edges_v2(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> [u3
             }
         })
         .collect();
-    match vals.as_slice() {
-        [a] => [*a, *a, *a, *a],
-        [v, h] => [*v, *h, *v, *h],
-        [t, h, b] => [*t, *h, *b, *h],
-        [t, r, b, l, ..] => [*t, *r, *b, *l],
-        [] => [0; 4],
-    }
+    expand_edges_4(&vals, 0)
+}
+
+pub(crate) fn parse_edges_v2_signed(raw: &str, pw: u32, fs: u32, env: &MediaEnv) -> [i32; 4] {
+    let vals: Vec<i32> = split_top_level(raw, b' ')
+        .into_iter()
+        .filter_map(|t| {
+            if t == "auto" {
+                Some(0)
+            } else {
+                eval_length_px(t, pw, fs, env)
+            }
+        })
+        .collect();
+    expand_edges_4(&vals, 0)
 }

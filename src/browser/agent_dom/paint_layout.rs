@@ -163,6 +163,7 @@ impl BrowserTab {
         let (scene, styles, node_to_paint_cmd) =
             layout_document_v2_with_rules(&self.doc, &cached.rules, Some(&cached.index), &env);
         self.layout = scene;
+        crate::webapi::webapi_observers::sync_vm_layout_bounds(&mut self.vm, &self.layout);
         self.layout_styles = styles;
         self.node_to_paint_cmd = node_to_paint_cmd;
         self.inline_color_mask = self

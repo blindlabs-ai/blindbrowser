@@ -1,12 +1,12 @@
-# BlindBrowser + ZeroRun V2 (`v0.0.2.10` Alpha)
+# BlindBrowser + ZeroRun V2 (`v0.0.2.11` Alpha)
 
-**Release `v0.0.2.10` (Cargo package `0.0.2-rev.10`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
+**Release `v0.0.2.11` (Cargo package `0.0.2-rev.11`, Alpha):** Zero-dependency, `#![forbid(unsafe_code)]`, W^X-enforced secure browser engine, HTML5/CSS3/SVG/Canvas2D layout pipeline, capability-gated non-JIT 64-bit NaN-boxed register JavaScript/TypeScript runtime (`ZeroRun V2`), and native agentic copy-on-write (`CoW`) DOM engine.
 
 Live demo running inside the isolated BlindOS desktop: **https://blindlabs.ai/os/**
 
 ## Honest Versioning Covenant (`v0.0.2.x -> v0.0.3`)
 
-We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.10`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
+We maintain an honest pre-alpha version sequence under `v0.0.2.x` (`Cargo.toml` package version `0.0.2-rev.11`, strictly below `v0.0.3`), following the `v0.0.7 -> v0.0.2.1` reset. Under this covenant:
 
 - **`v0.0.2.x` (Current):** Core HTML5/CSS2.1/CSS3/ES2022 engine, W^X memory & dynamic-code isolation, `< 25 ms` startup, dual-mode live/offline rendering verification, and transparent known gaps.
 - **`v0.0.3` Gate:** Earned **only** when flagship mega-SPAs all render `100%` cleanly without missing async bundles or bundler runtime faults.
@@ -39,7 +39,43 @@ zerorun eval "const o = {}; Object.defineProperty(o, 'x', { get: () => 42 }); o.
 zerorun bench
 ```
 
-## What's New in `v0.0.2.10`
+## What's New in `v0.0.2.11`
+
+- **ECMA-262 Runtime & Security Hardening (`src/vm/`, `src/compiler/`):**
+  - Added RegExp backreference support, `Proxy` `Symbol` traps, canonical `%ThrowTypeError%` Realm singleton, native `Function.prototype.toString` names, `DataView` / `ArrayBuffer` `@@toStringTag`, and `Object.assign` live DOM setter dispatch.
+  - Replaced SipHash overhead with zero-SipHash `ShapeObj::ic_flags` and unified sorting onto a shared stable merge sort (`src/util_sort.rs`), cutting static-PIE MUSL `zerorun` by `-275 KiB`.
+  - Preserved strict `W^X` Policy A isolation (`B_atk = 240/240`, `PrimordialSafe = 1.000000`), `#![forbid(unsafe_code)]` (`0` `unsafe` blocks), and `0` external crates (`Cargo.lock "source =" == 0`).
+- **WebIDL, DOM, HTML5 & W3C SVG 2 Conformance (`src/webapi/`, `src/dom/`, `src/render/`, `build_webidl/`, `build_entities/`):**
+  - Expanded compile-time UTF-8 sorted WebIDL tables pinned against `101/101` SHA-256 upstream spec locks (`WPT_IDLHARNESS_PASS = 1547/1574`).
+  - Added unbound DOM prototype tear-offs, `DOMParser` subdocument dispatch with foreign-content `HtmlNamespace` preservation, `ShadowRoot.nodeType === 11` with `attachShadow` `NotSupportedError`, O(1)-amortized `NodeIterator`, WHATWG Constraint Validation, and `HTMLTable*` methods.
+  - Added W3C SVG 2 `getBBox`, `getComputedTextLength`, `getTotalLength`, and `getPointAtLength` alongside `<foreignObject>` painting and intrinsic `getBoundingClientRect()` (`paint_font_oracle` `SVG MEAN_SSIM = 0.9862`).
+- **CSS Layout, Grid, Keyframes & Media Queries (`src/css/`):**
+  - Added CSS Grid `0fr` tracks and named lines, `@keyframes` `forwards|both` fill modes, anonymous table box synthesis, MQ4 `)and (` parsing, non-BFC float propagation, and `inline-block` shrink-wrap sizing (`layout_css_oracle` `HTML5 0/500, CSS 0/500`).
+- **165 Formal Lean 4.36.0 Theorems & Binary Footprint (`proofs/`):**
+  - Expanded machine-checked Init-only Lean `4.36.0` theorems to **`165/165`** (`30` in `proofs/BlindBrowserKernelLaws.lean` + `135` in `proofs/BlindBrowserSeamConfluence.lean`) with `0` `sorry`/`axiom`/`native_decide`.
+  - Static-PIE MUSL `zerorun` stripped: **`6,042,296 B`** (`<= 6,291,456 B`; `zstd -19`: **`2,170,396 B`**), `0` `RWE` segments, `0` `PT_INTERP`, `0` `NEEDED`, `exec_frame` stack **`592 B <= 800 B`**. Full GUI+X11+airlock `blindbrowser` (`x86_64`) stripped: **`6,703,232 B`** (`<= 7,340,032 B`; `zstd -19`: **`2,540,478 B`**, `0` `RWE`/`PT_INTERP`/`NEEDED`).
+
+## Verified `v0.0.2.11` Conformance, Footprint & Blind Holdout Scorecard
+
+Verified across **`149/149` test targets (`898` passed, `0` failed, `0` ignored)**, **`101/101` SHA-256 pinned upstream spec locks**, **`165/165` Lean `4.36.0` theorems**, **`274/274` `es2022_diff_oracle` Node/V8 parity (`0` regressions)**, `0` files `>= 40,960 B`, `0` duplicate code groups, `0` static lint findings, `0` external crates (`Cargo.lock "source =" == 0`), and single-shot blind `1280x720` PNG visual audit against Chrome-144:
+
+- **Single-Shot Blind Holdout (`Holdout_23`):** **`J_cal = 1.5589 < 1.80`** (`J_legacy = 1.7589`), **`fault_free = 13/15`**, **`occ_clean = 15/15`**, **`SIL_BLK = 0/15`**, **`HYD_COL = 0/15`**, `mean_recall = 0.4135`, **`0` hard visual failures across `15/15` PNG audit vs Chrome-144** (`4` Clean Pass, `1` Policy A W^X Lock, `10` Minor Visual Delta).
+- **Out-of-Tree Conformance Oracles:** `WPT_IDLHARNESS_PASS = 1547/1574`, `es2022_diff_oracle = 274/274`, `layout_css_oracle` `HTML5 0/500, CSS 0/500`, `paint_font_oracle` `SVG MEAN_SSIM = 0.9862`, Policy A `B_atk = 240/240`, `PrimordialSafe = 1.000000`.
+
+| Suite / Metric | `v0.0.2.11` Verified Result | Notes |
+| :--- | :--- | :--- |
+| `Holdout_23` (15 single-shot blind) | `J_cal = 1.5589 < 1.80`, `J_legacy = 1.7589`, `13/15` fault-free | `SIL_BLK = 0/15`, `HYD_COL = 0/15`, `occ_clean = 15/15`, `0` hard visual failures vs Chrome-144 |
+| Workspace & Conformance Oracles | `149/149` targets (`898` pass, `0` fail, `0` skip) | `WPT_IDLHARNESS_PASS = 1547/1574`, `es2022_diff_oracle = 274/274`, `HTML5 0/500`, `CSS 0/500`, `SVG MEAN_SSIM = 0.9862` |
+| Formal Proofs & Spec Locks | `165/165` Lean `4.36.0` theorems, `101/101` SHA-256 locks | `0` sorry/axiom/native_decide, `B_atk = 240/240`, `PrimordialSafe = 1.000000` |
+| Static-PIE MUSL `zerorun` | `6,042,296 B` stripped (`zstd -19`: `2,170,396 B`) | `0` `RWE`, `0` `PT_INTERP`, `0` `NEEDED`, `exec_frame = 592 B <= 800 B` |
+| Static-PIE MUSL `blindbrowser` (GUI+X11+airlock) | `6,703,232 B` stripped (`zstd -19`: `2,540,478 B`) | `<= 7 MiB` raw / `< 2.5 MiB` `zstd -19`, `0` `RWE`, `0` `PT_INTERP`, `0` `NEEDED` |
+
+## Honest Remaining Frontier for `v0.0.2.12 -> v0.0.3`
+
+1. **Minor Visual Polish & Remaining Edge Cases:** CSS `mask-image` small icon rendering, inactive tab contrast on light themes, minor right-TOC clipping/absence on select layouts, and relative URL resolution edge cases (`Invalid URL: ../..`) remain queued for `v0.0.2.12`.
+2. **Policy A W^X & Post-`v0.0.2.x` Scope:** Pages invoking inline dynamic code generation (`DynamicCodeForbidden`) remain fail-closed under Policy A, and anti-bot challenges are never bypassed. CSS subgrid, WebGL/WebGPU, WebRTC, and ServiceWorker/IndexedDB remain post-`v0.0.2.x` milestones.
+
+## What's New in `v0.0.2.10` (Historical)
 
 - **Spec-Driven WebIDL Compiler (`specs/webidl/*.idl`, `build.rs`, `build_webidl/`):**
   - Added a zero-dependency build-time WebIDL compiler ingesting `specs/webidl/*.idl` (`cssom.idl`, `dom.idl`, `fetch.idl`, `html.idl`, `uievents.idl`, `url.idl`, `xhr.idl`) to generate `216+` interface inheritance entries, `234` `[Reflect*]` attribute descriptors, and `13` WebIDL constant tables (`Node`, `Event`, `XMLHttpRequest`, `XPathResult`, `CSSRule`, `NodeFilter`, etc.) wired directly into `ZeroRun V2` (`tests/v00210_webidl_idlharness_laws.rs`, `tests/v00210_webidl_wire_laws.rs`).
@@ -51,7 +87,7 @@ zerorun bench
 - **147 Formal Lean 4.36.0 Theorems (`proofs/`):**
   - Expanded machine-checked Init-only Lean 4.36.0 theorems to **`147`** (`30` in `proofs/BlindBrowserKernelLaws.lean` + `117` in `proofs/BlindBrowserSeamConfluence.lean`) with zero external imports and zero `sorry`/`axiom`/`native_decide` (`tests/v0026_seam_confluence_laws.rs` `16/16`).
 
-## Verified `v0.0.2.10` Top-25, Blind-15 & Holdout Visual Scorecard
+## Verified `v0.0.2.10` Top-25, Blind-15 & Holdout Visual Scorecard (Historical)
 
 Verified across `439/439` `blindbrowser` release tests (`59/59` test binaries) + `120/120` `cosmic_bridge` release tests = **`559/559` release tests (`0` warnings in `blindbrowser`/`cosmic_bridge`)**, **`274/274` strict live Node/V8 ES2022 parity (`0` regressions)**, `147` Lean 4.36.0 proofs, `0` files `>= 40,960 B`, `ripwire 0/0` (`0` duplicate code groups, `0` lint findings), `0` external crates (`Cargo.lock "source =" == 0`), and calibrated `1280x720` live HTTPS visual comparison against Chromium:
 
@@ -66,7 +102,7 @@ Verified across `439/439` `blindbrowser` release tests (`59/59` test binaries) +
 | `Blind-15` + `H2` + `H3` + `H4` (60 sub-pages) | `0/60 SIL_BLK`, `0/60 HYD_COL` | `Blind-15 1.0931`, `H2 1.8636`, `H3 1.4297`, `H4 1.0391` |
 | `es2022_diff_oracle` + Formal + Perf | `559/559` release tests, `274/274` V8, `147` Lean theorems | `RegVm::exec_frame = 48 B`, `v007 p99 = 3.08 ms`, `0` files `>= 40,960 B`, `ripwire 0/0` |
 
-## Honest Remaining Frontier for `v0.0.2.11 -> v0.0.3`
+## Honest Remaining Frontier for `v0.0.2.11 -> v0.0.3` (Historical)
 
 1. **Unseen Edge Cases & Body Layout Coverage:** `reactrouter_start` constructor edge (`FLT = 1`), `htmx_docs` sparse body layout below header (`rec = 0.028`), and `sveltekit_routing` inline-code spacing / dark header icon polish remain queued for `v0.0.2.11`.
 2. **Anti-Bot Gates & Post-`v0.0.2.x` Scope:** Cloudflare Turnstile challenges are never bypassed. CSS subgrid, WebGL/WebGPU, WebRTC, and ServiceWorker/IndexedDB remain post-`v0.0.2.x` milestones.

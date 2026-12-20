@@ -28,9 +28,9 @@ pub(super) fn throw_dom_exception(vm: &mut RegVm, name: &str, msg: String) -> Js
     if let Ok(err) = alloc_web_obj(vm, "DOMException", "DOMException") {
         let nw = vm.alloc_str(name.to_string());
         let mw = vm.alloc_str(msg.clone());
-        let _ = vm.set_obj_prop_name(err, "name", nw);
-        let _ = vm.set_obj_prop_name(err, "message", mw);
-        let _ = vm.set_obj_prop_name(err, "code", JsWord::from_int(code));
+        let _ = vm.set_own_slot_name(err, "name", nw);
+        let _ = vm.set_own_slot_name(err, "message", mw);
+        let _ = vm.set_own_slot_name(err, "code", JsWord::from_int(code));
         vm.last_exc = err;
     }
     JsTrap::RuntimeError(format!("{name}: {msg}"))
@@ -83,12 +83,12 @@ pub(crate) fn attach_media_source_to_url(
         return Ok(());
     }
     let open_w = vm.alloc_str("open".to_string());
-    vm.set_obj_prop_name(ms, "readyState", open_w)?;
+    vm.set_own_slot_name(ms, "readyState", open_w)?;
     let ev = alloc_web_obj(vm, "Event", "Event")?;
     let ty_w = vm.alloc_str("sourceopen".to_string());
-    vm.set_obj_prop_name(ev, "type", ty_w)?;
-    vm.set_obj_prop_name(ev, "target", ms)?;
-    vm.set_obj_prop_name(ev, "currentTarget", ms)?;
+    vm.set_own_slot_name(ev, "type", ty_w)?;
+    vm.set_own_slot_name(ev, "target", ms)?;
+    vm.set_own_slot_name(ev, "currentTarget", ms)?;
     fire_web_event_with_prop(vm, ms, ms_oid, "onsourceopen", ev, "sourceopen", doc)
 }
 
@@ -121,11 +121,11 @@ fn enqueue_media_chunk(
     let entry = vm.alloc_obj(None)?;
     let mw = vm.alloc_str(mime);
     let u8w = alloc_u8a_word(vm, bytes)?;
-    vm.set_obj_prop_name(entry, "track_id", JsWord::from_int(track_id as i32))?;
-    vm.set_obj_prop_name(entry, "mime", mw)?;
-    vm.set_obj_prop_name(entry, "u8a", u8w)?;
-    vm.set_obj_prop_name(entry, "ts_off_ms", JsWord::from_f64(ts_off_ms as f64))?;
-    vm.set_obj_prop_name(entry, "eos", JsWord::from_bool(eos))?;
+    vm.set_own_slot_name(entry, "track_id", JsWord::from_int(track_id as i32))?;
+    vm.set_own_slot_name(entry, "mime", mw)?;
+    vm.set_own_slot_name(entry, "u8a", u8w)?;
+    vm.set_own_slot_name(entry, "ts_off_ms", JsWord::from_f64(ts_off_ms as f64))?;
+    vm.set_own_slot_name(entry, "eos", JsWord::from_bool(eos))?;
     if let Some(arr) = vm.arrays.get_mut(q_aid as usize) {
         arr.push(entry);
     }
@@ -177,7 +177,7 @@ pub(super) fn call_media_source_method(
                 (KEY_SB_TS_OFFSET, JsWord::from_int(0)),
                 ("track_id", JsWord::from_int(track_id)),
             ] {
-                vm.set_obj_prop_name(sb, k, v)?;
+                vm.set_own_slot_name(sb, k, v)?;
             }
             if let Some(aid) = vm
                 .get_obj_prop_by_name(oid, KEY_MS_BUFFERS)
@@ -210,12 +210,12 @@ pub(super) fn call_media_source_method(
                 ));
             }
             let ended = vm.alloc_str("ended".to_string());
-            vm.set_obj_prop_name(recv, "readyState", ended)?;
+            vm.set_own_slot_name(recv, "readyState", ended)?;
             enqueue_media_chunk(vm, 0, String::new(), Vec::new(), 0, true)?;
             let ev = alloc_web_obj(vm, "Event", "Event")?;
             let ty_w = vm.alloc_str("sourceended".to_string());
-            vm.set_obj_prop_name(ev, "type", ty_w)?;
-            vm.set_obj_prop_name(ev, "target", recv)?;
+            vm.set_own_slot_name(ev, "type", ty_w)?;
+            vm.set_own_slot_name(ev, "target", recv)?;
             fire_web_event_with_prop(vm, recv, oid, "onsourceended", ev, "sourceended", doc)?;
             Ok(JsWord::UNDEFINED)
         }
@@ -255,15 +255,15 @@ pub(super) fn call_source_buffer_method(
                 0
             };
             enqueue_media_chunk(vm, track_id, mime, bytes, ts_off_ms, false)?;
-            vm.set_obj_prop_name(recv, "updating", JsWord::FALSE)?;
+            vm.set_own_slot_name(recv, "updating", JsWord::FALSE)?;
             let ev = alloc_web_obj(vm, "Event", "Event")?;
             let update_end = vm.alloc_str("updateend".to_string());
-            vm.set_obj_prop_name(ev, "type", update_end)?;
+            vm.set_own_slot_name(ev, "type", update_end)?;
             let _ = web_elem_event_op(vm, recv, oid, "dispatchEvent", &[ev], doc)?;
             Ok(JsWord::UNDEFINED)
         }
         "abort" | "remove" => {
-            vm.set_obj_prop_name(recv, "updating", JsWord::FALSE)?;
+            vm.set_own_slot_name(recv, "updating", JsWord::FALSE)?;
             Ok(JsWord::UNDEFINED)
         }
         _ => Err(JsTrap::TypeError(format!("unknown SourceBuffer.{name}"))),
@@ -337,8 +337,8 @@ fn init_message_port_obj(vm: &mut RegVm) -> Result<JsWord, JsTrap> {
 pub(super) fn init_message_channel(vm: &mut RegVm, inst: JsWord) -> Result<JsWord, JsTrap> {
     let port1 = init_message_port_obj(vm)?;
     let port2 = init_message_port_obj(vm)?;
-    vm.set_obj_prop_name(port1, KEY_MC_PEER, port2)?;
-    vm.set_obj_prop_name(port2, KEY_MC_PEER, port1)?;
+    vm.set_own_slot_name(port1, KEY_MC_PEER, port2)?;
+    vm.set_own_slot_name(port2, KEY_MC_PEER, port1)?;
     init_tagged_props(vm, inst, "MessageChannel", &[("port1", port1), ("port2", port2)])
 }
 
@@ -396,11 +396,11 @@ pub(super) fn call_message_port_method(
             Ok(JsWord::UNDEFINED)
         }
         "start" => {
-            vm.set_obj_prop_name(recv, KEY_MC_STARTED, JsWord::TRUE)?;
+            vm.set_own_slot_name(recv, KEY_MC_STARTED, JsWord::TRUE)?;
             Ok(JsWord::UNDEFINED)
         }
         "close" => {
-            vm.set_obj_prop_name(recv, KEY_MC_CLOSED, JsWord::TRUE)?;
+            vm.set_own_slot_name(recv, KEY_MC_CLOSED, JsWord::TRUE)?;
             Ok(JsWord::UNDEFINED)
         }
         _ => Err(JsTrap::TypeError(format!("unknown MessagePort.{name}"))),
@@ -439,7 +439,7 @@ pub(super) fn deliver_message_port_msg(
         ("cancelable", JsWord::FALSE),
         ("composed", JsWord::FALSE),
     ] {
-        vm.set_obj_prop_name(ev, k, v)?;
+        vm.set_own_slot_name(ev, k, v)?;
     }
     fire_web_event_with_prop(vm, peer, peer_oid, "onmessage", ev, "message", doc)?;
     Ok(JsWord::UNDEFINED)
@@ -457,8 +457,12 @@ fn make_animation_event(
     Ok(ev)
 }
 
-pub(super) fn make_animation_obj(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, JsTrap> {
-    let anim = alloc_web_obj(vm, "Animation", "Animation")?;
+pub(super) fn init_animation_obj(
+    vm: &mut RegVm,
+    anim: JsWord,
+    args: &[JsWord],
+) -> Result<JsWord, JsTrap> {
+    let kw = vm.alloc_str("Animation".to_string());
     let finished_str = vm.alloc_str("finished".to_string());
     let none_str = vm.alloc_str("none".to_string());
     let opt_id = args
@@ -470,6 +474,7 @@ pub(super) fn make_animation_obj(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWo
     let finished_prom = vm.make_resolved_promise(anim)?;
     let ready_prom = vm.make_resolved_promise(anim)?;
     for (k, v) in [
+        (crate::constants::webapi::KEY_KIND, kw),
         ("playState", finished_str),
         ("replaceState", none_str),
         ("pending", JsWord::FALSE),
@@ -484,7 +489,7 @@ pub(super) fn make_animation_obj(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWo
         ("id", id_w),
         (KEY_ANIM_FINISH_FIRED, JsWord::FALSE),
     ] {
-        vm.set_obj_prop_name(anim, k, v)?;
+        vm.set_own_slot_name(anim, k, v)?;
     }
     let cb = get_or_install_sys_fn(vm, KEY_ANIM_FINISH_FN, HOOK_ANIM_FINISH_CB, 1);
     vm.microtasks.push_back(Microtask {
@@ -494,6 +499,11 @@ pub(super) fn make_animation_obj(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWo
         target_prom: None,
     });
     Ok(anim)
+}
+
+pub(super) fn make_animation_obj(vm: &mut RegVm, args: &[JsWord]) -> Result<JsWord, JsTrap> {
+    let anim = alloc_web_obj(vm, "Animation", "Animation")?;
+    init_animation_obj(vm, anim, args)
 }
 
 pub(super) fn finish_animation_microtask(
@@ -511,7 +521,7 @@ pub(super) fn finish_animation_microtask(
     if already || get_obj_str_prop(vm, oid, "playState").as_deref() != Some("finished") {
         return Ok(JsWord::UNDEFINED);
     }
-    vm.set_obj_prop_name(anim, KEY_ANIM_FINISH_FIRED, JsWord::TRUE)?;
+    vm.set_own_slot_name(anim, KEY_ANIM_FINISH_FIRED, JsWord::TRUE)?;
     if has_web_event_handlers(vm, oid, "onfinish", "finish") {
         let ev = make_animation_event(vm, anim, "finish")?;
         fire_web_event_with_prop(vm, anim, oid, "onfinish", ev, "finish", doc)?;
@@ -537,8 +547,8 @@ pub(super) fn call_animation_method(
         }
         "finish" => {
             let st = vm.alloc_str("finished".to_string());
-            vm.set_obj_prop_name(recv, "playState", st)?;
-            vm.set_obj_prop_name(recv, KEY_ANIM_FINISH_FIRED, JsWord::TRUE)?;
+            vm.set_own_slot_name(recv, "playState", st)?;
+            vm.set_own_slot_name(recv, KEY_ANIM_FINISH_FIRED, JsWord::TRUE)?;
             if has_web_event_handlers(vm, oid, "onfinish", "finish") {
                 let ev = make_animation_event(vm, recv, "finish")?;
                 fire_web_event_with_prop(vm, recv, oid, "onfinish", ev, "finish", doc)?;
@@ -547,8 +557,8 @@ pub(super) fn call_animation_method(
         }
         "cancel" => {
             let st = vm.alloc_str("idle".to_string());
-            vm.set_obj_prop_name(recv, "playState", st)?;
-            vm.set_obj_prop_name(recv, KEY_ANIM_FINISH_FIRED, JsWord::FALSE)?;
+            vm.set_own_slot_name(recv, "playState", st)?;
+            vm.set_own_slot_name(recv, KEY_ANIM_FINISH_FIRED, JsWord::FALSE)?;
             if has_web_event_handlers(vm, oid, "oncancel", "cancel") {
                 let ev = make_animation_event(vm, recv, "cancel")?;
                 fire_web_event_with_prop(vm, recv, oid, "oncancel", ev, "cancel", doc)?;
@@ -558,8 +568,8 @@ pub(super) fn call_animation_method(
         "pause" | "play" => {
             let state = if name == "pause" { "paused" } else { "running" };
             let st = vm.alloc_str(state.to_string());
-            vm.set_obj_prop_name(recv, "playState", st)?;
-            vm.set_obj_prop_name(recv, KEY_ANIM_FINISH_FIRED, JsWord::FALSE)?;
+            vm.set_own_slot_name(recv, "playState", st)?;
+            vm.set_own_slot_name(recv, KEY_ANIM_FINISH_FIRED, JsWord::FALSE)?;
             Ok(JsWord::UNDEFINED)
         }
         "reverse" | "updatePlaybackRate" | "persist" | "commitStyles" => Ok(JsWord::UNDEFINED),

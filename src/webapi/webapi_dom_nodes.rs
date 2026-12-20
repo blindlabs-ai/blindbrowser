@@ -14,7 +14,7 @@ use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 
 fn init_dom_node_fields(vm: &mut RegVm, inst: JsWord, kind: &str) -> Result<(), JsTrap> {
-    let child_nodes = vm.alloc_arr(Vec::new())?;
+    let child_nodes = super::webapi_dom_idl_ext::make_node_list(vm, Vec::new())?;
     init_tagged_props(
         vm,
         inst,
@@ -39,7 +39,7 @@ pub(super) fn init_web_kind(vm: &mut RegVm, inst: JsWord, kind: &str) -> Result<
         return init_tagged_obj(vm, inst, kind);
     }
     init_dom_node_fields(vm, inst, kind)?;
-    let children = vm.alloc_arr(Vec::new())?;
+    let children = super::webapi_dom_idl_ext::make_html_collection(vm, Vec::new())?;
     let empty_w = vm.alloc_str(String::new());
     set_own_prop_slot(vm, inst, "textContent", empty_w)?;
     if matches!(kind, "DocumentFragment" | "ShadowRoot") {
@@ -206,7 +206,7 @@ fn ensure_web_listeners_arr(vm: &mut RegVm, recv: JsWord, oid: u32) -> Result<u3
         return Ok(aid);
     }
     let arr = vm.alloc_arr(Vec::new())?;
-    vm.set_obj_prop_name(recv, KEY_ABORT_LISTENERS, arr)?;
+    vm.set_own_slot_name(recv, KEY_ABORT_LISTENERS, arr)?;
     Ok(arr.as_arr_id().unwrap_or(0))
 }
 
@@ -329,12 +329,15 @@ pub(super) fn web_elem_event_op(
         "dispatchEvent" => {
             let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
             let ev_ty = if let Some(eoid) = ev.as_obj_id() {
-                let _ = vm.set_obj_prop_name(ev, "target", recv);
-                let _ = vm.set_obj_prop_name(ev, "currentTarget", recv);
-                vm.get_obj_prop_by_name(eoid, "type").map(|w| vm.format_word(w)).unwrap_or_default()
+                let _ = super::webapi_events::set_ev_slot(vm, ev, "target", recv);
+                let _ = super::webapi_events::set_ev_slot(vm, ev, "currentTarget", recv);
+                super::webapi_events::get_ev_slot(vm, eoid, "type")
+                    .map(|w| vm.format_word(w))
+                    .unwrap_or_default()
             } else {
                 vm.format_word(ev)
-            }.to_ascii_lowercase();
+            }
+            .to_ascii_lowercase();
             let cbs = collect_web_cbs(vm, oid, &ev_ty);
             for cb in cbs {
                 let _ = vm.call_word(cb, recv, &[ev], doc.as_deref_mut())?;
@@ -353,11 +356,23 @@ pub(super) fn is_detached_elem_node(vm: &RegVm, w: JsWord) -> bool {
 }
 
 pub(super) fn read_child_nodes(vm: &RegVm, oid: u32) -> Vec<JsWord> {
-    vm.get_obj_prop_by_name(oid, "childNodes")
-        .and_then(|w| w.as_arr_id())
-        .and_then(|aid| vm.arrays.get(aid as usize))
-        .cloned()
-        .unwrap_or_default()
+    let Some(w) = vm.get_obj_prop_by_name(oid, "childNodes") else {
+        return Vec::new();
+    };
+    if let Some(aid) = w.as_arr_id() {
+        return vm.arrays.get(aid as usize).cloned().unwrap_or_default();
+    }
+    if let Some(col_oid) = w.as_obj_id() {
+        let len = vm
+            .get_obj_prop_by_name(col_oid, "\x01col_len")
+            .and_then(|v| v.as_int())
+            .unwrap_or(0)
+            .max(0) as usize;
+        return (0..len)
+            .filter_map(|i| vm.get_obj_prop_by_name(col_oid, &i.to_string()))
+            .collect();
+    }
+    Vec::new()
 }
 
 fn write_arr_prop(
@@ -373,8 +388,12 @@ fn write_arr_prop(
             return Ok(());
         }
     }
-    let arr = vm.alloc_arr(items)?;
-    set_own_prop_slot(vm, target, prop, arr)
+    let val = match prop {
+        "childNodes" => super::webapi_dom_idl_ext::make_node_list(vm, items)?,
+        "children" => super::webapi_dom_idl_ext::make_html_collection(vm, items)?,
+        _ => vm.alloc_arr(items)?,
+    };
+    set_own_prop_slot(vm, target, prop, val)
 }
 
 fn reset_detached_child_links(vm: &mut RegVm, child: JsWord) -> Result<(), JsTrap> {
@@ -526,18 +545,64 @@ pub(super) fn call_detached_parent_mutation(
     }
 }
 
+fn detached_matches_selector(vm: &RegVm, oid: u32, sel: &str) -> bool {
+    let mut chain = Vec::new();
+    let mut cur = Some(oid);
+    for _ in 0..crate::dom::dom_shadow::MAX_DOM_DEPTH {
+        let Some(id) = cur else { break };
+        if chain.contains(&id) {
+            break;
+        }
+        chain.push(id);
+        cur = vm
+            .get_obj_prop_by_name(id, "parentNode")
+            .and_then(|w| w.as_obj_id());
+    }
+    chain.reverse();
+    let mut tmp = crate::html_dom::parse_html_sanitized("");
+    let mut parent_nid: Option<usize> = None;
+    let mut self_nid: Option<usize> = None;
+    for noid in chain {
+        if !is_detached_elem_node(vm, JsWord::from_obj_id(noid)) {
+            parent_nid = None;
+            continue;
+        }
+        let tag = get_obj_str_prop(vm, noid, "tagName")
+            .unwrap_or_else(|| "div".to_string())
+            .to_ascii_lowercase();
+        let nid = tmp.create_element(&tag);
+        for (k, v) in read_kv_entries(vm, noid, KEY_WEB_ATTRS) {
+            let _ = tmp.set_attr(nid, &k, &v);
+        }
+        if let Some(id_val) = get_obj_str_prop(vm, noid, "id").filter(|s| !s.is_empty()) {
+            let _ = tmp.set_attr(nid, "id", &id_val);
+        }
+        if let Some(cls) = get_obj_str_prop(vm, noid, "className").filter(|s| !s.is_empty()) {
+            let _ = tmp.set_attr(nid, "class", &cls);
+        }
+        if let Some(pid) = parent_nid {
+            let _ = tmp.append_child(pid, nid);
+        }
+        parent_nid = Some(nid);
+        if noid == oid {
+            self_nid = Some(nid);
+        }
+    }
+    self_nid.is_some_and(|nid| tmp.matches_selector(nid, sel))
+}
+
 pub(super) fn call_web_node_elem_method(
     vm: &mut RegVm,
     recv: JsWord,
     oid: u32,
     name: &str,
     args: &[JsWord],
-    doc: Option<&mut Document>,
+    mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
     if let Some(res) = web_elem_attr_op(vm, recv, oid, name, args)? {
         return Ok(res);
     }
-    if let Some(res) = web_elem_event_op(vm, recv, oid, name, args, doc)? {
+    if let Some(res) = web_elem_event_op(vm, recv, oid, name, args, doc.as_deref_mut())? {
         return Ok(res);
     }
     if let Some(res) = call_detached_parent_mutation(vm, recv, oid, name, args)? {
@@ -604,6 +669,41 @@ pub(super) fn call_web_node_elem_method(
             sync_detached_parent_links(vm, recv, kids)?;
             Ok(old_child)
         }
+        "splitText" => {
+            if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() != Some("Text") {
+                return Err(JsTrap::TypeError("Illegal invocation".to_string()));
+            }
+            let cur = get_obj_str_prop(vm, oid, "data").unwrap_or_default();
+            let units: Vec<u16> = cur.encode_utf16().collect();
+            let raw_off = args.first().map_or(0.0, |&w| vm.to_num(w));
+            let off = if raw_off.is_finite() && raw_off >= 0.0 {
+                raw_off as usize
+            } else {
+                0
+            };
+            if off > units.len() {
+                return Err(JsTrap::TypeError("IndexSizeError".to_string()));
+            }
+            let head = String::from_utf16_lossy(&units[..off]);
+            let tail = String::from_utf16_lossy(&units[off..]);
+            let hw = vm.alloc_str(head);
+            set_own_prop_slot(vm, recv, "data", hw)?;
+            set_own_prop_slot(vm, recv, "nodeValue", hw)?;
+            set_own_prop_slot(vm, recv, "textContent", hw)?;
+            set_own_prop_slot(vm, recv, "length", JsWord::from_int(off as i32))?;
+            let tw = vm.alloc_str(tail);
+            let new_txt = alloc_web_obj(vm, "Text", "Text")?;
+            let _ = init_char_data_common(vm, new_txt, "Text", "#text", 3, &[tw])?;
+            let parent = vm.get_obj_prop_by_name(oid, "parentNode").unwrap_or(JsWord::NULL);
+            if let Some(poid) = parent.as_obj_id() {
+                let mut kids = read_child_nodes(vm, poid);
+                if let Some(pos) = kids.iter().position(|&w| w == recv) {
+                    kids.insert(pos + 1, new_txt);
+                    sync_detached_parent_links(vm, parent, kids)?;
+                }
+            }
+            Ok(new_txt)
+        }
         "appendData" | "deleteData" | "insertData" | "replaceData" | "substringData" => {
             let kind = get_obj_str_prop(vm, oid, KEY_KIND).unwrap_or_default();
             if kind != "Text" && kind != "Comment" {
@@ -625,14 +725,7 @@ pub(super) fn call_web_node_elem_method(
             let deep = args.first().is_some_and(|&w| vm.is_truthy(w));
             super::webapi_dom_proto::clone_detached_dom_node(vm, oid, deep, 0)
         }
-        "hasChildNodes" => {
-            let has = vm
-                .get_obj_prop_by_name(oid, "childNodes")
-                .and_then(|w| w.as_arr_id())
-                .and_then(|aid| vm.arrays.get(aid as usize))
-                .is_some_and(|a| !a.is_empty());
-            Ok(JsWord::from_bool(has))
-        }
+        "hasChildNodes" => Ok(JsWord::from_bool(!read_child_nodes(vm, oid).is_empty())),
         "isSameNode" | "isEqualNode" => Ok(JsWord::from_bool(args.first().copied() == Some(recv))),
         "contains" => {
             let target = args.first().copied().unwrap_or(JsWord::UNDEFINED);
@@ -690,7 +783,7 @@ pub(super) fn call_web_node_elem_method(
                 ));
             }
             let ei = super::webapi_elem::alloc_element_internals(vm, JsWord::NULL, JsWord::NULL)?;
-            vm.set_obj_prop_name(recv, "\x01elem_internals", ei)?;
+            vm.set_own_slot_name(recv, "\x01elem_internals", ei)?;
             Ok(ei)
         }
         "remove" => {
@@ -743,6 +836,13 @@ pub(super) fn call_web_node_elem_method(
         "insertAdjacentHTML" | "insertAdjacentElement" | "insertAdjacentText" => {
             super::webapi_dom_parser::call_detached_insert_adjacent(vm, recv, oid, name, args)
         }
+        "matches" | "webkitMatchesSelector" => {
+            let sel = match args.first().copied() {
+                Some(w) => vm.to_string_word(w, doc)?,
+                None => String::new(),
+            };
+            Ok(JsWord::from_bool(detached_matches_selector(vm, oid, &sel)))
+        }
         "elementFromPoint" | "getSelection" => Ok(JsWord::NULL),
         "elementsFromPoint" | "getAnimations" => vm.alloc_arr(Vec::new()),
         "scrollIntoView" | "scrollTo" | "scroll" | "focus" | "blur" | "click"
@@ -752,13 +852,13 @@ pub(super) fn call_web_node_elem_method(
         }
         "pause" => {
             if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() == Some("HTMLAudioElement") {
-                vm.set_obj_prop_name(recv, "paused", JsWord::TRUE)?;
+                vm.set_own_slot_name(recv, "paused", JsWord::TRUE)?;
             }
             Ok(JsWord::UNDEFINED)
         }
         "play" => {
             if get_obj_str_prop(vm, oid, KEY_KIND).as_deref() == Some("HTMLAudioElement") {
-                vm.set_obj_prop_name(recv, "paused", JsWord::FALSE)?;
+                vm.set_own_slot_name(recv, "paused", JsWord::FALSE)?;
             }
             vm.make_resolved_promise(JsWord::UNDEFINED)
         }
@@ -774,7 +874,14 @@ pub(super) fn call_web_node_elem_method(
             set_uniform_prop(vm, r, RECT_KEYS, JsWord::from_int(0))?;
             Ok(r)
         }
-        _ => Err(JsTrap::TypeError(format!("unknown WebElement.{name}"))),
+        _ => {
+            if let Some(res) = super::webapi_dom_idl_ext::try_call_detached_node_idl_ext(
+                vm, recv, oid, name, args,
+            )? {
+                return Ok(res);
+            }
+            Err(JsTrap::TypeError(format!("unknown WebElement.{name}")))
+        }
     }
 }
 

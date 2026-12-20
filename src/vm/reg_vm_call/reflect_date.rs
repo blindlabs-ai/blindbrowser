@@ -38,6 +38,22 @@ impl RegVm {
                         }
                     }
                 }
+                if key == "size" {
+                    if let Some(oid) = target.as_obj_id() {
+                        use crate::reg_vm::BuiltInProtoKind;
+                        let pkind = self.builtin_proto_kinds.get(&oid).copied();
+                        if matches!(pkind, Some(BuiltInProtoKind::Map | BuiltInProtoKind::Set)) {
+                            let recv = self.unwrap_proxy_target_word(receiver)?;
+                            let ok = (pkind == Some(BuiltInProtoKind::Map)
+                                && recv.as_map_id().is_some())
+                                || (pkind == Some(BuiltInProtoKind::Set)
+                                    && recv.as_set_id().is_some());
+                            if ok {
+                                return self.get_prop_by_name_val(recv, "size", doc);
+                            }
+                        }
+                    }
+                }
                 if !self.accessors.is_empty() {
                     if let Some(oid) = target.as_obj_id().or_else(|| self.get_callable_props_oid(target)) {
                         let sym = self.syms.intern(&key);
@@ -103,32 +119,48 @@ impl RegVm {
                     return Err(JsTrap::TypeError("Reflect.apply: target is not callable".to_string()));
                 }
                 let this_arg = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                let call_args = self.read_array_like_args(args.get(2).copied().unwrap_or(JsWord::UNDEFINED))?;
+                let call_args = self.read_array_like_args(
+                    args.get(2).copied().unwrap_or(JsWord::UNDEFINED),
+                    doc.as_deref_mut(),
+                )?;
                 self.call_word(target, this_arg, &call_args, doc)
             }
             "construct" => {
                 if !self.is_callable_word(target) {
                     return Err(JsTrap::TypeError("Reflect.construct: target is not a constructor".to_string()));
                 }
-                let call_args = self.read_array_like_args(args.get(1).copied().unwrap_or(JsWord::UNDEFINED))?;
+                let call_args = self.read_array_like_args(
+                    args.get(1).copied().unwrap_or(JsWord::UNDEFINED),
+                    doc.as_deref_mut(),
+                )?;
                 let new_target = args.get(2).copied().unwrap_or(target);
                 if args.len() >= 3 && !self.is_callable_word(new_target) {
                     return Err(JsTrap::TypeError("Reflect.construct: newTarget is not a constructor".to_string()));
                 }
                 let obj = self.new_call_with_target(target, &call_args, new_target, doc)?;
                 if new_target != target {
-                    if let (Some(oid), Some(proto_w)) = (obj.as_obj_id(), self.resolve_proto_prop_mut(new_target)?) {
+                    if let Some(proto_w) = self.resolve_proto_prop_mut(new_target)? {
                         if let Some(poid) = proto_w.as_obj_id() {
-                            let is_locked = self.objects.get(oid as usize).is_some_and(|o| o.sealed_proto || o.frozen);
-                            if !is_locked {
-                                if let Some(o) = self.objects.get_mut(oid as usize) {
-                                    o.proto = Some(poid);
+                            let target_oid = if let Some(oid) = obj.as_obj_id() {
+                                Some(oid)
+                            } else {
+                                self.ensure_callable_props_oid(obj)?
+                            };
+                            if let Some(oid) = target_oid {
+                                let is_locked = self
+                                    .objects
+                                    .get(oid as usize)
+                                    .is_some_and(|o| o.sealed_proto || o.frozen);
+                                if !is_locked {
+                                    if let Some(o) = self.objects.get_mut(oid as usize) {
+                                        o.proto = Some(poid);
+                                    }
                                 }
                             }
                         }
                     }
-                    if let (Some(aid), Some(nt_cid)) = (obj.as_arr_id(), new_target.as_class_id()) {
-                        self.arr_class_id.insert(aid, nt_cid);
+                    if let Some(nt_cid) = new_target.as_class_id() {
+                        self.record_container_class_id(obj, nt_cid);
                     }
                 }
                 Ok(obj)
@@ -139,7 +171,7 @@ impl RegVm {
                     if let Some(oid) = cur.as_obj_id() {
                         if let Some(&(t, handler)) = self.proxy_targets.get(&oid) {
                             if t == JsWord::UNDEFINED {
-                                return Err(JsTrap::TypeError("Proxy revoked".to_string()));
+                                return self.throw_catchable_type_error("Proxy revoked");
                             }
                             let trap = self.get_prop_by_name_val(handler, "ownKeys", doc.as_deref_mut())?;
                             if self.is_callable_word(trap) {
@@ -162,6 +194,11 @@ impl RegVm {
                     out.push(self.alloc_str("length".to_string()));
                 }
                 let mut sym_keys = Vec::new();
+                for k in crate::reg_intrinsics::builtin_mop::builtin_own_string_keys(self, cur) {
+                    if seen.insert(k.to_string()) {
+                        out.push(self.alloc_str(k.to_string()));
+                    }
+                }
                 if let Some(oid) = cur.as_obj_id().or_else(|| self.get_callable_props_oid(cur)) {
                     let syms = self.objects.get(oid as usize).map(|o| self.shapes.prop_syms(o.shape).to_vec()).unwrap_or_default();
                     for s in syms {
@@ -186,6 +223,11 @@ impl RegVm {
                         out.push(self.alloc_str(k));
                     }
                 }
+                for sw in crate::reg_intrinsics::builtin_mop::builtin_own_symbol_words(self, cur)? {
+                    if !sym_keys.contains(&sw) {
+                        sym_keys.push(sw);
+                    }
+                }
                 out.extend(sym_keys);
                 self.alloc_arr(out)
             }
@@ -195,7 +237,7 @@ impl RegVm {
                     if let Some(oid) = cur.as_obj_id() {
                         if let Some(&(t, handler)) = self.proxy_targets.get(&oid) {
                             if t == JsWord::UNDEFINED {
-                                return Err(JsTrap::TypeError("Cannot perform 'getPrototypeOf' on a proxy that has been revoked".to_string()));
+                                return self.throw_catchable_type_error("Cannot perform 'getPrototypeOf' on a proxy that has been revoked");
                             }
                             let trap = self.get_prop_by_name_val(handler, "getPrototypeOf", doc.as_deref_mut())?;
                             if !trap.is_nullish() {
@@ -216,16 +258,18 @@ impl RegVm {
                 Ok(JsWord::TRUE)
             }
             "defineProperty" => {
-                let key = args.get(1).map(|&w| self.format_word(w)).unwrap_or_default();
+                let key_w = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+                let key = self.format_word(key_w);
                 self.check_prop_write_guard(target, &key)?;
                 let desc = args.get(2).copied().unwrap_or(JsWord::UNDEFINED);
+                let is_sym = key_w.as_str_id().is_some_and(|sid| self.sym_descs.contains_key(&sid));
                 if !self.proxy_targets.is_empty() {
                     if let Some(oid) = target.as_obj_id() {
                         if let Some(&(t, handler)) = self.proxy_targets.get(&oid) {
                             if t == JsWord::UNDEFINED { return Ok(JsWord::FALSE); }
                             let trap = self.get_prop_by_name_val(handler, "defineProperty", doc.as_deref_mut())?;
                             if self.is_callable_word(trap) {
-                                let kw = self.alloc_str(key);
+                                let kw = if is_sym { key_w } else { self.alloc_str(key) };
                                 let res = self.call_word(trap, handler, &[t, kw, desc], doc)?;
                                 return Ok(JsWord::from_bool(self.is_truthy(res)));
                             }
@@ -235,32 +279,20 @@ impl RegVm {
                 if target.as_obj_id().is_some_and(|oid| self.objects.get(oid as usize).is_some_and(|o| o.frozen && !o.sealed_proto)) {
                     return Ok(JsWord::FALSE);
                 }
-                let kw = self.alloc_str(key);
+                let kw = if is_sym { key_w } else { self.alloc_str(key) };
                 let _ = call_method_builtin(self, JsWord::from_host(HostBuiltin::Object), "defineProperty", &[target, kw, desc], None)?;
                 Ok(JsWord::TRUE)
             }
             "getOwnPropertyDescriptor" => {
                 let key = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
-                if !self.proxy_targets.is_empty() {
-                    if let Some(oid) = target.as_obj_id() {
-                        if let Some(&(t, handler)) = self.proxy_targets.get(&oid) {
-                            if t == JsWord::UNDEFINED { return Ok(JsWord::UNDEFINED); }
-                            let trap = self.get_prop_by_name_val(handler, "getOwnPropertyDescriptor", doc.as_deref_mut())?;
-                            if self.is_callable_word(trap) {
-                                return self.call_word(trap, handler, &[t, key], doc);
-                            }
-                        }
-                    }
-                }
-                call_method_builtin(self, JsWord::from_host(HostBuiltin::Object), "getOwnPropertyDescriptor", &[target, key], None)
+                let prop = self.format_word(key);
+                self.get_own_prop_desc_word_depth(target, &prop, doc, 0)
             }
             "isExtensible" => Ok(JsWord::from_bool(self.is_extensible_word(target))),
             "preventExtensions" => {
+                self.guard_capability(target, crate::reg_mop::CapEffect::PreventExtensions)?;
                 if let Some(oid) = target.as_obj_id().or_else(|| self.ensure_callable_props_oid(target).ok().flatten()) {
                     if let Some(o) = self.objects.get_mut(oid as usize) {
-                        if o.sealed_proto {
-                            return Err(JsTrap::PrototypePollutionBlocked);
-                        }
                         o.non_extensible = true;
                         return Ok(JsWord::TRUE);
                     }

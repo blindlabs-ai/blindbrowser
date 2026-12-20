@@ -107,15 +107,49 @@ impl RegVm {
         self.alloc_closure_with_upvals(proto_id, upvals)
     }
 
+    pub(crate) fn container_sub_key(w: JsWord) -> Option<u32> {
+        if let Some(sid) = w.as_set_id() {
+            return (sid < PROM_ID_TAG_LIMIT).then_some(SLOT_TAG_SET | sid);
+        }
+        if let Some(mid) = w.as_map_id() {
+            return (mid < PROM_ID_TAG_LIMIT).then_some(SLOT_TAG_MAP | mid);
+        }
+        w.as_u8a_id().and_then(|uid| (uid < PROM_ID_TAG_LIMIT).then_some(SLOT_TAG_U8A | uid))
+    }
+
+    pub(crate) fn record_container_class_id(&mut self, w: JsWord, cid: u32) {
+        if let Some(aid) = w.as_arr_id() {
+            self.arr_class_id.insert(aid, cid);
+        } else if let Some(k) = Self::container_sub_key(w) {
+            self.container_class_id.insert(k, cid);
+        }
+    }
+
+    pub(crate) fn container_class_id_of(&self, w: JsWord) -> Option<u32> {
+        if let Some(aid) = w.as_arr_id() {
+            return self.arr_class_id.get(&aid).copied();
+        }
+        Self::container_sub_key(w).and_then(|k| self.container_class_id.get(&k).copied())
+    }
+
+    fn container_ctor_word(&self, w: JsWord) -> Option<JsWord> {
+        if let Some(cid) = self.container_class_id_of(w) {
+            return Some(JsWord::from_class_id(cid));
+        }
+        if w.as_arr_id().is_some() { return Some(JsWord::from_host(HostBuiltin::Array)); }
+        if w.as_map_id().is_some() { return Some(JsWord::from_host(HostBuiltin::MapCtor)); }
+        if w.as_set_id().is_some() { return Some(JsWord::from_host(HostBuiltin::SetCtor)); }
+        if w.as_u8a_id().is_some() { return Some(JsWord::from_host(HostBuiltin::Uint8ArrayCtor)); }
+        w.as_prom_id().map(|_| JsWord::from_host(HostBuiltin::Promise))
+    }
+
     fn fn_prop_key(w: JsWord) -> Option<u32> {
         if let Some(nid) = w.as_nat_id() { return Some(nid & SLOT_LEN_MASK); }
         if let Some(h) = w.as_host().filter(|&h| h != HostBuiltin::Window) { return Some(0x4000_0000 | (h as u32)); }
         if let Some(cid) = w.as_class_id() { return Some(SLOT_HIGH_BIT | (cid & SLOT_LEN_MASK)); }
         if let Some(aid) = w.as_arr_id() { return (aid < PROM_ID_TAG_LIMIT).then_some(SLOT_TAG_ARR | aid); }
         if let Some(pid) = w.as_prom_id() { return (pid < PROM_ID_TAG_LIMIT).then_some(SLOT_TAG_MASK | pid); }
-        if let Some(sid) = w.as_set_id() { return (sid < PROM_ID_TAG_LIMIT).then_some(SLOT_TAG_SET | sid); }
-        if let Some(mid) = w.as_map_id() { return (mid < PROM_ID_TAG_LIMIT).then_some(SLOT_TAG_MAP | mid); }
-        w.as_u8a_id().and_then(|uid| (uid < PROM_ID_TAG_LIMIT).then_some(SLOT_TAG_U8A | uid))
+        Self::container_sub_key(w)
     }
 
     pub(crate) fn get_callable_props_oid(&self, w: JsWord) -> Option<u32> {
@@ -124,17 +158,9 @@ impl RegVm {
             .or_else(|| Self::fn_prop_key(w).and_then(|k| self.fn_props.get(&k).copied()))
     }
 
-    fn container_proto_oid(&mut self, w: JsWord) -> Result<Option<u32>, JsTrap> {
-        let ctor = if w.as_arr_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::Array))
-        } else if w.as_map_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::MapCtor))
-        } else if w.as_set_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::SetCtor))
-        } else if w.as_u8a_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::Uint8ArrayCtor))
-        } else if w.as_prom_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::Promise))
+    pub(crate) fn container_proto_oid(&mut self, w: JsWord) -> Result<Option<u32>, JsTrap> {
+        let ctor = if let Some(c) = self.container_ctor_word(w) {
+            Some(c)
         } else if self.is_callable_word(w)
             && !w.as_class_id().is_some_and(|cid| self.resolve_parent_word(cid).is_some())
         {
@@ -153,24 +179,6 @@ impl RegVm {
             return Some(JsWord::from_int(arr.len() as i32));
         }
         name.parse::<usize>().ok().and_then(|i| arr.get(i).copied())
-    }
-
-    pub(crate) fn get_obj_prop_on_chain(&self, oid: u32, name: &str) -> Option<JsWord> {
-        let sym = self.syms.get(name);
-        let mut cur = Some(oid);
-        for _ in 0..32 {
-            let id = cur?;
-            if let Some(s) = sym {
-                if let Some(v) = self.get_obj_slot_sym(id, s) {
-                    return Some(v);
-                }
-            }
-            if let Some(v) = self.backing_arr_prop(id, name) {
-                return Some(v);
-            }
-            cur = self.objects.get(id as usize).and_then(|o| o.proto);
-        }
-        None
     }
 
     pub(crate) fn lookup_callable_props_chain(
@@ -218,22 +226,33 @@ impl RegVm {
                 }
             }
             if oid != start_poid && prop_name != "prototype" {
-                if let Some(cid) = self.fn_props_back.get(&oid).and_then(|w| w.as_class_id()) {
-                    match self.lookup_class_static_prop(cid, sym) {
-                        Some(ClassStaticLookup::Prop(val)) => return Ok(Some(val)),
-                        Some(ClassStaticLookup::Method(pid)) => {
-                            return Ok(Some(self.alloc_method_closure(pid)?));
-                        }
-                        None => {
-                            let getter = format!("{PREFIX_GET}{prop_name}");
-                            if let Some(gsym) = self.syms.get(&getter) {
-                                if let Some(ClassStaticLookup::Method(pid)) =
-                                    self.lookup_class_static_prop(cid, gsym)
-                                {
-                                    return Ok(Some(self.exec_class_frame(pid, recv, &[], doc)?));
-                                }
-                            }
-                        }
+                if let Some(w) = self.fn_props_back.get(&oid).copied() {
+                    if let Some(v) = self.lookup_callable_super_static(
+                        w,
+                        recv,
+                        sym,
+                        prop_name,
+                        doc.as_deref_mut(),
+                    )? {
+                        return Ok(Some(v));
+                    }
+                }
+            }
+            if next_proto.is_none() && prop_name != "prototype" {
+                if let Some(proto_w) = self
+                    .syms
+                    .get(SENTINEL_PROTO)
+                    .and_then(|ps| self.get_obj_slot_sym(oid, ps))
+                    .filter(|&w| w != JsWord::NULL && w.as_obj_id().is_none())
+                {
+                    if let Some(v) = self.lookup_callable_super_static(
+                        proto_w,
+                        recv,
+                        sym,
+                        prop_name,
+                        doc.as_deref_mut(),
+                    )? {
+                        return Ok(Some(v));
                     }
                 }
             }
@@ -338,6 +357,31 @@ impl RegVm {
         found
     }
 
+    pub(crate) fn arr_oid_has_proto_kind(&self, start_oid: u32, kind: BuiltInProtoKind) -> bool {
+        let proto_sym = self.syms.get(SENTINEL_PROTO);
+        if let Some(ps) = proto_sym {
+            if self.get_obj_slot_sym(start_oid, ps) == Some(JsWord::NULL) {
+                return false;
+            }
+        }
+        let mut cur = self.objects.get(start_oid as usize).and_then(|o| o.proto);
+        for _ in 0..64 {
+            let Some(poid) = cur else {
+                return kind == BuiltInProtoKind::Object;
+            };
+            if let Some(ps) = proto_sym {
+                if self.get_obj_slot_sym(poid, ps) == Some(JsWord::NULL) {
+                    return false;
+                }
+            }
+            if self.builtin_proto_kinds.get(&poid) == Some(&kind) {
+                return true;
+            }
+            cur = self.objects.get(poid as usize).and_then(|o| o.proto);
+        }
+        false
+    }
+
     pub(crate) fn fallback_obj_proto_prop(&mut self, oid: u32, prop_name: &str) -> Result<JsWord, JsTrap> {
         if prop_name == "constructor" {
             if self.builtin_proto_kinds.get(&oid) == Some(&BuiltInProtoKind::Function) {
@@ -364,21 +408,6 @@ impl RegVm {
             }
         }
         Ok(JsWord::UNDEFINED)
-    }
-
-    pub(crate) fn is_allowed_dunder_proto_read(&self, obj: JsWord) -> bool {
-        if obj.is_nullish() || obj.as_host() == Some(HostBuiltin::Window) {
-            return false;
-        }
-        if let Some(oid) = obj.as_obj_id() {
-            if self.proxy_targets.contains_key(&oid) {
-                return false;
-            }
-            if self.objects.get(oid as usize).is_some_and(|o| o.class_id.is_some()) {
-                return false;
-            }
-        }
-        true
     }
 
     pub(crate) fn resolve_dunder_proto_read(
@@ -436,16 +465,13 @@ impl RegVm {
                 return Ok(self.resolve_proto_prop_mut(fw)?.unwrap_or(JsWord::NULL));
             }
         }
-        let ctor = if obj.as_arr_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::Array))
-        } else if obj.as_map_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::MapCtor))
-        } else if obj.as_set_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::SetCtor))
-        } else if obj.as_u8a_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::Uint8ArrayCtor))
-        } else if obj.as_prom_id().is_some() {
-            Some(JsWord::from_host(HostBuiltin::Promise))
+        let ctor = if let Some(c) = self.container_ctor_word(obj) {
+            Some(c)
+        } else if obj
+            .as_str_id()
+            .is_some_and(|sid| self.sym_descs.contains_key(&sid))
+        {
+            self.syms.get("Symbol").and_then(|s| self.globals.get(&s).copied())
         } else if obj.as_str_id().is_some() {
             self.syms.get("String").and_then(|s| self.globals.get(&s).copied())
         } else if obj.is_number() {
@@ -463,9 +489,118 @@ impl RegVm {
         Ok(JsWord::NULL)
     }
 
+    fn lookup_callable_super_static(
+        &mut self,
+        w: JsWord,
+        recv: JsWord,
+        sym: SymId,
+        prop_name: &str,
+        doc: Option<&mut Document>,
+    ) -> Result<Option<JsWord>, JsTrap> {
+        if let Some(cid) = w.as_class_id() {
+            match self.lookup_class_static_prop(cid, sym) {
+                Some(ClassStaticLookup::Prop(val)) => return Ok(Some(val)),
+                Some(ClassStaticLookup::Method(pid)) => {
+                    return Ok(Some(self.alloc_method_closure(pid)?));
+                }
+                None => {
+                    let getter = format!("{PREFIX_GET}{prop_name}");
+                    if let Some(gsym) = self.syms.get(&getter) {
+                        if let Some(ClassStaticLookup::Method(pid)) =
+                            self.lookup_class_static_prop(cid, gsym)
+                        {
+                            return Ok(Some(self.exec_class_frame(pid, recv, &[], doc)?));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(host) = w.as_host() {
+            let prop_arg = if crate::reg_intrinsics::normalize_builtin_method_name(prop_name)
+                == "Symbol(Symbol.species)"
+            {
+                recv
+            } else {
+                w
+            };
+            if let Some(v) =
+                self.get_host_builtin_prop(host, prop_arg, sym, prop_name, doc.as_deref())?
+            {
+                return Ok(Some(v));
+            }
+            if let Some(m) = Self::static_host_method_name(host, prop_name) {
+                if host == HostBuiltin::Promise {
+                    if let Some(sm) =
+                        crate::reg_intrinsics::builtin_mop::promise_static_tearoff_name(m)
+                    {
+                        return Ok(Some(self.alloc_native(NativeFn::ProtoTearOff {
+                            kind: BuiltInProtoKind::Promise,
+                            method: sm,
+                        })?));
+                    }
+                }
+                return Ok(Some(self.alloc_bound_tearoff(
+                    BuiltInProtoKind::Object,
+                    m,
+                    w,
+                )?));
+            }
+        }
+        if let Some(nid) = w.as_nat_id() {
+            if let Some(v) = self.get_builtin_nat_static_prop(nid, prop_name)? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn is_callable_props_locked(&self, obj: JsWord) -> bool {
+        self.get_callable_props_oid(obj).is_some_and(|oid| {
+            self.objects
+                .get(oid as usize)
+                .is_some_and(|o| o.sealed_proto || o.frozen)
+        })
+    }
+
     pub(crate) fn is_allowed_super_ctor_proto(&self, val: JsWord) -> bool {
         if self.user_ctor_key(val).is_some() {
             return true;
+        }
+        if let Some(oid) = val.as_obj_id() {
+            return self.builtin_proto_kinds.get(&oid) == Some(&BuiltInProtoKind::Function);
+        }
+        if val.as_host().is_some_and(|h| {
+            matches!(
+                h,
+                HostBuiltin::Object
+                    | HostBuiltin::Array
+                    | HostBuiltin::Promise
+                    | HostBuiltin::MapCtor
+                    | HostBuiltin::SetCtor
+                    | HostBuiltin::Uint8ArrayCtor
+            )
+        }) {
+            return true;
+        }
+        if let Some(nid) = val.as_nat_id() {
+            return matches!(
+                self.native_fns.get(nid as usize),
+                Some(
+                    NativeFn::DateCtor
+                        | NativeFn::FunctionCtor
+                        | NativeFn::ErrorCtor(_)
+                        | NativeFn::ImageCtor
+                        | NativeFn::RegExpCtor
+                        | NativeFn::StringCtor
+                        | NativeFn::NumberCtor
+                        | NativeFn::BooleanCtor
+                        | NativeFn::BigIntCtor
+                        | NativeFn::IteratorCtor
+                        | NativeFn::SymbolCtor
+                        | NativeFn::ProxyCtor
+                        | NativeFn::BoundFn { .. }
+                )
+            );
         }
         val.as_class_id().is_some_and(|cid| {
             self.is_user_class(val).is_none()

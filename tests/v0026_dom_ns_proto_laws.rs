@@ -64,7 +64,9 @@ fn splitmix64_proto_wx_intrinsic_vs_fresh_user_chain() {
             const b = {{}};
             Object.setPrototypeOf(b, base);
             const c = {{}};
-            Object.defineProperty(c, "__proto__", {{ value: base }});
+            Object.setPrototypeOf(c, base);
+            const cOwn = {{}};
+            Object.defineProperty(cOwn, "__proto__", {{ value: base }});
             const k = "__proto__";
             const d = {{}};
             d.__proto__ = null;
@@ -75,7 +77,9 @@ fn splitmix64_proto_wx_intrinsic_vs_fresh_user_chain() {
                 Object.getPrototypeOf(b) === base,
                 c.tag,
                 Object.getPrototypeOf(d) === null,
-                d.toString === undefined
+                d.toString === undefined,
+                Object.getPrototypeOf(cOwn) === Object.prototype,
+                cOwn["__proto__"] === base
             ].join("|")
             "#
         );
@@ -85,8 +89,8 @@ fn splitmix64_proto_wx_intrinsic_vs_fresh_user_chain() {
 
     let r1 = eval_chain(&mut vm, &mut doc, x1);
     let r2 = eval_chain(&mut vm, &mut doc, x2);
-    assert_eq!(r1, format!("{x1}|true|{x1}|true|b_{x1}|true|true"));
-    assert_eq!(r2, format!("{x2}|true|{x2}|true|b_{x2}|true|true"));
+    assert_eq!(r1, format!("{x1}|true|{x1}|true|b_{x1}|true|true|true|true"));
+    assert_eq!(r2, format!("{x2}|true|{x2}|true|b_{x2}|true|true|true|true"));
     assert_ne!(r1, r2);
 
     for attack in [
@@ -203,7 +207,9 @@ fn splitmix64_computed_proto_write_and_has_own_proto_laws() {
             const k = "__proto__";
             o[k] = p;
             const d = {{}};
-            Object.defineProperty(d, "__proto__", {{ value: p }});
+            Object.setPrototypeOf(d, p);
+            const dOwn = {{}};
+            Object.defineProperty(dOwn, "__proto__", {{ value: p }});
             const ev = new Event("e");
             [
                 o.v,
@@ -212,7 +218,9 @@ fn splitmix64_computed_proto_write_and_has_own_proto_laws() {
                 o.propertyIsEnumerable("__proto__"),
                 ev.hasOwnProperty("__proto__"),
                 document.hasOwnProperty("__proto__"),
-                d.v
+                d.v,
+                Object.getPrototypeOf(dOwn) === Object.prototype,
+                Object.hasOwn(dOwn, "__proto__")
             ].join("|")
             "#
         );
@@ -222,8 +230,8 @@ fn splitmix64_computed_proto_write_and_has_own_proto_laws() {
 
     let s1 = eval_user_case(&mut vm, &mut doc, x1);
     let s2 = eval_user_case(&mut vm, &mut doc, x2);
-    assert_eq!(s1, format!("{x1}|false|false|false|false|false|{x1}"));
-    assert_eq!(s2, format!("{x2}|false|false|false|false|false|{x2}"));
+    assert_eq!(s1, format!("{x1}|false|false|false|false|false|{x1}|true|true"));
+    assert_eq!(s2, format!("{x2}|false|false|false|false|false|{x2}|true|true"));
     assert_ne!(s1, s2);
 
     for blocked in [

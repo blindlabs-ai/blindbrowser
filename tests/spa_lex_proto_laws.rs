@@ -149,9 +149,10 @@ fn proto_tier_get_own_property_descriptor_reflect_and_signal2_counterfactual() {
             Some(&mut doc),
         )
         .expect("WebIdlIface descriptors and UserCtor subclassing");
+    // WebIDL Sec. 3.7.4: regular operations on interface prototype objects are enumerable: true.
     assert_eq!(
         vm.format_word(after),
-        "function|true|false|true|function|true|function|false|false|true|true|true"
+        "function|true|true|true|function|true|function|false|false|true|true|true"
     );
     assert_ne!(vm.format_word(before), vm.format_word(after));
 
@@ -486,11 +487,18 @@ fn kevlar_ecma_accessors_ce_proto_and_signal2_counterfactual_laws() {
         let res = vm.eval_ts_with_doc(attack, Some(&mut doc));
         assert!(res.is_err(), "Signal-2 attack must fail closed: {attack}, got {res:?}");
     }
-    let json_proto = vm.eval_ts(r#"JSON.parse('{"__proto__":{"polluted":1}}')"#);
-    assert!(
-        matches!(json_proto, Err(JsTrap::PrototypePollutionBlocked)),
-        "JSON __proto__ must fail closed, got {json_proto:?}"
-    );
+    let json_proto = vm
+        .eval_ts(
+            r#"
+            const jp = JSON.parse('{"__proto__":{"polluted":1}}');
+            Object.hasOwn(jp, "__proto__")
+                && jp["__proto__"].polluted === 1
+                && Object.getPrototypeOf(jp) === Object.prototype
+                && typeof ({}).polluted === "undefined";
+            "#,
+        )
+        .expect("JSON.parse __proto__ creates own data slot without pollution");
+    assert_eq!(json_proto, JsWord::TRUE);
     assert_eq!(vm.eval_ts("({}).polluted === undefined"), Ok(JsWord::TRUE));
 }
 

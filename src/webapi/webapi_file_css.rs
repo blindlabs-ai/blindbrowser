@@ -64,7 +64,7 @@ pub(super) fn call_file_reader_method(
             dispatch_web_event_with_prop(vm, recv, oid, ev, doc)
         }
         "abort" => {
-            vm.set_obj_prop_name(recv, "readyState", JsWord::from_int(2))?;
+            vm.set_own_slot_name(recv, "readyState", JsWord::from_int(2))?;
             Ok(JsWord::UNDEFINED)
         }
         "readAsText" | "readAsArrayBuffer" | "readAsDataURL" => {
@@ -84,19 +84,19 @@ pub(super) fn call_file_reader_method(
                     let bl = bytes.len() as i32;
                     let u8w = alloc_u8a_word(vm, bytes)?;
                     let ab = alloc_web_obj(vm, "ArrayBuffer", "ArrayBuffer")?;
-                    vm.set_obj_prop_name(ab, "byteLength", JsWord::from_int(bl))?;
-                    vm.set_obj_prop_name(ab, KEY_TA_ARR, u8w)?;
+                    vm.set_own_slot_name(ab, "byteLength", JsWord::from_int(bl))?;
+                    vm.set_own_slot_name(ab, KEY_TA_ARR, u8w)?;
                     cache_ab_for_u8a(vm, u8w, ab)?;
                     ab
                 }
             };
-            vm.set_obj_prop_name(recv, "readyState", JsWord::from_int(2))?;
-            vm.set_obj_prop_name(recv, "result", result)?;
+            vm.set_own_slot_name(recv, "readyState", JsWord::from_int(2))?;
+            vm.set_own_slot_name(recv, "result", result)?;
             for ev_ty in ["load", "loadend"] {
                 let ev = alloc_web_obj(vm, "ProgressEvent", "Event")?;
                 let tw = vm.alloc_str(ev_ty.to_string());
-                vm.set_obj_prop_name(ev, "type", tw)?;
-                vm.set_obj_prop_name(ev, "target", recv)?;
+                vm.set_own_slot_name(ev, "type", tw)?;
+                vm.set_own_slot_name(ev, "target", recv)?;
                 let prop = format!("on{ev_ty}");
                 fire_web_event_with_prop(vm, recv, oid, &prop, ev, ev_ty, doc.as_deref_mut())?;
             }

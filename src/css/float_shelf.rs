@@ -1,6 +1,6 @@
 //! CSS 2.1 float shelf geometry, BFC containment, and unified inline/pre text cursor.
 
-use crate::css_cascade::{ClearV2, DisplayV2, FloatV2, PositionV2, StyleV2, TextAlign};
+use crate::css_cascade::{ClearV2, DisplayV2, FloatV2, StyleV2, TextAlign};
 use crate::css_measure::collect_composed_children;
 use crate::css_text::{
     measure_text_single_line_fast, space_width_px, text_width_px_styled, wrap_text_lines_v2,
@@ -59,7 +59,7 @@ impl FloatShelf {
     pub(crate) fn band_at(&self, y: u32, min_x: u32, max_x: u32) -> (u32, u32) {
         let (mut lx, mut rx) = (min_x, max_x);
         for f in &self.items {
-            if f.y <= y && y < f.bottom {
+            if f.y <= y && y < f.bottom && f.w > 0 {
                 if f.side == FloatV2::Left {
                     lx = lx.max(f.x.saturating_add(f.w));
                 } else if f.side == FloatV2::Right {
@@ -113,22 +113,65 @@ impl FloatShelf {
         self.last_float_y = self.last_float_y.max(rect.y);
         self.items.push(rect);
     }
-}
 
-pub(crate) fn establishes_bfc(st: &StyleV2, tag: &str) -> bool {
-    matches!(tag, "html" | "body")
-        || st.overflow_hidden
-        || st.float_mode != FloatV2::None
-        || st.clear_after != ClearV2::None
-        || matches!(
-            st.display,
-            DisplayV2::InlineBlock
-                | DisplayV2::Flex
-                | DisplayV2::Grid
-                | DisplayV2::Table
-                | DisplayV2::TableCell
-        )
-        || matches!(st.position, PositionV2::Absolute | PositionV2::Fixed)
+    pub(crate) fn translate_from_parent(&self, dx: i32, dy: i32) -> Self {
+        let mut out = Self::new();
+        let dx64 = dx as i64;
+        let dy64 = dy as i64;
+        for f in &self.items {
+            let fy = f.y as i64 - dy64;
+            let fb = f.bottom as i64 - dy64;
+            if fb <= 0 {
+                continue;
+            }
+            let fx = f.x as i64 - dx64;
+            let fr = fx + f.w as i64;
+            let (nx, nw) = if fx < 0 {
+                if fr <= 0 && f.side == FloatV2::Left {
+                    continue;
+                }
+                (0u32, fr.max(0) as u32)
+            } else {
+                (fx as u32, f.w)
+            };
+            let ny = fy.max(0) as u32;
+            let nb = fb as u32;
+            if nb > ny {
+                out.push(FloatRect { side: f.side, x: nx, y: ny, w: nw, bottom: nb });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn export_since(&self, start_len: usize, dx: i32, dy: i32) -> Vec<FloatRect> {
+        let mut out = Vec::new();
+        let dx64 = dx as i64;
+        let dy64 = dy as i64;
+        for f in self.items.iter().skip(start_len) {
+            let ny = (f.y as i64 + dy64).max(0) as u32;
+            let nb = (f.bottom as i64 + dy64).max(0) as u32;
+            if nb <= ny {
+                continue;
+            }
+            let nx = (f.x as i64 + dx64).max(0) as u32;
+            out.push(FloatRect { side: f.side, x: nx, y: ny, w: f.w, bottom: nb });
+        }
+        out
+    }
+
+    pub(crate) fn merge_shifted(&mut self, rects: &[FloatRect], dx: i32, dy: i32) {
+        let dx64 = dx as i64;
+        let dy64 = dy as i64;
+        for f in rects {
+            let ny = (f.y as i64 + dy64).max(0) as u32;
+            let nb = (f.bottom as i64 + dy64).max(0) as u32;
+            if nb <= ny {
+                continue;
+            }
+            let nx = (f.x as i64 + dx64).max(0) as u32;
+            self.push(FloatRect { side: f.side, x: nx, y: ny, w: f.w, bottom: nb });
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

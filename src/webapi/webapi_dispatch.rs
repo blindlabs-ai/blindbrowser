@@ -20,9 +20,9 @@ use super::reg_webapi::{
     HOOK_FINALLY_REJECT, HOOK_INTL_GCL, HOOK_INTL_SLO, HOOK_MS_IS_TYPE, HOOK_URL_CREATE_OBJ,
     HOOK_URL_REVOKE_OBJ,
 };
-use super::webapi_abort_ws::{create_abort_signal, fire_abort_on_signal};
+use super::webapi_abort_ws::call_abort_signal_static;
 use super::webapi_crypto_text::{atob_impl, btoa_impl, decode_uri_impl, encode_uri_impl};
-use super::webapi_cssom::{make_media_query_list, make_or_get_css_style};
+use super::webapi_cssom::{make_computed_css_style, make_media_query_list};
 use super::webapi_custom_elements::call_custom_elements_method;
 use super::webapi_dataview::is_array_buffer_view;
 use super::webapi_geom::{make_dom_matrix_from_arg, make_dom_rect_from_obj};
@@ -45,6 +45,12 @@ use crate::reg_vm::{RegVm, TimerEntry};
 use crate::zero_js_ast::JsTrap;
 use std::sync::Arc;
 
+const KEY_AS_ABORT_FN: &str = "\x01as_abort_fn";
+const KEY_AS_TIMEOUT_FN: &str = "\x01as_timeout_fn";
+const KEY_AS_ANY_FN: &str = "\x01as_any_fn";
+const HOOK_AS_ABORT: &str = "\x01as_abort";
+const HOOK_AS_TIMEOUT: &str = "\x01as_timeout";
+const HOOK_AS_ANY: &str = "\x01as_any";
 const CLS_INTL_LF: &str = "\x01IntlListFormat";
 const KEY_INTL_LF_CTOR: &str = "\x01intl_lf_ctor";
 const HOOK_INIT_INTL_LF: &str = "\x01init_intl_lf";
@@ -123,6 +129,12 @@ pub(crate) fn get_class_singleton_prop(vm: &mut RegVm, cid: u32, name: &str) -> 
         },
         CLS_ARRAY_BUFFER => match name {
             "isView" => Some(get_or_install_sys_fn(vm, KEY_AB_IS_VIEW_FN, HOOK_AB_IS_VIEW, 1)),
+            _ => None,
+        },
+        CLS_ABORT_SIGNAL => match name {
+            "abort" => Some(get_or_install_sys_fn(vm, KEY_AS_ABORT_FN, HOOK_AS_ABORT, 0)),
+            "timeout" => Some(get_or_install_sys_fn(vm, KEY_AS_TIMEOUT_FN, HOOK_AS_TIMEOUT, 1)),
+            "any" => Some(get_or_install_sys_fn(vm, KEY_AS_ANY_FN, HOOK_AS_ANY, 1)),
             _ => None,
         },
         CLS_F32_ARR | CLS_I32_ARR | CLS_U32_ARR => (name == "BYTES_PER_ELEMENT").then(|| JsWord::from_int(4)),
@@ -226,14 +238,7 @@ pub(super) fn try_call_webapi_class(
         } else {
             Err(JsTrap::TypeError(format!("unknown Date.{name}")))
         }),
-        CLS_ABORT_SIGNAL => Some(if name == "abort" {
-            let reason = args.first().copied().unwrap_or(JsWord::UNDEFINED);
-            let sig = create_abort_signal(vm)?;
-            fire_abort_on_signal(vm, sig, reason, doc.as_deref_mut())?;
-            Ok(sig)
-        } else {
-            Err(JsTrap::TypeError(format!("unknown AbortSignal.{name}")))
-        }),
+        CLS_ABORT_SIGNAL => Some(call_abort_signal_static(vm, name, args, doc.as_deref_mut())),
         CLS_CUSTOM_ELEMENTS => Some(call_custom_elements_method(vm, name, args, doc.as_deref_mut())),
         CLS_URL => match name {
             "createObjectURL" => Some(url_create_object_url(vm, args)),
@@ -378,12 +383,15 @@ pub(super) fn dispatch_sys_call(
         HOOK_MATCH_MEDIA => make_media_query_list(vm, args.first().copied()),
         HOOK_GET_COMPUTED_STYLE => {
             let eid = args.first().and_then(|w| w.as_elem_id()).unwrap_or(0);
-            make_or_get_css_style(vm, eid, doc.as_deref())
+            make_computed_css_style(vm, eid, doc.as_deref())
         }
         HOOK_URL_CREATE_OBJ => url_create_object_url(vm, args),
         HOOK_URL_REVOKE_OBJ => url_revoke_object_url(vm, args),
         HOOK_MS_IS_TYPE => Ok(JsWord::from_bool(is_mse_type_supported(vm, args.first().copied()))),
         HOOK_AB_IS_VIEW => Ok(JsWord::from_bool(is_array_buffer_view(vm, args.first().copied()))),
+        HOOK_AS_ABORT => call_abort_signal_static(vm, "abort", args, doc),
+        HOOK_AS_TIMEOUT => call_abort_signal_static(vm, "timeout", args, doc),
+        HOOK_AS_ANY => call_abort_signal_static(vm, "any", args, doc),
         HOOK_CSS_SUPPORTS => Ok(JsWord::from_bool(css_supports_impl(vm, args))),
         HOOK_CSS_ESCAPE => Ok(vm.alloc_str(css_escape_impl(
             &args.first().map(|&w| vm.format_word(w)).unwrap_or_default(),
@@ -406,6 +414,14 @@ pub(super) fn dispatch_sys_call(
         _ if name.starts_with(super::webapi_dom_proto::DOM_SET_PREFIX) => {
             let prop = &name[super::webapi_dom_proto::DOM_SET_PREFIX.len()..];
             super::webapi_dom_proto::dispatch_dom_proto_set(vm, prop, args, doc)
+        }
+        _ if name.starts_with(super::webidl_nonnode_proto::WEBIDL_GET_PREFIX) => {
+            let spec = &name[super::webidl_nonnode_proto::WEBIDL_GET_PREFIX.len()..];
+            super::webidl_nonnode_proto::dispatch_webidl_proto_get(vm, spec, args, doc.as_deref())
+        }
+        _ if name.starts_with(super::webidl_nonnode_proto::WEBIDL_SET_PREFIX) => {
+            let spec = &name[super::webidl_nonnode_proto::WEBIDL_SET_PREFIX.len()..];
+            super::webidl_nonnode_proto::dispatch_webidl_proto_set(vm, spec, args, doc)
         }
         _ => Err(JsTrap::TypeError(format!("unknown sys dispatch {name}"))),
     }

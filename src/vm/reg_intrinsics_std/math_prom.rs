@@ -3,7 +3,9 @@
 use crate::constants::vm_sentinels::KEY_PRNG_STATE;
 use crate::html_dom::Document;
 use crate::nanbox::JsWord;
-use crate::reg_vm::{Microtask, NativeFn, PromCombKind, PromCombinator, PromHandler, RegVm};
+use crate::reg_vm::{
+    is_catchable, Microtask, NativeFn, PromCombKind, PromCombinator, PromHandler, RegVm,
+};
 use crate::zero_js_ast::JsTrap;
 
 pub(super) fn format_number_locale(mut raw: String, n: f64) -> String {
@@ -70,7 +72,14 @@ pub(super) fn run_promise_combinator(
     iterable: JsWord,
     doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
-    let items = vm.collect_iterable_words(iterable, doc)?;
+    let items = match vm.collect_iterable_words(iterable, doc) {
+        Ok(v) => v,
+        Err(trap) if is_catchable(&trap) => {
+            let err_w = vm.trap_err_word(&trap);
+            return vm.make_rejected_promise(err_w);
+        }
+        Err(trap) => return Err(trap),
+    };
     if items.is_empty() {
         return match kind {
             PromCombKind::All | PromCombKind::AllSettled => {

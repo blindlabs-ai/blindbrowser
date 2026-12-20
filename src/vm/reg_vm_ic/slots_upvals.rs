@@ -1,6 +1,6 @@
 use crate::constants::vm_sentinels::PREFIX_GET;
 use crate::html_dom::Document;
-use crate::nanbox::{HostBuiltin, JsWord, SymId};
+use crate::nanbox::{HostBuiltin, JsWord, ProtoTier, SymId};
 use crate::reg_vm::{BuiltInProtoKind, NativeFn, RegVm};
 use crate::zero_js_ast::JsTrap;
 
@@ -53,6 +53,17 @@ impl RegVm {
         let prop_name = self.syms.resolve(sym).to_string();
         self.check_prop_write_guard(JsWord::from_obj_id(oid), &prop_name)?;
         if let Some(o) = self.objects.get(oid as usize) {
+            if o.proto_tier == ProtoTier::PrimordialCore {
+                if self.allows_intrinsic_raw_write(oid, &prop_name, val) {
+                    return self.write_obj_slot_sym_raw(oid, sym, val);
+                }
+                if self.cur_strict_mode {
+                    return Err(JsTrap::TypeError(format!(
+                        "Cannot assign to read only property '{prop_name}' of object"
+                    )));
+                }
+                return Ok(());
+            }
             if o.frozen { return Ok(()); }
             if !self.is_prop_writable(oid, sym) { return Ok(()); }
             if (o.sealed || o.non_extensible) && self.shapes.lookup(o.shape, sym).is_none() {
@@ -89,6 +100,14 @@ impl RegVm {
         prop_name: &str,
         doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
+        if let Some(v) = crate::webapi::webapi_cssom::try_get_dom_string_map_prop(
+            self,
+            oid,
+            prop_name,
+            doc.as_deref(),
+        ) {
+            return Ok(v);
+        }
         if let Some(pid) = self.objects.get(oid as usize)
             .and_then(|o| o.class_id)
             .and_then(|cid| self.lookup_class_method(cid, sym))
@@ -162,7 +181,19 @@ impl RegVm {
         if let Some(pid) = found_class_pid {
             return self.alloc_method_closure(pid);
         }
-        self.fallback_obj_proto_prop(oid, prop_name)
+        let fb = self.fallback_obj_proto_prop(oid, prop_name)?;
+        if fb != JsWord::UNDEFINED {
+            return Ok(fb);
+        }
+        if let Some(v) = crate::webapi::webapi_elem::get_named_node_map_live_prop(
+            self,
+            oid,
+            prop_name,
+            doc.as_deref(),
+        )? {
+            return Ok(v);
+        }
+        Ok(JsWord::UNDEFINED)
     }
 
     pub(crate) fn is_callable_word(&self, mut w: JsWord) -> bool {
@@ -206,7 +237,18 @@ impl RegVm {
         let nat = self.native_fns.get(nid as usize).cloned();
         match nat {
             Some(NativeFn::SymbolCtor) => self.get_symbol_static_prop(name),
+            Some(NativeFn::RegExpCtor)
+                if crate::reg_intrinsics::normalize_builtin_method_name(name)
+                    == "Symbol(Symbol.species)" =>
+            {
+                Ok(Some(JsWord::from_nat_id(nid)))
+            }
             Some(NativeFn::ReflectObj) => {
+                if crate::reg_intrinsics::normalize_builtin_method_name(name)
+                    == "Symbol(Symbol.toStringTag)"
+                {
+                    return Ok(Some(self.alloc_str("Reflect".to_string())));
+                }
                 let Some(&m) = crate::constants::webapi::REFLECT_METHODS
                     .iter()
                     .find(|&&m| m == name)
@@ -270,6 +312,12 @@ impl RegVm {
                 "asIntN" => Ok(Some(self.alloc_native(NativeFn::ProtoTearOff { kind: BuiltInProtoKind::BigInt, method: "__static_asIntN" })?)),
                 _ => Ok(None),
             },
+            Some(NativeFn::IteratorCtor) if name == "from" => Ok(Some(self.alloc_native(
+                NativeFn::ProtoTearOff {
+                    kind: BuiltInProtoKind::Iterator,
+                    method: "__static_from",
+                },
+            )?)),
             _ => Ok(None),
         }
     }

@@ -20,3 +20,4 @@ pub(crate) mod css_stack;
 pub mod css_text;
 #[path = "values/mod.rs"]
 pub mod css_values;
+pub(crate) mod solver;

@@ -1,17 +1,20 @@
 //! Core Web Platform APIs facade: registration, class/object dispatch, and shared re-exports.
 
+use super::webapi_ctors_ext::{call_ext_kind_method, EXT_CTORS, EXT_KIND_NAMES};
 use super::webapi_dispatch::{try_call_webapi_class, unwrap_webapi_obj_proto};
 use super::webapi_elem::try_call_elem_webapi_method;
 use super::webapi_events::class_id_by_name;
 use super::webapi_headers_usp::serialize_usp_obj;
 use super::webapi_registry::WEBAPI_CTORS;
 use super::webapi_registry_kinds::{GLOBAL_FN_DESCS, WEBAPI_KINDS};
+use super::webapi_streams::STREAM_CTORS;
 use super::webapi_streams_intl::init_intl_fmt_obj;
 use super::webapi_timers::call_date_ms_method;
 use super::webapi_typed_arrays::format_typed_array_str;
 use super::webidl_table;
 
 pub(crate) use super::webapi_abort_ws::check_fetch_signal_aborted;
+pub(crate) use super::webapi_beacon::call_navigator_method;
 pub(crate) use super::webapi_crypto_text::{fill_crypto_random_values, make_random_uuid};
 pub(crate) use super::webapi_cssom::{
     extract_adopted_sheet_texts, has_dirty_css_styles, make_media_query_list, make_or_get_css_style,
@@ -19,17 +22,15 @@ pub(crate) use super::webapi_cssom::{
     update_media_query_lists, KEY_DOC_ADOPTED_SHEETS, KEY_MEDIA_VIEWPORT_READY, KEY_PREFERS_DARK,
 };
 pub(crate) use super::webapi_custom_elements::flush_ce_reactions_opt;
-pub(crate) use super::webapi_dispatch::{
-    dispatch_sys_call_pub, get_class_singleton_prop, webapi_singleton_method_name,
-};
+pub(crate) use super::webapi_dispatch::{dispatch_sys_call_pub, get_class_singleton_prop};
 pub(crate) use super::webapi_doc::{
-    collect_elements_by_name, make_created_event, make_or_get_current_script_stub,
+    collect_elements_by_name, doc_create_cdata_section, doc_create_processing_instruction,
+    get_elements_by_tag_name_ns_arr, make_created_event, make_or_get_current_script_stub,
     make_or_get_dom_implementation,
 };
 pub(super) use super::webapi_dom_nodes::web_elem_event_op;
-pub(crate) use super::webapi_elem::{
-    clone_node_and_upgrade_opt, make_dom_token_list, make_named_node_map,
-};
+pub(crate) use super::webapi_elem::{clone_node_and_upgrade_opt, make_named_node_map};
+pub(crate) use super::webapi_token_list::{make_dom_token_list, make_dom_token_list_attr};
 pub(super) use super::webapi_events::{
     alloc_web_obj, alloc_web_obj_props, dispatch_web_event_with_prop,
     fire_web_event_with_prop, get_obj_str_prop, has_web_event_handlers, init_event_obj,
@@ -53,7 +54,7 @@ pub(super) use super::webapi_readable_stream::init_rs_state;
 pub(crate) use super::webapi_timers::{attach_promise_finally, is_raf_timer, unix_epoch_ms};
 pub(crate) use super::webapi_tree_walker::make_tree_walker;
 pub(crate) use super::webapi_typed_arrays::{
-    get_typed_array_index, set_typed_array_index, webapi_construct_u8a_view,
+    get_typed_array_index, set_typed_array_index, webapi_clamp_u8, webapi_construct_u8a_view,
     webapi_is_typed_array_kind, webapi_u8a_ctor_prop, webapi_u8a_prop, webapi_u8a_subarray,
 };
 pub use super::webapi_url::{
@@ -88,6 +89,8 @@ pub(super) const HOOK_INTL_GCL: &str = "\x01intl_gcl";
 pub(super) const HOOK_INTL_SLO: &str = "\x01intl_slo";
 pub(super) const HOOK_CTOR_INTL_DTF: &str = "\x01ctor_intl_dtf";
 pub(super) const HOOK_CTOR_INTL_NF: &str = "\x01ctor_intl_nf";
+const HOOK_TA_STATIC_FROM: &str = "\x01ta_static_from";
+const HOOK_TA_STATIC_OF: &str = "\x01ta_static_of";
 pub(super) const KEY_OBS_KIND: &str = "\x01obs_kind";
 pub(super) const KEY_OBS_CB: &str = "\x01obs_cb";
 pub(super) const KEY_OBS_QUEUE: &str = "\x01obs_queue";
@@ -107,33 +110,63 @@ pub(crate) fn install_web_apis(vm: &mut RegVm) {
     let last_sym = vm.syms.intern(KEY_PERF_LAST);
     vm.globals.insert(epoch_sym, JsWord::from_f64(now));
     vm.globals.insert(last_sym, JsWord::from_f64(0.0));
+    let _ = super::webidl_nonnode_proto::ensure_unscopables_sym_mut(vm);
 
     let sys_cid = ensure_sys_dispatch_class(vm);
     let illegal_pid = push_ctor_proto(vm, HOOK_ILLEGAL_CTOR, 0);
+    let ta_from_pid = push_ctor_proto(vm, HOOK_TA_STATIC_FROM, 1);
+    let ta_of_pid = push_ctor_proto(vm, HOOK_TA_STATIC_OF, 0);
+    let from_sym = vm.syms.intern("from");
+    let of_sym = vm.syms.intern("of");
 
-    for desc in WEBAPI_CTORS {
+    for desc in WEBAPI_CTORS.iter().chain(STREAM_CTORS.iter()).chain(EXT_CTORS.iter()) {
         if desc.check_absent {
             let gsym = vm.syms.intern(desc.global_name);
             if vm.globals.contains_key(&gsym) {
                 continue;
             }
         }
+        let argc = super::webidl_meta::webidl_ctor_min_arity(desc.global_name).unwrap_or(desc.argc);
         let pid = if desc.hook_name == HOOK_ILLEGAL_CTOR {
             illegal_pid
         } else {
-            push_ctor_proto(vm, desc.hook_name, desc.argc)
+            push_ctor_proto(vm, desc.hook_name, argc)
         };
         let parent = desc.parent_global.or_else(|| webidl_table::dag_parent(desc.global_name));
         register_class_global(vm, desc.global_name, desc.internal_tag, parent, Some(pid));
+        if super::webapi_typed_arrays::webapi_ta_name_from_tag(desc.internal_tag).is_some() {
+            if let Some(cid) = class_id_by_name(vm, desc.global_name) {
+                if let Some(cls) = vm.classes.get_mut(cid as usize) {
+                    cls.static_methods.push((from_sym, ta_from_pid));
+                    cls.static_methods.push((of_sym, ta_of_pid));
+                }
+            }
+        }
     }
 
+    const UNIMPLEMENTED_WEBIDL_GLOBALS: &[&str] = &[
+        "OffscreenCanvas",
+        "OffscreenCanvasRenderingContext2D",
+        "EventSource",
+        "CloseWatcher",
+        "Origin",
+        "Sanitizer",
+        "Path2D",
+        "XSLTProcessor",
+        "FileReaderSync",
+        "ReadableStreamBYOBReader",
+    ];
     for &(iface, parent) in webidl_table::WEBIDL_DAG {
+        if UNIMPLEMENTED_WEBIDL_GLOBALS.contains(&iface) {
+            continue;
+        }
         if vm.syms.get(iface).is_some_and(|s| vm.globals.contains_key(&s)) {
             continue;
         }
         let tag = format!("\x01{iface}");
         register_class_global(vm, iface, &tag, parent, Some(illegal_pid));
     }
+    super::webidl_meta::install_legacy_window_aliases(vm);
 
     for fdesc in GLOBAL_FN_DESCS {
         if vm.syms.get(fdesc.global_name).is_some_and(|s| vm.globals.contains_key(&s)) {
@@ -216,26 +249,31 @@ fn register_class_global(
 
 fn push_hook_proto(vm: &mut RegVm, sys_cid: Option<u32>, hook_name: &str, param_count: u8) -> u32 {
     let sym = vm.syms.intern(hook_name);
-    let dst = param_count.saturating_add(1);
-    let (ops, consts) = match sys_cid {
+    let (ops, consts, reg_count) = match sys_cid {
         Some(cid) => (
             vec![
-                Inst::abx(RegOp::LoadConst, 0, 0),
-                Inst::abc(RegOp::CallMethod, dst, 0, 0),
-                Inst::abc(RegOp::Return, dst, 0, 0),
+                Inst::abx(RegOp::LoadConst, 1, 0),
+                Inst::abc(RegOp::LoadArgs, 2, 0, 0),
+                Inst::abc(RegOp::CallMethodSpread, 3, 1, 2),
+                Inst(0),
+                Inst::abc(RegOp::Return, 3, 0, 0),
             ],
             vec![JsWord::from_class_id(cid)],
+            u16::from(param_count).max(3).saturating_add(1),
         ),
         None => (
             vec![
-                Inst::abc(RegOp::CallMethod, dst, 0, 0),
-                Inst::abc(RegOp::Return, dst, 0, 0),
+                Inst::abc(RegOp::LoadArgs, 1, 0, 0),
+                Inst::abc(RegOp::CallMethodSpread, 2, 0, 1),
+                Inst(0),
+                Inst::abc(RegOp::Return, 2, 0, 0),
             ],
             Vec::new(),
+            u16::from(param_count).max(2).saturating_add(1),
         ),
     };
     let mut code = RegProtoCode::empty(param_count, false, false, None);
-    code.reg_count = u16::from(dst).saturating_add(1);
+    code.reg_count = reg_count;
     code.ops = ops;
     code.consts = consts;
     code.call_sites = vec![CallSite { sym, argc: param_count, optional: false }];
@@ -279,13 +317,37 @@ pub(crate) fn is_singleton_class(vm: &RegVm, cid: u32) -> bool {
     )
 }
 
+pub(crate) fn webapi_singleton_method_name(
+    vm: &RegVm,
+    cid: u32,
+    name: &str,
+) -> Option<&'static str> {
+    super::webapi_dispatch::webapi_singleton_method_name(vm, cid, name)
+        .or_else(|| webapi_class_method_name(vm, cid, name))
+}
+
 pub(crate) fn webapi_class_method_name(vm: &RegVm, cid: u32, name: &str) -> Option<&'static str> {
     let norm = crate::reg_intrinsics::normalize_builtin_method_name(name);
+    if let Some(m) = super::webidl_nonnode_proto::lookup_webidl_own_method(vm, cid, norm) {
+        return Some(m);
+    }
     let tag = vm.classes.get(cid as usize).map(|c| vm.syms.resolve(c.name))?;
+    if tag == "\x01Navigator" {
+        return crate::reg_intrinsics::builtin_mop::static_host_method_table(
+            HostBuiltin::Navigator,
+        )
+        .iter()
+        .copied()
+        .find(|&m| m == norm);
+    }
     if matches!(tag, CLS_INTL_DTF | CLS_INTL_NF) {
         return METHODS_INTL_FMT.iter().find(|&&m| m == norm).copied();
     }
-    let desc = WEBAPI_CTORS.iter().find(|d| d.internal_tag == tag)?;
+    let desc = WEBAPI_CTORS
+        .iter()
+        .chain(STREAM_CTORS.iter())
+        .chain(EXT_CTORS.iter())
+        .find(|d| d.internal_tag == tag)?;
     desc.proto_methods.iter().find(|&&m| m == norm).copied()
 }
 
@@ -425,6 +487,9 @@ pub(crate) fn webapi_proto_for_non_obj(
     if let Some(name) = gname {
         if let Some(cid) = class_id_by_name(vm, name) {
             let p = vm.resolve_proto_prop_mut(JsWord::from_class_id(cid))?;
+            if let Some(poid) = p.and_then(|w| w.as_obj_id()) {
+                super::webidl_nonnode_proto::ensure_webidl_iface_proto(vm, cid, poid)?;
+            }
             super::webapi_dom_proto::ensure_dom_proto_accessors(vm)?;
             return Ok(p);
         }
@@ -434,13 +499,20 @@ pub(crate) fn webapi_proto_for_non_obj(
             return Ok(Some(pw));
         }
     }
+    if let Some(nid) = target.as_nat_id() {
+        if let Some(crate::reg_vm::NativeFn::ErrorCtor(kind)) = vm.native_fns.get(nid as usize) {
+            if *kind != "Error" {
+                if let Some(err_w) = vm.syms.get("Error").and_then(|s| vm.globals.get(&s).copied()) {
+                    return Ok(Some(err_w));
+                }
+            }
+        }
+    }
     Ok(None)
 }
 
 pub(crate) fn webidl_const_to_word(val: i64) -> JsWord {
-    if val == 0xFFFF_FFFF {
-        JsWord::from_int(-1)
-    } else if let Ok(n) = i32::try_from(val) {
+    if let Ok(n) = i32::try_from(val) {
         JsWord::from_int(n)
     } else {
         JsWord::from_f64(val as f64)
@@ -465,10 +537,7 @@ pub(crate) fn class_webidl_iface(vm: &RegVm, cid: u32) -> Option<&'static str> {
         if let Some(&(canon, _)) = webidl_table::WEBIDL_DAG.iter().find(|&&(k, _)| k == iface) {
             return Some(canon);
         }
-        cur = spec
-            .parent_name
-            .and_then(|ps| vm.globals.get(&ps).copied())
-            .and_then(|w| w.as_class_id());
+        cur = vm.resolve_parent_class(c);
     }
     None
 }
@@ -487,6 +556,7 @@ pub(crate) fn populate_iface_proto_consts(
     cid: u32,
     poid: u32,
 ) -> Result<(), JsTrap> {
+    super::webidl_nonnode_proto::ensure_webidl_iface_proto(vm, cid, poid)?;
     let Some(iface) = class_webidl_iface(vm, cid) else {
         return Ok(());
     };
@@ -508,6 +578,7 @@ pub(crate) fn populate_iface_proto_consts(
                 for &(k, v) in list {
                     let sym = vm.syms.intern(k);
                     vm.set_sealed_proto_slot(poid, sym, webidl_const_to_word(v))?;
+                    vm.set_prop_flags(poid, sym, 1 | 4);
                 }
             }
         }
@@ -561,18 +632,119 @@ pub(crate) fn format_webapi_obj(vm: &RegVm, oid: u32) -> Option<String> {
         "TrustedHTML" | "TrustedScript" | "TrustedScriptURL" => {
             get_obj_str_prop(vm, oid, KEY_TT_VAL)
         }
+        "DOMTokenList" => get_obj_str_prop(vm, oid, super::webapi_token_list::KEY_TL_VALUE)
+            .or_else(|| get_obj_str_prop(vm, oid, "value")),
         "IntlLocale" => get_obj_str_prop(vm, oid, super::webapi_intl_extra::KEY_LOCALE_TAG),
         _ => None,
     }
 }
 
 
+pub(crate) fn try_call_document_webapi_method(
+    vm: &mut RegVm,
+    recv: JsWord,
+    root_id: usize,
+    is_host_doc: bool,
+    name: &str,
+    args: &[JsWord],
+    mut doc: Option<&mut Document>,
+) -> Result<Option<JsWord>, JsTrap> {
+    match name {
+        "dispatchEvent" => {
+            let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+            let ok = super::webapi_events::dispatch_dom_event_obj(vm, root_id, recv, ev, doc)?;
+            Ok(Some(JsWord::from_bool(ok)))
+        }
+        "write" | "writeln" => {
+            vm.record_usecounter_host_stub_noop();
+            Ok(Some(JsWord::UNDEFINED))
+        }
+        "createCDATASection" => {
+            let is_xml = !is_host_doc
+                && doc.as_deref().unwrap_or(&vm.detached_dom).is_xml_node(root_id);
+            Ok(Some(doc_create_cdata_section(vm, is_xml, args, doc)?))
+        }
+        "createProcessingInstruction" => {
+            Ok(Some(doc_create_processing_instruction(vm, args, doc)?))
+        }
+        "getElementsByTagNameNS" => {
+            Ok(Some(get_elements_by_tag_name_ns_arr(vm, root_id, false, args, doc)?))
+        }
+        "querySelectorAll"
+        | "getElementsByTagName"
+        | "getElementsByClassName"
+        | "getElementsByName" => {
+            let arg = match args.first().copied() {
+                Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,
+                None => String::new(),
+            };
+            Ok(Some(vm.with_doc_ref(doc.as_deref(), |vm, d| {
+                let (is_col, ids) = match name {
+                    "querySelectorAll" => (false, d.query_selector_all_in(root_id, &arg)),
+                    "getElementsByTagName" => (true, d.get_elements_by_tag_name_in(root_id, &arg)),
+                    "getElementsByClassName" => {
+                        (true, d.get_elements_by_class_name_in(root_id, &arg))
+                    }
+                    _ => (false, super::webapi_doc::collect_elements_by_name(d, root_id, &arg)),
+                };
+                super::webapi_dom_idl_ext::elems_to_collection(vm, is_col, ids)
+            })?))
+        }
+        "createAttribute" => Ok(Some(super::webapi_dom_idl_ext::doc_create_attribute(
+            vm, false, args, doc,
+        )?)),
+        "createAttributeNS" => Ok(Some(super::webapi_dom_idl_ext::doc_create_attribute(
+            vm, true, args, doc,
+        )?)),
+        "createNodeIterator" => {
+            Ok(Some(super::webapi_dom_idl_ext::doc_create_node_iterator(vm, args)?))
+        }
+        "createNSResolver" => {
+            Ok(Some(super::webapi_dom_idl_ext::doc_create_ns_resolver(vm, args)?))
+        }
+        "normalize"
+        | "lookupPrefix"
+        | "lookupNamespaceURI"
+        | "isDefaultNamespace"
+        | "moveBefore" => super::webapi_dom_idl_ext::try_call_live_node_idl_ext(
+            vm,
+            root_id,
+            name,
+            args,
+            doc.as_deref_mut(),
+        ),
+        "compareDocumentPosition" => {
+            let res = if is_host_doc {
+                super::webapi_dom_parser::compare_host_doc_pos(vm, args, doc.as_deref())?
+            } else {
+                let other = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+                super::webapi_dom_parser::compare_live_doc_pos_ids(
+                    vm,
+                    root_id,
+                    other,
+                    doc.as_deref(),
+                )?
+            };
+            Ok(Some(res))
+        }
+        "execCommand"
+        | "queryCommandEnabled"
+        | "queryCommandIndeterm"
+        | "queryCommandState"
+        | "queryCommandSupported"
+        | "queryCommandValue" => Ok(Some(super::webapi_dom_idl_ext::call_doc_editing_op(
+            vm, name, args,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn try_call_webapi_method(
     vm: &mut RegVm,
     recv: JsWord,
     name: &str,
     args: &[JsWord],
-    doc: Option<&mut Document>,
+    mut doc: Option<&mut Document>,
 ) -> Result<Option<JsWord>, JsTrap> {
     if name == "now" {
         let is_date = vm.syms.get("Date").is_some_and(|s| vm.globals.get(&s).copied() == Some(recv));
@@ -581,42 +753,124 @@ pub(crate) fn try_call_webapi_method(
         }
     }
     if let Some(cid) = recv.as_class_id() {
+        if matches!(name, "from" | "of" | HOOK_TA_STATIC_FROM | HOOK_TA_STATIC_OF) {
+            let mut cur = Some(cid);
+            for _ in 0..16 {
+                let Some(c) = cur else { break };
+                let ta_kind = vm
+                    .classes
+                    .get(c as usize)
+                    .map(|cls| vm.syms.resolve(cls.name))
+                    .and_then(super::webapi_typed_arrays::webapi_ta_name_from_tag);
+                if let Some(kind) = ta_kind {
+                    let op = if name == "of" || name == HOOK_TA_STATIC_OF { "of" } else { "from" };
+                    let dispatch_name = format!("\x01{kind}:{op}");
+                    let res = crate::reg_intrinsics_std::call_host_method(
+                        vm,
+                        HostBuiltin::Uint8ArrayCtor,
+                        &dispatch_name,
+                        args,
+                        doc,
+                    )?;
+                    return Ok(Some(res));
+                }
+                cur = vm.resolve_parent_class(c);
+            }
+        }
         if let Some(res) = try_call_webapi_class(vm, cid, name, args, doc)? {
             return Ok(Some(res));
         }
         return Ok(None);
     }
+    if recv.as_host() == Some(HostBuiltin::Window) && name == "dispatchEvent" {
+        let ev = args.first().copied().unwrap_or(JsWord::UNDEFINED);
+        let ok = super::webapi_events::dispatch_dom_event_obj(
+            vm,
+            super::webapi_events::WINDOW_EVENT_NODE_ID,
+            recv,
+            ev,
+            doc,
+        )?;
+        return Ok(Some(JsWord::from_bool(ok)));
+    }
     if recv.as_host() == Some(HostBuiltin::Document) {
-        match name {
-            "write" | "writeln" => {
-                vm.record_usecounter_host_stub_noop();
-                return Ok(Some(JsWord::UNDEFINED));
-            }
-            "compareDocumentPosition" => {
-                let res = super::webapi_dom_parser::compare_host_doc_pos(
-                    vm,
-                    args,
-                    doc.as_deref(),
-                )?;
-                return Ok(Some(res));
-            }
-            _ => {}
+        if !name.starts_with('\x01') {
+            super::webidl_nonnode_proto::webidl_validate_live_call(
+                vm,
+                "Document",
+                name,
+                args,
+                doc.as_deref_mut(),
+            )?;
+        }
+        let root_id = doc.as_deref().unwrap_or(&vm.detached_dom).root;
+        if let Some(res) = try_call_document_webapi_method(vm, recv, root_id, true, name, args, doc.as_deref_mut())? {
+            return Ok(Some(res));
         }
     }
     if let Some(eid) = recv.as_elem_id() {
-        return try_call_elem_webapi_method(vm, recv, eid, name, args, doc);
+        let is_subdoc = doc
+            .as_deref()
+            .unwrap_or(&vm.detached_dom)
+            .is_document_node(eid as usize);
+        if is_subdoc {
+            match try_call_document_webapi_method(vm, recv, eid as usize, false, name, args, doc.as_deref_mut()) {
+                Ok(Some(res)) => return Ok(Some(res)),
+                Ok(None) => {}
+                Err(JsTrap::TypeError(msg)) => {
+                    return super::webidl_nonnode_proto::throw_webidl_type_error(vm, msg);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        return match try_call_elem_webapi_method(vm, recv, eid, name, args, doc) {
+            Err(JsTrap::TypeError(msg)) => {
+                super::webidl_nonnode_proto::throw_webidl_type_error(vm, msg)
+            }
+            other => other,
+        };
     }
     let Some(oid) = recv.as_obj_id() else {
         return Ok(None);
     };
     if name.starts_with('\x01') {
-        return Ok(Some(dispatch_ctor_hook(vm, recv, name, args, doc)?));
+        return match dispatch_ctor_hook(vm, recv, name, args, doc) {
+            Ok(w) => Ok(Some(w)),
+            Err(JsTrap::TypeError(msg)) => {
+                super::webidl_nonnode_proto::throw_webidl_type_error(vm, msg)
+            }
+            Err(other) => Err(other),
+        };
     }
     if let Some(kind) = get_obj_str_prop(vm, oid, KEY_KIND) {
-        for desc in WEBAPI_KINDS {
-            if desc.kind == kind {
-                return unwrap_webapi_obj_proto((desc.call)(vm, recv, oid, name, args, doc), name);
-            }
+        let iface = vm
+            .objects
+            .get(oid as usize)
+            .and_then(|o| o.class_id)
+            .and_then(|c| class_webidl_iface(vm, c))
+            .unwrap_or(kind.as_str())
+            .to_string();
+        super::webidl_nonnode_proto::webidl_validate_live_call(
+            vm,
+            &iface,
+            name,
+            args,
+            doc.as_deref_mut(),
+        )?;
+        let kind_res = if let Some(desc) = WEBAPI_KINDS.iter().find(|d| d.kind == kind) {
+            Some((desc.call)(vm, recv, oid, name, args, doc))
+        } else if EXT_KIND_NAMES.contains(&kind.as_str()) {
+            Some(call_ext_kind_method(vm, recv, oid, &kind, name, args, doc))
+        } else {
+            None
+        };
+        if let Some(res) = kind_res {
+            return match unwrap_webapi_obj_proto(res, name) {
+                Err(JsTrap::TypeError(msg)) => {
+                    super::webidl_nonnode_proto::throw_webidl_type_error(vm, msg)
+                }
+                other => other,
+            };
         }
         return Ok(None);
     }
@@ -689,7 +943,7 @@ fn dispatch_ctor_hook(
         ensure_inst_proto(vm, inst)?;
         return super::webapi_intl_extra::init_intl_locale_obj(vm, inst, args);
     }
-    for desc in WEBAPI_CTORS {
+    for desc in WEBAPI_CTORS.iter().chain(STREAM_CTORS.iter()).chain(EXT_CTORS.iter()) {
         if desc.hook_name == name {
             if desc.subclass_only {
                 let inst_cid = inst

@@ -14,6 +14,7 @@ pub mod dom;
 pub mod host_env;
 pub mod js_policy;
 pub mod render;
+pub(crate) mod util_sort;
 pub mod vm;
 pub mod webapi;
 

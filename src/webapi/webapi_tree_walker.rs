@@ -1,10 +1,27 @@
 //! WHATWG `TreeWalker` traversal and `NodeFilter` predicate evaluation.
 
-use crate::constants::webapi::KEY_KIND;
+use super::webapi_events::alloc_web_obj;
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
+
+const TW_SLOT_KEYS: &[(&str, &str)] = &[
+    ("root", "\x01tw_root"),
+    ("currentNode", "\x01tw_currentNode"),
+    ("whatToShow", "\x01tw_whatToShow"),
+    ("filter", "\x01tw_filter"),
+];
+
+pub(super) fn tw_slot_key(prop: &str) -> Option<&'static str> {
+    TW_SLOT_KEYS.iter().find(|&&(k, _)| k == prop).map(|&(_, v)| v)
+}
+
+pub(super) fn get_tw_slot(vm: &RegVm, oid: u32, prop: &str) -> Option<JsWord> {
+    tw_slot_key(prop)
+        .and_then(|k| vm.get_obj_prop_by_name(oid, k))
+        .or_else(|| vm.get_obj_prop_by_name(oid, prop))
+}
 
 pub(crate) fn make_tree_walker(
     vm: &mut RegVm,
@@ -13,20 +30,18 @@ pub(crate) fn make_tree_walker(
 ) -> Result<JsWord, JsTrap> {
     let root = args.first().copied().unwrap_or(JsWord::NULL);
     let what = match args.get(1).copied() {
-        None | Some(JsWord::UNDEFINED) => -1,
-        Some(w) => w.as_int().unwrap_or_else(|| vm.to_num(w) as i64 as i32),
+        None | Some(JsWord::UNDEFINED) => u32::MAX,
+        Some(w) => w.as_int().map_or_else(|| vm.to_num(w) as i64 as u32, |i| i as u32),
     };
     let filter = args.get(2).copied().unwrap_or(JsWord::NULL);
-    let obj = vm.alloc_obj(None)?;
-    let kw = vm.alloc_str("TreeWalker".to_string());
+    let obj = alloc_web_obj(vm, "TreeWalker", "TreeWalker")?;
     for (k, v) in [
-        (KEY_KIND, kw),
-        ("root", root),
-        ("currentNode", root),
-        ("whatToShow", JsWord::from_int(what)),
-        ("filter", filter),
+        ("\x01tw_root", root),
+        ("\x01tw_currentNode", root),
+        ("\x01tw_whatToShow", JsWord::from_num(f64::from(what))),
+        ("\x01tw_filter", filter),
     ] {
-        vm.set_obj_prop_name(obj, k, v)?;
+        vm.set_own_slot_name(obj, k, v)?;
     }
     Ok(obj)
 }
@@ -58,7 +73,7 @@ fn tw_sibling_of(d: &Document, id: usize, forward: bool) -> Option<usize> {
     }
 }
 
-fn tw_node_word(id: usize, root_id: usize, root_word: JsWord) -> JsWord {
+pub(crate) fn tw_node_word(id: usize, root_id: usize, root_word: JsWord) -> JsWord {
     if id == root_id && !root_word.is_nullish() {
         root_word
     } else {
@@ -66,7 +81,7 @@ fn tw_node_word(id: usize, root_id: usize, root_word: JsWord) -> JsWord {
     }
 }
 
-fn tw_filter_res(
+pub(crate) fn tw_filter_res(
     vm: &mut RegVm,
     what_to_show: u32,
     filter: JsWord,
@@ -81,7 +96,7 @@ fn tw_filter_res(
             1
         } else if d.is_comment(id) {
             8
-        } else if d.is_document_fragment(id) {
+        } else if d.is_document_fragment(id) || d.is_shadow_root(id) {
             11
         } else if d.is_document_node(id) {
             9
@@ -97,19 +112,20 @@ fn tw_filter_res(
         return Ok(1);
     }
     let nw = tw_node_word(id, root_id, root_word);
-    let res = if let Some(foid) = filter.as_obj_id() {
-        if let Some(cb) = vm.get_obj_prop_by_name(foid, "acceptNode") {
-            if cb.is_nullish() {
-                return Ok(1);
-            }
-            vm.call_word(cb, filter, &[nw], doc.as_deref_mut())?
-        } else {
-            return Ok(1);
+    let res = if filter.as_obj_id().is_some() {
+        let cb = vm.get_prop_by_name_val(filter, "acceptNode", doc.as_deref_mut())?;
+        if cb.is_nullish() {
+            return Err(JsTrap::TypeError(
+                "NodeFilter object must have a callable acceptNode method".to_string(),
+            ));
         }
+        vm.call_word(cb, filter, &[nw], doc.as_deref_mut())?
     } else {
         vm.call_word(filter, JsWord::UNDEFINED, &[nw], doc.as_deref_mut())?
     };
-    Ok(res.as_int().or_else(|| res.as_f64().map(|f| f as i32)).unwrap_or(1))
+    let num = vm.to_num(res);
+    let code = if num.is_finite() { (num.trunc() as i64) as u16 } else { 0 };
+    Ok(i32::from(code))
 }
 
 #[derive(Clone, Copy)]
@@ -261,6 +277,9 @@ fn tw_prev_node(
         let Some(p) = p_opt else {
             return Ok(None);
         };
+        if p == root_id {
+            return Ok(None);
+        }
         n = p;
         let r = tw_filter_res(vm, what, filter, doc, n, root_id, root_w)?;
         if r == 1 {
@@ -310,13 +329,12 @@ pub(super) fn call_tree_walker_method(
     _args: &[JsWord],
     mut doc: Option<&mut Document>,
 ) -> Result<JsWord, JsTrap> {
-    let root_w = vm.get_obj_prop_by_name(oid, "root").unwrap_or(JsWord::NULL);
-    let cur_w = vm.get_obj_prop_by_name(oid, "currentNode").unwrap_or(root_w);
-    let what = vm
-        .get_obj_prop_by_name(oid, "whatToShow")
-        .and_then(|w| w.as_int().or_else(|| w.as_f64().map(|f| f as i64 as i32)))
-        .unwrap_or(-1) as u32;
-    let filter = vm.get_obj_prop_by_name(oid, "filter").unwrap_or(JsWord::NULL);
+    let root_w = get_tw_slot(vm, oid, "root").unwrap_or(JsWord::NULL);
+    let cur_w = get_tw_slot(vm, oid, "currentNode").unwrap_or(root_w);
+    let what = get_tw_slot(vm, oid, "whatToShow")
+        .and_then(|w| w.as_int().map(|i| i as u32).or_else(|| w.as_f64().map(|f| f as i64 as u32)))
+        .unwrap_or(u32::MAX);
+    let filter = get_tw_slot(vm, oid, "filter").unwrap_or(JsWord::NULL);
     let (cur_id_opt, root_id_opt) = {
         let d = doc.as_deref().unwrap_or(&vm.detached_dom);
         (tw_resolve_node_id(vm, cur_w, d), tw_resolve_node_id(vm, root_w, d))
@@ -385,7 +403,7 @@ pub(super) fn call_tree_walker_method(
     };
     if let Some(nid) = next_id {
         let w = tw_node_word(nid, root_id, root_w);
-        vm.set_obj_prop_name(recv, "currentNode", w)?;
+        vm.set_own_slot_name(recv, "\x01tw_currentNode", w)?;
         Ok(w)
     } else {
         Ok(JsWord::NULL)

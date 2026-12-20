@@ -4,7 +4,7 @@ use super::reg_webapi::{
     alloc_u8a_word, alloc_web_obj, consume_body_method, get_obj_str_prop, init_event_obj,
     init_rs_state, unix_epoch_ms, word_to_body_bytes, KEY_FD_ENTRIES, KEY_KIND, KEY_TA_ARR,
 };
-use crate::constants::webapi::STORAGE_EVENT_KEYS;
+use crate::constants::webapi::{KEY_RS_CLOSED, STORAGE_EVENT_KEYS};
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_vm::RegVm;
@@ -16,12 +16,7 @@ pub(super) fn set_own_prop_slot(
     key: &str,
     val: JsWord,
 ) -> Result<(), JsTrap> {
-    if let Some(oid) = obj.as_obj_id() {
-        let sym = vm.syms.intern(key);
-        vm.set_obj_slot_sym(oid, sym, val)
-    } else {
-        vm.set_obj_prop_name(obj, key, val)
-    }
+    vm.set_own_slot_name(obj, key, val)
 }
 
 pub(super) fn set_obj_props(
@@ -42,7 +37,7 @@ pub(super) fn set_uniform_prop(
     val: JsWord,
 ) -> Result<(), JsTrap> {
     for &k in keys {
-        vm.set_obj_prop_name(obj, k, val)?;
+        vm.set_own_slot_name(obj, k, val)?;
     }
     Ok(())
 }
@@ -54,7 +49,7 @@ pub(super) fn init_tagged_props(
     props: &[(&str, JsWord)],
 ) -> Result<JsWord, JsTrap> {
     let kw = vm.alloc_str(tag.to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
+    vm.set_own_slot_name(inst, KEY_KIND, kw)?;
     set_obj_props(vm, inst, props)
 }
 
@@ -77,27 +72,27 @@ pub(super) fn init_event_subclass(
             .map(|w| vm.format_word(w))
             .unwrap_or_default();
         let sw = vm.alloc_str(s);
-        vm.set_obj_prop_name(inst, k, sw)
+        vm.set_own_slot_name(inst, k, sw)
     };
     let copy_word = |vm: &mut RegVm, k: &str, def: JsWord| -> Result<(), JsTrap> {
         let v = init_oid
             .and_then(|o| vm.get_obj_prop_by_name(o, k))
             .filter(|&w| w != JsWord::UNDEFINED)
             .unwrap_or(def);
-        vm.set_obj_prop_name(inst, k, v)
+        vm.set_own_slot_name(inst, k, v)
     };
     let copy_num = |vm: &mut RegVm, k: &str, def: i32| -> Result<(), JsTrap> {
         let v = init_oid
             .and_then(|o| vm.get_obj_prop_by_name(o, k))
             .filter(|&w| !w.is_nullish())
             .map_or(JsWord::from_int(def), |w| JsWord::from_num(vm.to_num(w)));
-        vm.set_obj_prop_name(inst, k, v)
+        vm.set_own_slot_name(inst, k, v)
     };
     let copy_bool = |vm: &mut RegVm, k: &str| -> Result<(), JsTrap> {
         let v = init_oid
             .and_then(|o| vm.get_obj_prop_by_name(o, k))
             .is_some_and(|w| vm.is_truthy(w));
-        vm.set_obj_prop_name(inst, k, JsWord::from_bool(v))
+        vm.set_own_slot_name(inst, k, JsWord::from_bool(v))
     };
     match tag {
         "ErrorEvent" => {
@@ -116,7 +111,7 @@ pub(super) fn init_event_subclass(
                 Some(w) if w != JsWord::UNDEFINED => w,
                 _ => vm.alloc_arr(Vec::new())?,
             };
-            vm.set_obj_prop_name(inst, "ports", ports)?;
+            vm.set_own_slot_name(inst, "ports", ports)?;
         }
         "PromiseRejectionEvent" => {
             copy_word(vm, "promise", JsWord::UNDEFINED)?;
@@ -189,10 +184,10 @@ pub(super) fn init_blob_obj(
     let u8w = alloc_u8a_word(vm, bytes)?;
     let kw = vm.alloc_str("Blob".to_string());
     let tw = vm.alloc_str(mime);
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
-    vm.set_obj_prop_name(inst, KEY_TA_ARR, u8w)?;
-    vm.set_obj_prop_name(inst, "size", JsWord::from_int(sz))?;
-    vm.set_obj_prop_name(inst, "type", tw)?;
+    vm.set_own_slot_name(inst, KEY_KIND, kw)?;
+    vm.set_own_slot_name(inst, KEY_TA_ARR, u8w)?;
+    vm.set_own_slot_name(inst, "size", JsWord::from_int(sz))?;
+    vm.set_own_slot_name(inst, "type", tw)?;
     if is_file {
         let fname = args
             .get(1)
@@ -205,8 +200,8 @@ pub(super) fn init_blob_obj(
             .and_then(|o| vm.get_obj_prop_by_name(o, "lastModified"))
             .filter(|&w| !w.is_nullish())
             .map_or_else(|| unix_epoch_ms().floor(), |w| vm.to_num(w));
-        vm.set_obj_prop_name(inst, "name", fw)?;
-        vm.set_obj_prop_name(inst, "lastModified", JsWord::from_f64(lm))?;
+        vm.set_own_slot_name(inst, "name", fw)?;
+        vm.set_own_slot_name(inst, "lastModified", JsWord::from_f64(lm))?;
     }
     Ok(inst)
 }
@@ -246,15 +241,17 @@ pub(super) fn call_blob_method(
             let u8w = alloc_u8a_word(vm, sub)?;
             let out = alloc_web_obj(vm, "Blob", "Blob")?;
             let ctw = vm.alloc_str(ct);
-            vm.set_obj_prop_name(out, KEY_TA_ARR, u8w)?;
-            vm.set_obj_prop_name(out, "size", JsWord::from_int(sub_sz))?;
-            vm.set_obj_prop_name(out, "type", ctw)?;
+            vm.set_own_slot_name(out, KEY_TA_ARR, u8w)?;
+            vm.set_own_slot_name(out, "size", JsWord::from_int(sub_sz))?;
+            vm.set_own_slot_name(out, "type", ctw)?;
             Ok(out)
         }
         "stream" => {
             let u8w = alloc_u8a_word(vm, bytes)?;
             let rs = alloc_web_obj(vm, "ReadableStream", "ReadableStream")?;
-            let _ = init_rs_state(vm, rs, vec![u8w])?;
+            let ctrl = init_rs_state(vm, rs, vec![u8w])?;
+            vm.set_own_slot_name(rs, KEY_RS_CLOSED, JsWord::TRUE)?;
+            vm.set_own_slot_name(ctrl, "desiredSize", JsWord::from_int(0))?;
             Ok(rs)
         }
         _ => Err(JsTrap::TypeError(format!("unknown Blob.{name}"))),
@@ -475,9 +472,9 @@ pub(super) fn init_dom_exception_obj(
     let kw = vm.alloc_str("DOMException".to_string());
     let nw = vm.alloc_str(name);
     let mw = vm.alloc_str(msg);
-    vm.set_obj_prop_name(inst, KEY_KIND, kw)?;
-    vm.set_obj_prop_name(inst, "name", nw)?;
-    vm.set_obj_prop_name(inst, "message", mw)?;
-    vm.set_obj_prop_name(inst, "code", JsWord::from_int(code))?;
+    vm.set_own_slot_name(inst, KEY_KIND, kw)?;
+    vm.set_own_slot_name(inst, "name", nw)?;
+    vm.set_own_slot_name(inst, "message", mw)?;
+    vm.set_own_slot_name(inst, "code", JsWord::from_int(code))?;
     Ok(inst)
 }

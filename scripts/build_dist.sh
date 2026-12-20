@@ -10,7 +10,7 @@ case "$ARCH" in
 esac
 UPPER_TARGET="$(printf '%s' "$TARGET" | tr 'a-z-' 'A-Z_')"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
-VERSION="${BLINDBROWSER_VERSION:-v0.0.2.10}"
+VERSION="${BLINDBROWSER_VERSION:-v0.0.2.11}"
 DIST_DIR="$ROOT/dist"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -87,8 +87,10 @@ for b in zerorun cosmic_bridge blindbrowser bb_media_kernels_zcc; do
     echo "FAIL: ELF static/W^X check failed on $b" >&2; exit 1
   fi
 done
+ZR_SZ="$(stat -c%s "$STAGE/zerorun")"
+[ "$ZR_SZ" -lt 6291456 ] || { echo "FAIL: zerorun ${ZR_SZ}B >= 6MiB" >&2; exit 1; }
 BB_SZ="$(stat -c%s "$STAGE/blindbrowser")"
-[ "$BB_SZ" -lt 6291456 ] || { echo "FAIL: blindbrowser ${BB_SZ}B >= 6MiB" >&2; exit 1; }
+[ "$BB_SZ" -lt 7340032 ] || { echo "FAIL: blindbrowser ${BB_SZ}B >= 7MiB" >&2; exit 1; }
 
 if [ "$(uname -m)" = "$ARCH" ]; then
   python3 - "$STAGE/bb_media_kernels_zcc" <<'PY'

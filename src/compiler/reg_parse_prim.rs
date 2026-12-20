@@ -1,9 +1,9 @@
 //! Primary literal, template, array, object, and function expression parsers.
 
-use crate::reg_ast::{parse_reg_expr_str, RExpr, RParser, RStmt, RTarget, TplAst};
+use crate::reg_ast::{RExpr, RParser, RStmt, TplAst};
 use crate::reg_lex::{RegTok, TplPiece};
 use crate::reg_parse_expr::{parse_assign_expr, parse_reg_expr_in};
-use crate::reg_parse_stmt::{parse_class_body, prepend_stmts};
+use crate::reg_parse_stmt::parse_class_body;
 use crate::zero_js_ast::JsTrap;
 
 pub(crate) fn parse_args(p: &mut RParser) -> Result<Vec<RExpr>, JsTrap> {
@@ -23,9 +23,20 @@ pub(crate) fn parse_args(p: &mut RParser) -> Result<Vec<RExpr>, JsTrap> {
     })
 }
 
+fn finish_super_member(p: &mut RParser, method: String) -> Result<RExpr, JsTrap> {
+    if matches!(p.peek(), RegTok::LParen) {
+        Ok(RExpr::SuperMethod { method, args: parse_args(p)? })
+    } else {
+        Ok(RExpr::SuperMethod {
+            method: format!("{}{method}", crate::constants::vm_sentinels::PREFIX_PROP),
+            args: Vec::new(),
+        })
+    }
+}
+
 pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
     match p.bump() {
-        RegTok::Undefined => Ok(RExpr::Undefined),
+        RegTok::Undefined => Ok(RExpr::Ident("undefined".to_string())),
         RegTok::Null => Ok(RExpr::Null),
         RegTok::True => Ok(RExpr::Bool(true)),
         RegTok::False => Ok(RExpr::Bool(false)),
@@ -33,8 +44,11 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
         RegTok::BigInt(s) => Ok(RExpr::BigInt(s)),
         RegTok::Str(s) => Ok(RExpr::Str(s)),
         RegTok::Regex(pattern, flags) => Ok(RExpr::Regex { pattern, flags }),
-        RegTok::Template(pieces) => parse_tpl_pieces(pieces),
-        RegTok::Ident(s) | RegTok::PrivateIdent(s) => Ok(RExpr::Ident(s)),
+        RegTok::Template(pieces) => parse_tpl_pieces(p, pieces),
+        RegTok::Ident(s) => Ok(RExpr::Ident(s)),
+        RegTok::PrivateIdent(s) => {
+            Err(JsTrap::ParseError(format!("unexpected private identifier {s}")))
+        }
         RegTok::Of => Ok(RExpr::Ident("of".to_string())),
         RegTok::This => Ok(RExpr::This),
         RegTok::Super => {
@@ -42,12 +56,23 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
                 Ok(RExpr::SuperCall(parse_args(p)?))
             } else if p.eat(&RegTok::Dot) {
                 let method = p.expect_prop_name()?;
-                if matches!(p.peek(), RegTok::LParen) {
-                    Ok(RExpr::SuperMethod { method, args: parse_args(p)? })
+                finish_super_member(p, method)
+            } else if p.eat(&RegTok::LBracket) {
+                let idx = parse_reg_expr_in(p)?;
+                p.req_tok(&RegTok::RBracket)?;
+                let key = match &idx {
+                    RExpr::Str(s) => Some(s.clone()),
+                    RExpr::Num(n) => Some(format!("{n}")),
+                    RExpr::BigInt(s) => Some(s.clone()),
+                    _ => None,
+                };
+                if let Some(method) = key {
+                    finish_super_member(p, method)
                 } else {
-                    Ok(RExpr::SuperMethod {
-                        method: format!("{}{method}", crate::constants::vm_sentinels::PREFIX_PROP),
-                        args: Vec::new(),
+                    Ok(RExpr::Index {
+                        obj: Box::new(RExpr::This),
+                        idx: Box::new(idx),
+                        optional: false,
                     })
                 }
             } else {
@@ -64,7 +89,7 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
                 let mut items = Vec::new();
                 while !matches!(p.peek(), RegTok::RBracket | RegTok::Eof) {
                     if p.eat(&RegTok::Comma) {
-                        items.push(RExpr::Undefined);
+                        items.push(RExpr::Hole);
                         continue;
                     }
                     let is_spread = p.eat(&RegTok::Spread);
@@ -81,15 +106,13 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
         RegTok::LBrace => p.with_in(parse_object_lit),
         RegTok::Function => {
             let is_generator = p.eat(&RegTok::Star);
-            let opt_name = if matches!(p.peek(), RegTok::Ident(_)) {
+            let opt_name = if RParser::is_ident_tok(p.peek()) {
                 Some(p.expect_ident()?)
             } else {
                 None
             };
             let (params, body) = p.with_generator(is_generator, |p| {
-                let (params, prologue) = p.parse_params()?;
-                let body = prepend_stmts(prologue, p.parse_block()?);
-                Ok::<_, JsTrap>((params, body))
+                super::reg_syntax_laws::parse_checked_func(p, false)
             })?;
             Ok(RExpr::Func {
                 name: opt_name, params, body, is_async: false, is_generator, is_arrow: false,
@@ -98,15 +121,13 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
         RegTok::Async => {
             if p.eat(&RegTok::Function) {
                 let is_generator = p.eat(&RegTok::Star);
-                let opt_name = if matches!(p.peek(), RegTok::Ident(_)) {
+                let opt_name = if RParser::is_ident_tok(p.peek()) {
                     Some(p.expect_ident()?)
                 } else {
                     None
                 };
                 let (params, body) = p.with_generator(is_generator, |p| {
-                    let (params, prologue) = p.parse_params()?;
-                    let body = prepend_stmts(prologue, p.parse_block()?);
-                    Ok::<_, JsTrap>((params, body))
+                    super::reg_syntax_laws::parse_checked_func(p, false)
                 })?;
                 Ok(RExpr::Func {
                     name: opt_name, params, body, is_async: true, is_generator, is_arrow: false,
@@ -116,7 +137,7 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
             }
         }
         RegTok::Class => {
-            let opt_name = if matches!(p.peek(), RegTok::Ident(_)) {
+            let opt_name = if RParser::is_ident_tok(p.peek()) {
                 Some(p.expect_ident()?)
             } else {
                 None
@@ -130,15 +151,10 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
             let cls_name = opt_name.unwrap_or_else(|| p.next_tmp("__cls"));
             if let Some(ext) = ext_expr {
                 let cb_param = p.next_tmp("__cb");
-                let base_global = RParser::next_cls_base();
                 let body = vec![
-                    RStmt::Expr(RExpr::Assign {
-                        target: RTarget::Var(base_global.clone()),
-                        value: Box::new(RExpr::Ident(cb_param.clone())),
-                    }),
                     RStmt::ClassDecl {
                         name: cls_name.clone(),
-                        parent: Some(base_global),
+                        parent: Some(RExpr::Ident(cb_param.clone())),
                         fields,
                         methods,
                     },
@@ -184,7 +200,7 @@ pub(crate) fn parse_primary(p: &mut RParser) -> Result<RExpr, JsTrap> {
     }
 }
 
-pub(crate) fn split_tagged_template(pieces: Vec<TplPiece>) -> Result<Vec<RExpr>, JsTrap> {
+pub(crate) fn split_tagged_template(p: &mut RParser, pieces: Vec<TplPiece>) -> Result<Vec<RExpr>, JsTrap> {
     let mut cooked = Vec::new();
     let mut raw = Vec::new();
     let mut vals = Vec::new();
@@ -199,7 +215,7 @@ pub(crate) fn split_tagged_template(pieces: Vec<TplPiece>) -> Result<Vec<RExpr>,
             TplPiece::Expr(code) => {
                 cooked.push(std::mem::take(&mut cur_cooked));
                 raw.push(std::mem::take(&mut cur_raw));
-                vals.push(parse_reg_expr_str(&code)?);
+                vals.push(p.parse_sub_expr_in_ctx(&code)?);
             }
         }
     }
@@ -211,7 +227,7 @@ pub(crate) fn split_tagged_template(pieces: Vec<TplPiece>) -> Result<Vec<RExpr>,
     Ok(args)
 }
 
-fn parse_tpl_pieces(pieces: Vec<TplPiece>) -> Result<RExpr, JsTrap> {
+fn parse_tpl_pieces(p: &mut RParser, pieces: Vec<TplPiece>) -> Result<RExpr, JsTrap> {
     let mut out = Vec::with_capacity(pieces.len());
     for piece in pieces {
         match piece {
@@ -221,7 +237,7 @@ fn parse_tpl_pieces(pieces: Vec<TplPiece>) -> Result<RExpr, JsTrap> {
                 }
             }
             TplPiece::Expr(code) => {
-                out.push(TplAst::Expr(parse_reg_expr_str(&code)?));
+                out.push(TplAst::Expr(p.parse_sub_expr_in_ctx(&code)?));
             }
         }
     }
@@ -229,9 +245,21 @@ fn parse_tpl_pieces(pieces: Vec<TplPiece>) -> Result<RExpr, JsTrap> {
 }
 
 fn dyn_set_stmt(idx: RExpr, val: RExpr) -> RStmt {
-    RStmt::Expr(RExpr::Assign {
-        target: RTarget::Index { obj: Box::new(RExpr::Ident("__co".to_string())), idx: Box::new(idx) },
-        value: Box::new(val),
+    let def_fn = RExpr::Prop {
+        obj: Box::new(RExpr::Ident("Object".to_string())),
+        prop: "defineProperty".to_string(),
+        optional: false,
+    };
+    let desc = RExpr::Object(vec![
+        ("value".to_string(), val),
+        ("writable".to_string(), RExpr::Bool(true)),
+        ("enumerable".to_string(), RExpr::Bool(true)),
+        ("configurable".to_string(), RExpr::Bool(true)),
+    ]);
+    RStmt::Expr(RExpr::Call {
+        callee: Box::new(def_fn),
+        args: vec![RExpr::Ident("__co".to_string()), idx, desc],
+        optional: false,
     })
 }
 
@@ -299,9 +327,7 @@ fn parse_object_lit(p: &mut RParser) -> Result<RExpr, JsTrap> {
             parse_assign_expr(p)?
         } else if matches!(p.peek(), RegTok::LParen) {
             let (params, body) = p.with_generator(is_generator, |p| {
-                let (params, prologue) = p.parse_params()?;
-                let body = prepend_stmts(prologue, p.parse_block()?);
-                Ok::<_, JsTrap>((params, body))
+                super::reg_syntax_laws::parse_checked_func(p, true)
             })?;
             RExpr::Func { name: None, params, body, is_async, is_generator, is_arrow: false }
         } else if let Some(ref k) = static_key {

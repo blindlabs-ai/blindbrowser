@@ -115,21 +115,26 @@ fn template_inert_quarantine_and_stamp_counterfactual() {
 
 #[test]
 fn shadow_slot_projection_fallback_and_inheritance_laws() {
-    let html = r#"<!doctype html><html><body>
-      <yt-card id="card">
-        <template shadowrootmode="open">
-          <style>
-            .slot-header { --badge-bg: #224466; color: #aa1122; font-size: 22px; font-weight: bold; }
-            .slot-header ::slotted(.title) { border-radius: 7px; }
-          </style>
-          <div class="slot-header"><slot name="title">Fallback Title</slot></div>
-          <div class="slot-body"><slot>Default Fallback</slot></div>
-          <div class="slot-empty"><slot name="missing">Missing Slot Fallback</slot></div>
-        </template>
-        <span id="proj-title" slot="title" class="title" style="background: var(--badge-bg, #000000);">Projected Title</span>
-        <p id="proj-body">Projected Body</p>
-      </yt-card>
-    </body></html>"#;
+    // Keep <yt-card> free of inter-element whitespace so default <slot> assigns only #proj-body
+    // (per WHATWG DOM Sec. 4.2.2.3, Text nodes inside a shadow host are slottables).
+    let html = concat!(
+        "<!doctype html><html><body>",
+        "<yt-card id=\"card\">",
+        "<template shadowrootmode=\"open\">",
+        "<style>",
+        ".slot-header { --badge-bg: #224466; color: #aa1122; font-size: 22px; font-weight: bold; }",
+        ".slot-header ::slotted(.title) { border-radius: 7px; }",
+        "</style>",
+        "<div class=\"slot-header\"><slot name=\"title\">Fallback Title</slot></div>",
+        "<div class=\"slot-body\"><slot>Default Fallback</slot></div>",
+        "<div class=\"slot-empty\"><slot name=\"missing\">Missing Slot Fallback</slot></div>",
+        "</template>",
+        "<span id=\"proj-title\" slot=\"title\" class=\"title\" ",
+        "style=\"background: var(--badge-bg, #000000);\">Projected Title</span>",
+        "<p id=\"proj-body\">Projected Body</p>",
+        "</yt-card>",
+        "</body></html>",
+    );
 
     let mut doc = parse_html5(html);
     let card_id = doc.get_element_by_id("card").expect("card");

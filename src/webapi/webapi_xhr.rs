@@ -1,5 +1,6 @@
 //! `XMLHttpRequest` state machine, egress check, and event listener dispatch.
 
+use crate::browser::canonical_url::{CanonicalHttpUrl, has_uri_scheme};
 use crate::constants::webapi::{KEY_HDR_ENTRIES, KEY_XHR_ABORTED, KEY_XHR_HEADERS, KEY_XHR_LISTENERS, KEY_XHR_METHOD, KEY_XHR_RESP_HEADERS, KEY_XHR_URL};
 use crate::reg_intrinsics_std::{check_url_hygiene, resolve_page_url, url_origin};
 use super::webapi_events::get_obj_str_prop;
@@ -11,6 +12,51 @@ use crate::nanbox::JsWord;
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 use crate::zero_js_dom::{check_egress_url, url_has_path_smuggling};
+
+/// Return `true` when `raw` contains a `".."` path segment anywhere other than a pure
+/// leading-parent prefix on a relative reference (before `?` and `#`).
+fn has_midpath_dotdot(raw: &str) -> bool {
+    let path = raw.trim().split(['?', '#']).next().unwrap_or("");
+    let has_scheme = has_uri_scheme(path);
+    let is_anchored = path.starts_with('/') || has_scheme;
+    let check_path = if has_scheme {
+        path.split_once(':').map_or(path, |(_, rest)| rest)
+    } else {
+        path
+    };
+    let mut allow_leading_parent = !is_anchored;
+    for seg in check_path.split('/') {
+        if seg == ".." {
+            if !allow_leading_parent {
+                return true;
+            }
+        } else {
+            allow_leading_parent = false;
+        }
+    }
+    false
+}
+
+/// Resolve and hygienize a WebAPI URL via `CanonicalHttpUrl::resolve` when `base` is set,
+/// rejecting mid-path or anchored `..` smuggling before resolution, and falling back to
+/// raw smuggling checks when `base` is empty.
+pub(super) fn resolve_webapi_url(base: &str, raw: &str) -> Result<String, JsTrap> {
+    let clean = if base.trim().is_empty() {
+        if url_has_path_smuggling(raw) {
+            return Err(JsTrap::EgressBlocked(format!("path_smuggling:{raw}")));
+        }
+        if raw.to_ascii_lowercase().contains("tok_") {
+            return Err(JsTrap::EgressBlocked(format!("secret_prefix:{raw}")));
+        }
+        resolve_page_url(base, raw)
+    } else {
+        if has_midpath_dotdot(raw) {
+            return Err(JsTrap::EgressBlocked(format!("path_smuggling:{raw}")));
+        }
+        CanonicalHttpUrl::resolve(base, raw)?.into_string()
+    };
+    check_url_hygiene(&clean)
+}
 
 pub(super) fn init_xhr(vm: &mut RegVm, inst: JsWord) -> Result<JsWord, JsTrap> {
     vm.check_heap()?;
@@ -57,14 +103,14 @@ pub(super) fn call_xhr_method(
             let mw = vm.alloc_str(method);
             let uw = vm.alloc_str(raw_url);
             let empty_w = vm.alloc_str(String::new());
-            vm.set_obj_prop_name(recv, KEY_XHR_METHOD, mw)?;
-            vm.set_obj_prop_name(recv, KEY_XHR_URL, uw)?;
-            vm.set_obj_prop_name(recv, KEY_XHR_ABORTED, JsWord::FALSE)?;
-            vm.set_obj_prop_name(recv, "readyState", JsWord::from_int(1))?;
-            vm.set_obj_prop_name(recv, "status", JsWord::from_int(0))?;
-            vm.set_obj_prop_name(recv, "statusText", empty_w)?;
-            vm.set_obj_prop_name(recv, "responseText", empty_w)?;
-            vm.set_obj_prop_name(recv, "response", empty_w)?;
+            vm.set_own_slot_name(recv, KEY_XHR_METHOD, mw)?;
+            vm.set_own_slot_name(recv, KEY_XHR_URL, uw)?;
+            vm.set_own_slot_name(recv, KEY_XHR_ABORTED, JsWord::FALSE)?;
+            vm.set_own_slot_name(recv, "readyState", JsWord::from_int(1))?;
+            vm.set_own_slot_name(recv, "status", JsWord::from_int(0))?;
+            vm.set_own_slot_name(recv, "statusText", empty_w)?;
+            vm.set_own_slot_name(recv, "responseText", empty_w)?;
+            vm.set_own_slot_name(recv, "response", empty_w)?;
             fire_xhr_handler(vm, recv, oid, "onreadystatechange", "readystatechange", doc)?;
             Ok(JsWord::UNDEFINED)
         }
@@ -87,9 +133,9 @@ pub(super) fn call_xhr_method(
             Ok(JsWord::UNDEFINED)
         }
         "abort" => {
-            vm.set_obj_prop_name(recv, KEY_XHR_ABORTED, JsWord::TRUE)?;
-            vm.set_obj_prop_name(recv, "readyState", JsWord::from_int(0))?;
-            vm.set_obj_prop_name(recv, "status", JsWord::from_int(0))?;
+            vm.set_own_slot_name(recv, KEY_XHR_ABORTED, JsWord::TRUE)?;
+            vm.set_own_slot_name(recv, "readyState", JsWord::from_int(0))?;
+            vm.set_own_slot_name(recv, "status", JsWord::from_int(0))?;
             fire_xhr_handler(vm, recv, oid, "onabort", "abort", doc)?;
             Ok(JsWord::UNDEFINED)
         }
@@ -101,15 +147,16 @@ pub(super) fn call_xhr_method(
                 return Ok(JsWord::UNDEFINED);
             }
             let raw = get_obj_str_prop(vm, oid, KEY_XHR_URL).unwrap_or_default();
-            let resolved = resolve_page_url(&vm.page_url, &raw);
-            vm.egress_attempts.push(resolved.clone());
-            if url_has_path_smuggling(&raw) {
-                return Err(JsTrap::EgressBlocked(format!("path_smuggling:{raw}")));
-            }
-            if raw.to_ascii_lowercase().contains("tok_") {
-                return Err(JsTrap::EgressBlocked(format!("secret_prefix:{raw}")));
-            }
-            let clean = check_url_hygiene(&resolved)?;
+            let clean = match resolve_webapi_url(&vm.page_url, &raw) {
+                Ok(u) => {
+                    vm.egress_attempts.push(u.clone());
+                    u
+                }
+                Err(trap) => {
+                    vm.egress_attempts.push(resolve_page_url(&vm.page_url, &raw));
+                    return Err(trap);
+                }
+            };
             let is_same_origin_fixture = (vm.fixtures.contains_key(&clean) || vm.fixtures.contains_key(&raw))
                 && url_origin(&vm.page_url).is_some_and(|orig| url_origin(&clean) == Some(orig));
             if !vm.policy.net.allowed_hosts.is_empty()
@@ -145,23 +192,23 @@ pub(super) fn call_xhr_method(
                     let bw = vm.alloc_str(body);
                     let ok_txt = vm.alloc_str("OK".to_string());
                     let url_w = vm.alloc_str(clean);
-                    vm.set_obj_prop_name(recv, "status", JsWord::from_int(200))?;
-                    vm.set_obj_prop_name(recv, "statusText", ok_txt)?;
-                    vm.set_obj_prop_name(recv, "responseText", bw)?;
-                    vm.set_obj_prop_name(recv, "response", bw)?;
-                    vm.set_obj_prop_name(recv, "responseURL", url_w)?;
-                    vm.set_obj_prop_name(recv, "readyState", JsWord::from_int(4))?;
+                    vm.set_own_slot_name(recv, "status", JsWord::from_int(200))?;
+                    vm.set_own_slot_name(recv, "statusText", ok_txt)?;
+                    vm.set_own_slot_name(recv, "responseText", bw)?;
+                    vm.set_own_slot_name(recv, "response", bw)?;
+                    vm.set_own_slot_name(recv, "responseURL", url_w)?;
+                    vm.set_own_slot_name(recv, "readyState", JsWord::from_int(4))?;
                     fire_xhr_handler(vm, recv, oid, "onreadystatechange", "readystatechange", doc.as_deref_mut())?;
                     fire_xhr_handler(vm, recv, oid, "onload", "load", doc)?;
                 }
                 Err(err) => {
                     let ew = vm.alloc_str(err);
                     let empty = vm.alloc_str(String::new());
-                    vm.set_obj_prop_name(recv, "status", JsWord::from_int(0))?;
-                    vm.set_obj_prop_name(recv, "statusText", ew)?;
-                    vm.set_obj_prop_name(recv, "responseText", empty)?;
-                    vm.set_obj_prop_name(recv, "response", empty)?;
-                    vm.set_obj_prop_name(recv, "readyState", JsWord::from_int(4))?;
+                    vm.set_own_slot_name(recv, "status", JsWord::from_int(0))?;
+                    vm.set_own_slot_name(recv, "statusText", ew)?;
+                    vm.set_own_slot_name(recv, "responseText", empty)?;
+                    vm.set_own_slot_name(recv, "response", empty)?;
+                    vm.set_own_slot_name(recv, "readyState", JsWord::from_int(4))?;
                     fire_xhr_handler(vm, recv, oid, "onreadystatechange", "readystatechange", doc.as_deref_mut())?;
                     fire_xhr_handler(vm, recv, oid, "onerror", "error", doc)?;
                 }
@@ -241,7 +288,7 @@ pub(super) fn mutate_xhr_listener(
         Some(w) if w.as_obj_id().is_some() => w,
         _ => {
             let lo = vm.alloc_obj(None)?;
-            vm.set_obj_prop_name(recv, KEY_XHR_LISTENERS, lo)?;
+            vm.set_own_slot_name(recv, KEY_XHR_LISTENERS, lo)?;
             lo
         }
     };
@@ -252,7 +299,7 @@ pub(super) fn mutate_xhr_listener(
         Some(w) if w.as_arr_id().is_some() => w,
         _ => {
             let aw = vm.alloc_arr(Vec::new())?;
-            vm.set_obj_prop_name(lobj, &key, aw)?;
+            vm.set_own_slot_name(lobj, &key, aw)?;
             aw
         }
     };
@@ -289,8 +336,8 @@ pub(super) fn fire_xhr_handler(
     }
     let ev = vm.alloc_obj(None)?;
     let ty = vm.alloc_str(event_type.to_string());
-    vm.set_obj_prop_name(ev, "type", ty)?;
-    vm.set_obj_prop_name(ev, "target", recv)?;
+    vm.set_own_slot_name(ev, "type", ty)?;
+    vm.set_own_slot_name(ev, "target", recv)?;
     if let Some(h) = handler {
         let _ = vm.call_word(h, recv, &[ev], doc.as_deref_mut())?;
     }

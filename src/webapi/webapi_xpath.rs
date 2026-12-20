@@ -43,7 +43,7 @@ fn order_and_dedup(d: &Document, root: usize, nodes: Vec<XpNode>) -> Vec<XpNode>
         XpNode::Dom(id) => seen.insert((*id, String::new())),
         XpNode::Attr(id, name, _) => seen.insert((*id, name.clone())),
     }).collect();
-    uniq.sort_by_key(|n| match n {
+    crate::util_sort::sort_stable_by_key(&mut uniq, |n| match n {
         XpNode::Dom(id) => (ranks.get(id).copied().unwrap_or(usize::MAX), 0usize, String::new()),
         XpNode::Attr(id, name, _) => {
             (ranks.get(id).copied().unwrap_or(usize::MAX), 1usize, name.clone())
@@ -507,7 +507,7 @@ pub(crate) fn try_document_xpath_method(
             }
             let obj = alloc_web_obj(vm, "XPathExpression", "XPathExpression")?;
             let sw = vm.alloc_str(expr);
-            vm.set_obj_prop_name(obj, KEY_XP_SRC, sw)?;
+            vm.set_own_slot_name(obj, KEY_XP_SRC, sw)?;
             Ok(Some(obj))
         }
         "evaluate" => {
@@ -560,7 +560,7 @@ pub(super) fn call_xpath_result_method(
             let hit = arr_id.and_then(|aid| vm.arrays.get(aid as usize))
                 .and_then(|arr| arr.get(idx).copied());
             if let Some(w) = hit {
-                vm.set_obj_prop_name(recv, KEY_XP_IDX, JsWord::from_int((idx + 1) as i32))?;
+                vm.set_own_slot_name(recv, KEY_XP_IDX, JsWord::from_int((idx + 1) as i32))?;
                 Ok(w)
             } else { Ok(JsWord::NULL) }
         }

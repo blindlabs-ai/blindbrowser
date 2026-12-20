@@ -13,6 +13,22 @@ use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_vm::RegVm;
 use crate::zero_js_ast::JsTrap;
 
+pub(super) fn webapi_ta_name_from_tag(tag: &str) -> Option<&'static str> {
+    match tag {
+        crate::constants::webapi::CLS_F32_ARR => Some("Float32Array"),
+        crate::constants::webapi::CLS_F64_ARR => Some("Float64Array"),
+        crate::constants::webapi::CLS_I32_ARR => Some("Int32Array"),
+        crate::constants::webapi::CLS_U32_ARR => Some("Uint32Array"),
+        crate::constants::webapi::CLS_I16_ARR => Some("Int16Array"),
+        crate::constants::webapi::CLS_U16_ARR => Some("Uint16Array"),
+        crate::constants::webapi::CLS_I8_ARR => Some("Int8Array"),
+        crate::constants::webapi::CLS_U8C_ARR => Some("Uint8ClampedArray"),
+        crate::constants::webapi::CLS_BI64_ARR => Some("BigInt64Array"),
+        crate::constants::webapi::CLS_BU64_ARR => Some("BigUint64Array"),
+        _ => None,
+    }
+}
+
 pub(super) fn ta_bpe(kind: &str) -> usize {
     match kind {
         "Float64Array" | "BigInt64Array" | "BigUint64Array" => 8,
@@ -22,13 +38,24 @@ pub(super) fn ta_bpe(kind: &str) -> usize {
     }
 }
 
-fn clamp_u8_val(n: f64) -> u8 {
-    if !n.is_finite() || n <= 0.0 {
+pub(crate) fn webapi_clamp_u8(n: f64) -> u8 {
+    if n.is_nan() || n <= 0.0 {
         0
     } else if n >= 255.0 {
         255
     } else {
-        n.round() as u8
+        let f = n.floor();
+        let diff = n - f;
+        let rounded = if diff < 0.5 {
+            f
+        } else if diff > 0.5 {
+            f + 1.0
+        } else if (f as u64) % 2 == 0 {
+            f
+        } else {
+            f + 1.0
+        };
+        rounded as u8
     }
 }
 
@@ -75,7 +102,7 @@ fn ta_write_word(
     match kind {
         "Int8Array" => b[0] = (js_to_i64_wrap(vm.to_num(val)) as i8) as u8,
         "Uint8Array" => b[0] = js_to_i64_wrap(vm.to_num(val)) as u8,
-        "Uint8ClampedArray" => b[0] = clamp_u8_val(vm.to_num(val)),
+        "Uint8ClampedArray" => b[0] = webapi_clamp_u8(vm.to_num(val)),
         "Int16Array" => {
             b[..2].copy_from_slice(&(js_to_i64_wrap(vm.to_num(val)) as i16).to_le_bytes());
         }

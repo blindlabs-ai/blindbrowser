@@ -105,7 +105,7 @@ fn test_blocker2_regex_escapes_and_redos_cap() {
     assert_eq!(parts.get(3).copied(), Some("42"));
     assert_eq!(parts.get(4).copied(), Some("a99b"));
     assert_eq!(parts.get(5).copied(), Some("99"));
-    assert_eq!(parts.get(6).copied(), Some("=|=|1"));
+    assert_eq!(parts.get(6).copied(), Some("=|=|2"));
     assert_eq!(parts.get(7).copied(), Some("false"));
 }
 
@@ -238,17 +238,30 @@ fn test_w3_t2_k1_closure_security_o1_dom_regex_perf_counterfactual() {
         .expect("callable bag");
     assert_ne!(vm.format_word(bag), "0||false|true");
     assert_eq!(vm.format_word(bag), "42|x,saveReferrer|true|false");
+    let fn_proto_ok = vm
+        .eval_ts(
+            "function g1(){} const p1 = { tag: 11 }; g1.__proto__ = p1; \
+             function g2(){} const p2 = { tag: 22 }; g2['__proto__'] = p2; \
+             [g1.tag, g2.tag, ({}).tag === undefined].join('|')",
+        )
+        .expect("user fn __proto__ mutation allowed without primordial pollution");
+    assert_eq!(vm.format_word(fn_proto_ok), "11|22|true");
     for bad in [
-        "function g(){} g.__proto__={};",
         "Object.__proto__={};",
-        "function g(){} g[\"__proto__\"]={};",
+        "Function.prototype.__proto__={};",
+        "function g(){} g.__proto__=1;",
     ] {
         let r = vm.eval_ts(bad);
         assert_ne!(r, Ok(JsWord::UNDEFINED));
         assert!(matches!(r, Err(JsTrap::PrototypePollutionBlocked)));
     }
+    assert!(vm.eval_ts("(1).x = 2;").is_ok());
     assert!(matches!(
-        vm.eval_ts("(1).x = 2;"),
+        vm.eval_ts("'use strict'; (1).x = 2;"),
+        Err(JsTrap::TypeError(_))
+    ));
+    assert!(matches!(
+        vm.eval_ts("null.x = 2;"),
         Err(JsTrap::TypeError(_))
     ));
     let coll = vm
@@ -500,8 +513,13 @@ fn test_w6_class_method_tearoff_and_prom_expando() {
         "7|5|15|5|5|true|99|true|false|undefined"
     );
 
+    let proto_ok = vm
+        .eval_ts("class Foo { m() { return 1; } } (new Foo()).__proto__ === Foo.prototype;")
+        .expect("user class instance __proto__ read must succeed");
+    assert_eq!(proto_ok, JsWord::TRUE);
+
     for bad in [
-        "class Foo { m() { return 1; } } (new Foo()).__proto__;",
+        "class Foo { m() { return 1; } } (new Foo()).__proto__.__proto__.pwn = 1;",
         "({}.constructor.prototype.pwn = 1);",
     ] {
         assert!(
@@ -670,7 +688,7 @@ fn counterfactual_top100_vm_pareto_and_signal2_locks() {
         .expect("bind/console/timer isolation/toString tags");
     assert_eq!(
         vm.format_word(fn_w),
-        "105|0|[object Date],[object Error],[object Object]"
+        "105|0|[object Date],[object Error],[object Reflect]"
     );
     assert_eq!(vm.eval_ts("fired").unwrap(), JsWord::from_int(42));
     assert!(matches!(

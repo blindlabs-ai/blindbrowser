@@ -304,22 +304,24 @@ fn law5_fonts_check_and_purged_globals_truth() {
 const fontsFalse = document.fonts.check("12px MissingFont") === false
   && document.fonts.check({rand_font:?}) === false;
 const purgedGone = [
-  typeof TextEncoderStream,
-  typeof TextDecoderStream,
   typeof WebSocket,
-  typeof WritableStream,
-  typeof TransformStream,
   typeof CompressionStream,
-  typeof DecompressionStream,
   typeof OffscreenCanvas,
   typeof FontFace,
   typeof Intl.PluralRules,
   typeof Intl.DisplayNames,
   typeof Intl.Segmenter
 ].every((t) => t === "undefined");
+const streamsImpl = [
+  typeof TextEncoderStream,
+  typeof TextDecoderStream,
+  typeof WritableStream,
+  typeof TransformStream,
+  typeof DecompressionStream
+].every((t) => t === "function");
 const intlImpl = typeof Intl.Collator === "function"
   && typeof Intl.RelativeTimeFormat === "function";
-fontsFalse && purgedGone && intlImpl
+fontsFalse && purgedGone && streamsImpl && intlImpl
 "#
             ),
             Some(&mut doc),

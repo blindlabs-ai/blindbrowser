@@ -70,8 +70,16 @@ fn normalize_collation_str(s: &str, ignore_punc: bool) -> Vec<char> {
         .collect()
 }
 
+fn char_lower_first(ch: char) -> char {
+    if ch.is_ascii() {
+        ch.to_ascii_lowercase()
+    } else {
+        ch.to_lowercase().next().unwrap_or(ch)
+    }
+}
+
 fn char_base(ch: char) -> char {
-    fold_latin_char(ch).to_ascii_lowercase()
+    char_lower_first(fold_latin_char(ch))
 }
 
 fn cmp_chars_base(a: &[char], b: &[char], numeric: bool) -> Ordering {
@@ -108,8 +116,8 @@ fn cmp_chars_base(a: &[char], b: &[char], numeric: bool) -> Ordering {
 
 fn cmp_chars_accent(a: &[char], b: &[char]) -> Ordering {
     for (&ca, &cb) in a.iter().zip(b.iter()) {
-        let la = ca.to_ascii_lowercase();
-        let lb = cb.to_ascii_lowercase();
+        let la = char_lower_first(ca);
+        let lb = char_lower_first(cb);
         if la != lb {
             return la.cmp(&lb);
         }
@@ -136,7 +144,7 @@ fn cmp_chars_case(a: &[char], b: &[char], case_first: &str) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-fn collate_strings(
+pub(crate) fn collate_strings(
     a: &str,
     b: &str,
     sensitivity: &str,
@@ -201,17 +209,26 @@ fn validate_opt_enum(
     }
 }
 
-pub(super) fn init_intl_collator_obj(
+struct CollatorOpts {
+    locale: &'static str,
+    usage: String,
+    sensitivity: String,
+    case_first: String,
+    ign_punc: bool,
+    numeric: bool,
+    collation: String,
+}
+
+fn parse_collator_opts(
     vm: &mut RegVm,
-    inst: JsWord,
-    args: &[JsWord],
-) -> Result<JsWord, JsTrap> {
-    let tags = parse_locale_list(vm, args.first().copied())?;
+    locales_arg: Option<JsWord>,
+    opt_arg: JsWord,
+) -> Result<CollatorOpts, JsTrap> {
+    let tags = parse_locale_list(vm, locales_arg)?;
     let locale = tags
         .iter()
         .find_map(|t| match_supported_locale(t))
         .unwrap_or("en-US");
-    let opt_arg = args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
     if opt_arg == JsWord::NULL {
         return Err(JsTrap::TypeError("Cannot convert options null to object".to_string()));
     }
@@ -232,17 +249,51 @@ pub(super) fn init_intl_collator_obj(
     let collation = opt_oid
         .and_then(|o| read_opt_str(vm, o, "collation"))
         .unwrap_or_else(|| "default".to_string());
+    Ok(CollatorOpts { locale, usage, sensitivity, case_first, ign_punc, numeric, collation })
+}
 
+pub(crate) fn locale_compare_str(
+    vm: &mut RegVm,
+    s: &str,
+    other: &str,
+    rest_args: &[JsWord],
+) -> Result<i32, JsTrap> {
+    let locales_arg = rest_args.first().copied();
+    let opt_arg = rest_args.get(1).copied().unwrap_or(JsWord::UNDEFINED);
+    if locales_arg.is_none_or(|w| w == JsWord::UNDEFINED) && opt_arg == JsWord::UNDEFINED {
+        return Ok(collate_strings(s, other, "variant", false, false, "false"));
+    }
+    let opts = parse_collator_opts(vm, locales_arg, opt_arg)?;
+    Ok(collate_strings(
+        s,
+        other,
+        &opts.sensitivity,
+        opts.ign_punc,
+        opts.numeric,
+        &opts.case_first,
+    ))
+}
+
+pub(super) fn init_intl_collator_obj(
+    vm: &mut RegVm,
+    inst: JsWord,
+    args: &[JsWord],
+) -> Result<JsWord, JsTrap> {
+    let opts = parse_collator_opts(
+        vm,
+        args.first().copied(),
+        args.get(1).copied().unwrap_or(JsWord::UNDEFINED),
+    )?;
     set_str_prop(vm, inst, KEY_KIND, "IntlCollator")?;
-    set_str_prop(vm, inst, "locale", locale)?;
-    set_str_prop(vm, inst, KEY_COL_USAGE, &usage)?;
-    set_str_prop(vm, inst, KEY_COL_SENS, &sensitivity)?;
-    set_str_prop(vm, inst, KEY_COL_CASE, &case_first)?;
-    set_str_prop(vm, inst, KEY_COL_COLLATION, &collation)?;
-    vm.set_obj_prop_name(inst, KEY_COL_IGN_PUNC, JsWord::from_bool(ign_punc))?;
-    vm.set_obj_prop_name(inst, KEY_COL_NUM, JsWord::from_bool(numeric))?;
+    set_str_prop(vm, inst, "locale", opts.locale)?;
+    set_str_prop(vm, inst, KEY_COL_USAGE, &opts.usage)?;
+    set_str_prop(vm, inst, KEY_COL_SENS, &opts.sensitivity)?;
+    set_str_prop(vm, inst, KEY_COL_CASE, &opts.case_first)?;
+    set_str_prop(vm, inst, KEY_COL_COLLATION, &opts.collation)?;
+    vm.set_own_slot_name(inst, KEY_COL_IGN_PUNC, JsWord::from_bool(opts.ign_punc))?;
+    vm.set_own_slot_name(inst, KEY_COL_NUM, JsWord::from_bool(opts.numeric))?;
     let cmp_fn = make_bound_collator_compare(vm, inst)?;
-    vm.set_obj_prop_name(inst, "compare", cmp_fn)?;
+    vm.set_own_slot_name(inst, "compare", cmp_fn)?;
     Ok(inst)
 }
 
@@ -277,7 +328,7 @@ fn call_intl_collator_method(
             let loc = vm
                 .get_obj_prop_by_name(oid, "locale")
                 .unwrap_or_else(|| vm.alloc_str("en-US".to_string()));
-            vm.set_obj_prop_name(out, "locale", loc)?;
+            vm.set_own_slot_name(out, "locale", loc)?;
             for (src, dst) in [
                 (KEY_COL_USAGE, "usage"),
                 (KEY_COL_SENS, "sensitivity"),
@@ -289,8 +340,8 @@ fn call_intl_collator_method(
             }
             let ign = vm.get_obj_prop_by_name(oid, KEY_COL_IGN_PUNC).unwrap_or(JsWord::FALSE);
             let num = vm.get_obj_prop_by_name(oid, KEY_COL_NUM).unwrap_or(JsWord::FALSE);
-            vm.set_obj_prop_name(out, "ignorePunctuation", ign)?;
-            vm.set_obj_prop_name(out, "numeric", num)?;
+            vm.set_own_slot_name(out, "ignorePunctuation", ign)?;
+            vm.set_own_slot_name(out, "numeric", num)?;
             Ok(out)
         }
         _ => Err(JsTrap::TypeError(format!("unknown Intl.Collator.{name}"))),
@@ -592,7 +643,7 @@ fn call_intl_rtf_method(
             let loc = vm
                 .get_obj_prop_by_name(oid, "locale")
                 .unwrap_or_else(|| vm.alloc_str("en-US".to_string()));
-            vm.set_obj_prop_name(out, "locale", loc)?;
+            vm.set_own_slot_name(out, "locale", loc)?;
             let style = get_obj_str_prop(vm, oid, KEY_RTF_STYLE)
                 .unwrap_or_else(|| "long".to_string());
             let num = get_obj_str_prop(vm, oid, KEY_RTF_NUM)
@@ -775,9 +826,9 @@ fn populate_locale_obj(vm: &mut RegVm, inst: JsWord, p: &LocaleParts) -> Result<
             Some(v) => vm.alloc_str(v.clone()),
             None => JsWord::UNDEFINED,
         };
-        vm.set_obj_prop_name(inst, k, w)?;
+        vm.set_own_slot_name(inst, k, w)?;
     }
-    vm.set_obj_prop_name(inst, "numeric", JsWord::from_bool(p.numeric.unwrap_or(false)))?;
+    vm.set_own_slot_name(inst, "numeric", JsWord::from_bool(p.numeric.unwrap_or(false)))?;
     Ok(())
 }
 

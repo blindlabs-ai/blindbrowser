@@ -152,7 +152,7 @@ impl RegVm {
             });
             return Ok(JsWord::UNDEFINED);
         }
-        self.exec_frame(pid, this_val, args, &ups, doc)
+        self.exec_frame_sync_open(pid, this_val, args, &ups, doc)
     }
 
     fn init_class_fields(
@@ -175,7 +175,7 @@ impl RegVm {
         mut doc: Option<&mut Document>,
         depth: usize,
     ) -> Result<JsWord, JsTrap> {
-        if depth > 16 {
+        if depth > 64 {
             return Err(JsTrap::CallDepthExceeded);
         }
         if parent_w == JsWord::NULL {
@@ -191,7 +191,7 @@ impl RegVm {
                 .get(pfid as usize)
                 .cloned()
                 .ok_or_else(|| JsTrap::TypeError("bad parent constructor".to_string()))?;
-            let ret = self.exec_frame(cl.proto_id, inst, &eff_args, &cl.upvals, doc)?;
+            let ret = self.exec_frame_sync_open(cl.proto_id, inst, &eff_args, &cl.upvals, doc)?;
             return Ok(if is_obj_override(ret) { ret } else { inst });
         }
         if let Some(nid) = target.as_nat_id() {
@@ -228,6 +228,7 @@ impl RegVm {
                     let b = eff_args.first().is_some_and(|&w| self.is_truthy(w));
                     self.init_prim_wrapper(inst, JsWord::from_bool(b))
                 }
+                NativeFn::IteratorCtor => Ok(inst),
                 _ => Err(JsTrap::TypeError("parent is not a constructor".to_string())),
             };
         }
@@ -260,6 +261,28 @@ impl RegVm {
         Err(JsTrap::TypeError("parent is not a constructor".to_string()))
     }
 
+    fn attach_class_instance_proto(&mut self, cid: u32, out: JsWord) -> Result<(), JsTrap> {
+        self.record_container_class_id(out, cid);
+        let is_prom = out.as_prom_id().is_some();
+        if is_prom || Self::container_sub_key(out).is_some() {
+            if let Some(proto_w) = self.get_or_create_user_proto(JsWord::from_class_id(cid))? {
+                if let Some(oid) = self.ensure_callable_props_oid(out)? {
+                    if let Some(o) = self.objects.get_mut(oid as usize) {
+                        o.proto = proto_w.as_obj_id();
+                    }
+                    if is_prom {
+                        self.set_obj_prop_name(
+                            JsWord::from_obj_id(oid),
+                            crate::constants::vm_sentinels::SENTINEL_PROTO,
+                            proto_w,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn construct_class_in_place(
         &mut self,
         cid: u32,
@@ -268,7 +291,7 @@ impl RegVm {
         mut doc: Option<&mut Document>,
         depth: usize,
     ) -> Result<JsWord, JsTrap> {
-        if depth > 16 {
+        if depth > 64 {
             return Err(JsTrap::CallDepthExceeded);
         }
         if self.is_web_element_class(cid) && self.ce_construct_stack.last().copied() == Some(inst) {
@@ -282,9 +305,7 @@ impl RegVm {
                 let super_ovr = self.last_super_override.take();
                 self.last_super_override = prev_override;
                 let out = if is_obj_override(ret) { ret } else { super_ovr.unwrap_or(inst) };
-                if let Some(aid) = out.as_arr_id() {
-                    self.arr_class_id.insert(aid, cid);
-                }
+                self.attach_class_instance_proto(cid, out)?;
                 return Ok(out);
             }
             let out = self.construct_parent_in_place(
@@ -294,9 +315,7 @@ impl RegVm {
                 doc.as_deref_mut(),
                 depth.saturating_add(1),
             )?;
-            if let Some(aid) = out.as_arr_id() {
-                self.arr_class_id.insert(aid, cid);
-            }
+            self.attach_class_instance_proto(cid, out)?;
             self.init_class_fields(cid, out, doc)?;
             return Ok(out);
         }
@@ -324,9 +343,7 @@ impl RegVm {
         if out != this_val && is_obj_override(out) {
             self.last_super_override = Some(out);
         }
-        if let Some(aid) = out.as_arr_id() {
-            self.arr_class_id.insert(aid, owner_cid);
-        }
+        self.attach_class_instance_proto(owner_cid, out)?;
         self.init_class_fields(owner_cid, out, doc)?;
         Ok(out)
     }

@@ -19,6 +19,16 @@ impl RegVm {
     }
 
     pub(crate) fn alloc_str(&mut self, s: String) -> JsWord {
+        if let Some(id) = self.gc.pop_free_str() {
+            let idx = id as usize;
+            if let Some(slot) = self.strings.get_mut(idx) {
+                *slot = s;
+                if let Some(meta) = self.str_meta_cache.get_mut(idx) {
+                    *meta = (u32::MAX, 0);
+                }
+                return JsWord::from_str_id(id);
+            }
+        }
         let id = self.strings.len() as u32;
         self.strings.push(s);
         JsWord::from_str_id(id)
@@ -70,6 +80,7 @@ impl RegVm {
             sealed_proto,
             proto_tier: tier,
             is_user_proto,
+            ic_flags: 0,
             alloc_site,
         };
         self.alloc_slot(M_OBJ, |s| &mut s.objects, obj).map(JsWord::from_obj_id)
@@ -143,7 +154,9 @@ impl RegVm {
     }
 
     pub(crate) fn alloc_arr(&mut self, items: Vec<JsWord>) -> Result<JsWord, JsTrap> {
-        self.alloc_slot(M_ARR, |s| &mut s.arrays, items).map(JsWord::from_arr_id)
+        let id = self.alloc_slot(M_ARR, |s| &mut s.arrays, items)?;
+        self.array_holes.remove(&id);
+        Ok(JsWord::from_arr_id(id))
     }
 
     pub(crate) fn alloc_native(&mut self, nf: NativeFn) -> Result<JsWord, JsTrap> {
@@ -167,14 +180,88 @@ impl RegVm {
         self.alloc_slot(M_U8A, |s| &mut s.u8arrays, bytes).map(JsWord::from_u8a_id)
     }
 
+    #[inline]
+    pub(crate) fn pin_word(&mut self, w: JsWord) {
+        self.pinned_words.push(w);
+    }
+
+    #[inline]
+    pub(crate) fn unpin_word(&mut self, w: JsWord) {
+        if let Some(pos) = self.pinned_words.iter().rposition(|&p| p == w) {
+            self.pinned_words.swap_remove(pos);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pin_prom(&mut self, pid: u32) {
+        self.pin_word(JsWord::from_prom_id(pid));
+    }
+
+    #[inline]
+    pub(crate) fn unpin_prom(&mut self, pid: u32) {
+        self.unpin_word(JsWord::from_prom_id(pid));
+    }
+
+    #[inline]
+    pub(crate) fn is_gc_word(w: JsWord) -> bool {
+        !w.is_nullish() && !w.is_number() && w != JsWord::TRUE && w != JsWord::FALSE
+    }
+
+    #[inline]
+    pub(crate) fn pin_gc_word(&mut self, w: JsWord) {
+        if Self::is_gc_word(w) {
+            self.pinned_words.push(w);
+        }
+    }
+
+    pub(crate) fn pin_slice(&mut self, words: &[JsWord]) {
+        for &w in words {
+            self.pin_gc_word(w);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pin_slot(&mut self, w: JsWord) -> usize {
+        let slot = self.pinned_words.len();
+        self.pinned_words.push(w);
+        slot
+    }
+
+    #[inline]
+    pub(crate) fn set_pinned_slot(&mut self, slot: usize, w: JsWord) {
+        if let Some(p) = self.pinned_words.get_mut(slot) {
+            *p = w;
+        } else {
+            self.pinned_words.push(w);
+        }
+    }
+
+    #[inline(never)]
+    fn pinned_scope_leave(&mut self, mark: usize) {
+        self.pinned_words.truncate(mark);
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_pinned_scope<T, F: FnOnce(&mut Self) -> T>(&mut self, f: F) -> T {
+        let mark = self.pinned_words.len();
+        let r = f(self);
+        self.pinned_scope_leave(mark);
+        r
+    }
+
     pub(crate) fn make_pending_promise(&mut self) -> Result<u32, JsTrap> {
         self.alloc_promise(false, false, JsWord::UNDEFINED)
     }
 
     pub(crate) fn make_resolved_promise(&mut self, val: JsWord) -> Result<JsWord, JsTrap> {
-        if val.as_prom_id().is_some() {
+        if val.as_prom_id().is_some()
+            || (val.as_obj_id().is_some() && self.syms.get("then").is_some())
+        {
             let pid = self.make_pending_promise()?;
-            self.settle_promise(pid, false, val)?;
+            self.pin_prom(pid);
+            let res = self.settle_promise(pid, false, val);
+            self.unpin_prom(pid);
+            res?;
             return Ok(JsWord::from_prom_id(pid));
         }
         Ok(JsWord::from_prom_id(self.alloc_promise(true, false, val)?))
@@ -226,6 +313,55 @@ impl RegVm {
                         }
                         return Ok(());
                     }
+                }
+            } else if val.as_obj_id().is_some() && self.syms.get("then").is_some() {
+                self.pin_prom(pid);
+                self.pin_word(val);
+                let then_res = self.get_prop_by_name_val(val, "then", None);
+                match then_res {
+                    Ok(then_fn) if self.is_callable_word(then_fn) => {
+                        self.pin_word(then_fn);
+                        let job_res = self.alloc_native(NativeFn::PromResolveThenable {
+                            pid,
+                            thenable: val,
+                            then_fn,
+                        });
+                        self.unpin_word(then_fn);
+                        self.unpin_word(val);
+                        self.unpin_prom(pid);
+                        let job = job_res?;
+                        self.microtasks.push_back(Microtask {
+                            cb: Some(job),
+                            arg: JsWord::UNDEFINED,
+                            is_reject: false,
+                            target_prom: None,
+                        });
+                        return Ok(());
+                    }
+                    Ok(_) => {
+                        self.unpin_word(val);
+                        self.unpin_prom(pid);
+                    }
+                    Err(trap) if crate::reg_vm::is_catchable(&trap) => {
+                        self.unpin_word(val);
+                        self.unpin_prom(pid);
+                        let err_val = self.trap_err_word(&trap);
+                        self.last_exc = JsWord::UNDEFINED;
+                        return self.settle_promise_depth(
+                            pid,
+                            true,
+                            err_val,
+                            depth.saturating_add(1),
+                        );
+                    }
+                    Err(trap) => {
+                        self.unpin_word(val);
+                        self.unpin_prom(pid);
+                        return Err(trap);
+                    }
+                }
+                if self.promises.get(pid as usize).is_none_or(|p| p.settled) {
+                    return Ok(());
                 }
             }
         }

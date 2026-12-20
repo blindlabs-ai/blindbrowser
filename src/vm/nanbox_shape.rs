@@ -219,6 +219,10 @@ pub enum ProtoTier {
     UserCtor,
 }
 
+pub const OBJ_IC_HAS_ACCESSOR: u8 = 1 << 0;
+pub const OBJ_IC_IS_PROXY: u8 = 1 << 1;
+pub const OBJ_IC_HAS_NON_WRITABLE: u8 = 1 << 2;
+
 #[derive(Clone, Debug)]
 pub struct ShapeObj {
     pub shape: ShapeId,
@@ -231,8 +235,11 @@ pub struct ShapeObj {
     pub sealed_proto: bool,
     pub proto_tier: ProtoTier,
     pub is_user_proto: bool,
+    pub ic_flags: u8,
     pub alloc_site: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<ShapeObj>() == 56);
 
 #[derive(Clone, Debug)]
 pub struct ShapeTable {

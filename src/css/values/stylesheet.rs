@@ -12,17 +12,47 @@ use super::types::{CssDeclV2, CssRuleV2};
 pub fn parse_stylesheet_v2(css: &str, env: &MediaEnv) -> Vec<CssRuleV2> {
     let mut rules = Vec::new();
     let mut layers = LayerTree::new();
+    let mut prop_inits = Vec::new();
+    let mut kf_count = 0usize;
     if css.contains("/*") {
         let stripped = strip_css_comments(css);
-        parse_blocks(&stripped, env, &mut rules, 0, None, &mut layers, 0);
+        parse_blocks(&stripped, env, &mut rules, 0, None, &mut layers, 0, &mut prop_inits, &mut kf_count);
     } else {
-        parse_blocks(css, env, &mut rules, 0, None, &mut layers, 0);
+        parse_blocks(css, env, &mut rules, 0, None, &mut layers, 0, &mut prop_inits, &mut kf_count);
     }
     let ranks = layers.flatten_ranks();
     for r in &mut rules {
         r.layer = ranks.get(r.layer as usize).copied().unwrap_or(u32::MAX);
     }
-    rules
+    let mut inherit_decls = Vec::new();
+    let mut non_inherit_decls = Vec::new();
+    for (prop, val, inherits) in prop_inits {
+        let decl = CssDeclV2 { prop, val, important: false };
+        if inherits {
+            inherit_decls.push(decl);
+        } else {
+            non_inherit_decls.push(decl);
+        }
+    }
+    let mut final_rules = Vec::with_capacity(rules.len() + 2);
+    if !inherit_decls.is_empty() {
+        final_rules.push(CssRuleV2 {
+            selector: ":root".to_string(),
+            specificity: (0, 0, 0),
+            layer: 0,
+            decls: inherit_decls,
+        });
+    }
+    if !non_inherit_decls.is_empty() {
+        final_rules.push(CssRuleV2 {
+            selector: "*".to_string(),
+            specificity: (0, 0, 0),
+            layer: 0,
+            decls: non_inherit_decls,
+        });
+    }
+    final_rules.extend(rules);
+    final_rules
 }
 
 struct LayerNode {
@@ -76,7 +106,7 @@ impl LayerTree {
 
     fn flatten_ranks(&self) -> Vec<u32> {
         let mut ranks = vec![u32::MAX; self.nodes.len()];
-        let mut next_rank = 0u32;
+        let mut next_rank = 1u32;
         fn visit(tree: &LayerTree, id: usize, ranks: &mut [u32], next: &mut u32) {
             let children: Vec<usize> = tree
                 .nodes
@@ -176,6 +206,34 @@ fn expand_nested_selectors(parents: &[&str], child_hdr: &str) -> Vec<String> {
     out
 }
 
+fn split_leading_decls(raw_hdr: &str) -> (&str, Option<&str>) {
+    if !raw_hdr.contains(';') {
+        return (raw_hdr, None);
+    }
+    let parts = split_top_level(raw_hdr, b';');
+    let Some(&tail) = parts.last() else {
+        return ("", Some(raw_hdr));
+    };
+    let base_ptr = raw_hdr.as_ptr() as usize;
+    let tail_start = (tail.as_ptr() as usize).saturating_sub(base_ptr);
+    let tail_end = tail_start.saturating_add(tail.len());
+    if parts.len() == 1 && tail_start == 0 && tail_end == raw_hdr.len() {
+        return (raw_hdr, None);
+    }
+    if tail_end < raw_hdr.len()
+        && raw_hdr
+            .get(tail_end..)
+            .unwrap_or("")
+            .trim_start()
+            .starts_with(';')
+    {
+        return ("", Some(raw_hdr));
+    }
+    let lead = raw_hdr.get(..tail_start).unwrap_or("").trim_end();
+    let lead = lead.strip_suffix(';').unwrap_or(lead);
+    (tail, Some(lead))
+}
+
 fn parse_blocks(
     src: &str,
     env: &MediaEnv,
@@ -184,6 +242,8 @@ fn parse_blocks(
     parent_sels: Option<&[&str]>,
     layers: &mut LayerTree,
     cur_layer: usize,
+    prop_inits: &mut Vec<(String, String, bool)>,
+    kf_count: &mut usize,
 ) {
     if depth > 8 {
         return;
@@ -202,10 +262,7 @@ fn parse_blocks(
             break;
         };
         let raw_hdr = src.get(i..open).unwrap_or("").trim();
-        let (header, leading_decls) = match raw_hdr.rsplit_once(';') {
-            Some((lead, tail)) => (tail.trim(), Some(lead)),
-            None => (raw_hdr, None),
-        };
+        let (header, leading_decls) = split_leading_decls(raw_hdr);
         if let Some(lead) = leading_decls {
             if parent_sels.is_some() {
                 direct_css.push_str(lead);
@@ -214,6 +271,7 @@ fn parse_blocks(
                 process_top_level_statements(lead, layers, cur_layer);
             }
         }
+        flush_direct_decls(&mut direct_css, parent_sels, cur_layer, out);
         let body_start = open.saturating_add(1);
         let Some(body_end) = scan_brace(bytes, body_start, true) else {
             break;
@@ -224,6 +282,7 @@ fn parse_blocks(
             if media_matches(cond.trim(), env) {
                 parse_blocks(
                     body, env, out, depth.saturating_add(1), parent_sels, layers, cur_layer,
+                    prop_inits, kf_count,
                 );
             }
             continue;
@@ -232,6 +291,7 @@ fn parse_blocks(
             if css_supports_condition(cond.trim()) {
                 parse_blocks(
                     body, env, out, depth.saturating_add(1), parent_sels, layers, cur_layer,
+                    prop_inits, kf_count,
                 );
             }
             continue;
@@ -240,6 +300,7 @@ fn parse_blocks(
             if container_matches(cond.trim(), env) {
                 parse_blocks(
                     body, env, out, depth.saturating_add(1), parent_sels, layers, cur_layer,
+                    prop_inits, kf_count,
                 );
             }
             continue;
@@ -253,13 +314,44 @@ fn parse_blocks(
             };
             parse_blocks(
                 body, env, out, depth.saturating_add(1), parent_sels, layers, next_layer,
+                prop_inits, kf_count,
             );
             continue;
         }
         if strip_at_kw(header, "@scope").is_some() {
             parse_blocks(
                 body, env, out, depth.saturating_add(1), parent_sels, layers, cur_layer,
+                prop_inits, kf_count,
             );
+            continue;
+        }
+        if let Some(kf_name) = strip_at_kw(header, "@keyframes")
+            .or_else(|| strip_at_kw(header, "@-webkit-keyframes"))
+        {
+            emit_keyframes_block(kf_name.trim(), body, cur_layer, out, kf_count);
+            continue;
+        }
+        if let Some(prop_name) = strip_at_kw(header, "@property") {
+            let name = prop_name.trim();
+            if name.starts_with("--") {
+                let mut inherits = false;
+                let mut init_val: Option<String> = None;
+                for d in parse_decls_v2(body) {
+                    if d.prop == "inherits" {
+                        inherits = d.val.eq_ignore_ascii_case("true");
+                    } else if d.prop == "initial-value"
+                        && !matches!(
+                            d.val.to_ascii_lowercase().as_str(),
+                            "" | "initial" | "inherit" | "unset"
+                        )
+                    {
+                        init_val = Some(d.val);
+                    }
+                }
+                if let Some(val) = init_val {
+                    prop_inits.push((name.to_string(), val, inherits));
+                }
+            }
             continue;
         }
         if header.starts_with('@') || header.is_empty() {
@@ -268,45 +360,119 @@ fn parse_blocks(
         if let Some(parents) = parent_sels {
             let nested = expand_nested_selectors(parents, header);
             let nested_refs: Vec<&str> = nested.iter().map(String::as_str).collect();
-            emit_rule_body(body, &nested_refs, env, out, depth, layers, cur_layer);
+            emit_rule_body(
+                body, &nested_refs, env, out, depth, layers, cur_layer, prop_inits, kf_count,
+            );
         } else {
             let sels = split_top_level(header, b',');
             if !sels.is_empty() {
-                emit_rule_body(body, &sels, env, out, depth, layers, cur_layer);
+                emit_rule_body(
+                    body, &sels, env, out, depth, layers, cur_layer, prop_inits, kf_count,
+                );
             }
         }
     }
-    if let Some(parents) = parent_sels {
-        if !direct_css.trim().is_empty() {
-            let decls = parse_decls_v2(&direct_css);
-            if !decls.is_empty() {
-                for &sel in parents {
-                    out.push(CssRuleV2 {
-                        selector: sel.to_string(),
-                        specificity: selector_specificity(sel),
-                        layer: cur_layer as u32,
-                        decls: decls.clone(),
-                    });
-                }
-            }
-        }
-    }
+    flush_direct_decls(&mut direct_css, parent_sels, cur_layer, out);
 }
 
-fn emit_rule_body(
+const MAX_KEYFRAME_RULES: usize = 256;
+
+fn kf_selector_is_end(raw: &str) -> (bool, bool) {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "from" {
+        return (true, false);
+    }
+    if s == "to" {
+        return (false, true);
+    }
+    if let Some(p) = s.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()) {
+        if p == 0.0 {
+            return (true, false);
+        }
+        if p == 100.0 {
+            return (false, true);
+        }
+    }
+    (false, false)
+}
+
+fn unquote_kf_header(raw: &str) -> &str {
+    raw.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(raw)
+        .trim()
+}
+
+fn emit_keyframes_block(
+    raw_name: &str,
     body: &str,
-    sels: &[&str],
-    env: &MediaEnv,
-    out: &mut Vec<CssRuleV2>,
-    depth: usize,
-    layers: &mut LayerTree,
     cur_layer: usize,
+    out: &mut Vec<CssRuleV2>,
+    kf_count: &mut usize,
 ) {
-    if body.contains('{') && depth < 8 {
-        parse_blocks(body, env, out, depth.saturating_add(1), Some(sels), layers, cur_layer);
+    if *kf_count >= MAX_KEYFRAME_RULES {
         return;
     }
-    let decls = parse_decls_v2(body);
+    let name = unquote_kf_header(raw_name).to_ascii_lowercase();
+    if name.is_empty() {
+        return;
+    }
+    let bytes = body.as_bytes();
+    let (mut i, mut from_decls, mut to_decls) = (0usize, Vec::new(), Vec::new());
+    while i < bytes.len() {
+        let Some(open) = scan_brace(bytes, i, false) else {
+            break;
+        };
+        let sel_hdr = body.get(i..open).unwrap_or("");
+        let start = open.saturating_add(1);
+        let Some(end) = scan_brace(bytes, start, true) else {
+            break;
+        };
+        let decl_src = body.get(start..end).unwrap_or("");
+        i = end.saturating_add(1);
+        let (mut is_from, mut is_to) = (false, false);
+        for sel in split_top_level(sel_hdr, b',') {
+            let (f, t) = kf_selector_is_end(sel);
+            is_from |= f;
+            is_to |= t;
+        }
+        if !is_from && !is_to {
+            continue;
+        }
+        let decls: Vec<CssDeclV2> = parse_decls_v2(decl_src)
+            .into_iter()
+            .filter(|d| !d.important)
+            .collect();
+        if is_from {
+            from_decls.extend(decls.iter().cloned());
+        }
+        if is_to {
+            to_decls.extend(decls);
+        }
+    }
+    let layer = cur_layer as u32;
+    out.push(CssRuleV2 {
+        selector: format!("@kf/f/{name}!"),
+        specificity: (0, 0, 0),
+        layer,
+        decls: from_decls,
+    });
+    out.push(CssRuleV2 {
+        selector: format!("@kf/t/{name}!"),
+        specificity: (0, 0, 0),
+        layer,
+        decls: to_decls,
+    });
+    *kf_count = kf_count.saturating_add(1);
+}
+
+fn push_rules_for_sels(
+    sels: &[&str],
+    cur_layer: usize,
+    decls: Vec<CssDeclV2>,
+    out: &mut Vec<CssRuleV2>,
+) {
     if decls.is_empty() {
         return;
     }
@@ -318,6 +484,41 @@ fn emit_rule_body(
             decls: decls.clone(),
         });
     }
+}
+
+fn flush_direct_decls(
+    direct_css: &mut String,
+    parent_sels: Option<&[&str]>,
+    cur_layer: usize,
+    out: &mut Vec<CssRuleV2>,
+) {
+    if let Some(parents) = parent_sels {
+        if !direct_css.trim().is_empty() {
+            push_rules_for_sels(parents, cur_layer, parse_decls_v2(direct_css), out);
+        }
+    }
+    direct_css.clear();
+}
+
+fn emit_rule_body(
+    body: &str,
+    sels: &[&str],
+    env: &MediaEnv,
+    out: &mut Vec<CssRuleV2>,
+    depth: usize,
+    layers: &mut LayerTree,
+    cur_layer: usize,
+    prop_inits: &mut Vec<(String, String, bool)>,
+    kf_count: &mut usize,
+) {
+    if body.contains('{') && depth < 8 {
+        parse_blocks(
+            body, env, out, depth.saturating_add(1), Some(sels), layers, cur_layer, prop_inits,
+            kf_count,
+        );
+        return;
+    }
+    push_rules_for_sels(sels, cur_layer, parse_decls_v2(body), out);
 }
 
 pub(crate) fn parse_decls_v2(part: &str) -> Vec<CssDeclV2> {

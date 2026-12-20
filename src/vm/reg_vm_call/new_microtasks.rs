@@ -51,7 +51,7 @@ impl RegVm {
         };
         self.ce_construct_stack.truncate(prev_ce_len);
         self.current_new_target = prev_nt;
-        res
+        self.map_webidl_catch_type_error(res)
     }
 
     pub(crate) fn new_call(
@@ -122,7 +122,7 @@ impl RegVm {
             }
         }
         self.current_new_target = prev_nt;
-        res
+        self.map_webidl_catch_type_error(res)
     }
 
     fn new_call_inner_at_site_impl(
@@ -162,6 +162,8 @@ impl RegVm {
             };
             let inst = self.alloc_obj_with_proto_at_site(None, proto_oid, false, false, alloc_site)?;
             if let Some(d) = defer {
+                let depth = self.call_frames.len();
+                self.set_callee_at_depth(depth, ctor);
                 *d = Some(PendingFramePush {
                     proto_id: cl.proto_id,
                     this_val: inst,
@@ -172,7 +174,11 @@ impl RegVm {
                 });
                 return Ok(inst);
             }
-            let ret = self.exec_frame(cl.proto_id, inst, args, &cl.upvals, doc)?;
+            let depth = self.call_frames.len();
+            self.set_callee_at_depth(depth, ctor);
+            let ret = self.exec_frame_sync_open(cl.proto_id, inst, args, &cl.upvals, doc);
+            self.gc.callee_by_depth.truncate(depth);
+            let ret = ret?;
             return Ok(if is_obj_override(ret) { ret } else { inst });
         }
         if let Some(cid) = ctor.as_class_id() {
@@ -204,32 +210,29 @@ impl RegVm {
                 NativeFn::FunctionCtor => return Err(JsTrap::DynamicCodeForbidden),
                 NativeFn::ErrorCtor(kind) => self.alloc_error_obj(kind, args),
                 NativeFn::ImageCtor => self.alloc_image_obj(),
-                NativeFn::RegExpCtor => {
-                    let (pat, flg) = self.regexp_args(args);
-                    self.alloc_regexp(&pat, &flg)
-                }
+                NativeFn::RegExpCtor => self.eval_regexp_ctor_new(args, doc),
                 NativeFn::StringCtor => {
                     let s = self.eval_string_ctor_arg(args, false, doc)?;
-                    Ok(self.alloc_str(s))
+                    let sw = self.alloc_str(s);
+                    self.alloc_prim_wrapper_for_ctor(ctor, nt_proto_oid, sw, alloc_site)
                 }
                 NativeFn::NumberCtor => {
-                    let n = match args.first().copied() {
-                        Some(w) => if let Some(bid) = w.as_bigint_id() {
-                            self.bigint_val(bid) as f64
-                        } else {
-                            self.to_num(w)
-                        },
-                        None => 0.0,
-                    };
-                    Ok(JsWord::from_num(n))
+                    let n = self.eval_number_ctor_arg(args, true, doc)?;
+                    self.alloc_prim_wrapper_for_ctor(ctor, nt_proto_oid, JsWord::from_num(n), alloc_site)
                 }
                 NativeFn::BooleanCtor => {
                     let b = args.first().is_some_and(|&w| self.is_truthy(w));
-                    let proto_oid = self.resolve_proto_prop_mut(ctor)?.and_then(|w| w.as_obj_id());
-                    let inst = self.alloc_obj_with_proto(None, proto_oid, false, false)?;
-                    self.init_prim_wrapper(inst, JsWord::from_bool(b))
+                    self.alloc_prim_wrapper_for_ctor(ctor, nt_proto_oid, JsWord::from_bool(b), alloc_site)
                 }
                 NativeFn::ProxyCtor => self.alloc_proxy_obj(args),
+                NativeFn::IteratorCtor => {
+                    if self.current_new_target == ctor {
+                        return Err(JsTrap::TypeError(
+                            "Abstract class Iterator not directly constructable".to_string(),
+                        ));
+                    }
+                    self.alloc_obj_with_proto(None, nt_proto_oid, false, false)
+                }
                 NativeFn::BoundFn { func, bound_args, .. } => {
                     let mut combined = bound_args;
                     combined.extend_from_slice(args);
@@ -377,21 +380,28 @@ impl RegVm {
                     continue;
                 };
                 self.last_exc = JsWord::UNDEFINED;
-                match self.call_word(cb, JsWord::UNDEFINED, &[task.arg], doc.as_deref_mut()) {
-                    Ok(out) => {
-                        if let Some(tp) = task.target_prom {
-                            self.settle_promise(tp, false, out)?;
+                if let Some(tp) = task.target_prom {
+                    self.pin_prom(tp);
+                }
+                let call_res = self.call_word(cb, JsWord::UNDEFINED, &[task.arg], doc.as_deref_mut());
+                let settle_res = match call_res {
+                    Ok(out) => match task.target_prom {
+                        Some(tp) => self.settle_promise(tp, false, out),
+                        None => Ok(()),
+                    },
+                    Err(trap) => {
+                        if let Some(tp) = task.target_prom.filter(|_| is_catchable(&trap)) {
+                            let err_w = self.trap_err_word(&trap);
+                            self.settle_promise(tp, true, err_w)
+                        } else {
+                            Err(trap)
                         }
                     }
-                    Err(trap) => {
-                        let catch_tp = task.target_prom.filter(|_| is_catchable(&trap));
-                        let Some(tp) = catch_tp else {
-                            return Err(trap);
-                        };
-                        let err_w = self.trap_err_word(&trap);
-                        self.settle_promise(tp, true, err_w)?;
-                    }
+                };
+                if let Some(tp) = task.target_prom {
+                    self.unpin_prom(tp);
                 }
+                settle_res?;
             }
             crate::reg_intrinsics::reg_webapi::flush_microtask_observers(self, doc.as_deref_mut())?;
             if !self.microtasks.is_empty() {

@@ -109,7 +109,15 @@ fn hidden_class_inline_cache_hits_and_blocks_prototype_pollution() {
     assert_eq!(vm.eval_ts("const o = {}; o.__proto__ = 1;"), Err(JsTrap::PrototypePollutionBlocked));
     assert_eq!(vm.eval_ts("const o = {}; const k = 'constructor'; o[k]['prototype']['pwn'] = 1;"), Err(JsTrap::PrototypePollutionBlocked));
     assert_eq!(vm.eval_ts("const o = {}; const k = 'constructor'; o[k][k]('return 1')();"), Err(JsTrap::DynamicCodeForbidden));
-    assert_eq!(vm.eval_ts("JSON.parse('{\"__proto__\": 1}')"), Err(JsTrap::PrototypePollutionBlocked));
+    let jp_safe = vm.eval_ts(
+        r#"
+        const jp = JSON.parse('{"__proto__": 1}');
+        Object.hasOwn(jp, "__proto__")
+            && jp["__proto__"] === 1
+            && Object.getPrototypeOf(jp) === Object.prototype;
+        "#,
+    );
+    assert_eq!(jp_safe, Ok(JsWord::TRUE));
 }
 
 #[test]

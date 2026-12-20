@@ -161,7 +161,8 @@ pub fn decode_data_js_url(raw: &str) -> Result<Option<String>, JsTrap> {
         return Ok(None);
     }
     let rest = trimmed.get(5..).unwrap_or("");
-    let Some((meta, payload)) = rest.split_once(',') else {
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let Some((meta, payload)) = without_frag.split_once(',') else {
         return Err(JsTrap::EgressBlocked("scheme_denied:data_malformed".to_string()));
     };
     if payload.len() > MAX_DATA_JS_BYTES.saturating_mul(2) {
@@ -196,7 +197,11 @@ pub fn decode_data_js_url(raw: &str) -> Result<Option<String>, JsTrap> {
         }
     }
     let raw_bytes = if is_base64 {
-        decode_base64_bounded(payload, MAX_DATA_JS_BYTES)?
+        let pct_decoded =
+            decode_percent_bounded(payload, MAX_DATA_JS_BYTES.saturating_mul(2))?;
+        let b64_str = std::str::from_utf8(&pct_decoded)
+            .map_err(|_| JsTrap::EgressBlocked("data_invalid_base64".to_string()))?;
+        decode_base64_bounded(b64_str, MAX_DATA_JS_BYTES)?
     } else {
         decode_percent_bounded(payload, MAX_DATA_JS_BYTES)?
     };
@@ -218,6 +223,7 @@ impl BrowserTab {
 
     pub fn set_script_loader(&mut self, hook: FetchHook) {
         self.script_loader = Some(hook);
+        self.sync_vm_runtime_flags();
     }
 
     pub fn set_max_data_scripts(&mut self, cap: Option<usize>) {
@@ -299,17 +305,84 @@ impl BrowserTab {
         out
     }
 
-    fn fire_script_chunk_event(&mut self, elem_id: NodeId, event_name: &str) {
+    fn dispatch_script_node_event(
+        &mut self,
+        node_id: Option<NodeId>,
+        event_name: &str,
+        fault_ctx: &str,
+    ) {
+        let Some(elem_id) = node_id else {
+            return;
+        };
         let elem = JsWord::from_elem_id(elem_id as u32);
-        let prop_name = if event_name == "load" { "onload" } else { "onerror" };
-        self.fire_target_event_with_prop(
+        let mut fired = match crate::webapi::webapi_events::dispatch_live_dom_event(
+            &mut self.vm,
             elem_id,
-            event_name,
             elem,
-            Some(prop_name),
-            Some(elem_id as u32),
-            &format!("script_chunk_{event_name}:{elem_id}"),
+            "Event",
+            event_name,
+            false,
+            false,
+            false,
+            true,
             None,
+            Some(&mut self.doc),
+        ) {
+            Ok((n, _)) => n,
+            Err(trap) => {
+                self.hydration_faults
+                    .push(format!("{fault_ctx}_trap:{elem_id}:{trap:?}"));
+                self.vm.blocked_traps.push(trap);
+                0
+            }
+        };
+        let prop_name = if event_name == "load" { "onload" } else { "onerror" };
+        let prop_sym = self.vm.syms.intern(prop_name);
+        let ev_lower = event_name.to_ascii_lowercase();
+        if let Some(h) = self.vm.get_elem_expando(elem_id as u32, prop_sym) {
+            let is_callable = h.as_func_id().is_some() || h.as_nat_id().is_some();
+            let already_bound = self.vm.listeners.iter().any(|b| {
+                b.node_id == elem_id && b.event == ev_lower && b.handler == h
+            });
+            if is_callable && !already_bound {
+                let ev = match self.vm.alloc_obj(None) {
+                    Ok(obj) => {
+                        let ev_str = self.vm.alloc_str(ev_lower);
+                        let _ = self.vm.set_own_slot_name(obj, "type", ev_str);
+                        let _ = self.vm.set_own_slot_name(obj, "target", elem);
+                        let _ = self.vm.set_own_slot_name(obj, "currentTarget", elem);
+                        let _ = self.vm.set_own_slot_name(obj, "bubbles", JsWord::FALSE);
+                        let _ = self.vm.set_own_slot_name(obj, "cancelable", JsWord::FALSE);
+                        let _ = self.vm.set_own_slot_name(obj, "composed", JsWord::FALSE);
+                        let _ = self.vm.set_own_slot_name(obj, "isTrusted", JsWord::TRUE);
+                        let _ = self.vm.set_own_slot_name(obj, "eventPhase", JsWord::from_int(2));
+                        obj
+                    }
+                    Err(_) => elem,
+                };
+                self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+                if let Err(trap) = self.vm.call_word(h, elem, &[ev], Some(&mut self.doc)) {
+                    self.hydration_faults
+                        .push(format!("{fault_ctx}_trap:{elem_id}:{trap:?}"));
+                    self.vm.blocked_traps.push(trap);
+                }
+                fired = fired.saturating_add(1);
+            }
+        }
+        if fired > 0 {
+            let mut dummy = crate::agent_types::EventLoopTick::default();
+            self.drain_microtasks_or_record(
+                &format!("{fault_ctx}_microtask_trap:{elem_id}"),
+                &mut dummy,
+            );
+        }
+    }
+
+    fn fire_script_chunk_event(&mut self, elem_id: NodeId, event_name: &str) {
+        self.dispatch_script_node_event(
+            Some(elem_id),
+            event_name,
+            &format!("script_chunk_{event_name}"),
         );
     }
 
@@ -319,6 +392,7 @@ impl BrowserTab {
         elem_id: NodeId,
         label: &str,
         source: &str,
+        fire_load: bool,
     ) {
         if is_html_script_fallback(source) {
             let trap = JsTrap::EgressBlocked("script_mime_rejected:text/html".to_string());
@@ -341,7 +415,10 @@ impl BrowserTab {
             return;
         }
         self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
-        if let Err(trap) = self.vm.eval_ts_with_doc(source, Some(&mut self.doc)) {
+        self.vm.set_current_script_node(Some(elem_id));
+        let eval_res = self.vm.eval_ts_with_doc(source, Some(&mut self.doc));
+        self.vm.set_current_script_node(None);
+        if let Err(trap) = eval_res {
             self.hydration_faults
                 .push(format!("script_chunk_eval_trap:{id}:{label}:{trap:?}"));
             if self.vm.blocked_traps.last() != Some(&trap) {
@@ -354,7 +431,9 @@ impl BrowserTab {
                 &mut dummy,
             );
         }
-        self.fire_script_chunk_event(elem_id, "load");
+        if fire_load {
+            self.fire_script_chunk_event(elem_id, "load");
+        }
     }
 
     pub(super) fn deliver_pending_script_chunks(
@@ -363,52 +442,110 @@ impl BrowserTab {
         budget_us: u64,
         tick: &mut crate::agent_types::EventLoopTick,
     ) {
-        let Some(loader) = self.script_loader.clone() else {
-            return;
-        };
+        let loader = self.script_loader.clone();
+        let fuel_cap = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+        let mut ran_any = false;
+        let mut hit_budget = false;
         for _ in 0..MAX_DYNAMIC_SCRIPT_CHUNKS {
-            if budget_us > 0
-                && tick.tasks_ran > 0
-                && start.elapsed().as_micros() >= u128::from(budget_us)
+            if tick.tasks_ran > 0
+                && (self.vm.fuel_used >= fuel_cap
+                    || (budget_us > 0 && start.elapsed().as_micros() >= u128::from(budget_us)))
             {
                 break;
             }
-            let chunks = self.take_pending_script_chunks();
-            if chunks.is_empty() {
+            let mut inline_chunks = std::mem::take(&mut self.module_graph.deferred_inline_chunks);
+            inline_chunks.extend(self.doc.take_pending_attested_inline_scripts());
+            let mut ext_chunks: Vec<PendingScriptChunk> = self
+                .module_graph
+                .deferred_ext_chunks
+                .drain(..)
+                .map(|(id, url, elem_id)| PendingScriptChunk { id, url, elem_id })
+                .collect();
+            if loader.is_some() {
+                ext_chunks.extend(self.take_pending_script_chunks());
+            }
+            if inline_chunks.is_empty() && ext_chunks.is_empty() {
                 break;
             }
-            for chunk in chunks {
-                tick.tasks_ran = tick.tasks_ran.saturating_add(1);
-                if chunk.url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
-                    self.resolve_script_chunk(chunk.id, true, "");
-                    continue;
+            let mut i_idx = 0usize;
+            let mut e_idx = 0usize;
+            while i_idx < inline_chunks.len() || e_idx < ext_chunks.len() {
+                if tick.tasks_ran > 0
+                    && (self.vm.fuel_used >= fuel_cap
+                        || (budget_us > 0 && start.elapsed().as_micros() >= u128::from(budget_us)))
+                {
+                    self.module_graph
+                        .deferred_inline_chunks
+                        .extend(inline_chunks.drain(i_idx..));
+                    self.module_graph.deferred_ext_chunks.extend(
+                        ext_chunks
+                            .drain(e_idx..)
+                            .map(|c| (c.id, c.url, c.elem_id)),
+                    );
+                    hit_budget = true;
+                    break;
                 }
-                let Some((elem_id, resolved)) = self.pending_script_waiters.remove(&chunk.id)
-                else {
-                    continue;
+                let take_inline = match (inline_chunks.get(i_idx), ext_chunks.get(e_idx)) {
+                    (Some((iid, _, _)), Some(ext)) => *iid < ext.id,
+                    (Some(_), None) => true,
+                    (None, _) => false,
                 };
-                match self.gate_external_script_url(&resolved, &resolved) {
-                    Ok(clean) => match (loader.0)(&clean) {
-                        Ok(src) => {
-                            self.execute_script_chunk_source(chunk.id, elem_id, &clean, &src);
-                        }
-                        Err(_) => {
-                            self.vm.egress_attempts.push(resolved.clone());
+                tick.tasks_ran = tick.tasks_ran.saturating_add(1);
+                ran_any = true;
+                if take_inline {
+                    let (chunk_id, source, elem_id) = &inline_chunks[i_idx];
+                    i_idx = i_idx.saturating_add(1);
+                    self.execute_script_chunk_source(
+                        *chunk_id,
+                        *elem_id,
+                        "<inline-attested>",
+                        source,
+                        false,
+                    );
+                } else {
+                    let chunk = &ext_chunks[e_idx];
+                    e_idx = e_idx.saturating_add(1);
+                    if chunk.url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+                        self.resolve_script_chunk(chunk.id, true, "");
+                        continue;
+                    }
+                    let Some((elem_id, resolved)) = self.pending_script_waiters.remove(&chunk.id)
+                    else {
+                        continue;
+                    };
+                    let Some(ref loader_cb) = loader else {
+                        continue;
+                    };
+                    match self.gate_external_script_url(&resolved, &resolved) {
+                        Ok(clean) => match (loader_cb.0)(&clean) {
+                            Ok(src) => {
+                                self.execute_script_chunk_source(
+                                    chunk.id, elem_id, &clean, &src, true,
+                                );
+                            }
+                            Err(_) => {
+                                self.vm.egress_attempts.push(resolved.clone());
+                                self.hydration_faults
+                                    .push(format!("script_chunk_fetch_failed:{}:{resolved}", chunk.id));
+                                self.fire_script_chunk_event(elem_id, "error");
+                            }
+                        },
+                        Err(trap) => {
                             self.hydration_faults
-                                .push(format!("script_chunk_fetch_failed:{}:{resolved}", chunk.id));
+                                .push(format!("script_chunk_blocked:{}:{resolved}:{trap:?}", chunk.id));
+                            self.vm.blocked_traps.push(trap);
                             self.fire_script_chunk_event(elem_id, "error");
                         }
-                    },
-                    Err(trap) => {
-                        self.hydration_faults
-                            .push(format!("script_chunk_blocked:{}:{resolved}:{trap:?}", chunk.id));
-                        self.vm.blocked_traps.push(trap);
-                        self.fire_script_chunk_event(elem_id, "error");
                     }
                 }
                 self.sync_timer_deadlines(self.last_tick_now_ms);
-                self.relayout_if_dirty();
             }
+            if hit_budget {
+                break;
+            }
+        }
+        if ran_any {
+            self.relayout_if_dirty();
         }
     }
 
@@ -423,7 +560,7 @@ impl BrowserTab {
             self.fire_script_chunk_event(elem_id, "error");
         } else if resolved.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
             match decode_data_js_url(&resolved) {
-                Ok(Some(js)) => self.execute_script_chunk_source(id, elem_id, "data:", &js),
+                Ok(Some(js)) => self.execute_script_chunk_source(id, elem_id, "data:", &js, true),
                 Ok(None) => self.fire_script_chunk_event(elem_id, "load"),
                 Err(trap) => {
                     self.hydration_faults
@@ -434,7 +571,7 @@ impl BrowserTab {
             }
         } else {
             match self.gate_external_script_url(&resolved, &resolved) {
-                Ok(clean) => self.execute_script_chunk_source(id, elem_id, &clean, source),
+                Ok(clean) => self.execute_script_chunk_source(id, elem_id, &clean, source, true),
                 Err(trap) => {
                     self.hydration_faults
                         .push(format!("script_chunk_blocked:{id}:{resolved}:{trap:?}"));
@@ -479,6 +616,7 @@ impl BrowserTab {
     pub(super) fn load_external_script_tag(
         &mut self,
         script_index: usize,
+        node_id: Option<NodeId>,
         base_url: &str,
         src_url: &str,
         data_scripts_seen: &mut usize,
@@ -491,13 +629,20 @@ impl BrowserTab {
                         return false;
                     }
                     *data_scripts_seen = data_scripts_seen.saturating_add(1);
-                    return self.eval_page_script_checked(script_index, &resolved, &js).is_ok();
+                    let ok = self
+                        .eval_page_script_with_node(script_index, node_id, &resolved, &js)
+                        .is_ok();
+                    if ok {
+                        self.dispatch_script_node_event(node_id, "load", "script_tag_load");
+                    }
+                    return ok;
                 }
                 Ok(None) => return false,
                 Err(trap) => {
                     let err = format!("{trap:?}");
                     self.vm.blocked_traps.push(trap);
                     self.record_script_fault(script_index, &resolved, err);
+                    self.dispatch_script_node_event(node_id, "error", "script_tag_error");
                     return false;
                 }
             }
@@ -511,6 +656,7 @@ impl BrowserTab {
                 let err = format!("{trap:?}");
                 self.vm.blocked_traps.push(trap);
                 self.record_script_fault(script_index, &resolved, err);
+                self.dispatch_script_node_event(node_id, "error", "script_tag_error");
                 return false;
             }
         };
@@ -525,13 +671,21 @@ impl BrowserTab {
                         &clean,
                         "script_mime_rejected:text/html".to_string(),
                     );
+                    self.dispatch_script_node_event(node_id, "error", "script_tag_error");
                     return false;
                 }
-                self.eval_page_script_checked(script_index, &clean, &js).is_ok()
+                let ok = self
+                    .eval_page_script_with_node(script_index, node_id, &clean, &js)
+                    .is_ok();
+                if ok {
+                    self.dispatch_script_node_event(node_id, "load", "script_tag_load");
+                }
+                ok
             }
             Err(err) => {
                 let msg = format!("script_fetch_failed:{err}");
                 self.record_script_fault(script_index, &clean, msg);
+                self.dispatch_script_node_event(node_id, "error", "script_tag_error");
                 false
             }
         }

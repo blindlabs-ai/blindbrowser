@@ -131,7 +131,7 @@ pub(super) fn normalize_unicode_str(s: &str, form: &str) -> String {
         while i < chars.len() && unicode_ccc(chars[i]) != 0 {
             i += 1;
         }
-        chars[start..i].sort_by_key(|&c| unicode_ccc(c));
+        crate::util_sort::sort_stable_by_key(&mut chars[start..i], |&c| unicode_ccc(c));
     }
     if !compose || chars.is_empty() {
         return chars.into_iter().collect();

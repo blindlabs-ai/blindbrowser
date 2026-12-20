@@ -2,6 +2,49 @@
 
 use crate::zero_js_ast::JsTrap;
 
+/// Plane-15 private-use base used to represent unpaired UTF-16 surrogates (`0xD800..=0xDFFF`)
+/// losslessly inside Rust `String` literals (`0xF0000..=0xF07FF`), keeping `\u{FFFD}` distinct.
+pub const LONE_SURROGATE_BASE: u32 = 0xF0000;
+
+/// Encodes a Unicode scalar or lone UTF-16 surrogate (`0xD800..=0xDFFF`) into a lossless `char`.
+pub fn encode_lone_surrogate(u: u32) -> char {
+    if (0xD800..=0xDFFF).contains(&u) {
+        char::from_u32(LONE_SURROGATE_BASE.saturating_add(u.saturating_sub(0xD800)))
+            .unwrap_or('\u{FFFD}')
+    } else {
+        char::from_u32(u).unwrap_or('\u{FFFD}')
+    }
+}
+
+/// Decodes a Plane-15 lone-surrogate sentinel (`0xF0000..=0xF07FF`) back to `0xD800..=0xDFFF`.
+pub fn decode_lone_surrogate(ch: char) -> Option<u16> {
+    let cp = ch as u32;
+    if (LONE_SURROGATE_BASE..LONE_SURROGATE_BASE.saturating_add(0x800)).contains(&cp) {
+        Some((0xD800 + (cp - LONE_SURROGATE_BASE)) as u16)
+    } else {
+        None
+    }
+}
+
+fn push_escaped_js_char(out: &mut String, ch: char) {
+    if let Some(lo) = decode_lone_surrogate(ch).filter(|u| (0xDC00..=0xDFFF).contains(u)) {
+        if let Some(hi) = out
+            .chars()
+            .next_back()
+            .and_then(decode_lone_surrogate)
+            .filter(|u| (0xD800..=0xDBFF).contains(u))
+        {
+            let _ = out.pop();
+            let cp = 0x10000_u32
+                .saturating_add((u32::from(hi).saturating_sub(0xD800)) << 10)
+                .saturating_add(u32::from(lo).saturating_sub(0xDC00));
+            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+            return;
+        }
+    }
+    out.push(ch);
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TplPiece {
     Lit { cooked: String, raw: String },
@@ -240,6 +283,7 @@ fn is_ident_cont_char(ch: char) -> bool {
         || ch == '\u{200C}'
         || ch == '\u{200D}'
         || is_ident_start_char(ch)
+        || super::unicode_ident::is_unicode_id_continue_extra(ch)
 }
 
 fn decode_ident_unicode_escape(
@@ -498,7 +542,7 @@ fn read_escape(src: &str, b: &[u8], esc_pos: usize) -> Result<(Option<char>, usi
                 let hex = src.get(hstart..j).unwrap_or("0");
                 let v = u32::from_str_radix(hex, 16).unwrap_or(0xFFFD);
                 let after = if b.get(j).copied() == Some(b'}') { j.saturating_add(1) } else { j };
-                Ok((Some(char::from_u32(v).unwrap_or('\u{FFFD}')), after))
+                Ok((Some(encode_lone_surrogate(v)), after))
             } else if let Some(hi) = decode_hex_n(src, next, 4) {
                 let after_hi = next.saturating_add(4);
                 if (0xD800..=0xDBFF).contains(&hi)
@@ -517,7 +561,7 @@ fn read_escape(src: &str, b: &[u8], esc_pos: usize) -> Result<(Option<char>, usi
                         }
                     }
                 }
-                Ok((Some(char::from_u32(hi).unwrap_or('\u{FFFD}')), after_hi))
+                Ok((Some(encode_lone_surrogate(hi)), after_hi))
             } else {
                 Ok((Some('u'), next))
             }
@@ -548,7 +592,7 @@ fn read_str(src: &str, b: &[u8], start: usize, q: u8) -> Result<(String, usize),
         if c == b'\\' {
             let (ch_opt, next) = read_escape(src, b, i.saturating_add(1))?;
             if let Some(ch) = ch_opt {
-                s.push(ch);
+                push_escaped_js_char(&mut s, ch);
             }
             i = next;
             continue;
@@ -749,7 +793,7 @@ fn read_template(src: &str, b: &[u8], start: usize) -> Result<(Vec<TplPiece>, us
         if c == b'\\' {
             let (ch_opt, next) = read_escape(src, b, i.saturating_add(1))?;
             if let Some(ch) = ch_opt {
-                lit.push(ch);
+                push_escaped_js_char(&mut lit, ch);
             }
             if let Some(slice) = src.get(i..next) {
                 let mut chars = slice.chars().peekable();

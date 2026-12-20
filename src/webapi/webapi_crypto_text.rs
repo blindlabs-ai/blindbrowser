@@ -60,8 +60,8 @@ pub(super) fn call_text_encoder_method(
                 }
             }
             let out = vm.alloc_obj(None)?;
-            vm.set_obj_prop_name(out, "read", JsWord::from_int(read as i32))?;
-            vm.set_obj_prop_name(out, "written", JsWord::from_int(written as i32))?;
+            vm.set_own_slot_name(out, "read", JsWord::from_int(read as i32))?;
+            vm.set_own_slot_name(out, "written", JsWord::from_int(written as i32))?;
             Ok(out)
         }
         _ => Err(JsTrap::TypeError(format!("unknown TextEncoder.{name}"))),
@@ -92,10 +92,10 @@ pub(super) fn init_text_decoder(vm: &mut RegVm, inst: JsWord, args: &[JsWord]) -
     }
     let kind_w = vm.alloc_str("TextDecoder".to_string());
     let enc_w = vm.alloc_str(encoding.to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kind_w)?;
-    vm.set_obj_prop_name(inst, "encoding", enc_w)?;
-    vm.set_obj_prop_name(inst, "fatal", JsWord::from_bool(fatal))?;
-    vm.set_obj_prop_name(inst, "ignoreBOM", JsWord::from_bool(ignore_bom))?;
+    vm.set_own_slot_name(inst, KEY_KIND, kind_w)?;
+    vm.set_own_slot_name(inst, "encoding", enc_w)?;
+    vm.set_own_slot_name(inst, "fatal", JsWord::from_bool(fatal))?;
+    vm.set_own_slot_name(inst, "ignoreBOM", JsWord::from_bool(ignore_bom))?;
     Ok(inst)
 }
 

@@ -6,6 +6,7 @@ use super::ast::SourceLoc;
 pub enum TokKind {
     Ident(String),
     Int(i64),
+    Float(String),
     Str(String),
     Sym(char),
     Ellipsis,
@@ -97,33 +98,40 @@ pub fn tokenize(file: &str, src: &str) -> Vec<Token> {
             col += 3;
             continue;
         }
-        let is_neg_digit = b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit();
-        if b.is_ascii_digit() || is_neg_digit {
+        let is_neg_num = b == b'-'
+            && i + 1 < len
+            && (bytes[i + 1].is_ascii_digit() || bytes[i + 1] == b'.');
+        let is_dot_num = b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit();
+        if b.is_ascii_digit() || is_neg_num || is_dot_num {
             let start = i;
             let start_col = col;
-            if is_neg_digit {
+            if is_neg_num {
                 i += 1;
                 col += 1;
             }
             while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'.'
+                    || ((bytes[i] == b'+' || bytes[i] == b'-')
+                        && i > start
+                        && (bytes[i - 1] == b'e' || bytes[i - 1] == b'E')))
             {
                 i += 1;
                 col += 1;
             }
             let raw = &src[start..i];
-            let val = parse_int_literal(raw, &SourceLoc {
-                file: file.to_string(),
-                line,
-                col: start_col,
-            });
-            out.push(Token { kind: TokKind::Int(val), line, col: start_col });
+            let loc = SourceLoc { file: file.to_string(), line, col: start_col };
+            let kind = parse_num_literal(raw, &loc);
+            out.push(Token { kind, line, col: start_col });
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             let start_col = col;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
                 i += 1;
                 col += 1;
             }
@@ -141,16 +149,23 @@ pub fn tokenize(file: &str, src: &str) -> Vec<Token> {
     out
 }
 
-fn parse_int_literal(raw: &str, loc: &SourceLoc) -> i64 {
+fn parse_num_literal(raw: &str, loc: &SourceLoc) -> TokKind {
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        return i64::from_str_radix(hex, 16)
+        let v = i64::from_str_radix(hex, 16)
             .unwrap_or_else(|_| panic!("{}:{}:{}: invalid hex {raw}", loc.file, loc.line, loc.col));
+        return TokKind::Int(v);
     }
     if let Some(neg_hex) = raw.strip_prefix("-0x").or_else(|| raw.strip_prefix("-0X")) {
         let v = i64::from_str_radix(neg_hex, 16)
             .unwrap_or_else(|_| panic!("{}:{}:{}: invalid hex {raw}", loc.file, loc.line, loc.col));
-        return -v;
+        return TokKind::Int(-v);
     }
-    raw.parse::<i64>()
-        .unwrap_or_else(|_| panic!("{}:{}:{}: invalid integer {raw}", loc.file, loc.line, loc.col))
+    if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+        if raw.parse::<f64>().is_ok() {
+            return TokKind::Float(raw.to_string());
+        }
+    }
+    let v = raw.parse::<i64>()
+        .unwrap_or_else(|_| panic!("{}:{}:{}: invalid number {raw}", loc.file, loc.line, loc.col));
+    TokKind::Int(v)
 }

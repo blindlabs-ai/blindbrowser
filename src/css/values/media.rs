@@ -202,6 +202,92 @@ fn eval_media_atom(tok: &str, env: &MediaEnv, depth: usize) -> bool {
     eval_media_feature(inner, env)
 }
 
+fn split_media_tokens(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i = i.saturating_add(1);
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'(' {
+            let (mut p_depth, mut quote, mut esc) = (0usize, 0u8, false);
+            while i < len {
+                let b = bytes[i];
+                i = i.saturating_add(1);
+                if esc {
+                    esc = false;
+                    continue;
+                }
+                if b == b'\\' {
+                    esc = true;
+                    continue;
+                }
+                if quote != 0 {
+                    if b == quote {
+                        quote = 0;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => quote = b,
+                    b'(' => p_depth = p_depth.saturating_add(1),
+                    b')' => {
+                        p_depth = p_depth.saturating_sub(1);
+                        if p_depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(tok) = s.get(start..i).map(str::trim).filter(|t| !t.is_empty()) {
+                out.push(tok);
+            }
+        } else {
+            let (mut quote, mut esc) = (0u8, false);
+            while i < len {
+                let b = bytes[i];
+                if esc {
+                    esc = false;
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                if b == b'\\' {
+                    esc = true;
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                if quote != 0 {
+                    if b == quote {
+                        quote = 0;
+                    }
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = b;
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                if b.is_ascii_whitespace() || b == b'(' {
+                    break;
+                }
+                i = i.saturating_add(1);
+            }
+            if let Some(tok) = s.get(start..i).map(str::trim).filter(|t| !t.is_empty()) {
+                out.push(tok);
+            }
+        }
+    }
+    out
+}
+
 fn single_media_query_matches_depth(query: &str, env: &MediaEnv, depth: usize) -> bool {
     if depth > 8 {
         return false;
@@ -223,7 +309,7 @@ fn single_media_query_matches_depth(query: &str, env: &MediaEnv, depth: usize) -
     {
         q = q[4..].trim_start();
     }
-    let toks = split_top_level(q, b' ');
+    let toks = split_media_tokens(q);
     if toks.is_empty() {
         return false;
     }

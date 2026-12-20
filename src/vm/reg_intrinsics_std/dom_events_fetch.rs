@@ -1,19 +1,11 @@
-use crate::constants::vm_sentinels::{KEY_EV_IMM_STOP, MAX_DOM_NODES};
+use crate::constants::vm_sentinels::MAX_DOM_NODES;
 use crate::html_dom::{Document, NodeId};
 use crate::html_sanitize::is_blocked_tag;
 use crate::nanbox::{HostBuiltin, JsWord};
 use crate::reg_intrinsics::reg_webapi::{check_fetch_signal_aborted, make_headers_obj};
-use crate::reg_vm::{NativeFn, RegEventBinding, RegVm};
+use crate::reg_vm::{NativeFn, RegVm};
 use crate::zero_js_ast::JsTrap;
 use crate::zero_js_dom::check_egress_url;
-
-pub(crate) fn elems_to_arr(vm: &mut RegVm, ids: Vec<usize>) -> Result<JsWord, JsTrap> {
-    vm.alloc_arr(
-        ids.into_iter()
-            .map(|id| JsWord::from_elem_id(id as u32))
-            .collect(),
-    )
-}
 
 pub(crate) fn doc_create_and_upgrade_element_opt(
     vm: &mut RegVm,
@@ -26,6 +18,40 @@ pub(crate) fn doc_create_and_upgrade_element_opt(
         doc_create_element_checked_opts(d, raw, strip_ns_prefix, allow_base)
     })?;
     let _ = crate::reg_intrinsics::reg_webapi::flush_ce_reactions_opt(vm, doc)?;
+    Ok(elem_w)
+}
+
+/// Creates a DOM element via WHATWG DOM Sec. 4.9 `createElementNS(namespace, qualifiedName)`,
+/// binding `HtmlNamespace` from `args[0]` and preserving qualified local-name case outside HTML.
+pub(crate) fn doc_create_element_ns_opt(
+    vm: &mut RegVm,
+    mut doc: Option<&mut Document>,
+    args: &[JsWord],
+) -> Result<JsWord, JsTrap> {
+    let ns_uri = match args.first().copied().filter(|&w| !w.is_nullish()) {
+        Some(w) => Some(vm.to_string_word(w, doc.as_deref_mut())?),
+        None => None,
+    };
+    let qname = match args.get(1).copied() {
+        Some(w) => vm.to_string_word(w, doc.as_deref_mut())?,
+        None => String::new(),
+    };
+    let elem_w = doc_create_and_upgrade_element_opt(vm, doc.as_deref_mut(), &qname, true, false)?;
+    let ns = crate::html_dom::HtmlNamespace::from_uri(ns_uri.as_deref());
+    if ns != crate::html_dom::HtmlNamespace::Html {
+        if let Some(eid) = elem_w.as_elem_id() {
+            let local_q = qname.split_once(':').map_or(qname.as_str(), |(_, l)| l).trim();
+            vm.with_doc_mut(doc, |_vm, d| {
+                if let Some(el) = d.element_mut(eid as usize) {
+                    el.namespace = ns;
+                    if el.tag.eq_ignore_ascii_case(local_q) {
+                        el.tag = local_q.to_string();
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
     Ok(elem_w)
 }
 
@@ -103,9 +129,17 @@ pub(super) fn validate_create_tag_with_policy(
     };
     let tag = local.trim().to_ascii_lowercase();
     let blocked = is_blocked_tag(&tag) && tag != "iframe" && !(allow_base && tag == "base");
+    let valid_name = tag
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && tag
+            .bytes()
+            .skip(1)
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     if tag.is_empty()
         || tag.len() > 128
-        || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !valid_name
         || blocked
         || (tag == "script" && !allow_script)
         || (tag == "style" && !allow_style)
@@ -229,17 +263,7 @@ pub(super) fn register_listener(
         return;
     };
     let (capture, once) = parse_listener_opts(vm, opts);
-    if !vm.listeners.iter().any(|b| {
-        b.node_id == node_id && b.event == ev && b.handler == fn_word && b.capture == capture
-    }) {
-        vm.listeners.push(RegEventBinding {
-            node_id,
-            event: ev,
-            handler: fn_word,
-            capture,
-            once,
-        });
-    }
+    let _ = vm.add_listener_dedup(node_id, ev, fn_word, capture, once);
 }
 
 pub(super) fn remove_listener(
@@ -251,9 +275,7 @@ pub(super) fn remove_listener(
 ) {
     let ev = event.trim().to_ascii_lowercase();
     let (capture, _) = parse_listener_opts(vm, opts);
-    vm.listeners.retain(|b| {
-        !(b.node_id == node_id && b.event == ev && b.handler == handler && b.capture == capture)
-    });
+    let _ = vm.remove_listener_exact(node_id, &ev, handler, capture);
 }
 
 pub(crate) fn build_dom_event_path(
@@ -298,186 +320,6 @@ pub(crate) fn build_dom_event_path(
         path.push((node_id, node_id));
     }
     path
-}
-
-fn is_ev_prop_truthy(vm: &RegVm, ev: JsWord, prop: &str) -> bool {
-    ev.as_obj_id()
-        .and_then(|oid| vm.get_obj_prop_by_name(oid, prop))
-        .is_some_and(|w| vm.is_truthy(w))
-}
-
-fn hop_event_word(nid: NodeId, target_id: NodeId, root_id: NodeId, target_w: JsWord) -> JsWord {
-    if nid == target_id {
-        target_w
-    } else if nid == root_id {
-        JsWord::from_host(HostBuiltin::Document)
-    } else {
-        JsWord::from_elem_id(nid as u32)
-    }
-}
-
-fn invoke_event_hop(
-    vm: &mut RegVm,
-    hop_id: NodeId,
-    target_id: NodeId,
-    retarget_id: NodeId,
-    root_id: NodeId,
-    target_w: JsWord,
-    ev: JsWord,
-    ev_lower: &str,
-    phase: i32,
-    want_capture: Option<bool>,
-    mut doc: Option<&mut Document>,
-) -> Result<bool, JsTrap> {
-    if ev.as_obj_id().is_some() {
-        let hop_target = hop_event_word(retarget_id, target_id, root_id, target_w);
-        let hop_current = hop_event_word(hop_id, target_id, root_id, target_w);
-        let _ = vm.set_obj_prop_name(ev, "target", hop_target);
-        let _ = vm.set_obj_prop_name(ev, "currentTarget", hop_current);
-        let _ = vm.set_obj_prop_name(ev, "eventPhase", JsWord::from_int(phase));
-    }
-    let hop_current = hop_event_word(hop_id, target_id, root_id, target_w);
-    let bindings: Vec<(JsWord, bool, bool)> = vm
-        .listeners
-        .iter()
-        .filter(|b| {
-            b.node_id == hop_id
-                && b.event == ev_lower
-                && want_capture.is_none_or(|c| b.capture == c)
-        })
-        .map(|b| (b.handler, b.capture, b.once))
-        .collect();
-    for (h, cap, once) in bindings {
-        if is_ev_prop_truthy(vm, ev, KEY_EV_IMM_STOP) {
-            return Ok(false);
-        }
-        if once {
-            if let Some(pos) = vm.listeners.iter().position(|b| {
-                b.node_id == hop_id && b.event == ev_lower && b.handler == h && b.capture == cap
-            }) {
-                vm.listeners.remove(pos);
-            }
-        }
-        if h.as_obj_id().is_some() {
-            let m = vm.get_prop_by_name_val(h, "handleEvent", doc.as_deref_mut())?;
-            if m != JsWord::UNDEFINED {
-                let _ = vm.call_word(m, h, &[ev], doc.as_deref_mut())?;
-            }
-        } else {
-            let _ = vm.call_word(h, hop_current, &[ev], doc.as_deref_mut())?;
-        }
-        if is_ev_prop_truthy(vm, ev, KEY_EV_IMM_STOP) {
-            return Ok(false);
-        }
-    }
-    Ok(!is_ev_prop_truthy(vm, ev, "cancelBubble"))
-}
-
-pub(super) fn dispatch_dom_event(
-    vm: &mut RegVm,
-    node_id: usize,
-    target: JsWord,
-    ev: JsWord,
-    mut doc: Option<&mut Document>,
-) -> Result<bool, JsTrap> {
-    let (ev_type, bubbles, composed) = if let Some(oid) = ev.as_obj_id() {
-        let ty = vm
-            .get_obj_prop_by_name(oid, "type")
-            .map(|w| vm.format_word(w))
-            .unwrap_or_default();
-        let b = vm
-            .get_obj_prop_by_name(oid, "bubbles")
-            .is_some_and(|w| vm.is_truthy(w));
-        let c = vm
-            .get_obj_prop_by_name(oid, "composed")
-            .is_some_and(|w| vm.is_truthy(w));
-        (ty, b, c)
-    } else {
-        (vm.format_word(ev), false, false)
-    };
-    let ev_lower = ev_type.trim().to_ascii_lowercase();
-    let (root_id, path) = {
-        let d = doc.as_deref().unwrap_or(&vm.detached_dom);
-        (d.root, build_dom_event_path(Some(d), node_id, composed))
-    };
-    if ev.as_obj_id().is_some() {
-        let path_words: Vec<JsWord> = path
-            .iter()
-            .map(|&(nid, _)| hop_event_word(nid, node_id, root_id, target))
-            .collect();
-        if let Ok(pw) = vm.alloc_arr(path_words) {
-            let _ = vm.set_obj_prop_name(ev, KEY_EV_PATH, pw);
-        }
-    }
-    let mut run = || -> Result<(), JsTrap> {
-        let mut keep_going = !is_ev_prop_truthy(vm, ev, "cancelBubble")
-            && !is_ev_prop_truthy(vm, ev, KEY_EV_IMM_STOP);
-        for &(hop_id, retarget_id) in path.iter().skip(1).rev() {
-            if !keep_going {
-                break;
-            }
-            keep_going = invoke_event_hop(
-                vm,
-                hop_id,
-                node_id,
-                retarget_id,
-                root_id,
-                target,
-                ev,
-                &ev_lower,
-                1,
-                Some(true),
-                doc.as_deref_mut(),
-            )?;
-        }
-        if keep_going {
-            let (t_id, t_retarget) = path[0];
-            keep_going = invoke_event_hop(
-                vm,
-                t_id,
-                node_id,
-                t_retarget,
-                root_id,
-                target,
-                ev,
-                &ev_lower,
-                2,
-                None,
-                doc.as_deref_mut(),
-            )?;
-        }
-        if bubbles && keep_going {
-            for &(hop_id, retarget_id) in path.iter().skip(1) {
-                if !keep_going {
-                    break;
-                }
-                keep_going = invoke_event_hop(
-                    vm,
-                    hop_id,
-                    node_id,
-                    retarget_id,
-                    root_id,
-                    target,
-                    ev,
-                    &ev_lower,
-                    3,
-                    Some(false),
-                    doc.as_deref_mut(),
-                )?;
-            }
-        }
-        Ok(())
-    };
-    let res = run();
-    if ev.as_obj_id().is_some() {
-        let _ = vm.set_obj_prop_name(ev, "currentTarget", JsWord::NULL);
-        let _ = vm.set_obj_prop_name(ev, "eventPhase", JsWord::from_int(0));
-        if let Ok(empty_path) = vm.alloc_arr(Vec::new()) {
-            let _ = vm.set_obj_prop_name(ev, KEY_EV_PATH, empty_path);
-        }
-    }
-    res?;
-    Ok(!is_ev_prop_truthy(vm, ev, "defaultPrevented"))
 }
 
 pub(crate) fn check_url_hygiene(url: &str) -> Result<String, JsTrap> {
@@ -656,12 +498,12 @@ pub(crate) fn eval_reg_fetch_async(
     let json_fn = vm.alloc_native(NativeFn::RespJson(body_sid))?;
     let url_w = vm.alloc_str(clean);
     let resp = vm.alloc_obj(None)?;
-    vm.set_obj_prop_name(resp, "ok", JsWord::TRUE)?;
-    vm.set_obj_prop_name(resp, "status", JsWord::from_int(200))?;
-    vm.set_obj_prop_name(resp, "url", url_w)?;
-    vm.set_obj_prop_name(resp, "headers", headers_w)?;
-    vm.set_obj_prop_name(resp, "text", text_fn)?;
-    vm.set_obj_prop_name(resp, "json", json_fn)?;
+    vm.set_own_slot_name(resp, "ok", JsWord::TRUE)?;
+    vm.set_own_slot_name(resp, "status", JsWord::from_int(200))?;
+    vm.set_own_slot_name(resp, "url", url_w)?;
+    vm.set_own_slot_name(resp, "headers", headers_w)?;
+    vm.set_own_slot_name(resp, "text", text_fn)?;
+    vm.set_own_slot_name(resp, "json", json_fn)?;
     vm.make_resolved_promise(resp)
 }
 

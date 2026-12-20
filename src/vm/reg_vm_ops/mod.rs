@@ -1,8 +1,12 @@
 //! Register VM slow-path opcode dispatch with live open-upvalue synchronization.
 
+mod args_obj;
 mod iter_in_inst;
 mod proto_bigint_import;
 mod slow_dispatch;
+mod sparse_holes;
+
+pub(crate) use sparse_holes::SparseHoles;
 
 use proto_bigint_import::{js_to_int32, js_to_uint32};
 use crate::html_dom::Document;
@@ -121,15 +125,11 @@ impl RegVm {
         depth: u8,
     ) -> Result<String, JsTrap> {
         if depth >= 8 {
-            return Err(JsTrap::TypeError(
-                "Cannot convert object to primitive value".to_string(),
-            ));
+            return self.throw_catchable_type_error("Cannot convert object to primitive value");
         }
         if let Some(sid) = w.as_str_id() {
             if self.sym_descs.contains_key(&sid) {
-                return Err(JsTrap::TypeError(
-                    "Cannot convert a Symbol value to a string".to_string(),
-                ));
+                return self.throw_catchable_type_error("Cannot convert a Symbol value to a string");
             }
             return Ok(self.strings.get(sid as usize).cloned().unwrap_or_default());
         }
@@ -142,6 +142,16 @@ impl RegVm {
         if let Some(prim) = self.try_symbol_to_primitive(w, "string", doc.as_deref_mut())? {
             return self.to_string_word_depth(prim, doc, depth.saturating_add(1));
         }
+        let prim = self.ordinary_to_primitive(w, true, doc.as_deref_mut())?;
+        self.to_string_word_depth(prim, doc, depth.saturating_add(1))
+    }
+
+    fn ordinary_to_primitive(
+        &mut self,
+        w: JsWord,
+        string_first: bool,
+        mut doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
         if let Some(oid) = w.as_obj_id() {
             if !self.proxy_targets.contains_key(&oid)
                 && !self.has_custom_accessor(oid, "toString")
@@ -150,48 +160,55 @@ impl RegVm {
                 && self.find_custom_obj_method(oid, "valueOf").is_none()
             {
                 if let Some(fast) = crate::reg_intrinsics::reg_webapi::format_webapi_obj(self, oid) {
-                    return Ok(fast);
+                    return Ok(self.alloc_str(fast));
                 }
             }
         }
-        if let Some(eid) = w.as_elem_id() {
-            let no_override = self
-                .syms
-                .get("toString")
-                .is_none_or(|s| self.get_elem_expando(eid, s).is_none())
-                && self
+        if string_first {
+            if let Some(eid) = w.as_elem_id() {
+                let no_override = self
                     .syms
-                    .get("valueOf")
-                .is_none_or(|s| self.get_elem_expando(eid, s).is_none());
-            if no_override {
-                if let Some(res) = crate::webapi::webapi_elem::try_call_elem_webapi_method(
-                    self,
-                    w,
-                    eid,
-                    "toString",
-                    &[],
-                    doc.as_deref_mut(),
-                )? {
-                    return self.to_string_word_depth(res, doc, depth.saturating_add(1));
+                    .get("toString")
+                    .is_none_or(|s| self.get_elem_expando(eid, s).is_none())
+                    && self
+                        .syms
+                        .get("valueOf")
+                        .is_none_or(|s| self.get_elem_expando(eid, s).is_none());
+                if no_override {
+                    if let Some(res) = crate::webapi::webapi_elem::try_call_elem_webapi_method(
+                        self,
+                        w,
+                        eid,
+                        "toString",
+                        &[],
+                        doc.as_deref_mut(),
+                    )? {
+                        if !Self::is_non_prim(res) {
+                            return Ok(res);
+                        }
+                    }
                 }
             }
         }
-        for method in ["toString", "valueOf"] {
+        let methods = if string_first {
+            ["toString", "valueOf"]
+        } else {
+            ["valueOf", "toString"]
+        };
+        for method in methods {
             let fn_w = self.get_prop_by_name_val(w, method, doc.as_deref_mut())?;
             if self.is_callable_word(fn_w) {
                 let res = self.call_word(fn_w, w, &[], doc.as_deref_mut())?;
                 if !Self::is_non_prim(res) {
-                    return self.to_string_word_depth(res, doc, depth.saturating_add(1));
+                    return Ok(res);
                 }
             }
         }
         if let Some(eid) = w.as_elem_id() {
             let iface = self.elem_webidl_iface_name(eid, doc.as_deref());
-            return Ok(format!("[object {iface}]"));
+            return Ok(self.alloc_str(format!("[object {iface}]")));
         }
-        Err(JsTrap::TypeError(
-            "Cannot convert object to primitive value".to_string(),
-        ))
+        self.throw_catchable_type_error("Cannot convert object to primitive value")
     }
 
     pub(crate) fn try_symbol_to_primitive(
@@ -207,18 +224,21 @@ impl RegVm {
             return Ok(None);
         }
         let method = self.get_prop_by_name_val(w, &tp_key, doc.as_deref_mut())?;
-        if !self.is_callable_word(method) {
+        if method.is_nullish() {
             return Ok(None);
+        }
+        if !self.is_callable_word(method) {
+            return self.throw_catchable_type_error("@@toPrimitive is not callable");
         }
         let hw = self.alloc_str(hint.to_string());
         let res = self.call_word(method, w, &[hw], doc)?;
         if Self::is_non_prim(res) {
-            return Err(JsTrap::TypeError("Cannot convert object to primitive value".to_string()));
+            return self.throw_catchable_type_error("Cannot convert object to primitive value");
         }
         Ok(Some(res))
     }
 
-    fn to_primitive_hint(
+    pub(crate) fn to_primitive_hint(
         &mut self,
         w: JsWord,
         hint: &str,
@@ -227,52 +247,36 @@ impl RegVm {
         if !Self::is_non_prim(w) {
             return Ok(w);
         }
+        if w.as_host() == Some(HostBuiltin::Location) {
+            return Ok(self.alloc_str(self.page_url.clone()));
+        }
         if let Some(prim) = self.try_symbol_to_primitive(w, hint, doc.as_deref_mut())? {
             return Ok(prim);
         }
-        if let Some(oid) = w.as_obj_id() {
-            let is_date = hint == "default"
-                && self
-                    .syms
+        let is_date = hint == "default"
+            && w.as_obj_id().is_some_and(|oid| {
+                self.syms
                     .get("__date_ms")
                     .and_then(|s| self.objects.get(oid as usize).and_then(|o| self.shapes.lookup(o.shape, s)))
-                    .is_some();
-            if is_date {
-                let s = self.call_word_or_to_string(w, doc)?;
-                return Ok(s);
-            }
-            if !self.proxy_targets.contains_key(&oid)
-                && !self.has_custom_accessor(oid, "toString")
-                && !self.has_custom_accessor(oid, "valueOf")
-                && self.find_custom_obj_method(oid, "toString").is_none()
-                && self.find_custom_obj_method(oid, "valueOf").is_none()
-            {
-                if let Some(fast) = crate::reg_intrinsics::reg_webapi::format_webapi_obj(self, oid) {
-                    return Ok(self.alloc_str(fast));
-                }
-            }
-            if let Some(f) = self.find_custom_obj_method(oid, "valueOf") {
-                if self.is_callable_word(f) {
-                    let res = self.call_word(f, w, &[], doc.as_deref_mut())?;
-                    if !Self::is_non_prim(res) {
-                        return Ok(res);
-                    }
-                }
-            }
-            if let Some(f) = self.find_custom_obj_method(oid, "toString") {
-                if self.is_callable_word(f) {
-                    let res = self.call_word(f, w, &[], doc.as_deref_mut())?;
-                    if !Self::is_non_prim(res) {
-                        return Ok(res);
-                    }
-                }
-            }
-            if self.has_custom_accessor(oid, "valueOf") || self.has_custom_accessor(oid, "toString") {
-                let s = self.to_string_word(w, doc)?;
-                return Ok(self.alloc_str(s));
-            }
+                    .is_some()
+            });
+        self.ordinary_to_primitive(w, hint == "string" || is_date, doc)
+    }
+
+    pub(crate) fn to_property_key_word(
+        &mut self,
+        w: JsWord,
+        mut doc: Option<&mut Document>,
+    ) -> Result<JsWord, JsTrap> {
+        if !Self::is_non_prim(w) {
+            return Ok(w);
         }
-        Ok(self.alloc_str(self.format_word(w)))
+        let prim = self.to_primitive_hint(w, "string", doc.as_deref_mut())?;
+        if prim.as_str_id().is_some_and(|sid| self.sym_descs.contains_key(&sid)) {
+            return Ok(prim);
+        }
+        let s = self.to_string_word(prim, doc)?;
+        Ok(self.alloc_str(s))
     }
 
     pub(super) fn to_primitive_add(&mut self, w: JsWord, doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
@@ -281,14 +285,6 @@ impl RegVm {
 
     pub(super) fn to_primitive_num(&mut self, w: JsWord, doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
         self.to_primitive_hint(w, "number", doc)
-    }
-
-    fn call_word_or_to_string(&mut self, w: JsWord, doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
-        let sym = self.syms.intern("toString");
-        match self.call_method_sym(w, sym, &[], doc) {
-            Ok(v) if !Self::is_non_prim(v) => Ok(v),
-            _ => Ok(self.alloc_str(self.format_word(w))),
-        }
     }
 
     pub(crate) fn format_thrown_word(&self, exc: JsWord) -> String {
@@ -332,11 +328,19 @@ impl RegVm {
         write_val: Option<JsWord>,
         mut doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
-        if write_val.is_none() && opt && obj.is_nullish() {
-            return Ok(JsWord::UNDEFINED);
+        if write_val.is_none() && obj.is_nullish() {
+            if opt {
+                return Ok(JsWord::UNDEFINED);
+            }
+            let prop_name = self.format_word(idx);
+            return self.throw_nullish_read_type_error(obj, &prop_name);
         }
+        let idx = self.to_property_key_word(idx, doc.as_deref_mut())?;
         if !self.proxy_targets.is_empty() && obj.as_obj_id().is_some_and(|oid| self.proxy_targets.contains_key(&oid)) {
             let k = self.format_word(idx);
+            if k.starts_with(crate::constants::vm_sentinels::SENTINEL_CHAR) {
+                return Ok(JsWord::UNDEFINED);
+            }
             let oid = obj.as_obj_id().unwrap_or(0);
             if let Some(val) = write_val {
                 let _ = self.proxy_set_prop_depth(oid, &k, val, obj, doc, 0)?;
@@ -348,6 +352,9 @@ impl RegVm {
             let k = self.format_word(idx);
             if let Some(val) = write_val {
                 self.check_prop_write_guard_val(obj, &k, val)?;
+                if k.starts_with(crate::constants::vm_sentinels::SENTINEL_CHAR) {
+                    return Ok(JsWord::UNDEFINED);
+                }
                 let sealed_core = self
                     .objects
                     .get(oid as usize)
@@ -358,6 +365,9 @@ impl RegVm {
                 }
             } else {
                 self.check_prop_read_guard(obj, &k)?;
+                if k.starts_with(crate::constants::vm_sentinels::SENTINEL_CHAR) {
+                    return Ok(JsWord::UNDEFINED);
+                }
                 let sym = self.syms.intern(&k);
                 if let Some(v) = self.try_get_accessor_prop(obj, oid, sym, doc.as_deref_mut())? {
                     return Ok(v);
@@ -379,6 +389,13 @@ impl RegVm {
         opt: bool,
         doc: Option<&mut Document>,
     ) -> Result<JsWord, JsTrap> {
+        if let (Some(aid), Some(i)) = (obj.as_arr_id(), idx.as_int()) {
+            if i >= 0 {
+                if let Some(&w) = self.arrays.get(aid as usize).and_then(|a| a.get(i as usize)) {
+                    return Ok(w);
+                }
+            }
+        }
         self.access_index_accessor_or_word(obj, idx, opt, None, doc)
     }
 

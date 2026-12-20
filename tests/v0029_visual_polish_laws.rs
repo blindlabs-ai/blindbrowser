@@ -185,21 +185,20 @@ fn law_1c_proportional_mono_metrics_and_inline_ws_counterfactual() {
         let wide = "WWWWWWW";
         let wn_mono = text_width_px_styled(narrow, fs, bold, true);
         let ww_mono = text_width_px_styled(wide, fs, bold, true);
-        assert_ne!(wn_mono, ww_mono);
-        assert!(wn_mono < ww_mono);
-        assert_eq!(wn_mono, text_width_px(narrow, fs, bold));
-        assert_eq!(ww_mono, text_width_px(wide, fs, bold));
+        assert_eq!(wn_mono, ww_mono);
+        assert_ne!(wn_mono, text_width_px(narrow, fs, bold));
+        assert_ne!(ww_mono, text_width_px(wide, fs, bold));
         assert_eq!(
             text_width_px_styled(".", fs, bold, true),
             text_width_px_styled("@", fs, bold, true)
         );
-        assert_eq!(
-            text_width_px_styled("a b", fs, bold, true),
-            text_width_px("a b", fs, bold)
+        assert_ne!(
+            text_width_px_styled("iii iii", fs, bold, true),
+            text_width_px("iii iii", fs, bold)
         );
-        assert_eq!(
-            wrap_text_lines_v2("Some(vec.push(x))", fs, bold, 90, false, false, true),
-            wrap_text_lines_v2("Some(vec.push(x))", fs, bold, 90, false, false, false)
+        assert_ne!(
+            wrap_text_lines_v2("iii iii iii iii", fs, bold, 44, false, false, true),
+            wrap_text_lines_v2("iii iii iii iii", fs, bold, 44, false, false, false)
         );
     }
 

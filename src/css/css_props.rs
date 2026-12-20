@@ -1,5 +1,6 @@
 //! CSS declaration application, length/edge parsers, and color parsers.
 
+use crate::css_cascade::FlexDirV2;
 use crate::css_parse::{Align, ColorRgba, ComputedStyle, Display, Edges, FlexDir, Justify};
 
 pub fn apply_decl(st: &mut ComputedStyle, key: &str, val: &str) {
@@ -8,12 +9,21 @@ pub fn apply_decl(st: &mut ComputedStyle, key: &str, val: &str) {
         "display" => match low.as_str() {
             "none" => st.display = Display::None,
             "flex" => st.display = Display::Flex,
+            "initial" | "unset" | "revert" => st.display = Display::Block,
             _ => st.display = Display::Block,
         },
         "flex-direction" => match low.as_str() {
             "column" => st.flex_direction = FlexDir::Column,
             _ => st.flex_direction = FlexDir::Row,
         },
+        "flex-flow" => {
+            if let Some((dir, _, _)) = parse_flex_flow(&low) {
+                st.flex_direction = match dir {
+                    FlexDirV2::Column | FlexDirV2::ColumnReverse => FlexDir::Column,
+                    FlexDirV2::Row | FlexDirV2::RowReverse => FlexDir::Row,
+                };
+            }
+        }
         "justify-content" => match low.as_str() {
             "center" => st.justify_content = Justify::Center,
             "flex-end" | "end" => st.justify_content = Justify::End,
@@ -62,6 +72,37 @@ pub fn apply_decl(st: &mut ComputedStyle, key: &str, val: &str) {
     }
 }
 
+pub(crate) fn parse_flex_flow(low: &str) -> Option<(FlexDirV2, bool, bool)> {
+    let trimmed = low.trim();
+    if matches!(trimmed, "initial" | "unset" | "revert") {
+        return Some((FlexDirV2::Row, false, false));
+    }
+    let mut dir: Option<FlexDirV2> = None;
+    let mut wrap: Option<(bool, bool)> = None;
+    let mut count = 0usize;
+    for tok in trimmed.split_whitespace() {
+        count = count.saturating_add(1);
+        if count > 2 {
+            return None;
+        }
+        match tok {
+            "row" if dir.is_none() => dir = Some(FlexDirV2::Row),
+            "row-reverse" if dir.is_none() => dir = Some(FlexDirV2::RowReverse),
+            "column" if dir.is_none() => dir = Some(FlexDirV2::Column),
+            "column-reverse" if dir.is_none() => dir = Some(FlexDirV2::ColumnReverse),
+            "nowrap" if wrap.is_none() => wrap = Some((false, false)),
+            "wrap" if wrap.is_none() => wrap = Some((true, false)),
+            "wrap-reverse" if wrap.is_none() => wrap = Some((true, true)),
+            _ => return None,
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let (flex_wrap, flex_wrap_reverse) = wrap.unwrap_or((false, false));
+    Some((dir.unwrap_or(FlexDirV2::Row), flex_wrap, flex_wrap_reverse))
+}
+
 fn parse_px(s: &str) -> Option<u32> {
     s.trim().trim_end_matches("px").parse::<u32>().ok()
 }
@@ -78,127 +119,15 @@ fn parse_edges(s: &str) -> Edges {
 }
 
 pub fn parse_color(s: &str) -> Option<ColorRgba> {
-    parse_color_with_scheme(s, false)
+    crate::css_values::parse_color_with_scheme(s, false)
 }
 
-pub fn parse_color_with_scheme(s: &str, dark_mode: bool) -> Option<ColorRgba> {
-    let low = s.trim().to_ascii_lowercase();
-    if let Some(inner) = low.strip_prefix("light-dark(").and_then(|r| r.strip_suffix(')')) {
-        let parts = crate::css_values::split_top_level(inner, b',');
-        if parts.len() == 2 {
-            let light = parse_color_with_scheme(parts[0], dark_mode)?;
-            let dark = parse_color_with_scheme(parts[1], dark_mode)?;
-            return Some(if dark_mode { dark } else { light });
-        }
-        return None;
-    }
-    if let Some(hex) = low.strip_prefix('#') {
-        return parse_hex_color(hex);
-    }
-    if low.starts_with("rgb(") || low.starts_with("rgba(") {
-        return parse_rgb_color(&low);
-    }
-    match low.as_str() {
-        "transparent" => Some(ColorRgba::TRANSPARENT),
-        "white" => Some(ColorRgba::WHITE),
-        "black" => Some(ColorRgba { r: 0, g: 0, b: 0, a: 255 }),
-        "red" => Some(ColorRgba { r: 220, g: 38, b: 38, a: 255 }),
-        "green" => Some(ColorRgba { r: 22, g: 163, b: 74, a: 255 }),
-        "blue" => Some(ColorRgba { r: 37, g: 99, b: 235, a: 255 }),
-        "gray" | "grey" => Some(ColorRgba { r: 107, g: 114, b: 128, a: 255 }),
-        "orange" => Some(ColorRgba { r: 234, g: 88, b: 12, a: 255 }),
-        "yellow" => Some(ColorRgba { r: 234, g: 179, b: 8, a: 255 }),
-        "cyan" => Some(ColorRgba { r: 6, g: 182, b: 212, a: 255 }),
-        "navy" => Some(ColorRgba { r: 30, g: 58, b: 138, a: 255 }),
-        "tan" => Some(ColorRgba { r: 210, g: 180, b: 140, a: 255 }),
-        "silver" => Some(ColorRgba { r: 192, g: 192, b: 192, a: 255 }),
-        "maroon" => Some(ColorRgba { r: 128, g: 0, b: 0, a: 255 }),
-        "purple" => Some(ColorRgba { r: 128, g: 0, b: 128, a: 255 }),
-        "fuchsia" | "magenta" => Some(ColorRgba { r: 255, g: 0, b: 255, a: 255 }),
-        "lime" => Some(ColorRgba { r: 0, g: 255, b: 0, a: 255 }),
-        "olive" => Some(ColorRgba { r: 128, g: 128, b: 0, a: 255 }),
-        "teal" => Some(ColorRgba { r: 0, g: 128, b: 128, a: 255 }),
-        "aqua" => Some(ColorRgba { r: 0, g: 255, b: 255, a: 255 }),
-        "pink" => Some(ColorRgba { r: 255, g: 192, b: 203, a: 255 }),
-        "brown" => Some(ColorRgba { r: 165, g: 42, b: 42, a: 255 }),
-        "gold" => Some(ColorRgba { r: 255, g: 215, b: 0, a: 255 }),
-        "indigo" => Some(ColorRgba { r: 75, g: 0, b: 130, a: 255 }),
-        "violet" => Some(ColorRgba { r: 238, g: 130, b: 238, a: 255 }),
-        "coral" => Some(ColorRgba { r: 255, g: 127, b: 80, a: 255 }),
-        "crimson" => Some(ColorRgba { r: 220, g: 20, b: 60, a: 255 }),
-        "khaki" => Some(ColorRgba { r: 240, g: 230, b: 140, a: 255 }),
-        "plum" => Some(ColorRgba { r: 221, g: 160, b: 221, a: 255 }),
-        "salmon" => Some(ColorRgba { r: 250, g: 128, b: 114, a: 255 }),
-        "sienna" => Some(ColorRgba { r: 160, g: 82, b: 45, a: 255 }),
-        "thistle" => Some(ColorRgba { r: 216, g: 191, b: 216, a: 255 }),
-        "tomato" => Some(ColorRgba { r: 255, g: 99, b: 71, a: 255 }),
-        "turquoise" => Some(ColorRgba { r: 64, g: 224, b: 208, a: 255 }),
-        "wheat" => Some(ColorRgba { r: 245, g: 222, b: 179, a: 255 }),
-        "rebeccapurple" => Some(ColorRgba { r: 102, g: 51, b: 153, a: 255 }),
-        _ => None,
-    }
-}
-
-fn parse_rgb_color(low: &str) -> Option<ColorRgba> {
-    let open = low.find('(')?;
-    let inner = low.get(open.saturating_add(1)..low.rfind(')')?)?;
-    let parts: Vec<&str> = inner
-        .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if parts.len() < 3 {
-        return None;
-    }
-    let bound_u8 = |v: f32| -> u8 {
-        let r = v.round();
-        if r <= 0.0 { 0 } else if r >= 255.0 { 255 } else { r as u8 }
-    };
-    let ch = |tok: &str| -> Option<u8> {
-        if let Some(p) = tok.strip_suffix('%') {
-            return p.parse::<f32>().ok().map(|v| bound_u8(v * 2.55));
-        }
-        tok.parse::<f32>().ok().map(bound_u8)
-    };
-    let (r, g, b) = (ch(parts[0])?, ch(parts[1])?, ch(parts[2])?);
-    let a = match parts.get(3).copied() {
-        None => 255,
-        Some(t) => {
-            if let Some(p) = t.strip_suffix('%') {
-                p.parse::<f32>().ok().map(|v| bound_u8(v * 2.55))?
-            } else {
-                let v = t.parse::<f32>().ok()?;
-                let scaled = if v <= 1.0 { v * 255.0 } else { v };
-                bound_u8(scaled)
-            }
-        }
-    };
-    Some(ColorRgba { r, g, b, a })
-}
-
-fn parse_hex_color(hex: &str) -> Option<ColorRgba> {
-    if hex.len() == 3 {
-        let r = u8::from_str_radix(hex.get(0..1)?, 16).ok()?;
-        let g = u8::from_str_radix(hex.get(1..2)?, 16).ok()?;
-        let b = u8::from_str_radix(hex.get(2..3)?, 16).ok()?;
-        return Some(ColorRgba {
-            r: r.saturating_mul(17),
-            g: g.saturating_mul(17),
-            b: b.saturating_mul(17),
-            a: 255,
-        });
-    }
-    if hex.len() == 6 || hex.len() == 8 {
-        let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
-        let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
-        let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
-        let a = if hex.len() == 8 {
-            u8::from_str_radix(hex.get(6..8)?, 16).ok()?
-        } else {
-            255
-        };
-        return Some(ColorRgba { r, g, b, a });
-    }
-    None
+pub(crate) fn parse_color_with_context(
+    s: &str,
+    dark_mode: bool,
+    current_color: ColorRgba,
+) -> Option<ColorRgba> {
+    crate::css_values::parse_color_with_context(s, dark_mode, current_color)
 }
 
 pub fn strip_css_comments(css: &str) -> String {

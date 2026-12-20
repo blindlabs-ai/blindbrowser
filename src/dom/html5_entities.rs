@@ -2,34 +2,7 @@
 
 use std::borrow::Cow;
 
-const NAMED_ENTITIES: &[(&str, &str, bool)] = &[
-    ("amp", "&", true),
-    ("apos", "'", false),
-    ("bull", "\u{2022}", false),
-    ("copy", "\u{00A9}", true),
-    ("darr", "\u{2193}", false),
-    ("deg", "\u{00B0}", true),
-    ("divide", "\u{00F7}", true),
-    ("euro", "\u{20AC}", false),
-    ("gt", ">", true),
-    ("hellip", "\u{2026}", false),
-    ("laquo", "\u{00AB}", true),
-    ("larr", "\u{2190}", false),
-    ("lt", "<", true),
-    ("mdash", "\u{2014}", false),
-    ("nbsp", "\u{00A0}", true),
-    ("ndash", "\u{2013}", false),
-    ("plusmn", "\u{00B1}", true),
-    ("pound", "\u{00A3}", true),
-    ("quot", "\"", true),
-    ("raquo", "\u{00BB}", true),
-    ("rarr", "\u{2192}", false),
-    ("reg", "\u{00AE}", true),
-    ("times", "\u{00D7}", true),
-    ("trade", "\u{2122}", false),
-    ("uarr", "\u{2191}", false),
-    ("yen", "\u{00A5}", true),
-];
+include!(concat!(env!("OUT_DIR"), "/html5_entities_gen.rs"));
 
 const WIN1252_C1_MAP: [char; 32] = [
     '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
@@ -46,6 +19,10 @@ pub fn is_html5_void_tag(tag: &str) -> bool {
             "base" | "basefont" | "bgsound" | "embed" | "frame" | "keygen" | "menuitem" | "param"
                 | "track"
         )
+}
+
+pub fn compiled_entity_count() -> usize {
+    ENTITY_COUNT
 }
 
 pub fn decode_html_entities(raw: &str) -> String {
@@ -65,8 +42,7 @@ fn decode_entities_mode(raw: &str, in_attr: bool) -> String {
     let mut i: usize = 0;
     while i < bytes.len() {
         if bytes.get(i).copied() == Some(b'&') {
-            if let Some((decoded, next_i)) = try_decode_entity(raw, i, in_attr) {
-                out.push_str(&decoded);
+            if let Some(next_i) = try_decode_entity_into(raw, i, in_attr, &mut out) {
                 i = next_i;
                 continue;
             }
@@ -80,12 +56,19 @@ fn decode_entities_mode(raw: &str, in_attr: bool) -> String {
     out
 }
 
-fn try_decode_entity(raw: &str, amp_pos: usize, in_attr: bool) -> Option<(String, usize)> {
+pub(crate) fn try_decode_entity_into(
+    raw: &str,
+    amp_pos: usize,
+    in_attr: bool,
+    out: &mut String,
+) -> Option<usize> {
     let tail = raw.get(amp_pos.saturating_add(1)..)?;
     if let Some(after_hash) = tail.strip_prefix('#') {
-        return try_decode_numeric(after_hash, amp_pos.saturating_add(2));
+        let (ch, next_i) = try_decode_numeric(after_hash, amp_pos.saturating_add(2))?;
+        out.push(ch);
+        return Some(next_i);
     }
-    let (val, consumed, ended_semi) = lookup_named_entity(tail)?;
+    let (cp1, cp2, consumed, ended_semi) = lookup_named_entity(tail)?;
     if in_attr && !ended_semi {
         if let Some(next_b) = tail.as_bytes().get(consumed).copied() {
             if next_b == b'=' || next_b.is_ascii_alphanumeric() {
@@ -93,13 +76,18 @@ fn try_decode_entity(raw: &str, amp_pos: usize, in_attr: bool) -> Option<(String
             }
         }
     }
-    Some((
-        val.to_string(),
-        amp_pos.saturating_add(1).saturating_add(consumed),
-    ))
+    if let Some(c1) = char::from_u32(cp1) {
+        out.push(c1);
+    }
+    if cp2 != 0 {
+        if let Some(c2) = char::from_u32(cp2) {
+            out.push(c2);
+        }
+    }
+    Some(amp_pos.saturating_add(1).saturating_add(consumed))
 }
 
-fn try_decode_numeric(after_hash: &str, num_start: usize) -> Option<(String, usize)> {
+fn try_decode_numeric(after_hash: &str, num_start: usize) -> Option<(char, usize)> {
     let (is_hex, digits_str, base_offset) = if let Some(rest) = after_hash
         .strip_prefix('x')
         .or_else(|| after_hash.strip_prefix('X'))
@@ -143,7 +131,7 @@ fn try_decode_numeric(after_hash: &str, num_start: usize) -> Option<(String, usi
     let consumed_semi = usize::from(bytes.get(idx).copied() == Some(b';'));
     let next_i = base_offset.saturating_add(idx).saturating_add(consumed_semi);
     let ch = map_numeric_codepoint(code);
-    Some((ch.to_string(), next_i))
+    Some((ch, next_i))
 }
 
 fn map_numeric_codepoint(code: u32) -> char {
@@ -156,36 +144,33 @@ fn map_numeric_codepoint(code: u32) -> char {
     char::from_u32(code).unwrap_or('\u{FFFD}')
 }
 
-fn lookup_named_entity(tail: &str) -> Option<(&'static str, usize, bool)> {
+fn lookup_named_entity(tail: &str) -> Option<(u32, u32, usize, bool)> {
     let bytes = tail.as_bytes();
-    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    let mut alpha_len: usize = 0;
-    while alpha_len < bytes.len() && alpha_len < 16 && bytes[alpha_len].is_ascii_alphanumeric() {
-        alpha_len = alpha_len.saturating_add(1);
-    }
-    if alpha_len >= 2 && bytes.get(alpha_len).copied() == Some(b';') {
-        if let Some(cand) = tail.get(..alpha_len) {
-            if let Ok(idx) = NAMED_ENTITIES.binary_search_by_key(&cand, |(k, _, _)| *k) {
-                if let Some((_, val, _)) = NAMED_ENTITIES.get(idx) {
-                    return Some((val, alpha_len.saturating_add(1), true));
-                }
-            }
+    let mut node_idx: usize = 0;
+    let mut best: Option<(usize, usize, bool)> = None;
+    for (depth, &b) in bytes.iter().enumerate() {
+        let packed = *ENTITY_TRIE_NODES.get(node_idx)?;
+        let child_start = (packed >> 18) as usize;
+        let child_len = ((packed >> 12) & 0x3F) as usize;
+        if child_len == 0 {
+            break;
         }
-    }
-    let mut len = alpha_len.min(6);
-    while len >= 2 {
-        if let Some(cand) = tail.get(..len) {
-            if let Ok(idx) = NAMED_ENTITIES.binary_search_by_key(&cand, |(k, _, _)| *k) {
-                if let Some((_, val, true)) = NAMED_ENTITIES.get(idx) {
-                    return Some((val, len, false));
-                }
-            }
+        let slice = ENTITY_TRIE_BYTES.get(child_start..child_start.saturating_add(child_len))?;
+        let Ok(rel) = slice.binary_search(&b) else {
+            break;
+        };
+        let child_id = child_start.saturating_add(rel);
+        let child_packed = *ENTITY_TRIE_NODES.get(child_id)?;
+        let val_idx = (child_packed & 0xFFF) as usize;
+        if val_idx != 0 {
+            best = Some((val_idx, depth.saturating_add(1), b == b';'));
         }
-        len = len.saturating_sub(1);
+        node_idx = child_id;
     }
-    None
+    let (val_idx, consumed, ended_semi) = best?;
+    let cp1 = *ENTITY_CP1.get(val_idx)?;
+    let cp2 = *ENTITY_CP2.get(val_idx)?;
+    Some((cp1, cp2, consumed, ended_semi))
 }
 
 pub(crate) fn replace_nul_fffd(s: &str) -> Cow<'_, str> {

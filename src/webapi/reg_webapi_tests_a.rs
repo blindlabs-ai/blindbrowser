@@ -359,9 +359,9 @@ inert.body.appendChild(inertDiv);
 [
     p.__r === 42,
     thenOk,
-    svgEl.tagName === "PATH",
+    svgEl.tagName === "path",
     xhtmlEl.tagName === "DIV",
-    NodeFilter.SHOW_ALL === -1,
+    NodeFilter.SHOW_ALL === 4294967295,
     NodeFilter.SHOW_ELEMENT === 1,
     NodeFilter.SHOW_TEXT === 4,
     NodeFilter.SHOW_COMMENT === 128,
@@ -448,8 +448,9 @@ const rs0 = new ReadableStream({});
 const rdr = rs0.getReader();
 
 const protoOk = [
-    ev.hasOwnProperty("currentTarget"),
-    ce.hasOwnProperty("detail"),
+    !ev.hasOwnProperty("currentTarget") && ev.currentTarget === null,
+    !ev.hasOwnProperty("type") && ev.type === "e" && ev.hasOwnProperty("isTrusted"),
+    !ce.hasOwnProperty("detail") && ce.detail === 7,
     !ev.hasOwnProperty("\x01kind"),
     !ev.propertyIsEnumerable("\x01kind"),
     u.toString() === "https://blindlabs.ai/docs?k=1",
@@ -457,7 +458,7 @@ const protoOk = [
     usp.toString() === "x=1&y=2",
     !usp.hasOwnProperty("nonexistent"),
     cl.toString() === "a b",
-    cl.hasOwnProperty("length"),
+    !cl.hasOwnProperty("length") && cl.length === 2,
     dt.valueOf() === 1700000000000,
     !dt.hasOwnProperty("nonexistent"),
     u8.hasOwnProperty("0"),

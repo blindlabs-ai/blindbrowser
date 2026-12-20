@@ -72,12 +72,19 @@ fn next_inner_size(st: &StyleV2, sz: (u32, Option<u32>)) -> (u32, Option<u32>) {
         return sz;
     }
     let is_cb = st.box_sizing == BoxSizingV2::ContentBox;
-    let hp = st.padding[1].saturating_add(st.padding[3]);
-    let vp = st.padding[0].saturating_add(st.padding[2]);
+    let hp = st.padding[1]
+        .saturating_add(st.padding[3])
+        .saturating_add(st.border_widths[1])
+        .saturating_add(st.border_widths[3]);
+    let vp = st.padding[0]
+        .saturating_add(st.padding[2])
+        .saturating_add(st.border_widths[0])
+        .saturating_add(st.border_widths[2]);
+    let avail_after_m = crate::css_layout::sub_signed_margins(sz.0, st.margin[1], st.margin[3]);
     let mut eff_w = if is_cb {
-        st.width.unwrap_or_else(|| sz.0.saturating_sub(hp))
+        st.width.unwrap_or_else(|| avail_after_m.saturating_sub(hp))
     } else {
-        st.width.unwrap_or(sz.0).saturating_sub(hp)
+        st.width.unwrap_or(avail_after_m).saturating_sub(hp)
     };
     if let Some(mx) = st.max_width {
         let mx_in = if is_cb { mx } else { mx.saturating_sub(hp) };
@@ -219,15 +226,14 @@ pub fn collect_composed_children(
 ) -> Vec<NodeId> {
     let mut out = Vec::new();
     push_composed_children(doc, styles, id, 0, &mut out);
+    // CSS Grid Level 1 Sec. 4 & Flexbox Level 1 Sec. 4: ignore whitespace-only Text items.
+    if styles
+        .get(id)
+        .is_some_and(|s| matches!(s.display, DisplayV2::Grid | DisplayV2::Flex))
+    {
+        out.retain(|&cid| !super::table::is_whitespace_text(doc, styles, cid));
+    }
     out
-}
-
-pub(crate) fn collect_flattened_children(
-    doc: &Document,
-    styles: &[StyleV2],
-    id: NodeId,
-) -> Vec<NodeId> {
-    collect_composed_children(doc, styles, id)
 }
 
 pub(crate) fn parse_doc_rules_and_index(

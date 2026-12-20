@@ -3,11 +3,11 @@ use crate::constants::vm_sentinels::{
 };
 use crate::html_dom::Document;
 use crate::nanbox::{HostBuiltin, JsWord, SymId};
-use crate::reg_vm::{NativeFn, RegVm};
+use crate::reg_vm::{BuiltInProtoKind, NativeFn, RegVm};
 use crate::zero_js_ast::JsTrap;
 
 impl RegVm {
-    pub(super) fn eval_iter_init(&mut self, src: JsWord, mut doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
+    pub(crate) fn eval_iter_init(&mut self, src: JsWord, mut doc: Option<&mut Document>) -> Result<JsWord, JsTrap> {
         let is_sym = src.as_str_id().is_some_and(|sid| self.sym_descs.contains_key(&sid));
         if src.as_arr_id().is_some()
             || (src.as_str_id().is_some() && !is_sym)
@@ -30,7 +30,7 @@ impl RegVm {
         Ok(iter_obj)
     }
 
-    pub(super) fn eval_iter_step(
+    pub(crate) fn eval_iter_step(
         &mut self,
         iter_w: JsWord,
         idx_w: JsWord,
@@ -92,7 +92,7 @@ impl RegVm {
         Err(JsTrap::HeapLimitExceeded)
     }
 
-    pub(crate) fn collect_obj_keys(&mut self, obj_w: JsWord) -> Vec<JsWord> {
+    pub(crate) fn collect_obj_keys(&mut self, obj_w: JsWord, doc: Option<&Document>) -> Vec<JsWord> {
         let mut cur_w = obj_w;
         if !self.proxy_targets.is_empty() {
             if let Some(oid) = obj_w.as_obj_id() {
@@ -119,13 +119,20 @@ impl RegVm {
             let len = self.arrays.get(aid as usize).map_or(0, Vec::len);
             out.reserve(len);
             for i in 0..len {
-                out.push(self.alloc_str(i.to_string()));
+                if !self.is_array_hole(aid, i) {
+                    out.push(self.alloc_str(i.to_string()));
+                }
             }
             if self.get_callable_props_oid(obj_w).is_none() {
                 return out;
             }
         }
         if let Some(oid) = obj_w.as_obj_id().or_else(|| self.get_callable_props_oid(obj_w)) {
+            if let Some(entries) =
+                crate::webapi::webapi_cssom::dom_string_map_entries(self, oid, doc)
+            {
+                return entries.into_iter().map(|(k, _)| self.alloc_str(k)).collect();
+            }
             let mut names: Vec<String> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             let mut syms_scratch: Vec<SymId> = Vec::new();
@@ -165,7 +172,7 @@ impl RegVm {
                 .map(|&s| self.syms.resolve(s).to_string())
                 .filter(|k| !k.starts_with(SENTINEL_CHAR))
                 .collect();
-            names.sort();
+            crate::util_sort::sort_stable(&mut names);
             return names.into_iter().map(|s| self.alloc_str(s)).collect();
         }
         Vec::new()
@@ -185,7 +192,7 @@ impl RegVm {
 
     fn proto_chain_matches(&self, lhs: JsWord, target_pid: u32) -> bool {
         let mut found = false;
-        if let Some(oid) = lhs.as_obj_id() {
+        if let Some(oid) = lhs.as_obj_id().or_else(|| self.get_callable_props_oid(lhs)) {
             let mut cur = self.objects.get(oid as usize).and_then(|o| o.proto);
             for _ in 0..64 {
                 if let Some(poid) = cur {
@@ -203,10 +210,8 @@ impl RegVm {
                 return self.class_chain_matches_cid(start_cid, target_cid);
             }
         }
-        if let Some(aid) = lhs.as_arr_id() {
-            if let Some(&start_cid) = self.arr_class_id.get(&aid) {
-                return self.class_chain_matches_cid(start_cid, target_cid);
-            }
+        if let Some(start_cid) = self.container_class_id_of(lhs) {
+            return self.class_chain_matches_cid(start_cid, target_cid);
         }
         false
     }
@@ -229,7 +234,7 @@ impl RegVm {
         Ok(self.eval_instanceof(lhs, rhs, doc.as_deref()))
     }
 
-    fn eval_instanceof(&self, lhs: JsWord, rhs: JsWord, doc: Option<&Document>) -> bool {
+    pub(crate) fn eval_instanceof(&self, lhs: JsWord, rhs: JsWord, doc: Option<&Document>) -> bool {
         let mut cur_lhs = lhs;
         if !self.proxy_targets.is_empty() {
             for _ in 0..8 {
@@ -301,10 +306,12 @@ impl RegVm {
         if let Some(host) = rhs.as_host() {
             return match host {
                 HostBuiltin::Array => {
-                    lhs.as_arr_id().is_some()
-                        || lhs
-                            .as_obj_id()
-                            .is_some_and(|oid| self.sentinel_proto_chain_matches(oid, false))
+                    lhs.as_arr_id().is_some_and(|_| {
+                        self.get_callable_props_oid(lhs)
+                            .is_none_or(|oid| self.arr_oid_has_proto_kind(oid, BuiltInProtoKind::Array))
+                    }) || lhs
+                        .as_obj_id()
+                        .is_some_and(|oid| self.sentinel_proto_chain_matches(oid, false))
                 }
                 HostBuiltin::MapCtor => lhs.as_map_id().is_some(),
                 HostBuiltin::SetCtor => lhs.as_set_id().is_some(),
@@ -314,7 +321,10 @@ impl RegVm {
                 HostBuiltin::Promise => lhs.as_prom_id().is_some(),
                 HostBuiltin::Object => {
                     lhs.as_obj_id().is_some()
-                        || lhs.as_arr_id().is_some()
+                        || lhs.as_arr_id().is_some_and(|_| {
+                            self.get_callable_props_oid(lhs)
+                                .is_none_or(|oid| self.arr_oid_has_proto_kind(oid, BuiltInProtoKind::Object))
+                        })
                         || lhs.as_map_id().is_some()
                         || lhs.as_set_id().is_some()
                         || lhs.as_u8a_id().is_some()
@@ -448,8 +458,19 @@ impl RegVm {
             {
                 return Ok(true);
             }
-            if is_sealed && self.get_builtin_proto_method_mut(id, key)?.is_some() {
-                return Ok(true);
+            if is_sealed {
+                if self.sealed_proto_own_prop_kind(id, key)?.is_some() {
+                    return Ok(true);
+                }
+                if let Some(&crate::reg_vm::BuiltInProtoKind::WebClass(wcid)) =
+                    self.builtin_proto_kinds.get(&id)
+                {
+                    if crate::webapi::webidl_nonnode_proto::webidl_own_const(self, wcid, key)
+                        .is_some()
+                    {
+                        return Ok(true);
+                    }
+                }
             }
             cur_oid = next_proto;
         }
@@ -471,6 +492,7 @@ impl RegVm {
     ) -> Result<bool, JsTrap> {
         let key = self.format_word(key_w);
         self.check_prop_read_guard(obj_w, &key)?;
+        self.guard_capability(obj_w, crate::reg_mop::CapEffect::InOp(&key))?;
         if !self.proxy_targets.is_empty() {
             if let Some(oid) = obj_w.as_obj_id() {
                 if self.proxy_targets.contains_key(&oid) {
@@ -482,25 +504,26 @@ impl RegVm {
             if key == "eval" {
                 return Err(JsTrap::DynamicCodeForbidden);
             }
-            if key == "constructor" {
-                return Err(JsTrap::PrototypePollutionBlocked);
-            }
-            let sym = self.syms.intern(&key);
-            return Ok(self.globals.contains_key(&sym));
+            return Ok(self.window_own_prop_exists(&key));
         }
-        if key == "length" && self.fn_arity_length(obj_w).is_some() {
+        if self.callable_own_prop_exists(obj_w, &key) {
             return Ok(true);
         }
         if let Some(aid) = obj_w.as_arr_id() {
             if key == "length" { return Ok(true); }
             if let Ok(idx) = key.parse::<usize>() {
-                if self.arrays.get(aid as usize).is_some_and(|a| idx < a.len()) {
+                if self.arrays.get(aid as usize).is_some_and(|a| idx < a.len())
+                    && !self.is_array_hole(aid, idx)
+                {
                     return Ok(true);
                 }
             }
         }
         if let Some(cid) = obj_w.as_class_id() {
             use crate::constants::vm_sentinels::{PREFIX_GET, PREFIX_SET};
+            if self.class_own_prop_exists(cid, &key) {
+                return Ok(true);
+            }
             let sym = self.syms.intern(&key);
             if self.lookup_class_static_prop(cid, sym).is_some() {
                 return Ok(true);
@@ -536,6 +559,18 @@ impl RegVm {
                     return Ok(true);
                 }
             }
+            if let Some(proto_w) = self
+                .syms
+                .get(SENTINEL_PROTO)
+                .and_then(|ps| self.get_elem_expando(eid, ps))
+            {
+                if proto_w == JsWord::NULL {
+                    return Ok(false);
+                }
+                if let Some(poid) = proto_w.as_obj_id() {
+                    return self.obj_chain_has_prop(poid, &key, key_w, sym, doc);
+                }
+            }
             if let Some(ce_ctor) = self.ce_ctor_for_elem(eid, doc.as_deref()) {
                 if let Some(poid) = self.get_user_fn_proto_oid_ro(ce_ctor) {
                     if self.obj_chain_has_prop(poid, &key, key_w, sym, doc.as_deref_mut())? {
@@ -546,32 +581,69 @@ impl RegVm {
                     if self.lookup_class_method(cid, sym).is_some() {
                         return Ok(true);
                     }
-                    let gsym = self.syms.intern(&format!("{}{key}", crate::constants::vm_sentinels::PREFIX_GET));
-                    let ssym = self.syms.intern(&format!("{}{key}", crate::constants::vm_sentinels::PREFIX_SET));
-                    if self.lookup_class_method(cid, gsym).is_some() || self.lookup_class_method(cid, ssym).is_some() {
+                    let gsym = self
+                        .syms
+                        .intern(&format!("{}{key}", crate::constants::vm_sentinels::PREFIX_GET));
+                    let ssym = self
+                        .syms
+                        .intern(&format!("{}{key}", crate::constants::vm_sentinels::PREFIX_SET));
+                    if self.lookup_class_method(cid, gsym).is_some()
+                        || self.lookup_class_method(cid, ssym).is_some()
+                    {
                         return Ok(true);
                     }
                 }
             }
-            return Ok(matches!(
-                key.as_str(),
-                "tagName" | "nodeType" | "nodeName" | "className" | "id" | "children" | "childNodes"
-                    | "firstChild" | "lastChild" | "parentNode" | "parentElement" | "nextSibling"
-                    | "previousSibling" | "ownerDocument" | "shadowRoot" | "attachShadow"
-                    | "setAttribute" | "getAttribute" | "removeAttribute" | "hasAttribute"
-                    | "addEventListener" | "removeEventListener" | "dispatchEvent"
-                    | "querySelector" | "querySelectorAll" | "appendChild" | "removeChild"
-                    | "insertBefore" | "replaceChild" | "cloneNode" | "contains" | "matches"
-                    | "closest" | "style" | "classList" | "dataset" | "innerHTML" | "outerHTML"
-                    | "textContent" | "isConnected" | "slot" | "assignedSlot" | "focus" | "blur"
-                    | "click" | "getBoundingClientRect" | "animate" | "scrollIntoView"
-                    | "attributes" | "getAttributeNames" | "toggleAttribute"
-                    | "hasOwnProperty" | "toString" | "valueOf"
-            ));
+        }
+        if obj_w.as_elem_id().is_some() || obj_w.as_host() == Some(HostBuiltin::Document) {
+            if let Some(poid) = crate::reg_intrinsics::reg_webapi::webapi_proto_for_non_obj(
+                self,
+                obj_w,
+                doc.as_deref(),
+            )?
+            .and_then(|p| p.as_obj_id())
+            {
+                let sym = self.syms.intern(&key);
+                return self.obj_chain_has_prop(poid, &key, key_w, sym, doc);
+            }
+            return Ok(false);
+        }
+        if (obj_w.as_map_id().is_some() || obj_w.as_set_id().is_some()) && key == "size" {
+            return Ok(true);
         }
         if let Some(oid) = obj_w.as_obj_id().or_else(|| self.get_callable_props_oid(obj_w)) {
+            if let Some(hit) = crate::webapi::webapi_cssom::try_has_dom_string_map_prop(
+                self,
+                oid,
+                &key,
+                doc.as_deref(),
+            ) {
+                return Ok(hit);
+            }
             let sym = self.syms.intern(&key);
-            return self.obj_chain_has_prop(oid, &key, key_w, sym, doc);
+            if self.obj_chain_has_prop(oid, &key, key_w, sym, doc.as_deref_mut())? {
+                return Ok(true);
+            }
+            if obj_w.as_obj_id().is_some() {
+                return Ok(false);
+            }
+        }
+        if let Some(poid) = self.container_proto_oid(obj_w)? {
+            let sym = self.syms.intern(&key);
+            return self.obj_chain_has_prop(poid, &key, key_w, sym, doc);
+        }
+        if (matches!(obj_w.as_host(), Some(HostBuiltin::Math | HostBuiltin::Json))
+            || obj_w.as_nat_id().is_some_and(|nid| {
+                matches!(
+                    self.native_fns.get(nid as usize),
+                    Some(crate::reg_vm::NativeFn::ReflectObj)
+                )
+            }))
+            && (key == "constructor"
+                || crate::reg_intrinsics_std::is_object_proto_method(&key)
+                || key == "toLocaleString")
+        {
+            return Ok(true);
         }
         Ok(false)
     }

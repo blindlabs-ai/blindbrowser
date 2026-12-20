@@ -45,6 +45,7 @@ impl Document {
                         self.mutation_observers.record_mutation(nodes, rec);
                     }
                     self.record_paint_dirty(id, DirtyMask::TEXT);
+                    self.maybe_enqueue_script_for_text_target(id);
                     return true;
                 }
             }
@@ -82,6 +83,7 @@ impl Document {
                                 self.record_elem_text_mutation(id, cid, old_val);
                             }
                             self.record_paint_dirty(id, DirtyMask::TEXT);
+                            self.maybe_enqueue_script_for_text_target(id);
                             return true;
                         }
                     }
@@ -214,10 +216,8 @@ impl Document {
         if changed && self.element(id).is_some_and(|e| e.tag == "style") {
             self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
         }
-        if name.trim().eq_ignore_ascii_case("src")
-            || name.trim().eq_ignore_ascii_case("type")
-            || name.trim().eq_ignore_ascii_case("language")
-        {
+        // WHATWG HTML5 Sec 4.12.1.1: only mutating "src" prepares an already-connected <script>.
+        if name.trim().eq_ignore_ascii_case("src") {
             self.maybe_enqueue_script_chunk(id);
         }
         changed
@@ -328,7 +328,7 @@ impl Document {
             id
         };
         let in_template = self.is_in_inert_template(target_id);
-        let parsed = crate::html5_tree::parse_html5_fragment(html);
+        let parsed = crate::html5_tree::parse_html5_fragment_inert_scripts(html);
         self.stats.stripped_tags = self
             .stats
             .stripped_tags
@@ -517,6 +517,7 @@ impl Document {
         for nid in matching {
             super::dom_shadow::upgrade_single_custom_element(self, nid);
         }
+        self.mark_dirty(DirtyMask::STYLE.union(DirtyMask::LAYOUT));
         Ok(resolved)
     }
 

@@ -150,15 +150,39 @@ const encOk = atob(btoa("ZeroJS!")) === "ZeroJS!"
   && typeof console.log.bind === "function"
   && typeof window.screen.width === "number"
   && typeof window.history.length === "number"
-  && typeof TextEncoderStream === "undefined"
-  && typeof TextDecoderStream === "undefined"
+  && typeof TextEncoderStream === "function"
+  && typeof TextDecoderStream === "function"
+  && typeof TransformStream === "function"
+  && typeof WritableStream === "function"
   && (document.implementation.createHTMLDocument("t") instanceof HTMLDocument);
+
+let encBytes = "";
+new ReadableStream({
+  start(c) { c.enqueue("A\u00e9"); c.close(); }
+}).pipeThrough(new TextEncoderStream()).getReader().read().then((r) => {
+  encBytes = Array.from(r.value).join(",");
+});
+
+let decText = "";
+new ReadableStream({
+  start(c) {
+    c.enqueue(new Uint8Array([0xE2, 0x82]));
+    c.enqueue(new Uint8Array([0xAC, 0x21]));
+    c.close();
+  }
+}).pipeThrough(new TextDecoderStream()).getReader().read().then((r) => {
+  decText = r.value;
+});
 
 [ceOk, domOk, urlOk, cryptoOk, dateOk, hdrOk, encOk].join("|")
 "#;
         let out = vm.eval_ts_with_doc(src, Some(&mut doc)).expect("webidl hierarchy & pareto");
         let expected = ["true"; 7].join("|");
         assert_eq!(vm.word_to_jsval(out), JsVal::Str(expected));
+        let roundtrip = vm
+            .eval_ts_with_doc(r#"encBytes + "|" + decText"#, Some(&mut doc))
+            .expect("utf8 stream roundtrip");
+        assert_eq!(vm.word_to_jsval(roundtrip), JsVal::Str("65,195,169|\u{20ac}!".to_string()));
     }
 
     #[test]
@@ -267,7 +291,7 @@ const tCtor = new Text("xyz");
 tCtor.deleteData(1, 1);
 const ctorLinksOk = cCtor.parentNode === null && cCtor.previousSibling === null
   && cCtor.nextSibling === null && cCtor.firstChild === null && cCtor.lastChild === null
-  && cCtor.isConnected === false && Array.isArray(cCtor.childNodes)
+  && cCtor.isConnected === false && (cCtor.childNodes instanceof NodeList) && !Array.isArray(cCtor.childNodes)
   && tCtor.parentNode === null && tCtor.isConnected === false
   && cCtor.data === "abcd" && cCtorClone.data === "abcd" && cCtorClone.nodeType === 8
   && tCtor.data === "xz";
@@ -459,7 +483,7 @@ const styleTag = document.querySelector(".theme-flash-mitigation");
   lnk.as === "script" && lnk.crossOrigin === "anonymous" && lnk.media === "screen",
   sc.noModule === true && sc.nonce === "n-1" && sc.crossOrigin === null,
   document.documentElement.lang === "en" && mql.matches === false && siteTheme === "device",
-  styleTag === null
+  styleTag !== null && styleTag.tagName === "STYLE"
 ].join("|")
 "##;
         let out = vm.eval_ts_with_doc(src, Some(&mut doc)).expect("wave2b reflected IDL");

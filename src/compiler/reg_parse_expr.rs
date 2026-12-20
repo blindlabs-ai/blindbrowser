@@ -78,7 +78,7 @@ fn expr_to_rich_pat(expr: RExpr) -> Result<RichPat, JsTrap> {
                         }
                         rest = Some(Box::new(expr_to_rich_pat(*inner)?));
                     }
-                    RExpr::Undefined => elems.push((RichPat::Hole, None)),
+                    RExpr::Undefined | RExpr::Hole => elems.push((RichPat::Hole, None)),
                     RExpr::Assign { target, value } => {
                         elems.push((target_to_rich_pat(target), Some(*value)));
                     }
@@ -126,8 +126,61 @@ pub(crate) fn desugar_destr_assign(p: &mut RParser, left: RExpr, val: RExpr) -> 
     Ok(lower_destr_assign(p, pat, val))
 }
 
+pub(crate) fn scan_balanced_delim_end(toks: &[RegTok], start: usize) -> Option<usize> {
+    let open = toks.get(start)?;
+    let (mut paren, mut bracket, mut brace) = match open {
+        RegTok::LParen => (1usize, 0usize, 0usize),
+        RegTok::LBracket => (0, 1, 0),
+        RegTok::LBrace => (0, 0, 1),
+        _ => return None,
+    };
+    let mut i = start.saturating_add(1);
+    while i < toks.len() {
+        match &toks[i] {
+            RegTok::LParen => paren = paren.saturating_add(1),
+            RegTok::RParen => {
+                paren = paren.checked_sub(1)?;
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    return matches!(open, RegTok::LParen).then_some(i);
+                }
+            }
+            RegTok::LBracket => bracket = bracket.saturating_add(1),
+            RegTok::RBracket => {
+                bracket = bracket.checked_sub(1)?;
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    return matches!(open, RegTok::LBracket).then_some(i);
+                }
+            }
+            RegTok::LBrace => brace = brace.saturating_add(1),
+            RegTok::RBrace => {
+                brace = brace.checked_sub(1)?;
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    return matches!(open, RegTok::LBrace).then_some(i);
+                }
+            }
+            RegTok::Eof => return None,
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+fn can_be_arrow_params(p: &RParser, start: usize) -> bool {
+    let Some(end) = scan_balanced_delim_end(&p.toks, start) else {
+        return false;
+    };
+    let arrow_pos = end.saturating_add(1);
+    matches!(p.toks.get(arrow_pos), Some(RegTok::Arrow))
+        && !p.nl.get(arrow_pos).copied().unwrap_or(true)
+}
+
 fn try_parse_destr_assign(p: &mut RParser) -> Result<Option<RExpr>, JsTrap> {
-    if !matches!(p.peek(), RegTok::LBracket | RegTok::LBrace) {
+    if !matches!(p.peek(), RegTok::LBracket | RegTok::LBrace)
+        || !scan_balanced_delim_end(&p.toks, p.pos)
+            .and_then(|end| p.toks.get(end.saturating_add(1)))
+            .is_some_and(|tok| matches!(tok, RegTok::Eq))
+    {
         return Ok(None);
     }
     let saved = p.pos;
@@ -223,15 +276,16 @@ fn try_parse_arrow(p: &mut RParser) -> Result<Option<RExpr>, JsTrap> {
     if matches!(p.peek_n(1), RegTok::Arrow) && !p.nl_before_n(1) {
         if let Ok(single) = p.expect_ident() {
             let _ = p.bump();
-            return Ok(Some(finish_arrow(p, vec![single], Vec::new(), is_async)?));
+            let info = super::reg_syntax_laws::ParamCheckInfo::default();
+            return Ok(Some(finish_arrow(p, vec![single], Vec::new(), info, is_async)?));
         }
         p.pos = saved;
         return Ok(None);
     }
-    if matches!(p.peek(), RegTok::LParen) {
-        if let Ok((params, prologue)) = p.parse_params() {
+    if matches!(p.peek(), RegTok::LParen) && !(is_async && p.nl_before()) && can_be_arrow_params(p, p.pos) {
+        if let Ok((params, prologue, info)) = super::reg_syntax_laws::parse_params_info(p) {
             if !p.nl_before() && p.eat(&RegTok::Arrow) {
-                return Ok(Some(finish_arrow(p, params, prologue, is_async)?));
+                return Ok(Some(finish_arrow(p, params, prologue, info, is_async)?));
             }
         }
     }
@@ -243,15 +297,17 @@ fn finish_arrow(
     p: &mut RParser,
     params: Vec<String>,
     prologue: Vec<RStmt>,
+    info: super::reg_syntax_laws::ParamCheckInfo,
     is_async: bool,
 ) -> Result<RExpr, JsTrap> {
     let raw_body = p.with_generator(false, |p| {
         if matches!(p.peek(), RegTok::LBrace) {
-            p.parse_block()
+            super::reg_syntax_laws::parse_func_block(p)
         } else {
             Ok(vec![RStmt::Return(Some(p.with_in(parse_assign)?))])
         }
     })?;
+    super::reg_syntax_laws::validate_func_params(p.in_strict, true, false, &raw_body, &info)?;
     let body = prepend_stmts(prologue, raw_body);
     Ok(RExpr::Func { name: None, params, body, is_async, is_generator: false, is_arrow: true })
 }
@@ -261,6 +317,13 @@ pub(crate) fn to_target(expr: RExpr) -> Result<RTarget, JsTrap> {
         RExpr::Ident(n) => Ok(RTarget::Var(n)),
         RExpr::Prop { obj, prop, optional: false } => Ok(RTarget::Prop { obj, prop }),
         RExpr::Index { obj, idx, optional: false } => Ok(RTarget::Index { obj, idx }),
+        RExpr::SuperMethod { method, args } if args.is_empty() => {
+            if let Some(prop) = method.strip_prefix(crate::constants::vm_sentinels::PREFIX_PROP) {
+                Ok(RTarget::SuperProp { prop: prop.to_string() })
+            } else {
+                Err(JsTrap::ParseError("invalid assignment target".to_string()))
+            }
+        }
         _ => Err(JsTrap::ParseError("invalid assignment target".to_string())),
     }
 }
@@ -330,9 +393,24 @@ fn bin_prec(tok: &RegTok) -> Option<(u8, RBinOp)> {
     }
 }
 
+fn parse_bin_operand(p: &mut RParser, min_prec: u8) -> Result<RExpr, JsTrap> {
+    if min_prec <= 8
+        && p.allow_in
+        && matches!(p.peek(), RegTok::PrivateIdent(_))
+        && matches!(p.peek_n(1), RegTok::In)
+    {
+        if let RegTok::PrivateIdent(name) = p.bump() {
+            let _ = p.bump();
+            let obj = parse_bin(p, 9)?;
+            return Ok(RExpr::PrivateIn { name, obj: Box::new(obj) });
+        }
+    }
+    parse_unary(p)
+}
+
 fn parse_bin(p: &mut RParser, min_prec: u8) -> Result<RExpr, JsTrap> {
     let mut stack: Vec<(RExpr, RBinOp, u8)> = Vec::new();
-    let mut left = parse_unary(p)?;
+    let mut left = parse_bin_operand(p, min_prec)?;
     let mut cur_min = min_prec;
     loop {
         if let Some((prec, op)) = bin_prec(p.peek()) {
@@ -341,7 +419,7 @@ fn parse_bin(p: &mut RParser, min_prec: u8) -> Result<RExpr, JsTrap> {
                 let next_min = if op == RBinOp::Pow { prec } else { prec.saturating_add(1) };
                 stack.push((left, op, cur_min));
                 cur_min = next_min;
-                left = parse_unary(p)?;
+                left = parse_bin_operand(p, cur_min)?;
                 continue;
             }
         }
@@ -362,6 +440,7 @@ fn parse_unary(p: &mut RParser) -> Result<RExpr, JsTrap> {
     let mut ops: Vec<PrefixOp> = Vec::new();
     let mut expr = loop {
         let simple_op = match p.peek() {
+            RegTok::Plus => Some(RUnOp::Plus),
             RegTok::Minus => Some(RUnOp::Neg), RegTok::Bang => Some(RUnOp::Not),
             RegTok::BitNot => Some(RUnOp::BitNot), RegTok::Typeof => Some(RUnOp::Typeof),
             RegTok::Void => Some(RUnOp::Void), RegTok::Delete => Some(RUnOp::Delete),
@@ -373,9 +452,6 @@ fn parse_unary(p: &mut RParser) -> Result<RExpr, JsTrap> {
             continue;
         }
         match p.peek() {
-            RegTok::Plus => {
-                let _ = p.bump();
-            }
             RegTok::Await => {
                 let _ = p.bump();
                 ops.push(PrefixOp::Await);
@@ -472,7 +548,7 @@ pub(crate) fn parse_postfix(p: &mut RParser) -> Result<RExpr, JsTrap> {
                 return Err(JsTrap::ParseError("tagged template in optional chain".to_string()));
             }
             if let RegTok::Template(pieces) = p.bump() {
-                let args = split_tagged_template(pieces)?;
+                let args = split_tagged_template(p, pieces)?;
                 expr = RExpr::Call { callee: Box::new(expr), args, optional: false };
             }
         } else if !p.nl_before() && matches!(p.peek(), RegTok::PlusPlus | RegTok::MinusMinus) {
@@ -506,8 +582,11 @@ mod tests {
         let computed = "const k = 'ans'; const o = { a: 1, [k]: 41 }; o.a + o.ans;";
         assert_eq!(vm.eval_ts(computed).unwrap(), JsWord::from_num(42.0));
         assert_ne!(vm.eval_ts(computed).unwrap(), JsWord::from_num(1.0));
-        let proto_res = vm.eval_ts("const k = '__proto__'; const o = { [k]: { p: 1 } }; o.p;");
-        assert_eq!(proto_res, Ok(JsWord::from_num(1.0)));
+        let proto_res = vm.eval_ts(
+            "const k = '__proto__'; const o = { [k]: { p: 1 } }; \
+             Object.hasOwn(o, '__proto__') && o['__proto__'].p === 1 && o.p === undefined;",
+        );
+        assert_eq!(proto_res, Ok(JsWord::TRUE));
         assert!(matches!(
             vm.eval_ts("const k = '__proto__'; Object.prototype[k] = { p: 1 };"),
             Err(JsTrap::PrototypePollutionBlocked)
@@ -517,7 +596,7 @@ mod tests {
             const arrow = of => of + 1;\
             let a = 0, b = 0; ({x: a} = {x: 10}); [b] = [5];\
             const g = function*(n) { yield n; };\
-            const nt = new.target.x; const im = import.meta.url;\
+            const nt = new.target?.x; const im = import.meta.url;\
             const {['k']: v} = {k: 3};\
             const c = class { static { } ['m']() { return super.x; } };\
             const q = true ? .5 : .8; const q2 = false?.8:.25;\
@@ -651,10 +730,10 @@ mod tests {
             "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true"
         );
         assert!(matches!(vm.eval_ts("let a = null; (a?.b).c();"), Err(JsTrap::TypeError(_))));
-        assert_eq!(
-            vm.eval_ts("let k = 0; const inc = () => { k++; return 'c'; }; let a = undefined; (a?.b)[inc()]; k;"),
-            Ok(JsWord::from_num(1.0))
-        );
+        let out_inc = vm
+            .eval_ts("let k = 0, caught = false; const inc = () => { k++; return 'c'; }; let a = undefined; try { (a?.b)[inc()]; } catch (e) { caught = e instanceof TypeError; } caught + '|' + k;")
+            .unwrap();
+        assert_eq!(vm.format_word(out_inc), "true|1");
         assert!(matches!(vm.eval_ts("({}).b.c();"), Err(JsTrap::TypeError(_))));
         assert!(matches!(vm.eval_ts("({ b: null })?.b.c();"), Err(JsTrap::TypeError(_))));
         assert!(matches!(vm.eval_ts("let a = {}; a?.b.c = 1;"), Err(JsTrap::ParseError(_))));

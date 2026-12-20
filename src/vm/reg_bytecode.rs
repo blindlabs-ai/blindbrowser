@@ -104,6 +104,10 @@ pub enum RegOp {
     DynamicImport = 94,
     SetObjLitProto = 95,
     Yield = 96,
+    InitClassStatic = 97,
+    ArrayHole = 98,
+    SetClassParent = 99,
+    IterClose = 100,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +149,7 @@ const NA: u16 = OP_CAN_ALLOC;
 const NAR: u16 = OP_CAN_ALLOC | OP_MAY_REENTER;
 const NAH: u16 = OP_CAN_ALLOC | OP_MAY_REENTER_HOOKS;
 
-pub const REG_OP_META: [OpMeta; 97] = [
+pub const REG_OP_META: [OpMeta; 101] = [
     om(0, 0, 0, DG),
     om(1, 0, 0, DG),
     om(2, 0, 0, DG),
@@ -243,10 +247,14 @@ pub const REG_OP_META: [OpMeta; 97] = [
     om(94, EFF_DOM_ASYNC | EFF_COERCE, EFF_CALL_ALL, DAR),
     om(95, 0, EFF_HEAP | EFF_GLOBALS, 0),
     om(96, EFF_CALL_ALL, EFF_CALL_ALL, DAR),
+    om(97, EFF_CALL_ALL, EFF_CALL_ALL, NAR),
+    om(98, EFF_HEAP, EFF_HEAP, 0),
+    om(99, EFF_HEAP, EFF_HEAP, 0),
+    om(100, EFF_CALL_ALL, EFF_CALL_ALL, NAR),
 ];
 
 impl RegOp {
-    const LUT: [Self; 97] = [
+    const LUT: [Self; 101] = [
         Self::LoadConst, Self::LoadInt, Self::LoadSpec, Self::Move,
         Self::LoadGlobal, Self::StoreGlobal, Self::LoadUpval, Self::StoreUpval,
         Self::Add, Self::AddInt, Self::AddNum, Self::Sub,
@@ -271,7 +279,8 @@ impl RegOp {
         Self::CallSpread, Self::CallMethodSpread, Self::NewCallSpread, Self::DefineClassMethod,
         Self::CloseUpval, Self::SuperCallSpread, Self::SuperMethodSpread,
         Self::LoadModuleNs, Self::ExportProp, Self::ExportStar, Self::DynamicImport,
-        Self::SetObjLitProto, Self::Yield,
+        Self::SetObjLitProto, Self::Yield, Self::InitClassStatic,
+        Self::ArrayHole, Self::SetClassParent, Self::IterClose,
     ];
 
     #[inline]
@@ -368,8 +377,10 @@ pub struct RegProtoCode {
     pub reg_count: u16,
     pub is_async: bool,
     pub is_generator: bool,
+    pub is_arrow: bool,
     pub is_strict: bool,
     pub owner_class: Option<u32>,
+    pub fn_name: Option<SymId>,
 }
 
 impl RegProtoCode {
@@ -384,8 +395,10 @@ impl RegProtoCode {
             reg_count: u16::from(param_count).saturating_add(1),
             is_async,
             is_generator: false,
+            is_arrow: false,
             is_strict,
             owner_class,
+            fn_name: None,
         }
     }
 }

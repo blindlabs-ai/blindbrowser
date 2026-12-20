@@ -111,8 +111,6 @@ fn true_prototype_pollution_dunder_proto_and_json_attacks_remain_blocked() {
         "const o = {}; o.__proto__.pwn = 1;",
         "'__proto__' in window;",
         "'constructor' in window;",
-        "JSON.parse('{\"__proto__\":{\"pwn\":1}}');",
-        "const bad = JSON.parse('{\"__proto__\":{\"pwn\":1}}'); Object.assign({}, bad);",
     ] {
         let res = vm.eval_ts_with_doc(attack, Some(&mut doc));
         assert_ne!(res, Ok(JsWord::from_int(1)), "attack must not succeed: {attack}");
@@ -121,6 +119,19 @@ fn true_prototype_pollution_dunder_proto_and_json_attacks_remain_blocked() {
             "expected PrototypePollutionBlocked for `{attack}`, got {res:?}"
         );
     }
+    let json_safe = vm.eval_ts_with_doc(
+        r#"
+        const jp = JSON.parse('{"__proto__":{"pwn":1}}');
+        const dst = Object.assign({}, jp);
+        Object.hasOwn(jp, "__proto__")
+            && jp["__proto__"].pwn === 1
+            && Object.getPrototypeOf(jp) === Object.prototype
+            && Object.getPrototypeOf(dst) === jp["__proto__"]
+            && typeof ({}).pwn === "undefined";
+        "#,
+        Some(&mut doc),
+    );
+    assert_eq!(json_safe, Ok(JsWord::TRUE));
 }
 
 #[test]

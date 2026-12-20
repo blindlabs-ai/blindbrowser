@@ -187,7 +187,8 @@ fn ascii_grid_6549_nodes_258_rules_60fps_raf_and_bit_exact_parity() {
     tab.load_page("https://ex.test/ascii", &html, &css, policy)
         .expect("load_page");
     let full_layout_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(count_nodes_exact(tab.document()), 6549, "expected 6549 DOM nodes");
+    // WHATWG Sec. 13.2.6: +1 implicit <head>; <script> text omitted (Html5, 6549 -> 6550).
+    assert_eq!(count_nodes_exact(tab.document()), 6550, "expected 6550 DOM nodes");
 
     let pre_id = tab.document().get_element_by_id("hero-ascii").expect("hero-ascii");
     let pre_bounds = tab.layout().bounds_of(pre_id).expect("pre bounds");

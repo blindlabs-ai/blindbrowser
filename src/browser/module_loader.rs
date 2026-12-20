@@ -206,7 +206,7 @@ fn normalize_specifier_map(
             out.push((norm_key, mapped));
         }
     }
-    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    crate::util_sort::sort_stable_by(&mut out, |a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
     out
 }
 
@@ -236,6 +236,12 @@ fn match_specifier_map(
 }
 
 impl ImportMap {
+    pub(crate) fn import_aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.imports
+            .iter()
+            .filter_map(|(k, v)| v.as_deref().map(|t| (k.as_str(), t)))
+    }
+
     pub(crate) fn parse(json: &str, base_url: &str) -> Self {
         let mut map = Self::default();
         let mut parser = JsonMiniParser::new(json);
@@ -258,7 +264,7 @@ impl ImportMap {
                                 map.scopes.push((scope_url, norm));
                             }
                         }
-                        map.scopes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+                        crate::util_sort::sort_stable_by(&mut map.scopes, |a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
                     }
                 }
                 _ => {}
@@ -275,7 +281,7 @@ impl ImportMap {
                 self.imports.push((k, v));
             }
         }
-        self.imports.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        crate::util_sort::sort_stable_by(&mut self.imports, |a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         for (scope, entries) in other.scopes {
             if let Some(pos) = self.scopes.iter().position(|(es, _)| es == &scope) {
                 for (k, v) in entries {
@@ -285,12 +291,12 @@ impl ImportMap {
                         self.scopes[pos].1.push((k, v));
                     }
                 }
-                self.scopes[pos].1.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+                crate::util_sort::sort_stable_by(&mut self.scopes[pos].1, |a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
             } else {
                 self.scopes.push((scope, entries));
             }
         }
-        self.scopes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        crate::util_sort::sort_stable_by(&mut self.scopes, |a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
     }
 
     pub(crate) fn resolve(&self, specifier: &str, parent_url: &str) -> String {
@@ -550,6 +556,7 @@ fn is_classic_js_script_attrs(doc: &Document, nid: NodeId) -> bool {
 #[derive(Clone, Debug)]
 pub(crate) struct ScriptDispatchStep {
     pub(crate) script_index: usize,
+    pub(crate) node_id: Option<NodeId>,
     pub(crate) is_module: bool,
     pub(crate) tag: ScriptTag,
 }
@@ -561,10 +568,28 @@ pub(crate) struct HtmlScriptPlan {
     pub(crate) steps: Vec<ScriptDispatchStep>,
 }
 
+fn is_script_modulepreload_destination(as_attr: Option<&str>) -> bool {
+    let Some(raw) = as_attr.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    raw.eq_ignore_ascii_case("script")
+        || raw.eq_ignore_ascii_case("worker")
+        || raw.eq_ignore_ascii_case("sharedworker")
+        || raw.eq_ignore_ascii_case("serviceworker")
+        || raw.eq_ignore_ascii_case("audioworklet")
+        || raw.eq_ignore_ascii_case("paintworklet")
+}
+
+fn is_stylesheet_path(url_or_href: &str) -> bool {
+    let path = url_or_href.split(['?', '#']).next().unwrap_or(url_or_href).trim();
+    let bytes = path.as_bytes();
+    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".css")
+}
+
 pub(crate) fn build_html_script_plan(doc: &Document, base_url: &str) -> HtmlScriptPlan {
     let mut plan = HtmlScriptPlan::default();
     let mut ext_nodes: Vec<(NodeId, String, bool, bool)> = Vec::new();
-    let mut inline_nodes: Vec<(bool, bool, ScriptExecMode)> = Vec::new();
+    let mut inline_nodes: Vec<(NodeId, bool, bool, ScriptExecMode)> = Vec::new();
 
     for node in &doc.nodes {
         let NodeKind::Element(el) = &node.kind else { continue };
@@ -575,10 +600,15 @@ pub(crate) fn build_html_script_plan(doc: &Document, base_url: &str) -> HtmlScri
             let is_preload = doc
                 .get_attr(node.id, "rel")
                 .is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("modulepreload")));
-            if is_preload {
+            if is_preload && is_script_modulepreload_destination(doc.get_attr(node.id, "as")) {
                 if let Some(href) = doc.get_attr(node.id, "href").map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Ok(canon) = CanonicalHttpUrl::resolve(base_url, href) {
-                        plan.modulepreload_urls.push(canon.into_string());
+                    if !is_stylesheet_path(href) {
+                        if let Ok(canon) = CanonicalHttpUrl::resolve(base_url, href) {
+                            let url_str = canon.into_string();
+                            if !is_stylesheet_path(&url_str) {
+                                plan.modulepreload_urls.push(url_str);
+                            }
+                        }
                     }
                 }
             }
@@ -608,32 +638,36 @@ pub(crate) fn build_html_script_plan(doc: &Document, base_url: &str) -> HtmlScri
             } else {
                 ScriptExecMode::Classic
             };
-            inline_nodes.push((is_module, has_nomodule, mode));
+            inline_nodes.push((node.id, is_module, has_nomodule, mode));
         }
     }
 
     let mut ext_cursor = 0usize;
     let mut inl_cursor = 0usize;
+    let mut phase_a = Vec::new();
+    let mut phase_async = Vec::new();
+    let mut phase_b = Vec::new();
     for (script_index, tag) in doc.script_tags.iter().enumerate() {
-        let tag_mode = doc.script_exec_modes.get(script_index).copied().unwrap_or(ScriptExecMode::Classic);
-        let (is_module, has_nomodule) = match tag {
+        let tag_mode =
+            doc.script_exec_modes.get(script_index).copied().unwrap_or(ScriptExecMode::Classic);
+        let (node_id, is_module, has_nomodule) = match tag {
             ScriptTag::External(src) => {
-                let mut found = (false, false);
-                while let Some((_, nsrc, is_mod, nomod)) = ext_nodes.get(ext_cursor) {
+                let mut found = (None, false, false);
+                while let Some((nid, nsrc, is_mod, nomod)) = ext_nodes.get(ext_cursor) {
                     ext_cursor = ext_cursor.saturating_add(1);
                     if nsrc == src {
-                        found = (*is_mod, *nomod);
+                        found = (Some(*nid), *is_mod, *nomod);
                         break;
                     }
                 }
                 found
             }
             ScriptTag::Inline(_) => {
-                let mut found = (false, false);
-                while let Some((is_mod, nomod, nmode)) = inline_nodes.get(inl_cursor) {
+                let mut found = (None, false, false);
+                while let Some((nid, is_mod, nomod, nmode)) = inline_nodes.get(inl_cursor) {
                     inl_cursor = inl_cursor.saturating_add(1);
                     if *nmode == tag_mode {
-                        found = (*is_mod, *nomod);
+                        found = (Some(*nid), *is_mod, *nomod);
                         break;
                     }
                 }
@@ -643,12 +677,25 @@ pub(crate) fn build_html_script_plan(doc: &Document, base_url: &str) -> HtmlScri
         if !is_module && has_nomodule {
             continue;
         }
-        plan.steps.push(ScriptDispatchStep {
+        let step = ScriptDispatchStep {
             script_index,
+            node_id,
             is_module,
             tag: tag.clone(),
-        });
+        };
+        // WHATWG HTML5 Sec 4.12.1.1: parser-inserted classic scripts run in document order
+        // before `<script async>`, `<script defer>`, `<script type="module">`, and DOMContentLoaded.
+        if !is_module && tag_mode == ScriptExecMode::Async {
+            phase_async.push(step);
+        } else if is_module || tag_mode == ScriptExecMode::Defer {
+            phase_b.push(step);
+        } else {
+            phase_a.push(step);
+        }
     }
+    plan.steps.extend(phase_a);
+    plan.steps.extend(phase_async);
+    plan.steps.extend(phase_b);
     plan
 }
 
@@ -664,36 +711,118 @@ pub(crate) struct RootModuleEntry {
 pub(crate) struct ModuleGraphState {
     pub(crate) import_map: ImportMap,
     pub(crate) sources: HashMap<String, String>,
+    pub(crate) cached_specifiers: HashMap<String, String>,
     pub(crate) requested_modules: HashSet<String>,
     pub(crate) pending_queue: VecDeque<String>,
     pub(crate) delivered_modules: HashSet<String>,
     pub(crate) evaluated_modules: HashSet<String>,
     pub(crate) failed_modules: HashSet<String>,
+    pub(crate) speculative_preloads: HashSet<String>,
     pub(crate) root_entries: Vec<RootModuleEntry>,
+    pub(crate) deferred_inline_chunks: Vec<(u64, String, usize)>,
+    pub(crate) deferred_ext_chunks: Vec<(u64, String, usize)>,
+    pub(crate) revision: u64,
+    pub(crate) synced_revision: u64,
+    pub(crate) synced_ns_len: usize,
 }
 
 impl ModuleGraphState {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn cached_specifiers(&self, key: &str) -> impl Iterator<Item = &str> {
+        self.cached_specifiers
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or("")
+            .split('\0')
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn mark_evaluated(&mut self, key: String) -> bool {
+        let inserted = self.evaluated_modules.insert(key);
+        if inserted {
+            self.bump_revision();
+        }
+        inserted
+    }
+
+    pub(crate) fn mark_failed(&mut self, key: String) -> bool {
+        let inserted = self.failed_modules.insert(key);
+        if inserted {
+            self.bump_revision();
+        }
+        inserted
+    }
+
+    pub(crate) fn remove_pending_and_speculative(&mut self, url: &str) {
+        let before = self.pending_queue.len();
+        self.pending_queue.retain(|p| p != url);
+        let removed_spec = self.speculative_preloads.remove(url);
+        if self.pending_queue.len() != before || removed_spec {
+            self.bump_revision();
+        }
+    }
+
+    pub(crate) fn drop_speculative(&mut self, url: &str) {
+        let before = self.pending_queue.len();
+        self.pending_queue.retain(|p| p != url);
+        let rm_req = self.requested_modules.remove(url);
+        let rm_spec = self.speculative_preloads.remove(url);
+        if self.pending_queue.len() != before || rm_req || rm_spec {
+            self.bump_revision();
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.import_map = ImportMap::default();
         self.sources.clear();
+        self.cached_specifiers.clear();
         self.requested_modules.clear();
         self.pending_queue.clear();
         self.delivered_modules.clear();
         self.evaluated_modules.clear();
         self.failed_modules.clear();
+        self.speculative_preloads.clear();
         self.root_entries.clear();
+        self.deferred_inline_chunks.clear();
+        self.deferred_ext_chunks.clear();
+        self.bump_revision();
+        self.synced_revision = self.revision.wrapping_sub(1);
+        self.synced_ns_len = 0;
     }
 
     pub(crate) fn enqueue_url(&mut self, url: String) -> bool {
-        if url.is_empty()
-            || self.delivered_modules.contains(&url)
+        if url.is_empty() {
+            return false;
+        }
+        let rm_spec = self.speculative_preloads.remove(&url);
+        if self.delivered_modules.contains(&url)
             || self.failed_modules.contains(&url)
             || !self.requested_modules.insert(url.clone())
         {
+            if rm_spec {
+                self.bump_revision();
+            }
             return false;
         }
         self.pending_queue.push_back(url);
+        self.bump_revision();
         true
+    }
+
+    pub(crate) fn enqueue_preload_url(&mut self, url: String) -> bool {
+        if self.enqueue_url(url.clone()) {
+            self.speculative_preloads.insert(url);
+            self.bump_revision();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn resolve_specifier(&self, raw_spec: &str, parent_url: &str) -> String {
@@ -708,8 +837,10 @@ impl ModuleGraphState {
 
     pub(crate) fn register_source(&mut self, key: String, base_url: &str, source: String) -> Vec<String> {
         self.pending_queue.retain(|u| u != &key);
+        self.speculative_preloads.remove(&key);
         self.delivered_modules.insert(key.clone());
         let specs = extract_module_specifiers(&source);
+        let joined = specs.join("\0");
         let mut newly_enqueued = Vec::new();
         for raw_spec in specs {
             let dep_url = self.resolve_specifier(&raw_spec, base_url);
@@ -717,7 +848,9 @@ impl ModuleGraphState {
                 newly_enqueued.push(dep_url);
             }
         }
+        self.cached_specifiers.insert(key.clone(), joined);
         self.sources.insert(key, source);
+        self.bump_revision();
         newly_enqueued
     }
 

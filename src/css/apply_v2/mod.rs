@@ -5,7 +5,7 @@ mod layout_props;
 mod types;
 mod visual_text;
 
-use crate::css_cascade::StyleV2;
+use crate::css_cascade::{DisplayV2, StyleV2};
 use crate::css_layout::ColorRgba;
 use crate::css_selectors::MediaEnv;
 
@@ -16,6 +16,8 @@ use visual_text::apply_visual_text_prop;
 
 pub(crate) fn apply_decl_v2(
     st: &mut StyleV2,
+    tag: &str,
+    ua_display: DisplayV2,
     k: &str,
     raw: &str,
     pw: u32,
@@ -24,9 +26,13 @@ pub(crate) fn apply_decl_v2(
     env: &MediaEnv,
 ) {
     let ctx = ApplyCtx {
+        tag,
+        ua_display,
         pw,
         ph_opt,
         parent_fs: parent.font_size,
+        parent_display: parent.display,
+        parent_inline_flex: parent.inline_flex,
         parent_vis_hidden: parent.visibility_hidden,
         parent_color: parent.color,
         parent_color_scheme: parent.color_scheme,
@@ -66,9 +72,13 @@ pub fn css_supports_declaration(prop: &str, val: &str) -> bool {
     let mut st = StyleV2::default();
     let env = MediaEnv::new(1280, 720);
     let ctx = ApplyCtx {
+        tag: "div",
+        ua_display: DisplayV2::Block,
         pw: 1280,
         ph_opt: Some(720),
         parent_fs: 16,
+        parent_display: DisplayV2::Block,
+        parent_inline_flex: false,
         parent_vis_hidden: false,
         parent_color: ColorRgba::BLACK,
         parent_color_scheme: None,
@@ -262,6 +272,6 @@ fn apply_decl_v2_checked(st: &mut StyleV2, k: &str, raw: &str, ctx: &ApplyCtx<'_
     }
     apply_layout_prop(st, k, &low, ctx)
         .or_else(|| apply_flex_grid_prop(st, k, &low, raw, ctx))
-        .or_else(|| apply_visual_text_prop(st, k, &low, ctx))
+        .or_else(|| apply_visual_text_prop(st, k, &low, raw.trim(), ctx))
         .unwrap_or(false)
 }

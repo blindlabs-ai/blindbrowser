@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use super::{compile_stmt, emit_export_prop, emit_global_store};
 
 pub(crate) struct HoistedFn<'a> {
+    pub(crate) name: &'a str,
     pub(crate) params: &'a [String],
     pub(crate) body: &'a [RStmt],
     pub(crate) is_async: bool,
@@ -271,7 +272,7 @@ pub(crate) fn compile_body_hoisted_inner(
                     (pc, tmp)
                 }
             };
-            hoisted.push(HoistedFn { params, body: fbody, is_async, is_generator, pc, dst_reg });
+            hoisted.push(HoistedFn { name, params, body: fbody, is_async, is_generator, pc, dst_reg });
             if let Some(specs) = exp_specs {
                 hoisted_exports.push((slot, specs));
             }
@@ -304,6 +305,7 @@ pub(crate) fn compile_body_hoisted_inner(
     }
     for h in hoisted {
         let pid = c.compile_func_body(h.params, h.body, h.is_async, h.is_generator)?;
+        c.set_proto_name(pid, h.name);
         if let Some(op) = c.cur()?.ops.get_mut(h.pc) {
             *op = Inst::abx(RegOp::MakeClosure, h.dst_reg, pid as u16);
         }
@@ -344,6 +346,7 @@ pub(crate) fn for_each_block_func_decl<'a>(
 }
 
 struct BlockHoistedFn<'a> {
+    name: &'a str,
     params: &'a [String],
     body: &'a [RStmt],
     is_async: bool,
@@ -370,6 +373,7 @@ pub(crate) fn hoist_block_func_slices<'a>(
             let (slot, _) =
                 alloc_or_reuse_lexical_slot_kind(c, name, false, LocalKind::BlockFunc)?;
             fns.push(BlockHoistedFn {
+                name,
                 params,
                 body,
                 is_async: is_a,
@@ -381,6 +385,7 @@ pub(crate) fn hoist_block_func_slices<'a>(
     }
     for f in fns {
         let pid = c.compile_func_body(f.params, f.body, f.is_async, f.is_generator)?;
+        c.set_proto_name(pid, f.name);
         store_closure_to_slot(c, &f.slot, pid)?;
     }
     Ok(())

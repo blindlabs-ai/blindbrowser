@@ -2,12 +2,13 @@
 
 use super::BrowserTab;
 use crate::agent_types::{effect_lane, ActionReceipt, EventLoopTick};
-use crate::constants::vm_sentinels::MAX_MICROTASK_DRAIN;
+use crate::constants::vm_sentinels::{MAX_DOM_DEPTH, MAX_MICROTASK_DRAIN};
 use crate::css_layout::RectU32;
-use crate::html_dom::{composed_event_path, MutationObserverInit, NodeId, ObserverId};
+use crate::html_dom::{DomNodeRole, MutationObserverInit, NodeId, ObserverId};
 use crate::nanbox::{HostBuiltin, JsWord};
+use crate::reg_bytecode::RegOp;
 use crate::reg_intrinsics::reg_webapi;
-use crate::reg_vm::{is_catchable, RegVm};
+use crate::reg_vm::{is_catchable, NativeFn, RegVm};
 use crate::zero_js_ast::JsTrap;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -94,9 +95,9 @@ impl BrowserTab {
         match self.vm.alloc_obj(None) {
             Ok(ev) => {
                 let ev_str = self.vm.alloc_str(event_name.to_string());
-                let _ = self.vm.set_obj_prop_name(ev, "type", ev_str);
-                let _ = self.vm.set_obj_prop_name(ev, "target", target);
-                let _ = self.vm.set_obj_prop_name(ev, "currentTarget", target);
+                let _ = self.vm.set_own_slot_name(ev, "type", ev_str);
+                let _ = self.vm.set_own_slot_name(ev, "target", target);
+                let _ = self.vm.set_own_slot_name(ev, "currentTarget", target);
                 ev
             }
             Err(_) => target,
@@ -199,9 +200,14 @@ impl BrowserTab {
         prop_global: Option<&str>,
         tick: &mut EventLoopTick,
     ) {
+        let node_id = if target == HostBuiltin::Window {
+            crate::webapi::webapi_events::WINDOW_EVENT_NODE_ID
+        } else {
+            self.doc.root
+        };
         let target_word = JsWord::from_host(target);
         self.fire_target_event_with_prop(
-            0,
+            node_id,
             event_name,
             target_word,
             prop_global,
@@ -228,6 +234,17 @@ impl BrowserTab {
     }
 
     pub fn deliver_intersection_observers(&mut self) -> usize {
+        let has_io = self
+            .vm
+            .syms
+            .get(crate::constants::webapi::KEY_IO_INSTANCES)
+            .and_then(|s| self.vm.globals.get(&s))
+            .and_then(|w| w.as_arr_id())
+            .and_then(|a| self.vm.arrays.get(a as usize))
+            .is_some_and(|v| !v.is_empty());
+        if !has_io {
+            return 0;
+        }
         let mut bounds = HashMap::new();
         for &(nid, rect) in &self.layout.clip_bounds {
             bounds.entry(nid).or_insert(rect);
@@ -289,31 +306,38 @@ impl BrowserTab {
                 }
                 if let Some(cb) = task.cb {
                     self.vm.last_exc = JsWord::UNDEFINED;
+                    if let Some(tp) = task.target_prom {
+                        self.vm.pin_prom(tp);
+                    }
                     let call_res = self.vm.call_word(
                         cb,
                         JsWord::UNDEFINED,
                         &[task.arg],
                         Some(&mut self.doc),
                     );
-                    match call_res {
-                        Ok(v) => {
+                    let settle_res = match call_res {
+                        Ok(v) => match task.target_prom {
+                            Some(tp) => self.vm.settle_promise(tp, false, v),
+                            None => Ok(()),
+                        },
+                        Err(t) if is_catchable(&t) => {
                             if let Some(tp) = task.target_prom {
-                                self.vm.settle_promise(tp, false, v)?;
+                                let ew = if self.vm.last_exc != JsWord::UNDEFINED {
+                                    self.vm.last_exc
+                                } else {
+                                    self.vm.alloc_str(format!("{t:?}"))
+                                };
+                                self.vm.settle_promise(tp, true, ew)
+                            } else {
+                                Err(t)
                             }
                         }
-                        Err(t) if is_catchable(&t) => {
-                            let Some(tp) = task.target_prom else {
-                                return Err(t);
-                            };
-                            let ew = if self.vm.last_exc != JsWord::UNDEFINED {
-                                self.vm.last_exc
-                            } else {
-                                self.vm.alloc_str(format!("{t:?}"))
-                            };
-                            self.vm.settle_promise(tp, true, ew)?;
-                        }
-                        Err(t) => return Err(t),
+                        Err(t) => Err(t),
+                    };
+                    if let Some(tp) = task.target_prom {
+                        self.vm.unpin_prom(tp);
                     }
+                    settle_res?;
                 } else if let Some(tp) = task.target_prom {
                     self.vm.settle_promise(tp, task.is_reject, task.arg)?;
                 }
@@ -384,30 +408,56 @@ impl BrowserTab {
         let dirty_before = self.doc.dirty_gen;
         let start = Instant::now();
         let mut tick = EventLoopTick::default();
-        self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+        let tick_fuel_cap = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+        self.vm.fuel_limit = tick_fuel_cap;
         self.drain_microtasks_or_record("tick_microtask_trap", &mut tick);
         if !self.dom_content_loaded_fired {
-            self.dom_content_loaded_fired = true;
-            self.vm.doc_ready_state = "interactive";
-            self.fire_document_lifecycle_event(
-                "readystatechange",
-                HostBuiltin::Document,
-                Some("onreadystatechange"),
-                &mut tick,
-            );
-            self.fire_document_lifecycle_event(
-                "DOMContentLoaded",
-                HostBuiltin::Document,
-                None,
-                &mut tick,
-            );
+            self.deliver_pending_script_chunks(start, budget_us, &mut tick);
+            self.drain_microtasks_or_record("tick_pre_dcl_microtask_trap", &mut tick);
+            if self.pending_script_waiters.is_empty() {
+                self.dom_content_loaded_fired = true;
+                self.vm.doc_ready_state = "interactive";
+                self.fire_document_lifecycle_event(
+                    "readystatechange",
+                    HostBuiltin::Document,
+                    Some("onreadystatechange"),
+                    &mut tick,
+                );
+                self.vm.fuel_limit = tick_fuel_cap;
+                match crate::webapi::webapi_events::dispatch_live_dom_event(
+                    &mut self.vm,
+                    self.doc.root,
+                    JsWord::from_host(HostBuiltin::Document),
+                    "Event",
+                    "DOMContentLoaded",
+                    true,
+                    false,
+                    false,
+                    true,
+                    None,
+                    Some(&mut self.doc),
+                ) {
+                    Ok((n, _)) if n > 0 => {
+                        self.drain_microtasks_or_record(
+                            "lifecycle_DOMContentLoaded_microtask_trap",
+                            &mut tick,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(trap) => {
+                        self.hydration_faults
+                            .push(format!("lifecycle_DOMContentLoaded_trap:{trap:?}"));
+                        self.vm.blocked_traps.push(trap);
+                    }
+                }
+            }
         }
         self.deliver_pending_script_chunks(start, budget_us, &mut tick);
 
         for _ in 0..MAX_MICROTASK_DRAIN {
-            let over_budget = budget_us > 0
-                && tick.tasks_ran > 0
-                && start.elapsed().as_micros() >= u128::from(budget_us);
+            let over_budget = tick.tasks_ran > 0
+                && (self.vm.fuel_used >= tick_fuel_cap
+                    || (budget_us > 0 && start.elapsed().as_micros() >= u128::from(budget_us)));
             if over_budget {
                 break;
             }
@@ -430,7 +480,7 @@ impl BrowserTab {
             if reg_webapi::is_raf_timer(&self.vm, timer.cb) {
                 tick.raf_run = tick.raf_run.saturating_add(1);
             }
-            self.vm.fuel_limit = self.vm.fuel_used.saturating_add(self.vm.policy.max_fuel);
+            self.vm.fuel_limit = tick_fuel_cap;
             let call_res = self.vm.call_word(
                 timer.cb,
                 JsWord::UNDEFINED,
@@ -460,6 +510,7 @@ impl BrowserTab {
                 Some("onload"),
                 &mut tick,
             );
+            self.fire_static_body_onload_if_needed(&mut tick);
             self.deliver_pending_script_chunks(start, budget_us, &mut tick);
         }
 
@@ -489,7 +540,7 @@ impl BrowserTab {
                 self.vm.blocked_traps.push(trap);
             }
         }
-        let (esm_dirty, _) = self.drain_and_settle_esm("tick_esm", Some(&mut tick));
+        let (esm_dirty, _) = self.drain_and_settle_esm("tick_esm", Some(&mut tick), 16);
         if esm_dirty {
             self.effect_epoch[effect_lane::ESM] =
                 self.effect_epoch[effect_lane::ESM].saturating_add(1);
@@ -540,37 +591,200 @@ impl BrowserTab {
         self.drain_microtasks_counted(&mut dummy)
     }
 
+    fn collect_composed_path_ids(
+        doc: &crate::html_dom::Document,
+        target: NodeId,
+        out: &mut [NodeId; MAX_DOM_DEPTH],
+    ) -> usize {
+        let mut cur = Some(target);
+        let mut len = 0usize;
+        while let Some(nid) = cur {
+            if len >= MAX_DOM_DEPTH {
+                break;
+            }
+            let Some(node) = doc.node(nid) else {
+                break;
+            };
+            out[len] = nid;
+            len = len.saturating_add(1);
+            cur = match node.node_role {
+                DomNodeRole::ShadowRoot { host, .. } => Some(host),
+                _ => node.parent,
+            };
+        }
+        len
+    }
+
+    fn pure_noop_listener_fuel(vm: &RegVm, handler: JsWord) -> Option<u64> {
+        if handler.as_obj_id().is_some() || handler.as_str_id().is_some() {
+            return None;
+        }
+        if let Some(fid) = handler.as_func_id() {
+            let cl = vm.closures.get(fid as usize)?;
+            let proto = vm.protos.get(cl.proto_id as usize)?;
+            let code = &proto.code;
+            if code.is_async || code.is_generator || code.ops.is_empty() {
+                return None;
+            }
+            let mut fuel = 1u64;
+            for &inst in &code.ops {
+                fuel = fuel.saturating_add(1);
+                match RegOp::from_u8(inst.op_u8()) {
+                    Some(RegOp::LoadConst | RegOp::LoadInt | RegOp::Move) => {}
+                    Some(RegOp::LoadSpec) if inst.b() <= 3 => {}
+                    Some(RegOp::Return) => return Some(fuel),
+                    _ => return None,
+                }
+            }
+            return None;
+        }
+        if let Some(nid) = handler.as_nat_id() {
+            return match vm.native_fns.get(nid as usize) {
+                Some(NativeFn::Noop | NativeFn::ConstReturn(_) | NativeFn::ReturnThis) => Some(0),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    fn try_dispatch_pure_noop(&mut self, target_node: NodeId, low: &str) -> Option<usize> {
+        if low == "input"
+            || self.vm.call_depth >= self.vm.policy.max_call_depth
+            || self.vm.rust_reentry_depth >= 40
+            || self.vm.pending_resume_frame.is_some()
+            || self.vm.pending_resume_gen.is_some()
+        {
+            return None;
+        }
+        if !self.vm.listeners.iter().any(|b| b.event == low) {
+            return Some(0);
+        }
+        let mut path_ids = [0usize; MAX_DOM_DEPTH];
+        let mut path_len = Self::collect_composed_path_ids(&self.doc, target_node, &mut path_ids);
+        if low != "load" && path_len > 0 && path_ids[path_len - 1] == self.doc.root {
+            if path_len >= MAX_DOM_DEPTH {
+                return None;
+            }
+            path_ids[path_len] = crate::webapi::webapi_events::WINDOW_EVENT_NODE_ID;
+            path_len = path_len.saturating_add(1);
+        }
+        let path_slice = &path_ids[..path_len];
+        let mut fired = 0usize;
+        let mut fuel = 0u64;
+        for b in &self.vm.listeners {
+            if b.event != low || !path_slice.contains(&b.node_id) {
+                continue;
+            }
+            if b.once {
+                return None;
+            }
+            let cost = Self::pure_noop_listener_fuel(&self.vm, b.handler)?;
+            fired = fired.saturating_add(1);
+            fuel = fuel.saturating_add(cost);
+        }
+        if fuel > 0 && self.vm.fuel_used.saturating_add(fuel) >= self.vm.fuel_limit {
+            return None;
+        }
+        self.vm.fuel_used = self.vm.fuel_used.saturating_add(fuel);
+        Some(fired)
+    }
+
     pub(super) fn dispatch_bubbled(
         &mut self,
         target_node: NodeId,
         event_name: &str,
     ) -> ActionReceipt {
         self.epoch = self.epoch.saturating_add(1);
-        let low = event_name.to_ascii_lowercase();
+        let low_owned;
+        let low = if event_name.bytes().any(|b| b.is_ascii_uppercase()) {
+            low_owned = event_name.to_ascii_lowercase();
+            low_owned.as_str()
+        } else {
+            event_name
+        };
         let (mut handlers_fired, mut trapped) = (0usize, false);
-        let path = composed_event_path(&self.doc, target_node, true);
-        let mut stages: Vec<(NodeId, &str)> =
-            path.into_iter().map(|(n, _)| (n, low.as_str())).collect();
-        if low == "input" {
-            stages.push((target_node, "change"));
-        }
-        'outer: for (nid, ev) in stages {
-            let elem = JsWord::from_elem_id(nid as u32);
-            let cbs: Vec<JsWord> = self
-                .vm
-                .listeners
-                .iter()
-                .filter(|b| b.node_id == nid && b.event == ev)
-                .map(|b| b.handler)
-                .collect();
-            for h in cbs {
-                if let Some(fn_w) = Self::resolve_listener_fn(&mut self.vm, h) {
-                    if let Err(trap) = self.vm.call_word(fn_w, elem, &[elem], Some(&mut self.doc)) {
+        if let Some(noop_fired) = self.try_dispatch_pure_noop(target_node, low) {
+            handlers_fired = noop_fired;
+            if low == "click" {
+                match crate::webapi::webapi_events::run_click_default_activation(
+                    &mut self.vm,
+                    target_node,
+                    true,
+                    Some(&mut self.doc),
+                ) {
+                    Ok(act_fired) => {
+                        handlers_fired = handlers_fired.saturating_add(act_fired);
+                    }
+                    Err(trap) => {
                         self.vm.blocked_traps.push(trap);
                         trapped = true;
-                        break 'outer;
                     }
-                    handlers_fired = handlers_fired.saturating_add(1);
+                }
+            }
+        } else {
+            let target_w = JsWord::from_elem_id(target_node as u32);
+            let (iface, cancelable) = if low == "click" {
+                ("MouseEvent", true)
+            } else {
+                ("Event", low != "input" && low != "change")
+            };
+            match crate::webapi::webapi_events::dispatch_live_dom_event(
+                &mut self.vm,
+                target_node,
+                target_w,
+                iface,
+                low,
+                true,
+                cancelable,
+                true,
+                true,
+                None,
+                Some(&mut self.doc),
+            ) {
+                Ok((fired, default_prevented)) => {
+                    handlers_fired = handlers_fired.saturating_add(fired);
+                    if low == "click" && !default_prevented {
+                        match crate::webapi::webapi_events::run_click_default_activation(
+                            &mut self.vm,
+                            target_node,
+                            true,
+                            Some(&mut self.doc),
+                        ) {
+                            Ok(act_fired) => {
+                                handlers_fired = handlers_fired.saturating_add(act_fired);
+                            }
+                            Err(trap) => {
+                                self.vm.blocked_traps.push(trap);
+                                trapped = true;
+                            }
+                        }
+                    } else if low == "input" {
+                        match crate::webapi::webapi_events::dispatch_live_dom_event(
+                            &mut self.vm,
+                            target_node,
+                            target_w,
+                            "Event",
+                            "change",
+                            true,
+                            false,
+                            false,
+                            true,
+                            None,
+                            Some(&mut self.doc),
+                        ) {
+                            Ok((chg_fired, _)) => {
+                                handlers_fired = handlers_fired.saturating_add(chg_fired);
+                            }
+                            Err(trap) => {
+                                self.vm.blocked_traps.push(trap);
+                                trapped = true;
+                            }
+                        }
+                    }
+                }
+                Err(trap) => {
+                    self.vm.blocked_traps.push(trap);
+                    trapped = true;
                 }
             }
         }

@@ -52,7 +52,7 @@ fn push_perf_entry(vm: &mut RegVm, mname: String, kind: &str, start: f64, dur: f
     };
     let (entry, nw, tw) = (vm.alloc_obj(None)?, vm.alloc_str(mname), vm.alloc_str(kind.to_string()));
     for (k, v) in [("name", nw), ("entryType", tw), ("startTime", JsWord::from_f64(start)), ("duration", JsWord::from_f64(dur))] {
-        vm.set_obj_prop_name(entry, k, v)?;
+        vm.set_own_slot_name(entry, k, v)?;
     }
     if let Some(a) = vm.arrays.get_mut(aid as usize) { a.push(entry); }
     Ok(entry)
@@ -244,20 +244,20 @@ pub(super) fn init_date(vm: &mut RegVm, inst: JsWord, args: &[JsWord]) -> Result
         None => unix_epoch_ms().floor(),
     };
     let kind_w = vm.alloc_str("Date".to_string());
-    vm.set_obj_prop_name(inst, KEY_KIND, kind_w)?;
-    vm.set_obj_prop_name(inst, KEY_DATE_MS, JsWord::from_f64(ms))?;
+    vm.set_own_slot_name(inst, KEY_KIND, kind_w)?;
+    vm.set_own_slot_name(inst, KEY_DATE_MS, JsWord::from_f64(ms))?;
     Ok(inst)
 }
 
 fn refresh_date_own_methods(vm: &mut RegVm, recv: JsWord, oid: u32, new_ms: f64) -> Result<(), JsTrap> {
     if vm.get_obj_prop_by_name(oid, KEY_DATE_MS).is_some() {
-        vm.set_obj_prop_name(recv, KEY_DATE_MS, JsWord::from_f64(new_ms))?;
+        vm.set_own_slot_name(recv, KEY_DATE_MS, JsWord::from_f64(new_ms))?;
     }
     if vm.get_obj_prop_by_name(oid, "__date_ms").is_some() {
         let ms_w = JsWord::from_f64(new_ms);
         let iso_w = vm.alloc_str(format_iso_ms(new_ms));
         let utc_w = vm.alloc_str(format_utc_ms(new_ms));
-        vm.set_obj_prop_name(recv, "__date_ms", ms_w)?;
+        vm.set_own_slot_name(recv, "__date_ms", ms_w)?;
         for (prop, val) in [
             ("getTime", ms_w),
             ("valueOf", ms_w),
@@ -268,7 +268,7 @@ fn refresh_date_own_methods(vm: &mut RegVm, recv: JsWord, oid: u32, new_ms: f64)
         ] {
             if vm.get_obj_prop_by_name(oid, prop).is_some() {
                 let fn_w = vm.alloc_native(NativeFn::ConstReturn(val))?;
-                vm.set_obj_prop_name(recv, prop, fn_w)?;
+                vm.set_own_slot_name(recv, prop, fn_w)?;
             }
         }
     }

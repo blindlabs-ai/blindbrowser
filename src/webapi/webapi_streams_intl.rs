@@ -87,7 +87,7 @@ pub(super) fn parse_locale_list(
                     tags.push(canon);
                 }
             }
-        } else if w != JsWord::UNDEFINED && w.as_obj_id().is_none() {
+        } else if w.as_str_id().is_some_and(|sid| !vm.sym_descs.contains_key(&sid)) {
             let raw = vm.format_word(w);
             let canon = canonicalize_locale_tag(&raw).ok_or_else(|| {
                 throw_range_error(vm, format!("Incorrect locale information provided: {raw}"))
@@ -186,7 +186,7 @@ pub(super) fn set_str_prop(
     val: &str,
 ) -> Result<(), JsTrap> {
     let w = vm.alloc_str(val.to_string());
-    vm.set_obj_prop_name(obj, key, w)
+    vm.set_own_slot_name(obj, key, w)
 }
 
 pub(super) fn init_intl_fmt_obj(
@@ -267,9 +267,9 @@ fn init_number_format_opts(
         return Err(throw_range_error(vm, msg));
     }
     set_str_prop(vm, inst, KEY_INTL_OPT_STYLE, &style)?;
-    vm.set_obj_prop_name(inst, KEY_INTL_OPT_GRP, JsWord::from_bool(use_grouping))?;
-    vm.set_obj_prop_name(inst, KEY_INTL_OPT_MIN_FD, JsWord::from_int(min_fd as i32))?;
-    vm.set_obj_prop_name(inst, KEY_INTL_OPT_MAX_FD, JsWord::from_int(max_fd as i32))?;
+    vm.set_own_slot_name(inst, KEY_INTL_OPT_GRP, JsWord::from_bool(use_grouping))?;
+    vm.set_own_slot_name(inst, KEY_INTL_OPT_MIN_FD, JsWord::from_int(min_fd as i32))?;
+    vm.set_own_slot_name(inst, KEY_INTL_OPT_MAX_FD, JsWord::from_int(max_fd as i32))?;
     Ok(())
 }
 
@@ -349,7 +349,7 @@ fn init_date_time_format_opts(
         set_str_prop(vm, inst, KEY_INTL_OPT_DT_SEC, &v)?;
     }
     if let Some(h12) = opt_oid.and_then(|o| read_opt_bool(vm, o, "hour12")) {
-        vm.set_obj_prop_name(inst, KEY_INTL_OPT_DT_H12, JsWord::from_bool(h12))?;
+        vm.set_own_slot_name(inst, KEY_INTL_OPT_DT_H12, JsWord::from_bool(h12))?;
     }
     Ok(())
 }
@@ -727,7 +727,7 @@ fn build_resolved_options(vm: &mut RegVm, oid: u32, ikind: &str) -> Result<JsWor
     let loc = vm
         .get_obj_prop_by_name(oid, "locale")
         .unwrap_or_else(|| vm.alloc_str("en-US".to_string()));
-    vm.set_obj_prop_name(out, "locale", loc)?;
+    vm.set_own_slot_name(out, "locale", loc)?;
     match ikind {
         "NumberFormat" => {
             let style = get_obj_str_prop(vm, oid, KEY_INTL_OPT_STYLE)
@@ -737,13 +737,13 @@ fn build_resolved_options(vm: &mut RegVm, oid: u32, ikind: &str) -> Result<JsWor
                 set_str_prop(vm, out, "currency", &cur)?;
             }
             if let Some(g) = vm.get_obj_prop_by_name(oid, KEY_INTL_OPT_GRP) {
-                vm.set_obj_prop_name(out, "useGrouping", g)?;
+                vm.set_own_slot_name(out, "useGrouping", g)?;
             }
             if let Some(m) = vm.get_obj_prop_by_name(oid, KEY_INTL_OPT_MIN_FD) {
-                vm.set_obj_prop_name(out, "minimumFractionDigits", m)?;
+                vm.set_own_slot_name(out, "minimumFractionDigits", m)?;
             }
             if let Some(m) = vm.get_obj_prop_by_name(oid, KEY_INTL_OPT_MAX_FD) {
-                vm.set_obj_prop_name(out, "maximumFractionDigits", m)?;
+                vm.set_own_slot_name(out, "maximumFractionDigits", m)?;
             }
         }
         "ListFormat" => {
@@ -771,7 +771,7 @@ fn build_resolved_options(vm: &mut RegVm, oid: u32, ikind: &str) -> Result<JsWor
                 }
             }
             if let Some(h12) = vm.get_obj_prop_by_name(oid, KEY_INTL_OPT_DT_H12) {
-                vm.set_obj_prop_name(out, "hour12", h12)?;
+                vm.set_own_slot_name(out, "hour12", h12)?;
             }
         }
         _ => {}
@@ -804,8 +804,8 @@ pub(super) fn call_intl_fmt_method(
                 let part = vm.alloc_obj(None)?;
                 let ty_w = vm.alloc_str(ty.to_string());
                 let vw = vm.alloc_str(val);
-                vm.set_obj_prop_name(part, "type", ty_w)?;
-                vm.set_obj_prop_name(part, "value", vw)?;
+                vm.set_own_slot_name(part, "type", ty_w)?;
+                vm.set_own_slot_name(part, "value", vw)?;
                 out.push(part);
             }
             vm.alloc_arr(out)

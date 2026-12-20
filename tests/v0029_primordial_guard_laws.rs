@@ -130,10 +130,24 @@ fn null_proto_map_and_window_constructor_option_a_counterfactual() {
             "#
         );
         let res = vm.eval_ts_with_doc(&src, Some(&mut doc)).expect("option A checks");
+        let json_proto = vm
+            .eval_ts_with_doc(
+                r#"
+                const jp = JSON.parse('{"__proto__":{"polluted":1}}');
+                [
+                    Object.hasOwn(jp, "__proto__"),
+                    jp["__proto__"].polluted,
+                    Object.getPrototypeOf(jp) === Object.prototype,
+                    ({}).polluted === undefined
+                ].join("|");
+                "#,
+                Some(&mut doc),
+            )
+            .expect("JSON.parse own __proto__ per ECMA-262 25.5.1.1");
+        assert_eq!(vm.format_word(json_proto), "true|1|true|true");
         for blocked_expr in [
             "const o = {}; o.__proto__ = 1;",
             "const o2 = {}; o2.__proto__ = [];",
-            "JSON.parse('{\"__proto__\":1}');",
             "'constructor' in window;",
             "window.constructor = 1;",
             "Object.defineProperty(window, 'constructor', { value: 1 });",
@@ -282,10 +296,18 @@ fn json_rfc8259_unicode_and_date_parsing_counterfactual() {
             "#
         );
         let res = vm.eval_ts(&src).expect("JSON & Date RFC fixes");
-        assert_eq!(
-            vm.eval_ts("JSON.parse('{\"__proto__\":1}')"),
-            Err(JsTrap::PrototypePollutionBlocked)
-        );
+        let jp_ok = vm
+            .eval_ts(
+                r#"
+                const jp = JSON.parse('{"__proto__":{"polluted":1}}');
+                Object.hasOwn(jp, "__proto__")
+                    && jp["__proto__"].polluted === 1
+                    && Object.getPrototypeOf(jp) === Object.prototype
+                    && ({}).polluted === undefined;
+                "#,
+            )
+            .expect("JSON.parse own __proto__");
+        assert_eq!(jp_ok, JsWord::TRUE);
         assert_ne!(res, JsWord::UNDEFINED);
         vm.format_word(res)
     };

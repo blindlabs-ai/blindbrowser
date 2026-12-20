@@ -19,7 +19,7 @@ pub(crate) fn compile_class_decl(
     c: &mut Compiler<'_>,
     top_level: bool,
     name: &str,
-    parent: Option<&String>,
+    parent: Option<&RExpr>,
     fields: &[ClassField],
     methods: &[ClassMethod],
 ) -> Result<u8, JsTrap> {
@@ -29,12 +29,11 @@ pub(crate) fn compile_class_decl(
         Some(alloc_or_reuse_lexical_slot(c, name, false)?.0)
     };
     let sym = c.syms.intern(name);
-    let parent_name = parent.as_ref().map(|p| c.syms.intern(p));
     let local_idx = c.classes.len();
     let cid = c.class_base.saturating_add(local_idx as u32);
     c.classes.push(ClassSpec {
         name: sym,
-        parent_name,
+        parent_name: None,
         ctor_proto: None,
         methods: Vec::new(),
         static_methods: Vec::new(),
@@ -104,26 +103,47 @@ pub(crate) fn compile_class_decl(
         cslot.static_methods = static_meth_list;
         cslot.static_fields_init = static_fields_init;
     }
+    let emit_make = |c: &mut Compiler<'_>, dst_r: u8| -> Result<(), JsTrap> {
+        let parent_r = if let Some(pexpr) = parent {
+            Some(compile_expr(c, pexpr, None)?)
+        } else {
+            None
+        };
+        c.emit(Inst::abx(RegOp::MakeClass, dst_r, cid as u16));
+        if let Some(pr) = parent_r {
+            c.emit(Inst::abc(RegOp::SetClassParent, dst_r, pr, 0));
+        }
+        Ok(())
+    };
     if top_level {
         let r = c.alloc_reg()?;
-        c.emit(Inst::abx(RegOp::MakeClass, r, cid as u16));
+        emit_make(c, r)?;
         emit_computed_class_methods(c, r, &dyn_methods)?;
         emit_global_store(c, name, r, false)?;
+        if static_fields_init.is_some() {
+            c.emit(Inst::abc(RegOp::InitClassStatic, r, 0, 0));
+        }
         c.rewind_scratch();
         return Ok(0);
     }
     if let Some(slot) = slot {
         match &slot {
             LocalSlot::Reg(r) => {
-                c.emit(Inst::abx(RegOp::MakeClass, *r, cid as u16));
+                emit_make(c, *r)?;
                 emit_computed_class_methods(c, *r, &dyn_methods)?;
+                if static_fields_init.is_some() {
+                    c.emit(Inst::abc(RegOp::InitClassStatic, *r, 0, 0));
+                }
                 return Ok(*r);
             }
             LocalSlot::Env(_) => {
                 let tmp = c.alloc_reg()?;
-                c.emit(Inst::abx(RegOp::MakeClass, tmp, cid as u16));
+                emit_make(c, tmp)?;
                 emit_computed_class_methods(c, tmp, &dyn_methods)?;
                 c.store_local_slot(&slot, tmp)?;
+                if static_fields_init.is_some() {
+                    c.emit(Inst::abc(RegOp::InitClassStatic, tmp, 0, 0));
+                }
                 c.rewind_scratch();
             }
         }
@@ -332,7 +352,25 @@ fn bind_catch_var(c: &mut Compiler<'_>, catch_var: Option<&str>) -> Result<(), J
     Ok(())
 }
 
-fn emit_finally_postlude(c: &mut Compiler<'_>, fin_ctx: FinallyCtx) -> Result<(), JsTrap> {
+pub(crate) fn emit_finally_entry_load(
+    c: &mut Compiler<'_>,
+    val_slot: &LocalSlot,
+    kind_slot: &LocalSlot,
+) -> Result<(), JsTrap> {
+    let e_r = c.alloc_reg()?;
+    let k_r = c.alloc_reg()?;
+    c.emit(Inst::abc(RegOp::LoadExc, e_r, 0, 1));
+    c.emit(Inst::abc(RegOp::LoadExc, k_r, 1, 1));
+    c.store_local_slot(val_slot, e_r)?;
+    c.store_local_slot(kind_slot, k_r)?;
+    c.rewind_scratch();
+    Ok(())
+}
+
+pub(crate) fn emit_finally_postlude(
+    c: &mut Compiler<'_>,
+    fin_ctx: FinallyCtx,
+) -> Result<(), JsTrap> {
     let kind_r = c.load_local_slot(&fin_ctx.kind_slot, None)?;
     let j_normal = c.emit_jump(RegOp::JumpIfFalse, kind_r)?;
     c.rewind_scratch();
@@ -352,7 +390,7 @@ fn emit_finally_postlude(c: &mut Compiler<'_>, fin_ctx: FinallyCtx) -> Result<()
     c.patch_jump(j_not_throw)?;
     c.rewind_scratch();
 
-    if fin_ctx.has_return {
+    if fin_ctx.has_return || c.cur()?.is_generator {
         let j_not_ret = emit_code_cmp(c, 2)?;
         let ret_r = c.load_local_slot(&fin_ctx.val_slot, None)?;
         emit_return_with_finally(c, ret_r)?;
@@ -410,7 +448,7 @@ pub(crate) fn compile_try(
     c.store_local_slot(&val_slot, u_r)?;
     c.rewind_scratch();
 
-    let j_push = c.emit_jump(RegOp::TryPush, u8::from(has_catch))?;
+    let j_push = c.emit_jump(RegOp::TryPush, 0)?;
     c.cur()?.try_scopes.push(TryScopeCtx {
         has_try_handler: true,
         finally_ctx: Some(FinallyCtx {
@@ -421,54 +459,36 @@ pub(crate) fn compile_try(
             exits: Vec::new(),
         }),
     });
-    compile_block_scoped(c, try_b)?;
-    let mut fin_ctx = c
+    let (j_try_ok, j_catch_ok) = if has_catch {
+        let j_push_catch = c.emit_jump(RegOp::TryPush, 1)?;
+        c.cur()?.try_scopes.push(TryScopeCtx { has_try_handler: true, finally_ctx: None });
+        compile_block_scoped(c, try_b)?;
+        let _ = c.cur()?.try_scopes.pop();
+        c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
+        c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
+        let j_ok_try = c.emit_jump(RegOp::Jump, 0)?;
+        c.patch_jump(j_push_catch)?;
+        let prev_locals = c.cur()?.locals.len();
+        let prev_floor = c.cur()?.reg_floor;
+        bind_catch_var(c, catch_var)?;
+        compile_block_scoped(c, catch_b)?;
+        c.release_scope(prev_locals, prev_floor)?;
+        c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
+        let j_ok_catch = c.emit_jump(RegOp::Jump, 0)?;
+        (j_ok_try, Some(j_ok_catch))
+    } else {
+        compile_block_scoped(c, try_b)?;
+        c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
+        (c.emit_jump(RegOp::Jump, 0)?, None)
+    };
+    let fin_ctx = c
         .cur()?
         .try_scopes
         .pop()
         .and_then(|s| s.finally_ctx)
-        .ok_or_else(|| JsTrap::RuntimeError("missing try_b finally ctx".to_string()))?;
-    c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
-    let j_try_ok = c.emit_jump(RegOp::Jump, 0)?;
+        .ok_or_else(|| JsTrap::RuntimeError("missing finally ctx".to_string()))?;
     c.patch_jump(j_push)?;
-    let j_catch_ok = if has_catch {
-        let j_push_catch = c.emit_jump(RegOp::TryPush, 0)?;
-        let prev_locals = c.cur()?.locals.len();
-        let prev_floor = c.cur()?.reg_floor;
-        bind_catch_var(c, catch_var)?;
-        c.cur()?.try_scopes.push(TryScopeCtx {
-            has_try_handler: true,
-            finally_ctx: Some(fin_ctx),
-        });
-        compile_block_scoped(c, catch_b)?;
-        fin_ctx = c
-            .cur()?
-            .try_scopes
-            .pop()
-            .and_then(|s| s.finally_ctx)
-            .ok_or_else(|| JsTrap::RuntimeError("missing catch_b finally ctx".to_string()))?;
-        c.release_scope(prev_locals, prev_floor)?;
-        c.emit(Inst::abc(RegOp::TryPop, 0, 0, 0));
-        let j_ok = c.emit_jump(RegOp::Jump, 0)?;
-        c.patch_jump(j_push_catch)?;
-        let e_r = c.alloc_reg()?;
-        c.emit(Inst::abc(RegOp::LoadExc, e_r, 0, 0));
-        c.store_local_slot(&val_slot, e_r)?;
-        let k_r = c.alloc_reg()?;
-        c.emit(Inst::asbx(RegOp::LoadInt, k_r, 1));
-        c.store_local_slot(&kind_slot, k_r)?;
-        c.rewind_scratch();
-        Some(j_ok)
-    } else {
-        let e_r = c.alloc_reg()?;
-        c.emit(Inst::abc(RegOp::LoadExc, e_r, 0, 0));
-        c.store_local_slot(&val_slot, e_r)?;
-        let k_r = c.alloc_reg()?;
-        c.emit(Inst::asbx(RegOp::LoadInt, k_r, 1));
-        c.store_local_slot(&kind_slot, k_r)?;
-        c.rewind_scratch();
-        None
-    };
+    emit_finally_entry_load(c, &val_slot, &kind_slot)?;
     c.patch_jump(j_try_ok)?;
     if let Some(j_ok) = j_catch_ok {
         c.patch_jump(j_ok)?;
